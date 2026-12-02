@@ -75,7 +75,17 @@ jobs:
           git log -1 --format='%H %T %P'
           printf 'ImageOS=%s ImageVersion=%s\n' "$ImageOS" "$ImageVersion"
           uname -a
-          scratch="$(mktemp -d /tmp/m.XXXXXX)"
+          scratch="$(mktemp -d /tmp/m.XXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
+          # The autodetect config-dir client socket is longer than the runtime-dir sockets.
+          # Budget for a 7-digit PID, a 19-digit timestamp, and the trailing NUL on Darwin.
+          socket_probe="$scratch/zynk-autodetect-test-9999999-9999999999999999999/config/zynk-dev/zynk-client.sock"
+          socket_bytes="$(printf '%s' "$socket_probe" | wc -c)"
+          if (( socket_bytes > 103 )); then
+            printf 'Test socket path exceeds the portable 103-byte limit (%s bytes): %s\n' "$socket_bytes" "$socket_probe" >&2
+            exit 1
+          fi
+          printf 'Physical test root: %s (probe socket: %d/103 path bytes)\n' "$scratch" "$socket_bytes"
           printf 'TMPDIR=%s\nZYNK_TEST_ROOT=%s\n' "$scratch" "$scratch" >> "$GITHUB_ENV"
           printf 'CARGO_TARGET_DIR=%s/zynk-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           if [[ "$RUNNER_OS" == macOS ]]; then

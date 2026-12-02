@@ -104,9 +104,9 @@ pub fn zynk_server_pids_for_runtime_dir(runtime_dir: &Path) -> std::io::Result<V
 /// (the historical default). The directory is created if it does not exist.
 ///
 /// Keep any override SHORT. Each sandbox holds Unix sockets
-/// (`<root>/<harness>-<pid>-<nanos>/runtime/zynk-client.sock`) and `sun_path` is capped
-/// at 108 bytes (SUN_LEN), so a long root makes servers fail to bind instead of failing
-/// an assertion. `/tmp` was chosen originally for exactly that budget.
+/// (`<root>/<harness>-<pid>-<nanos>/runtime/zynk-client.sock`). `sun_path` holds 104 bytes
+/// on Darwin and 108 on Linux, including the trailing NUL. A long root makes servers
+/// fail to bind instead of failing an assertion. `/tmp` was chosen for that budget.
 ///
 /// The override exists so a machine whose `/tmp` is a quota-limited tmpfs can point the
 /// whole suite at disk, e.g. `ZYNK_TEST_ROOT=/home/user/.zt`. It must name a REAL
@@ -1016,15 +1016,12 @@ mod tests {
 
     #[test]
     fn test_root_honours_the_override_and_stays_inside_the_socket_budget() {
-        // Budget: `sun_path` is 108 bytes (SUN_LEN). Assert well under it so a harness
-        // that grows a slightly longer sandbox name still binds.
+        // Leave headroom under both platforms' sun_path limits.
         const SOCKET_BUDGET: usize = 100;
 
-        // The longest sandbox path any harness builds today: the longest harness prefix
-        // (`zynk-multi-client-test`), a pid, a nanosecond stamp, then the runtime dir that
-        // holds the client socket. Widths are the worst case, not today's values: 7 digits
-        // is Linux `pid_max` (2^22) and 19 digits covers `as_nanos()` until year 2262.
-        fn longest_socket_path(root: &Path) -> PathBuf {
+        // Model the long runtime-dir layout. Hosted CI also checks the longer autodetect
+        // config-dir socket. Use 7 PID digits and 19 timestamp digits for both.
+        fn runtime_socket_path(root: &Path) -> PathBuf {
             root.join(format!(
                 "zynk-multi-client-test-{}-{}",
                 "9".repeat(7),
@@ -1035,12 +1032,12 @@ mod tests {
         }
 
         fn assert_fits(root: &Path) {
-            let socket = longest_socket_path(root);
+            let socket = runtime_socket_path(root);
             let len = socket.as_os_str().len();
             assert!(
                 len < SOCKET_BUDGET,
-                "test root {} is too long: the worst-case socket path is {len} bytes, over the \
-                 {SOCKET_BUDGET}-byte budget (sun_path/SUN_LEN is 108); use a shorter \
+                "test root {} is too long: the runtime socket path is {len} bytes, over the \
+                 {SOCKET_BUDGET}-byte budget; use a shorter \
                  ZYNK_TEST_ROOT, e.g. /home/user/.zt",
                 root.display()
             );
