@@ -651,6 +651,53 @@ fn receipt_request(sent: &Value, receiver_pane: &str) -> String {
     )
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn darwin_pane_authority_refuses_without_changing_delivery() {
+    let _guard = test_lock();
+    // Even the pre-existing debug fixture cannot bypass the Darwin M0a gate.
+    let fixture = spawn_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "darwin-no-peer-authority");
+    let out = run_cli(&fixture, None, &["send", &pane, "--", "pending receipt"]);
+    assert_eq!(out.code, 0, "ordinary pane delivery failed: {}", out.stderr);
+    let sent = parse_outcome(&out);
+    assert_eq!(sent["delivery_status"], "submitted");
+    let message_id = sent["message_id"].as_str().unwrap();
+
+    let requests = [
+        serde_json::json!({
+            "id": "state", "method": "pane.report_agent",
+            "params": {"pane_id": pane, "source": "zynk:pi", "agent": "pi", "state": "idle"},
+        }).to_string(),
+        serde_json::json!({
+            "id": "session", "method": "pane.report_agent_session",
+            "params": {"pane_id": pane, "source": "zynk:pi", "agent": "pi", "agent_session_id": "local"},
+        }).to_string(),
+        serde_json::json!({
+            "id": "caller", "method": "pane.current", "params": {"caller_pane_id": pane},
+        }).to_string(),
+        serde_json::json!({
+            "id": "input", "method": "pane.input.set",
+            "params": {"pane_id": pane, "right_click": "pane"},
+        }).to_string(),
+        receipt_request(&sent, &pane),
+    ];
+    for request in requests {
+        let refusal = send_json(&fixture.socket_path, &request);
+        assert_eq!(refusal["error"]["code"], "caller_outside_pane", "{refusal}");
+        assert!(
+            refusal["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("macOS"),
+            "{refusal}"
+        );
+        assert_no_receipt_or_delivery_transition(&fixture, message_id, &request);
+    }
+    assert_eq!(pane_session_value(&fixture.socket_path, &pane), None);
+    fixture.cleanup();
+}
+
 #[test]
 fn receipt_from_a_same_label_pane_that_is_not_the_target_is_rejected() {
     // Gate-3 round 3 (AUD-310-RECEIPT-001): a receipt binds to the STORED target participant, not to
@@ -2289,10 +2336,14 @@ fn an_identity_report_from_outside_the_pane_is_refused() {
     // caller IS, not about the pane failing to identify its own root, or a pane
     // that had quietly lost its principal would refuse everyone and read green
     // (ARCH-E8-ADR14-PID-REUSE-001).
-    assert!(
-        message.contains("is not inside pane"),
-        "the refusal must be the caller's position, not a degraded pane root: {message:?}"
-    );
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(message.contains("macOS cannot yet prove"), "{message:?}");
+    } else {
+        assert!(
+            message.contains("is not inside pane"),
+            "the refusal must be the caller's position, not a degraded pane root: {message:?}"
+        );
+    }
 
     // The state-report shape carries identity too, and is bound the same way.
     let refused_state = try_report_state(&fixture.socket_path, &pane, "pi", "outside-2");

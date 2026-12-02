@@ -455,6 +455,7 @@ fn is_ptmx_master_path(path: &Path) -> bool {
     path == Path::new("/dev/ptmx") || path == Path::new("/dev/pts/ptmx")
 }
 
+#[cfg(target_os = "linux")]
 fn server_ptmx_fd_count(pid: u32) -> usize {
     let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
         return 0;
@@ -463,6 +464,52 @@ fn server_ptmx_fd_count(pid: u32) -> usize {
         .filter_map(Result::ok)
         .filter_map(|entry| fs::read_link(entry.path()).ok())
         .filter(|target| is_ptmx_master_path(target))
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn server_ptmx_fd_count(pid: u32) -> usize {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    // <sys/proc_info.h>: PROC_PIDFDVNODEPATHINFO result.
+    #[repr(C)]
+    struct VnodeFdWithPath {
+        open_flags: u32,
+        status: u32,
+        offset: libc::off_t,
+        fd_type: i32,
+        guard_flags: u32,
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    support::darwin_process::list_fds(pid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
+        .filter(|entry| {
+            let mut info = unsafe { std::mem::zeroed::<VnodeFdWithPath>() };
+            let size = std::mem::size_of_val(&info) as i32;
+            let read = unsafe {
+                libc::proc_pidfdinfo(
+                    pid as i32,
+                    entry.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    (&mut info as *mut VnodeFdWithPath).cast(),
+                    size,
+                )
+            };
+            if read != size {
+                return false;
+            }
+            let path = &info.vnode.vip_path;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(path.as_ptr().cast(), std::mem::size_of_val(path))
+            };
+            CStr::from_bytes_until_nul(bytes).is_ok_and(|path| {
+                is_ptmx_master_path(Path::new(OsStr::from_bytes(path.to_bytes())))
+            })
+        })
         .count()
 }
 

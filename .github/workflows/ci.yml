@@ -75,7 +75,7 @@ jobs:
           git log -1 --format='%H %T %P'
           printf 'ImageOS=%s ImageVersion=%s\n' "$ImageOS" "$ImageVersion"
           uname -a
-          scratch="$(mktemp -d /tmp/zynk-ci.XXXXXX)"
+          scratch="$(mktemp -d /tmp/m.XXXXXX)"
           printf 'TMPDIR=%s\nZYNK_TEST_ROOT=%s\n' "$scratch" "$scratch" >> "$GITHUB_ENV"
           printf 'CARGO_TARGET_DIR=%s/zynk-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           if [[ "$RUNNER_OS" == macOS ]]; then
@@ -187,6 +187,10 @@ jobs:
           xcrun vtool -show-build "$binary" | tee "$RUNNER_TEMP/zynk-mach-o.txt"
           grep -Eq '^[[:space:]]*platform MACOS$' "$RUNNER_TEMP/zynk-mach-o.txt"
           grep -Eq '^[[:space:]]*minos 15\.0$' "$RUNNER_TEMP/zynk-mach-o.txt"
+
+      - name: Verify Darwin pane-authority refusal
+        if: runner.os == 'macOS'
+        run: cargo nextest run --locked -E 'test(=darwin_pane_authority_refuses_without_changing_delivery)'
 
       - name: Run the required suite
         run: just check

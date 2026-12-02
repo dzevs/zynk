@@ -564,6 +564,7 @@ fn terminate_servers_for_runtime_dirs(runtime_dirs: &HashSet<PathBuf>) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
     let own_pid = std::process::id();
     let mut pids = Vec::new();
@@ -593,6 +594,14 @@ fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+#[cfg(target_os = "macos")]
+fn iter_worktree_server_pids() -> std::io::Result<Vec<u32>> {
+    Ok(darwin_process::list_pids()?
+        .into_iter()
+        .filter(|&pid| pid != std::process::id() && is_test_zynk_server_process(pid))
+        .collect())
+}
+
 fn is_test_zynk_server_process(pid: u32) -> bool {
     let Some(exe_path) = proc_link_target(pid, "exe") else {
         return false;
@@ -609,10 +618,19 @@ fn is_test_zynk_server_process(pid: u32) -> bool {
     cmdline.iter().any(|arg| arg == "server")
 }
 
+#[cfg(target_os = "linux")]
 fn proc_link_target(pid: u32, link: &str) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/{link}")).ok()
 }
 
+#[cfg(target_os = "macos")]
+fn proc_link_target(pid: u32, link: &str) -> Option<PathBuf> {
+    (link == "exe")
+        .then(|| darwin_process::exe_path(pid))
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
 fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline"))?;
     Ok(cmdline
@@ -622,8 +640,27 @@ fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
+#[cfg(target_os = "macos")]
+fn read_cmdline(pid: u32) -> std::io::Result<Vec<String>> {
+    let bytes = darwin_process::args_and_environment(pid)?;
+    let (args, _) = darwin_process::split_args_environment(&bytes)?;
+    Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_environment(pid: u32) -> std::io::Result<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/environ"))
+}
+
+#[cfg(target_os = "macos")]
+fn read_process_environment(pid: u32) -> std::io::Result<Vec<u8>> {
+    let bytes = darwin_process::args_and_environment(pid)?;
+    let (_, env) = darwin_process::split_args_environment(&bytes)?;
+    Ok(env.to_vec())
+}
+
 fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
-    let environ = fs::read(format!("/proc/{pid}/environ"))?;
+    let environ = read_process_environment(pid)?;
 
     let mut socket_path: Option<PathBuf> = None;
 
@@ -643,6 +680,135 @@ fn process_runtime_dir(pid: u32) -> std::io::Result<Option<PathBuf>> {
     }
 
     Ok(socket_path.and_then(|path| path.parent().map(Path::to_path_buf)))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod darwin_process {
+    use std::{
+        ffi::{CStr, OsStr},
+        io,
+        os::unix::ffi::OsStrExt,
+        path::PathBuf,
+        ptr,
+    };
+
+    pub(crate) fn list_pids() -> io::Result<Vec<u32>> {
+        const PROC_ALL_PIDS: u32 = 1;
+        for count in [128, 512, 2048, 8192, 32768] {
+            let mut pids = vec![0 as libc::pid_t; count];
+            let capacity = std::mem::size_of_val(pids.as_slice()) as i32;
+            let bytes = unsafe {
+                libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), capacity)
+            };
+            if bytes <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if bytes < capacity {
+                pids.truncate(bytes as usize / std::mem::size_of::<libc::pid_t>());
+                return Ok(pids
+                    .into_iter()
+                    .filter(|&pid| pid > 0)
+                    .map(|pid| pid as u32)
+                    .collect());
+            }
+        }
+        Err(io::Error::other("test process list exceeded its limit"))
+    }
+
+    pub(crate) fn list_fds(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
+        for count in [32, 128, 512, 2048, 8192, 32768] {
+            let mut fds = Vec::with_capacity(count);
+            fds.resize_with(count, || libc::proc_fdinfo {
+                proc_fd: -1,
+                proc_fdtype: 0,
+            });
+            let capacity = std::mem::size_of_val(fds.as_slice()) as i32;
+            let bytes = unsafe {
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast(),
+                    capacity,
+                )
+            };
+            if bytes <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if bytes < capacity {
+                fds.truncate(bytes as usize / std::mem::size_of::<libc::proc_fdinfo>());
+                return Ok(fds);
+            }
+        }
+        Err(io::Error::other("test descriptor list exceeded its limit"))
+    }
+
+    pub(crate) fn exe_path(pid: u32) -> Option<PathBuf> {
+        let mut path = [0u8; 4096];
+        let bytes =
+            unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+        if bytes <= 0 {
+            return None;
+        }
+        let path = CStr::from_bytes_until_nul(&path).ok()?;
+        Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+    }
+
+    pub(crate) fn args_and_environment(pid: u32) -> io::Result<Vec<u8>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+        let mut size = 0;
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if !(1..=1024 * 1024).contains(&size) {
+            return Err(io::Error::other("invalid test process argv size"));
+        }
+        let mut bytes = vec![0u8; size];
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                bytes.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        bytes.truncate(size);
+        Ok(bytes)
+    }
+
+    pub(crate) fn split_args_environment(bytes: &[u8]) -> io::Result<(Vec<String>, &[u8])> {
+        fn parse(bytes: &[u8]) -> Option<(Vec<String>, &[u8])> {
+            let argc =
+                usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+            let bytes = bytes.get(4..)?;
+            let exec_end = bytes.iter().position(|&byte| byte == 0)?;
+            let mut rest = &bytes[exec_end..];
+            rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+            let mut args = Vec::new();
+            for _ in 0..argc {
+                let end = rest.iter().position(|&byte| byte == 0)?;
+                args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+                rest = &rest[end + 1..];
+            }
+            Some((args, rest))
+        }
+        parse(bytes).ok_or_else(|| io::Error::other("invalid test process argv"))
+    }
 }
 
 fn runtime_dir_owner_alive(runtime_dir: &Path) -> bool {

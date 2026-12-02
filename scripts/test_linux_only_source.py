@@ -33,6 +33,12 @@ ALLOWED_PLATFORM_CFG_ITEMS = {
     ("src/platform/mod.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
     ("tests/auto_detect.rs", "cfg", 'target_os="linux"'),
     ("tests/auto_detect.rs", "cfg", 'target_os="macos"'),
+    ("tests/zynk_receipt.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
+    ("tests/zynk_receipt.rs", "cfg!", 'all(target_os="macos",target_arch="aarch64")'),
+    ("tests/live_handoff.rs", "cfg", 'target_os="linux"'),
+    ("tests/live_handoff.rs", "cfg", 'target_os="macos"'),
+    ("tests/support/mod.rs", "cfg", 'target_os="linux"'),
+    ("tests/support/mod.rs", "cfg", 'target_os="macos"'),
 }
 
 

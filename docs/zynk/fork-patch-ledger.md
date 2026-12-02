@@ -8541,3 +8541,7 @@ fixtures exercise native descriptor and child-state facts. The Linux and
 macOS CI lanes check the same source SHA, with a Mach-O minimum of 15.0.
 No vendor or Cargo.lock change. Darwin pane-bound socket requests fail
 closed with `caller_outside_pane` until M0b; this is not release acceptance.
+The aarch64-apple-darwin-only nextest override names the 102 cases requiring
+positive ADR 0014 authorization, including direct fixture dependencies.
+The native refusal test exercises the socket handlers and verifies that
+no receipt or further delivery event is stored. M0b must remove the override.
