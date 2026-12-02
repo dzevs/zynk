@@ -198,6 +198,10 @@ jobs:
           grep -Eq '^[[:space:]]*platform MACOS$' "$RUNNER_TEMP/zynk-mach-o.txt"
           grep -Eq '^[[:space:]]*minos 15\.0$' "$RUNNER_TEMP/zynk-mach-o.txt"
 
+      - name: Verify standalone macOS executable
+        if: runner.os == 'macOS'
+        run: python3 scripts/release_binary_audit.py --macos-standalone-only "$CARGO_TARGET_DIR/debug/zynk"
+
       - name: Verify Darwin pane-authority refusal
         if: runner.os == 'macOS'
         run: cargo nextest run --locked -E 'test(=darwin_pane_authority_refuses_without_changing_delivery)'

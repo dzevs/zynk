@@ -273,6 +273,17 @@ fn main() {
     );
 
     let lib_dir = zig_prefix.join("lib");
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    println!("cargo:rustc-link-lib=static=ghostty-vt");
+    if target == "aarch64-apple-darwin" {
+        // A name-based lookup on Darwin can select the sibling dylib even for a static request.
+        let archive = lib_dir.join("libghostty-vt.a");
+        assert!(
+            archive.is_file(),
+            "missing VT archive: {}",
+            archive.display()
+        );
+        println!("cargo:rustc-link-arg={}", archive.display());
+    } else {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=static=ghostty-vt");
+    }
 }

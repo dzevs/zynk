@@ -24,7 +24,10 @@ Three independent checks:
    source it names — fails the audit (Codex Gate-2 `msg_3e339000b75278a4`). When `--source-root` is
    not a git checkout the binary must attest nothing, because nothing could verify a claim it made.
 
-The real-binary run belongs to the release verification, not to `just check`. Run it with
+On macOS, also check that the relocated binary starts without an environment and that every
+Mach-O dynamic library dependency is a system library. CI uses the same check on its debug build.
+
+The full real-binary audit belongs to the release verification, not to `just check`. Run it with
 `just release-audit`, which builds `--release --locked` into the isolated target and audits the
 result. `just check` runs only the hermetic fixture-based unittest
 (`scripts/test_release_binary_audit.py`), which never builds anything.
@@ -324,6 +327,64 @@ def audit(binary, source_root):
     return failures, report
 
 
+def check_macos_standalone(binary, report):
+    """Audit a copy with no adjacent libraries and no inherited loader environment."""
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="zynk-macho-audit-") as tmp:
+        workdir = pathlib.Path(tmp).resolve()
+        relocated = workdir / "zynk"
+        try:
+            shutil.copy2(binary, relocated)
+            result = subprocess.run(
+                ["/usr/bin/otool", "-L", str(relocated)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=RUN_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return [f"could not inspect the relocated Mach-O: {error}"]
+
+        lines = result.stdout.splitlines()
+        report.append("Mach-O dependencies (otool -L):")
+        report.extend(lines)
+        if result.returncode != 0 or len(lines) < 2 or lines[0] != f"{relocated}:":
+            failures.append(f"otool -L did not list Mach-O dependencies: {result.stderr.strip()!r}")
+        for line in lines[1:]:
+            match = re.fullmatch(r"\s+(.+) \(compatibility version [^)]*\)", line)
+            if match is None:
+                failures.append(f"unexpected otool -L dependency: {line!r}")
+                continue
+            dependency = pathlib.PurePosixPath(match[1])
+            if ".." in dependency.parts or dependency.parts[:3] not in (
+                ("/", "usr", "lib"), ("/", "System", "Library")
+            ):
+                failures.append(f"non-system Mach-O dependency: {dependency}")
+
+        try:
+            result = subprocess.run(
+                [str(relocated), "--version"],
+                env={},
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=RUN_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return failures + [f"relocated empty-environment launch failed: {error}"]
+
+        version = result.stdout.strip()
+        if result.returncode != 0 or result.stderr or not VERSION_LINE_RE.fullmatch(version):
+            failures.append(
+                f"relocated empty-environment launch failed (exit {result.returncode}): "
+                f"{(result.stderr or version).strip()[:300]!r}"
+            )
+        else:
+            report.append(f"  ok: relocated empty-environment launch: {version}")
+    return failures
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("binary", help="path to the built release binary")
@@ -332,14 +393,26 @@ def main(argv=None):
         default=str(ROOT),
         help="repository root the URL constants are read from (default: this checkout)",
     )
+    parser.add_argument(
+        "--macos-standalone-only",
+        action="store_true",
+        help="run only the native Mach-O dependency and relocated startup checks (also for debug builds)",
+    )
     args = parser.parse_args(argv)
+    if args.macos_standalone_only and sys.platform != "darwin":
+        parser.error("--macos-standalone-only requires macOS")
 
     binary = pathlib.Path(args.binary)
     if not binary.is_file():
         print(f"release-binary audit: FAILED — no such binary: {binary}", file=sys.stderr)
         return 1
 
-    failures, report = audit(binary, args.source_root)
+    if args.macos_standalone_only:
+        failures, report = [], [f"auditing Mach-O standalone binary: {binary}"]
+    else:
+        failures, report = audit(binary, args.source_root)
+    if sys.platform == "darwin":
+        failures += check_macos_standalone(binary, report)
     for line in report:
         print(line)
     if failures:

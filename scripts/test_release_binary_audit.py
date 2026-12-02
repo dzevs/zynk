@@ -408,5 +408,54 @@ class BuildAttestationTests(unittest.TestCase):
         )
 
 
+class MacosStandaloneTests(unittest.TestCase):
+    def check(self, libraries, body="#!/bin/sh\nprintf 'zynk 3.2.0\\n'\n"):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = _write_binary(tmp, "original", body)
+            run = subprocess.run
+            calls = []
+
+            def inspect_or_run(args, **kwargs):
+                if args[0] == "/usr/bin/otool":
+                    self.assertEqual(args[1], "-L")
+                    relocated = pathlib.Path(args[2])
+                    self.assertNotEqual(relocated.parent, binary.parent)
+                    self.assertEqual(relocated.read_bytes(), binary.read_bytes())
+                    calls.append(relocated)
+                    listing = f"{relocated}:\n" + "".join(
+                        f"\t{name} (compatibility version 1.0.0, current version 1.0.0)\n"
+                        for name in libraries
+                    )
+                    return subprocess.CompletedProcess(args, 0, stdout=listing, stderr="")
+                self.assertEqual(pathlib.Path(args[0]), calls[0])
+                self.assertEqual(args[1:], ["--version"])
+                self.assertEqual(kwargs["env"], {})
+                return run(args, **kwargs)
+
+            report = []
+            with patch.object(audit.subprocess, "run", side_effect=inspect_or_run):
+                failures = audit.check_macos_standalone(binary, report)
+            self.assertEqual(len(calls), 1)
+            return failures, report
+
+    def test_copies_only_the_binary_and_runs_it_without_an_environment(self):
+        failures, report = self.check(["/usr/lib/libSystem.B.dylib"])
+        self.assertEqual(failures, [], failures)
+        self.assertTrue(any("zynk 3.2.0" in line for line in report), report)
+
+    def test_even_a_working_binary_must_not_link_a_non_system_dylib(self):
+        failures, _ = self.check(["@rpath/libghostty-vt.dylib", "/opt/homebrew/lib/libx.dylib"])
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("libghostty-vt.dylib", failures[0])
+        self.assertIn("libx.dylib", failures[1])
+
+    def test_a_relocated_startup_failure_is_fatal(self):
+        failures, _ = self.check(
+            ["/usr/lib/libSystem.B.dylib"], "#!/bin/sh\nprintf 'loader failure\\n' >&2\nexit 134\n"
+        )
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("loader failure", failures[0])
+
+
 if __name__ == "__main__":
     unittest.main()
