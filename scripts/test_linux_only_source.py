@@ -1,4 +1,4 @@
-"""Keep the Linux-only source tree free of reintroduced platform branches."""
+"""Keep the two-target source tree free of undeclared platform branches."""
 
 import pathlib
 import re
@@ -8,8 +8,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE_ROOTS = (ROOT / "src", ROOT / "tests")
 
-# These seven test-only gates predate the B2 end-state port. Production code and
-# new tests compile as Linux directly; a later batch may remove this finite set.
+# These seven test-only gates predate the B2 end-state port.
 ALLOWED_UNIX_CFG_ITEMS = {
     ("src/api/server/pane_graphics_stream.rs", "pane_graphics_stream_dispatches_binary_frames"),
     ("src/api/server/pane_graphics_stream.rs", "pane_graphics_stream_reports_open_errors_before_ack"),
@@ -26,8 +25,14 @@ ALLOWED_UNIX_CFG_ITEMS = {
     ),
 }
 
-ALLOWED_NON_LINUX_CFG_ITEMS = {
-    ("src/main.rs", 12, "cfg", 'not(target_os="linux")'),
+ALLOWED_PLATFORM_CFG_ITEMS = {
+    ("src/main.rs", "cfg",
+     'not(any(all(target_os="linux",target_arch="x86_64",any(target_env="gnu",target_env="musl")),'
+     'all(target_os="macos",target_arch="aarch64"),))'),
+    ("src/platform/mod.rs", "cfg", 'not(all(target_os="macos",target_arch="aarch64"))'),
+    ("src/platform/mod.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
+    ("tests/auto_detect.rs", "cfg", 'target_os="linux"'),
+    ("tests/auto_detect.rs", "cfg", 'target_os="macos"'),
 }
 
 
@@ -197,27 +202,27 @@ def _forbidden_cfgs(path, source):
         forbidden = (
             re.search(r"\bwindows\b", expression)
             or re.search(r"\bnot\s*\(\s*unix\s*\)", expression)
-            or any(target != "linux" for target in targets)
+            or bool(targets)
             or re.search(r'\btarget_env\s*=\s*"msvc"', expression)
             or re.search(r'\btarget_vendor\s*=\s*"apple"', expression)
             or re.search(
                 r'\bnot\s*\(\s*target_os\s*=\s*"linux"\s*\)', expression
             )
         )
-        allowed = (path, construct["line"], construct["form"], compact)
-        if forbidden and allowed not in ALLOWED_NON_LINUX_CFG_ITEMS:
+        allowed = (path, construct["form"], compact)
+        if forbidden and allowed not in ALLOWED_PLATFORM_CFG_ITEMS:
             offenders.append(
                 f'{path}:{construct["line"]}:{construct["form"]}({compact})'
             )
     return offenders
 
 
-class LinuxOnlySourceTests(unittest.TestCase):
-    def test_non_linux_cfg_selectors_are_absent(self):
+class PlatformSourceTests(unittest.TestCase):
+    def test_target_cfg_selectors_are_confined_to_declared_paths(self):
         offenders = []
         for path in _rust_files():
             offenders.extend(_forbidden_cfgs(_relative(path), path.read_text()))
-        self.assertEqual(offenders, [], f"non-Linux cfg selectors re-entered src/tests: {offenders}")
+        self.assertEqual(offenders, [], f"undeclared target cfg selectors: {offenders}")
 
     def test_unix_cfg_gates_stay_at_the_pre_b2_test_only_floor(self):
         actual = set()
@@ -231,7 +236,7 @@ class LinuxOnlySourceTests(unittest.TestCase):
         self.assertEqual(
             actual,
             ALLOWED_UNIX_CFG_ITEMS,
-            "Linux-only source gained or lost an undeclared cfg(unix) gate",
+            "source gained or lost an undeclared cfg(unix) gate",
         )
 
     def test_cfg_scanner_catches_inner_macro_cfg_attr_and_non_linux_target(self):

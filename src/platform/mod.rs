@@ -420,8 +420,61 @@ fn terminate_and_reap_child_until(
     Ok(status)
 }
 
+fn c_path(path: &std::path::Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })
+}
+
+fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Result<String, String> {
+    if job.process_group_id != child_pid
+        || job.processes.is_empty()
+        || job.processes.iter().any(|process| process.pid != child_pid)
+    {
+        let names: Vec<_> = job
+            .processes
+            .iter()
+            .map(|process| process.name.as_str())
+            .collect();
+        return Err(format!(
+            "foreground job is not the pane shell: names={names:?}"
+        ));
+    }
+    let Some(process) = job.processes.into_iter().next() else {
+        return Err("foreground job is not the pane shell: names=[]".into());
+    };
+    if is_pane_shell_process_name(&process.name) {
+        return Ok(process.name);
+    }
+    if matches!(
+        normalized_shell_name(&process.name).as_str(),
+        "pwsh" | "powershell" | "csh" | "tcsh" | "elvish" | "xonsh" | "nu" | "cmd"
+    ) {
+        Err(format!(
+            "foreground {:?} uses an unsupported shell dialect",
+            process.name
+        ))
+    } else {
+        Err(format!(
+            "foreground {:?} is not a supported pane shell",
+            process.name
+        ))
+    }
+}
+
+mod unix;
+pub use unix::*;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod linux;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub use linux::*;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use macos::*;
 
 #[cfg(test)]
 mod tests {

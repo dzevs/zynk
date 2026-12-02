@@ -1608,36 +1608,4 @@ mod tests {
             Some((Agent::Codex, "codex".to_string()))
         );
     }
-
-    #[test]
-    fn proc_stat_parsing_handles_spaces_in_comm() {
-        // Verify our /proc/pid/stat parser correctly extracts fields
-        // even when (comm) could contain spaces.
-        let pid = std::process::id();
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-
-        // Our parsing: find last ')' then split the rest
-        let close_paren = stat.rfind(')').expect("should have closing paren");
-        let rest = &stat[close_paren + 2..];
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-
-        // We should have enough fields (at least 6 for tpgid)
-        assert!(
-            fields.len() >= 6,
-            "not enough fields in stat: {}",
-            fields.len()
-        );
-
-        // Field 0 should be a valid state char (S, R, D, etc.)
-        let state = fields[0];
-        assert!(
-            ["S", "R", "D", "Z", "T", "t", "W", "X", "I"].contains(&state),
-            "unexpected state: {state}"
-        );
-
-        // Field 5 (tpgid) should parse as i32 (can be -1 if no controlling terminal)
-        let tpgid: i32 = fields[5].parse().expect("tpgid should be a number");
-        // In CI/test environments without a terminal, tpgid is typically -1
-        let _ = tpgid;
-    }
 }

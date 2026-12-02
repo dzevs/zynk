@@ -21,6 +21,16 @@ mod zynk;
 use super::{api_helpers::pane_agent_status, App, Mode, OverlayPaneState, ToastKind};
 use crate::events::AppEvent;
 
+fn unavailable_socket_pane_authority(request: &crate::api::schema::Request) -> Option<String> {
+    let reason = crate::platform::pane_authority_unavailable_reason()?;
+    let (_, pane_id) = caller::pane_bound_target(&request.method)?;
+    Some(responses::encode_error(
+        request.id.clone(),
+        caller::CALLER_OUTSIDE_PANE,
+        format!("{reason}: cannot authorize requests for pane {pane_id}"),
+    ))
+}
+
 const API_NOTIFICATION_RATE_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -913,7 +923,8 @@ impl App {
     /// Internal UI dispatch and unit tests use this caller-less entry. Only the
     /// socket entry carries credentials; internal actions gain no pane identity.
     pub(crate) fn handle_api_request(&mut self, request: crate::api::schema::Request) -> String {
-        self.handle_api_request_from_socket(request, crate::api::ApiCaller::default())
+        self.drain_all_internal_events();
+        self.handle_api_request_after_internal_events_drained(request)
     }
 
     /// Handle a request that arrived on the API socket, carrying the peer
@@ -931,9 +942,10 @@ impl App {
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
-        self.handle_api_request_after_internal_events_drained_from_socket(
+        self.handle_api_request_after_internal_events_drained_with_process_facts(
             request,
             crate::api::ApiCaller::default(),
+            &mut caller::SystemCallerProcessFacts,
         )
     }
 
@@ -942,6 +954,9 @@ impl App {
         request: crate::api::schema::Request,
         caller: crate::api::ApiCaller,
     ) -> String {
+        if let Some(response) = unavailable_socket_pane_authority(&request) {
+            return response;
+        }
         let mut facts = caller::SystemCallerProcessFacts;
         self.handle_api_request_after_internal_events_drained_with_process_facts(
             request, caller, &mut facts,

@@ -9,8 +9,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("zynk supports Linux only (docs/zynk/decisions/0013-linux-only-platform-scope.md)");
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(target_env = "gnu", target_env = "musl")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+)))]
+compile_error!("zynk supports Linux x86_64 and macOS arm64 only (ADR 0016)");
 
 #[cfg(test)]
 pub(crate) mod test_alloc {

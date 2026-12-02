@@ -374,16 +374,8 @@ fn record_validation_direct_child_state() {
     };
     let state = std::env::var_os("ZYNK_DIRTY_PIPE_DIRECT_SENTINEL")
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|pid| std::fs::read_to_string(format!("/proc/{}/status", pid.trim())).ok())
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("State:"))?
-                .split_whitespace()
-                .next()?
-                .chars()
-                .next()
-        })
+        .and_then(|pid| pid.trim().parse().ok())
+        .and_then(crate::platform::test_process_state)
         .unwrap_or('-');
     let _ = std::fs::write(validation_sentinel, format!("{state}\n"));
 }

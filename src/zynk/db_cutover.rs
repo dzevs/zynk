@@ -163,7 +163,7 @@ fn entry_exists(path: &Path) -> bool {
 }
 
 /// Move `from` to `to` in ONE atomic step that never replaces an existing entry at `to` (a
-/// dangling symlink included): `renameat2(RENAME_NOREPLACE)`. A competitor that appears between
+/// dangling symlink included). A competitor that appears between
 /// the preflight and the move fails the move with `AlreadyExists` (the bundle rolls back), never
 /// an overwrite. Where the kernel or the filesystem does not provide the primitive the member is
 /// refused with an actionable error: a two-step move (link or copy, then unlink of the source
@@ -173,7 +173,7 @@ fn entry_exists(path: &Path) -> bool {
 /// writer replacing the source afterwards keeps its file at the source, and nothing else is ever
 /// deleted.
 fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    move_no_replace_with(from, to, &atomic_rename_noreplace)
+    move_no_replace_with(from, to, &crate::platform::atomic_rename_noreplace)
 }
 
 fn move_no_replace_with(
@@ -208,35 +208,6 @@ fn primitive_unavailable(err: &std::io::Error) -> bool {
     // both would be an unreachable pattern).
     err.raw_os_error().is_some_and(|code| {
         [libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EXDEV].contains(&code)
-    })
-}
-
-fn atomic_rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from_c, to_c) = (c_path(from)?, c_path(to)?);
-    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call; the kernel
-    // copies them. `AT_FDCWD` resolves relative paths against the working directory, as
-    // `std::fs::rename` does; `RENAME_NOREPLACE` makes the kernel fail with EEXIST instead of
-    // replacing whatever entry exists at `to`.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
     })
 }
 
@@ -775,6 +746,37 @@ mod tests {
         p
     }
 
+    #[test]
+    fn concurrent_no_replace_moves_preserve_the_losing_source() {
+        let dir = tmp_home("move-contended");
+        let sources = [dir.join("first"), dir.join("second")];
+        let to = dir.join("winner");
+        for (index, from) in sources.iter().enumerate() {
+            std::fs::write(from, [index as u8]).unwrap();
+        }
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let workers = sources.each_ref().map(|from| {
+                let (to, start) = (&to, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    move_no_replace(from, to)
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        let winner = std::fs::read(&to).unwrap()[0] as usize;
+        let loser = 1 - winner;
+        assert!(results[winner].is_ok());
+        assert_eq!(
+            results[loser].as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(!sources[winner].exists());
+        assert_eq!(std::fs::read(&sources[loser]).unwrap(), [loser as u8]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn plant_foreign(path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -1298,7 +1300,7 @@ mod tests {
         std::fs::write(&replacement, b"REPLACEMENT").unwrap();
         let swapping = |from: &Path, to: &Path| {
             std::fs::rename(&replacement, from).unwrap();
-            atomic_rename_noreplace(from, to)
+            crate::platform::atomic_rename_noreplace(from, to)
         };
         move_no_replace_with(&from, &to, &swapping).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"REPLACEMENT");

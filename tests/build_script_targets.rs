@@ -41,9 +41,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// `rustup target add`, no platform SDK.
 const CROSS_TARGET: &str = "x86_64-pc-windows-gnu";
 
-/// The exact text `src/main.rs` raises on any non-Linux `target_os`.
-const ADR_MESSAGE: &str =
-    "zynk supports Linux only (docs/zynk/decisions/0013-linux-only-platform-scope.md)";
+/// The exact diagnostic `src/main.rs` emits outside the supported targets.
+const ADR_MESSAGE: &str = "zynk supports Linux x86_64 and macOS arm64 only (ADR 0016)";
 
 /// What cargo prints when a build script fails — the failure mode that used to hide `ADR_MESSAGE`.
 const BUILD_SCRIPT_FAILURE: &str = "failed to run custom build command";
@@ -79,7 +78,7 @@ fn fresh_target_dir() -> PathBuf {
 
 #[test]
 #[ignore = "cross-target: needs the x86_64-pc-windows-gnu std and a cold dependency check (minutes)"]
-fn adr_0013_compile_error_is_what_a_non_linux_target_reports() {
+fn adr_0016_compile_error_is_what_an_unsupported_target_reports() {
     assert!(
         cross_target_std_installed(),
         "the {CROSS_TARGET} standard library is missing; run `rustup target add {CROSS_TARGET}`"

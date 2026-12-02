@@ -195,6 +195,8 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/persist/restore.rs
 - src/persist/snapshot.rs
 - src/platform/linux.rs
+- src/platform/macos.rs
+- src/platform/unix.rs
 - src/platform/mod.rs
 - src/plugin_command.rs
 - src/popup_size.rs

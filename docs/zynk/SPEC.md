@@ -277,9 +277,8 @@ Linux host framing separates a coalesced lone Escape from the following escape s
 client framing retains its established Alt-key interpretation. Default and SGR mouse frames are complete
 before dispatch; incomplete frames receive the bounded mouse reassembly policy and never leak a consumed
 prefix. Kitty report-all state is read through narrow scalar terminal accessors. Printable press, repeat, and
-release kinds remain distinct through raw input, wire transport, routing, and pane encoding. No Windows VTI,
-macOS input compatibility arm, aggregate terminal snapshot, or non-Linux broken-pipe implementation is part
-of this Linux-only fork.
+release kinds remain distinct through raw input, wire transport, routing, and pane encoding. Windows VTI
+and aggregate terminal snapshots remain outside the supported platforms and input path.
 
 Pane and agent read results carry an explicit `truncated` fact. A bounded result marks truncation when omitted
 history exists; it does not infer content that was not returned. Idle alternate-screen reads use the
@@ -492,12 +491,14 @@ Neither enqueue nor acknowledgement proves physical display.
 
 ### B3 Linux platform, remote, configuration, and status contract
 
-Linux owns editor and custom-command argv construction, foreground-process-group caching and invalidation,
-WSL detection, host-cursor selection, sound-player lifetime, cancellation process guards, and palette-query
-policy. `ui.host_cursor = "auto"` selects native cursor handling on ordinary Linux and drawn handling under
-WSL. WSL skips host palette queries without disabling ordinary theme synchronization. The seven M9
-Windows/non-Linux rows are omitted rather than represented by no-op branches; the source maintenance gate
-rejects non-Linux cfg attributes and expressions outside the one ADR-0013 compile-error boundary.
+Linux keeps foreground-process-group caching, WSL detection and its host-cursor and palette policy.
+`ui.host_cursor = "auto"` selects native cursor handling on ordinary Linux and drawn handling under
+WSL. WSL skips host palette queries without disabling ordinary theme synchronization.
+ADR 0016 adds an arm64 macOS backend for native process facts, PTY and clipboard support and atomic
+no-replace DB moves. Shared Unix child cleanup still signals the original group before reaping.
+The source maintenance gate confines target declarations to the two supported backends and named test
+fixtures. On macOS, requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`
+until the Darwin peer-authority milestone is complete.
 
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,

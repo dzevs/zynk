@@ -8528,3 +8528,16 @@ bump, tag, publish, release, or cleanup authority follows this entry.
 | intermittent-test hardening | `tests/multi_client.rs`, `tests/auto_detect.rs`, `tests/support/paint_capture.rs`, `src/platform/mod.rs` (tests only), `src/platform/linux.rs` (tests only), `docs/zynk/fork-patch-ledger.md` | Replace timing-sensitive instantaneous assertions with condition-based bounded waits and actionable diagnostics: multi-client resize tests require both a frame and a larger effective PTY size within 8 seconds; PTY paint waits allow 10 seconds under parallel full-suite load, retain raw failure evidence by default, and preserve visible paint after an unterminated OSC reaches the next escape; process-group cancellation allows up to 2 seconds for init to reap a killed orphan; `/proc` argv inspection pins and reports explicit argv0. Operator light-change authority `msg_bac7ebf88a8e3f3a`; no production behavior changes. |
 | Homebrew updater removal | `src/update.rs`, `src/app/actions.rs` (tests only), `src/app/input/overlays.rs` (tests only), `CHANGELOG.md`, `docs/zynk/fork-patch-ledger.md` | Remove the upstream-inherited Homebrew formula fetch, install detection, update/refusal branches, package-manager guidance, release-note path, and their tests after ADR 0013 retired Homebrew distribution. Homebrew-looking paths now follow the same fail-closed direct-install updater behavior as other ordinary paths. The two UI test fixtures use the still-supported mise command so retired guidance is absent from active source. Operator light-change authority `msg_3a56f33fbf6611ba`; test-only scope amendment `msg_8cae421fab87ea9b`. |
 | tiered workflow rules | `WORKFLOW.md`, `AGENTS.md`, `CLAUDE.md`, `docs/zynk/fork-patch-ledger.md` | Define Light, Standard, and Major gates after the 3.2.0 program; remove the v0.8.2 batch protocol and 3.2.0 packet text; keep the recorded 2026-09-13 operator-gate deviation. Cross-project agents do not coordinate shared-host scheduling; a Major CPU step observes load and retries later. |
+
+## Upstream catch-up: M0a
+
+ADR 0016 and the M0a/M0b split restore the Apple Silicon build target without
+granting Darwin pane identity. This milestone adapts the Darwin libproc,
+foreground-job and clipboard concepts from the pinned herdr v0.9.5 inventory
+behind `src/platform`; restores atomic `renamex_np(RENAME_EXCL)` alongside
+unchanged Linux `renameat2(RENAME_NOREPLACE)`; and shares the Unix bounded
+child validator and cleanup loop across both targets. The PTY and dirty-query
+fixtures exercise native descriptor and child-state facts. The Linux and
+macOS CI lanes check the same source SHA, with a Mach-O minimum of 15.0.
+No vendor or Cargo.lock change. Darwin pane-bound socket requests fail
+closed with `caller_outside_pane` until M0b; this is not release acceptance.

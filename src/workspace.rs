@@ -153,24 +153,24 @@ if [ "$is_status" = yes ] && [ "$is_porcelain" = yes ]; then
     printf '?? held\0'
     case "$ZYNK_DIRTY_PIPE_MODE" in
         stdout)
-            /usr/bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /usr/bin/sleep 2' 2>/dev/null &
+            /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' 2>/dev/null &
             ;;
         stderr)
-            /usr/bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /usr/bin/sleep 2' >/dev/null &
+            /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' >/dev/null &
             ;;
         escaped)
-            /usr/bin/setsid /usr/bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /usr/bin/sleep 2' 2>/dev/null &
+            @SESSION_LAUNCHER@ /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' 2>/dev/null &
             ;;
         escaped-custody)
             while [ ! -e "$ZYNK_DIRTY_PIPE_RELEASE_SENTINEL" ]; do
-                /usr/bin/sleep 0.001
+                /bin/sleep 0.001
             done
-            /usr/bin/setsid /usr/bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /usr/bin/sleep 2' 2>/dev/null &
+            @SESSION_LAUNCHER@ /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' 2>/dev/null &
             ;;
         malformed-custody)
-            /usr/bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /usr/bin/sleep 2' </dev/null >/dev/null 2>&1 &
+            /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' </dev/null >/dev/null 2>&1 &
             while [ ! -s "$ZYNK_DIRTY_PIPE_SENTINEL" ]; do
-                /usr/bin/sleep 0.001
+                /bin/sleep 0.001
             done
             printf 'malformed'
             ;;
@@ -179,7 +179,7 @@ if [ "$is_status" = yes ] && [ "$is_porcelain" = yes ]; then
     exit 0
 fi
 exec /usr/bin/git "$@"
-"#,
+"#.replace("@SESSION_LAUNCHER@", crate::platform::TEST_SESSION_LAUNCHER),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt as _;
@@ -228,20 +228,12 @@ exec /usr/bin/git "$@"
     }
 
     pub(crate) fn direct_child_state(&self) -> Option<char> {
-        let status =
-            std::fs::read_to_string(format!("/proc/{}/status", self.direct_pid()?)).ok()?;
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix("State:"))?
-            .split_whitespace()
-            .next()?
-            .chars()
-            .next()
+        crate::platform::test_process_state(self.direct_pid()?)
     }
 
     pub(crate) fn direct_child_exists(&self) -> bool {
         self.direct_pid()
-            .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+            .is_some_and(crate::platform::process_exists)
     }
 
     pub(crate) fn validation_direct_child_state(&self) -> Option<char> {
@@ -296,7 +288,7 @@ impl Drop for DirtyPipeFixture {
                 libc::kill(pid as i32, libc::SIGKILL);
             }
             for _ in 0..50 {
-                if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                if !crate::platform::process_exists(pid) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

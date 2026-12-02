@@ -2,173 +2,56 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use std::{
     collections::HashMap,
-    io::{self, Read, Write},
-    os::fd::{AsRawFd, RawFd},
+    io,
     path::PathBuf,
-    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
+    process::{Command, Stdio},
     sync::{Mutex, Once, OnceLock},
     time::{Duration, Instant},
 };
 
+use super::unix::{
+    bytes_match_image_signature, read_clipboard_image_with_command,
+    read_clipboard_text_with_command, run_clipboard_command, run_notification_command,
+};
 use super::{
-    read_limited_reader, terminate_and_reap_child_until, BoundedChildOutput,
-    BoundedChildOutputError, BoundedChildOutputOptions, ClipboardCommand, ClipboardImage,
-    ForegroundJob, ForegroundProcess, LimitedRead, RemoteSshConfigPaths, Signal,
+    available_pane_shell_from_job, c_path, read_limited_reader, ClipboardCommand, ClipboardImage,
+    ForegroundJob, ForegroundProcess, LimitedRead,
 };
 
-pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
-    RemoteSshConfigPaths {
-        user_config: std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|home| home.join(".ssh").join("config")),
-        system_config: Some(PathBuf::from("/etc/ssh/ssh_config")),
-    }
-}
-
-pub(crate) fn create_remote_ssh_config_dir(control_socket_name: &str) -> io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let short_tmp = PathBuf::from("/tmp");
-    let mut bases = vec![std::env::temp_dir()];
-    if bases.first() != Some(&short_tmp) {
-        bases.push(short_tmp);
-    }
-
-    let mut last_error = None;
-    let mut path_fits = false;
-    for base in bases {
-        for attempt in 0..100 {
-            let dir = base.join(format!("zynk-ssh-{}-{attempt}", std::process::id()));
-            if !remote_socket_path_fits(&dir.join(control_socket_name)) {
-                continue;
-            }
-            path_fits = true;
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Ok(dir),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    last_error = Some(err);
-                    break;
-                }
-            }
-        }
-    }
-
-    if let Some(err) = last_error {
-        return Err(err);
-    }
-    Err(io::Error::new(
-        if path_fits {
-            io::ErrorKind::AlreadyExists
-        } else {
-            io::ErrorKind::InvalidInput
-        },
-        if path_fits {
-            "failed to create private zynk SSH config directory"
-        } else {
-            "SSH control socket path exceeds the Unix socket length limit"
-        },
-    ))
-}
-
-pub(crate) fn create_remote_ssh_config_file(path: &std::path::Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-pub(crate) fn remote_bridge_endpoint_path(readable_name: &str, short_name: &str) -> PathBuf {
-    let tmp = std::env::temp_dir();
-    let readable = tmp.join(readable_name);
-    if remote_socket_path_fits(&readable) {
-        return readable;
-    }
-    let short = tmp.join(short_name);
-    if remote_socket_path_fits(&short) {
-        return short;
-    }
-    PathBuf::from("/tmp").join(short_name)
-}
-
-pub(crate) fn remote_reattach_program(program: &str) -> String {
-    remote_shell_quote(if program.is_empty() { "zynk" } else { program })
-}
-
-pub(crate) fn remote_reattach_argument(value: &str) -> String {
-    remote_shell_quote(value)
-}
-
-fn remote_shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '@' | '%' | '_' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
-                )
-        })
-    {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn remote_socket_path_fits(path: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    path.as_os_str().as_bytes().len() <= 103
-}
-
-/// Raised by the SIGWINCH handler, consumed by the host resize watcher.
-static TERMINAL_RESIZE_SIGNALLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn record_terminal_resize_signal(_signal: libc::c_int) {
-    TERMINAL_RESIZE_SIGNALLED.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Records SIGWINCH events that size polling can miss.
-pub(crate) fn watch_terminal_resize_signal() {
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction =
-        record_terminal_resize_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // Keep blocking stdin and socket reads from failing with EINTR.
-    action.sa_flags = libc::SA_RESTART;
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
-    }
-}
-
-/// Returns whether a terminal size change was signalled since the last call.
-pub(crate) fn take_terminal_resize_signal() -> bool {
-    TERMINAL_RESIZE_SIGNALLED.swap(false, std::sync::atomic::Ordering::AcqRel)
-}
-
-fn set_sigpipe_disposition(handler: libc::sighandler_t) {
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handler;
-    unsafe {
-        libc::sigemptyset(&mut action.sa_mask);
-        // Rust starts with SIGPIPE ignored. If this best-effort transition
-        // fails, stdout retains the existing Rust behavior.
-        libc::sigaction(libc::SIGPIPE, &action, std::ptr::null_mut());
-    }
-}
-
-pub(crate) fn begin_cli_output() {
-    set_sigpipe_disposition(libc::SIG_DFL);
-}
-
-pub(crate) fn end_cli_output() {
-    set_sigpipe_disposition(libc::SIG_IGN);
-}
+#[cfg(test)]
+use super::unix::read_clipboard_image_with_spawned_command_max;
 
 const PROCESS_DETECTION_ENV_VAR: &str = "ZYNK_PROCESS_DETECTION";
+
+#[cfg(test)]
+pub(crate) fn test_process_state(pid: u32) -> Option<char> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))?
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+#[cfg(test)]
+pub(crate) const TEST_SESSION_LAUNCHER: &str = "/usr/bin/setsid";
+
+#[cfg(test)]
+pub(crate) fn parent_pty_fd_targets() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    let mut targets: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .filter(|target| target.starts_with("/dev/pts/") || target == "/dev/ptmx")
+        .collect();
+    targets.sort();
+    targets
+}
 const CHILD_GROUPS_SCAN_LIMIT: usize = 64;
 const FOREGROUND_MEMBERS_CACHE_TTL: Duration = Duration::from_millis(250);
 const WSL_MARKER_ENV_VARS: &[&str] = &["WSL_DISTRO_NAME", "WSL_INTEROP"];
@@ -263,589 +146,6 @@ fn proc_file_indicates_wsl(path: &str) -> bool {
 fn text_indicates_wsl(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("microsoft") || text.contains("wsl")
-}
-
-fn raw_command_argv(command: &str, flag: &str) -> Vec<std::ffi::OsString> {
-    vec!["/bin/sh".into(), flag.into(), command.into()]
-}
-
-pub(crate) fn detached_custom_command_process(command: &str) -> std::process::Command {
-    let argv = raw_command_argv(command, "-lc");
-    let mut process = std::process::Command::new(&argv[0]);
-    process.args(&argv[1..]);
-    process
-}
-
-pub(crate) fn local_datetime() -> Option<time::PrimitiveDateTime> {
-    let mut timestamp: libc::time_t = 0;
-    if unsafe { libc::time(&mut timestamp) } == -1 {
-        return None;
-    }
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&timestamp, &mut local) }.is_null() {
-        return None;
-    }
-    datetime_from_tm(&local)
-}
-
-pub(crate) fn configure_status_command(process: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-
-    process.process_group(0);
-}
-
-pub(crate) const fn status_commands_supported() -> bool {
-    true
-}
-
-pub(crate) fn kill_process_group(process_group_id: u32) -> std::io::Result<()> {
-    let process_group_id = i32::try_from(process_group_id)
-        .map_err(|_| std::io::Error::other("process id exceeds Linux pid range"))?;
-    let result = unsafe { libc::kill(-process_group_id, libc::SIGKILL) };
-    if result == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(err)
-    }
-}
-
-fn process_group_exists(process_group_id: u32) -> io::Result<bool> {
-    let process_group_id = i32::try_from(process_group_id)
-        .map_err(|_| io::Error::other("process id exceeds Linux pid range"))?;
-    if unsafe { libc::kill(-process_group_id, 0) } == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(false)
-    } else {
-        Err(err)
-    }
-}
-
-struct NonblockingPipe<R> {
-    reader: R,
-    bytes: Vec<u8>,
-    max_bytes: usize,
-    eof: bool,
-}
-
-impl<R: AsRawFd + Read> NonblockingPipe<R> {
-    fn new(reader: R, max_bytes: usize) -> io::Result<Self> {
-        let fd = reader.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            reader,
-            bytes: Vec::new(),
-            max_bytes,
-            eof: false,
-        })
-    }
-
-    fn drain(&mut self, deadline: Instant) -> Result<(), BoundedChildOutputError> {
-        let mut buffer = [0_u8; 8192];
-        while !self.eof {
-            if Instant::now() >= deadline {
-                return Err(BoundedChildOutputError::Timeout);
-            }
-            let remaining = self
-                .max_bytes
-                .saturating_add(1)
-                .saturating_sub(self.bytes.len());
-            if remaining == 0 {
-                return Err(BoundedChildOutputError::Output);
-            }
-            let read_len = remaining.min(buffer.len());
-            match self.reader.read(&mut buffer[..read_len]) {
-                Ok(0) => self.eof = true,
-                Ok(bytes_read) => {
-                    self.bytes.extend_from_slice(&buffer[..bytes_read]);
-                    if self.bytes.len() > self.max_bytes {
-                        return Err(BoundedChildOutputError::Output);
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    if Instant::now() >= deadline {
-                        return Err(BoundedChildOutputError::Timeout);
-                    }
-                    continue;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => return Err(BoundedChildOutputError::Output),
-            }
-        }
-        Ok(())
-    }
-
-    fn complete(self) -> LimitedRead {
-        debug_assert!(self.eof);
-        if self.bytes.is_empty() {
-            LimitedRead::Empty
-        } else {
-            LimitedRead::Complete(self.bytes)
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChildExitObservation {
-    Success,
-    Failure,
-}
-
-fn observe_child_exit_without_reaping(child: &Child) -> io::Result<Option<ChildExitObservation>> {
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    // SAFETY: waitid writes into valid siginfo storage and P_PID scopes the
-    // observation to this owned direct child without consuming its status.
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            child.id(),
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let info = unsafe { info.assume_init() };
-    // SAFETY: these accessors read the SIGCHLD fields populated by waitid.
-    let observed_pid = unsafe { info.si_pid() };
-    if observed_pid == 0 {
-        return Ok(None);
-    }
-    if u32::try_from(observed_pid).ok() != Some(child.id()) {
-        return Err(io::Error::other(
-            "waitid returned status for an unexpected child",
-        ));
-    }
-
-    let status = unsafe { info.si_status() };
-    match info.si_code {
-        libc::CLD_EXITED if status == 0 => Ok(Some(ChildExitObservation::Success)),
-        libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED => {
-            Ok(Some(ChildExitObservation::Failure))
-        }
-        _ => Err(io::Error::other(
-            "waitid returned an unexpected child state",
-        )),
-    }
-}
-
-fn cleanup_bounded_child<T>(
-    child: &mut Child,
-    cleanup_grace: Duration,
-    error: BoundedChildOutputError,
-) -> Result<T, BoundedChildOutputError> {
-    let cleanup_deadline = Instant::now() + cleanup_grace;
-    let process_group_id = child.id();
-    if terminate_and_reap_child_until(child, true, Some(cleanup_deadline)).is_err() {
-        return Err(BoundedChildOutputError::Wait);
-    }
-    loop {
-        match process_group_exists(process_group_id) {
-            Ok(false) => return Err(error),
-            Ok(true) => {}
-            Err(_) => return Err(BoundedChildOutputError::Wait),
-        }
-        let now = Instant::now();
-        if now >= cleanup_deadline {
-            return Err(error);
-        }
-        std::thread::sleep(
-            cleanup_deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(2)),
-        );
-    }
-}
-
-fn poll_timeout(remaining: Duration) -> libc::c_int {
-    remaining.as_millis().clamp(1, 10) as libc::c_int
-}
-
-pub(crate) fn wait_for_bounded_child_output<T>(
-    child: &mut Child,
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
-    options: BoundedChildOutputOptions,
-    validate: impl FnOnce(BoundedChildOutput) -> Result<T, BoundedChildOutputError>,
-) -> Result<T, BoundedChildOutputError> {
-    let stdout = match stdout {
-        Some(stdout) => stdout,
-        None => {
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-    };
-    let stderr = match stderr {
-        Some(stderr) => stderr,
-        None => {
-            drop(stdout);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-    };
-
-    if Instant::now() >= options.deadline {
-        drop(stdout);
-        drop(stderr);
-        return cleanup_bounded_child(
-            child,
-            options.cleanup_grace,
-            BoundedChildOutputError::Timeout,
-        );
-    }
-
-    let mut stdout = match NonblockingPipe::new(stdout, options.stdout_max_bytes) {
-        Ok(stdout) => stdout,
-        Err(_) => {
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-    };
-    let mut stderr = match NonblockingPipe::new(stderr, options.stderr_max_bytes) {
-        Ok(stderr) => stderr,
-        Err(_) => {
-            drop(stdout);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-    };
-    let mut exit_observation = None;
-
-    loop {
-        if Instant::now() >= options.deadline {
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Timeout,
-            );
-        }
-
-        if let Err(error) = stdout
-            .drain(options.deadline)
-            .and_then(|()| stderr.drain(options.deadline))
-        {
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(child, options.cleanup_grace, error);
-        }
-
-        if exit_observation.is_none() {
-            match observe_child_exit_without_reaping(child) {
-                Ok(observation) => exit_observation = observation,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    if Instant::now() >= options.deadline {
-                        drop(stdout);
-                        drop(stderr);
-                        return cleanup_bounded_child(
-                            child,
-                            options.cleanup_grace,
-                            BoundedChildOutputError::Timeout,
-                        );
-                    }
-                    continue;
-                }
-                Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
-                    drop(stdout);
-                    drop(stderr);
-                    return Err(BoundedChildOutputError::Wait);
-                }
-                Err(_) => {
-                    drop(stdout);
-                    drop(stderr);
-                    return cleanup_bounded_child(
-                        child,
-                        options.cleanup_grace,
-                        BoundedChildOutputError::Wait,
-                    );
-                }
-            }
-        }
-
-        if exit_observation == Some(ChildExitObservation::Failure) {
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Exit,
-            );
-        }
-
-        let now = Instant::now();
-        if stdout.eof
-            && stderr.eof
-            && now <= options.deadline
-            && exit_observation == Some(ChildExitObservation::Success)
-        {
-            let validated = match validate(BoundedChildOutput {
-                stdout: stdout.complete(),
-                stderr: stderr.complete(),
-            }) {
-                Ok(validated) => validated,
-                Err(error) => {
-                    return cleanup_bounded_child(child, options.cleanup_grace, error);
-                }
-            };
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) if status.success() => return Ok(validated),
-                    Ok(Some(_)) => {
-                        return cleanup_bounded_child(
-                            child,
-                            options.cleanup_grace,
-                            BoundedChildOutputError::Exit,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                        if Instant::now() >= options.deadline {
-                            return cleanup_bounded_child(
-                                child,
-                                options.cleanup_grace,
-                                BoundedChildOutputError::Timeout,
-                            );
-                        }
-                        continue;
-                    }
-                    Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
-                        return Err(BoundedChildOutputError::Wait);
-                    }
-                    Err(_) => {
-                        return cleanup_bounded_child(
-                            child,
-                            options.cleanup_grace,
-                            BoundedChildOutputError::Wait,
-                        );
-                    }
-                }
-                let now = Instant::now();
-                if now >= options.deadline {
-                    return cleanup_bounded_child(
-                        child,
-                        options.cleanup_grace,
-                        BoundedChildOutputError::Timeout,
-                    );
-                }
-                std::thread::sleep(
-                    options
-                        .deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(2)),
-                );
-            }
-        }
-        if now >= options.deadline {
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Timeout,
-            );
-        }
-
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: if stdout.eof {
-                    -1
-                } else {
-                    stdout.reader.as_raw_fd()
-                },
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if stderr.eof {
-                    -1
-                } else {
-                    stderr.reader.as_raw_fd()
-                },
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            },
-        ];
-        let timeout = poll_timeout(options.deadline.saturating_duration_since(now));
-        let result = unsafe {
-            libc::poll(
-                poll_fds.as_mut_ptr(),
-                poll_fds.len() as libc::nfds_t,
-                timeout,
-            )
-        };
-        if result < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                if Instant::now() >= options.deadline {
-                    drop(stdout);
-                    drop(stderr);
-                    return cleanup_bounded_child(
-                        child,
-                        options.cleanup_grace,
-                        BoundedChildOutputError::Timeout,
-                    );
-                }
-                continue;
-            }
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-        if poll_fds
-            .iter()
-            .any(|descriptor| descriptor.revents & libc::POLLNVAL != 0)
-        {
-            drop(stdout);
-            drop(stderr);
-            return cleanup_bounded_child(
-                child,
-                options.cleanup_grace,
-                BoundedChildOutputError::Output,
-            );
-        }
-    }
-}
-
-pub(crate) struct StatusCommandGuard {
-    process_group_id: Option<i32>,
-}
-
-impl StatusCommandGuard {
-    pub(crate) fn new(child: &tokio::process::Child) -> std::io::Result<Self> {
-        let process_id = child
-            .id()
-            .ok_or_else(|| std::io::Error::other("status command has no process id"))?;
-        let process_group_id = i32::try_from(process_id)
-            .map_err(|_| std::io::Error::other("status command process id exceeds i32"))?;
-        Ok(Self {
-            process_group_id: Some(process_group_id),
-        })
-    }
-
-    pub(crate) fn terminate(&mut self) {
-        if let Some(process_group_id) = self.process_group_id.take() {
-            // The command is the process-group leader, so this also terminates
-            // descendants before the Tokio task can observe cancellation.
-            let _ = kill_process_group(process_group_id as u32);
-        }
-    }
-}
-
-impl Drop for StatusCommandGuard {
-    fn drop(&mut self) {
-        self.terminate();
-    }
-}
-
-fn datetime_from_tm(value: &libc::tm) -> Option<time::PrimitiveDateTime> {
-    let month = time::Month::try_from(u8::try_from(value.tm_mon + 1).ok()?).ok()?;
-    let date = time::Date::from_calendar_date(
-        value.tm_year + 1900,
-        month,
-        u8::try_from(value.tm_mday).ok()?,
-    )
-    .ok()?;
-    let time = time::Time::from_hms(
-        u8::try_from(value.tm_hour).ok()?,
-        u8::try_from(value.tm_min).ok()?,
-        u8::try_from(value.tm_sec).ok()?,
-    )
-    .ok()?;
-    Some(time::PrimitiveDateTime::new(date, time))
-}
-
-pub(crate) fn pane_custom_command_pty_builder(command: &str) -> portable_pty::CommandBuilder {
-    portable_pty::CommandBuilder::from_argv(raw_command_argv(command, "-c"))
-}
-
-pub(crate) fn scrollback_editor_argv(path: &std::path::Path) -> std::io::Result<Vec<String>> {
-    let quoted_path = shell_quote(&path.display().to_string());
-    let command = format!(
-        r#"scrollback_file={quoted_path}; eval "${{EDITOR:-vi}} \"\$scrollback_file\""; status=$?; rm -f "$scrollback_file"; exit $status"#
-    );
-    Ok(vec!["/bin/sh".to_string(), "-c".to_string(), command])
-}
-
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '@' | '%' | '_' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
-                )
-        })
-    {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-pub fn detach_server_daemon_command(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    // SAFETY: the post-fork callback only calls setsid and captures errno.
-    // It does not allocate, acquire locks, or access the environment.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-pub fn current_process_is_detached_server_daemon() -> bool {
-    // SAFETY: both calls inspect the current process without touching memory.
-    unsafe { libc::getsid(0) == libc::getpid() }
-}
-
-pub(crate) fn hostname() -> io::Result<String> {
-    let mut buffer = [0_u8; 256];
-    let status =
-        unsafe { libc::gethostname(buffer.as_mut_ptr().cast::<libc::c_char>(), buffer.len()) };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    Ok(String::from_utf8_lossy(&buffer[..end]).into_owned())
 }
 
 /// The parent PID of `pid` and the start time the kernel stamped on it, from a
@@ -966,40 +266,33 @@ pub(crate) fn available_pane_shell(child_pid: u32) -> Result<String, String> {
     available_pane_shell_from_job(child_pid, job)
 }
 
-fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Result<String, String> {
-    if job.process_group_id != child_pid
-        || job.processes.is_empty()
-        || job.processes.iter().any(|process| process.pid != child_pid)
-    {
-        let names: Vec<_> = job
-            .processes
-            .iter()
-            .map(|process| process.name.as_str())
-            .collect();
-        return Err(format!(
-            "foreground job is not the pane shell: names={names:?}"
-        ));
-    }
-    let Some(process) = job.processes.into_iter().next() else {
-        return Err("foreground job is not the pane shell: names=[]".into());
+pub(crate) fn atomic_rename_noreplace(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    let (from_c, to_c) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call; the kernel
+    // copies them. `AT_FDCWD` resolves relative paths against the working directory, as
+    // `std::fs::rename` does; `RENAME_NOREPLACE` makes the kernel fail with EEXIST instead of
+    // replacing whatever entry exists at `to`.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
     };
-    if super::is_pane_shell_process_name(&process.name) {
-        return Ok(process.name);
-    }
-    if matches!(
-        super::normalized_shell_name(&process.name).as_str(),
-        "pwsh" | "powershell" | "csh" | "tcsh" | "elvish" | "xonsh" | "nu" | "cmd"
-    ) {
-        Err(format!(
-            "foreground {:?} uses an unsupported shell dialect",
-            process.name
-        ))
+    if rc == 0 {
+        Ok(())
     } else {
-        Err(format!(
-            "foreground {:?} is not a supported pane shell",
-            process.name
-        ))
+        Err(std::io::Error::last_os_error())
     }
+}
+
+pub(crate) const fn pane_authority_unavailable_reason() -> Option<&'static str> {
+    None
 }
 
 fn foreground_job_with(
@@ -1169,11 +462,6 @@ pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
     (tpgid > 0).then_some(tpgid as u32)
 }
 
-pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
-    let pgid = unsafe { libc::tcgetpgrp(fd) };
-    (pgid > 0).then_some(pgid as u32)
-}
-
 fn process_pgrp_and_comm(pid: u32) -> Option<(i32, String)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     process_pgrp_and_comm_from_stat(&stat)
@@ -1336,35 +624,6 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     pids
 }
 
-pub fn signal_processes(pids: &[u32], signal: Signal) {
-    let sig = match signal {
-        Signal::Hangup => libc::SIGHUP,
-        Signal::Terminate => libc::SIGTERM,
-        Signal::Kill => libc::SIGKILL,
-    };
-
-    for &pid in pids {
-        if pid == 0 {
-            continue;
-        }
-        unsafe {
-            libc::kill(pid as i32, sig);
-        }
-    }
-}
-
-pub fn process_exists(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let result = unsafe { libc::kill(pid as i32, 0) };
-    if result == 0 {
-        true
-    } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
 pub fn write_clipboard(bytes: &[u8]) -> bool {
     for command in clipboard_commands() {
         if run_clipboard_command(&command, bytes) {
@@ -1473,23 +732,6 @@ fn reopen_regular_image_file(pinned: &std::fs::File) -> Option<std::fs::File> {
     std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd())).ok()
 }
 
-fn bytes_match_image_signature(extension: &str, bytes: &[u8]) -> bool {
-    match extension {
-        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes[8..12] == *b"WEBP",
-        "bmp" => {
-            if bytes.len() < 26 || !bytes.starts_with(b"BM") {
-                return false;
-            }
-            let offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-            (26..=bytes.len()).contains(&offset)
-        }
-        _ => false,
-    }
-}
-
 /// Show a native desktop notification through libnotify's command-line helper.
 pub fn show_desktop_notification(title: &str, body: Option<&str>) -> std::io::Result<bool> {
     show_desktop_notification_with_command(title, body, |program| Command::new(program))
@@ -1510,72 +752,6 @@ fn show_desktop_notification_with_command(
         cmd.arg(body);
     }
     run_notification_command(cmd)
-}
-
-fn run_notification_command(mut command: Command) -> std::io::Result<bool> {
-    let status = match command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-
-    Ok(status.success())
-}
-
-fn read_clipboard_image_with_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = Command::new(program);
-    command.args(args);
-    read_clipboard_image_with_spawned_command(command)
-}
-
-fn read_clipboard_image_with_spawned_command(command: Command) -> Option<Vec<u8>> {
-    read_clipboard_image_with_spawned_command_max(
-        command,
-        crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD,
-    )
-}
-
-fn read_clipboard_image_with_spawned_command_max(
-    mut command: Command,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-
-    let read = match read_limited_reader(stdout, max_bytes) {
-        Ok(read) => read,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-
-    if read == LimitedRead::Oversized {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-
-    match read {
-        LimitedRead::Complete(bytes) => Some(bytes),
-        LimitedRead::Empty | LimitedRead::Oversized => None,
-    }
 }
 
 fn clipboard_commands() -> Vec<ClipboardCommand> {
@@ -1630,72 +806,6 @@ fn read_clipboard_text_commands() -> Vec<ClipboardCommand> {
     commands
 }
 
-fn read_clipboard_text_with_command(command: &ClipboardCommand) -> Option<String> {
-    const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
-
-    let mut child = Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let stdout = child.stdout.take()?;
-    let read = match read_limited_reader(stdout, MAX_CLIPBOARD_TEXT_BYTES) {
-        Ok(LimitedRead::Oversized) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        Ok(read) => read,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-
-    match read {
-        LimitedRead::Complete(bytes) => String::from_utf8(bytes).ok(),
-        LimitedRead::Empty => None,
-        LimitedRead::Oversized => unreachable!("oversized clipboard text is handled before wait"),
-    }
-}
-
-fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
-    let mut child = match Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
-
-    if stdin.write_all(bytes).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    drop(stdin);
-
-    child.wait().map(|status| status.success()).unwrap_or(false)
-}
-
 fn process_session_id(pid: u32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = stat.get(stat.rfind(')')? + 2..)?;
@@ -1705,21 +815,42 @@ fn process_session_id(pid: u32) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::NonblockingPipe;
     use crate::platform::{
-        interactive_shell_command, is_pane_shell_process_name, BoundedChildOutputError,
-        ProcessPrincipal,
+        create_remote_ssh_config_dir, interactive_shell_command, is_pane_shell_process_name,
+        remote_bridge_endpoint_path, remote_reattach_argument, remote_reattach_program,
+        scrollback_editor_argv, ProcessPrincipal,
     };
 
     #[test]
-    fn nonblocking_pipe_checks_deadline_before_reading() {
-        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut pipe = NonblockingPipe::new(reader, 16).unwrap();
+    fn proc_stat_parsing_handles_spaces_in_comm() {
+        // Verify our /proc/pid/stat parser correctly extracts fields
+        // even when (comm) could contain spaces.
+        let pid = std::process::id();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
 
-        assert_eq!(
-            pipe.drain(std::time::Instant::now()),
-            Err(BoundedChildOutputError::Timeout)
+        // Our parsing: find last ')' then split the rest
+        let close_paren = stat.rfind(')').expect("should have closing paren");
+        let rest = &stat[close_paren + 2..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+
+        // We should have enough fields (at least 6 for tpgid)
+        assert!(
+            fields.len() >= 6,
+            "not enough fields in stat: {}",
+            fields.len()
         );
+
+        // Field 0 should be a valid state char (S, R, D, etc.)
+        let state = fields[0];
+        assert!(
+            ["S", "R", "D", "Z", "T", "t", "W", "X", "I"].contains(&state),
+            "unexpected state: {state}"
+        );
+
+        // Field 5 (tpgid) should parse as i32 (can be -1 if no controlling terminal)
+        let tpgid: i32 = fields[5].parse().expect("tpgid should be a number");
+        // In CI/test environments without a terminal, tpgid is typically -1
+        let _ = tpgid;
     }
 
     #[test]

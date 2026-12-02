@@ -64,9 +64,10 @@ zynk gives the terminal that missing coordination layer:
 
 Build zynk from source; a published crate is on crates.io.
 
-**Supported platform** ([ADR 0013](docs/zynk/decisions/0013-linux-only-platform-scope.md)): **Linux x86_64**
-only (Fedora/Ubuntu). Building for any other target fails at compile time. zynk ships no prebuilt binaries
-and no package-manager distribution.
+**Released builds**: **Linux x86_64** (Fedora/Ubuntu), from source. The development branch also builds for
+**Apple Silicon on macOS 15 or newer** ([ADR 0016](docs/zynk/decisions/0016-apple-silicon-and-release-artifacts.md)).
+On macOS, pane-scoped identity reports and receipts remain unavailable pending peer-authority validation.
+Apple Silicon release binaries and installation instructions will follow after that validation.
 
 **Build from source** — needs **Rust 1.98.0** (a git checkout pins it in `rust-toolchain.toml`, so rustup
 installs and selects that version for you and leaves your default toolchain alone), **Zig 0.15.2** (the bundled

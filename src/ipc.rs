@@ -10,6 +10,18 @@ use interprocess::local_socket::traits::Stream as _;
 pub(crate) type LocalListener = interprocess::local_socket::Listener;
 pub(crate) type LocalStream = interprocess::local_socket::Stream;
 
+#[cfg(test)]
+pub(crate) fn unconnected_test_stream() -> LocalStream {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // SAFETY: a successful socket call returns a new owned descriptor.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket failed: {}", io::Error::last_os_error());
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    crate::pty::fd::set_cloexec(fd).unwrap();
+    LocalStream::UdSocket(std::os::unix::net::UnixStream::from(owned).into())
+}
+
 pub(crate) enum LocalStreamRead {
     Data,
     Pending,
@@ -258,19 +270,16 @@ mod tests {
 
     #[test]
     fn m827_polling_preserves_non_pending_read_error() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        // SAFETY: socket returns a new descriptor, which is checked and owned below.
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0, "socket failed: {}", io::Error::last_os_error());
-        // SAFETY: this successful socket descriptor has no other owner.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut stream = LocalStream::UdSocket(std::os::unix::net::UnixStream::from(owned).into());
+        use std::io::Read;
+
+        let mut stream = unconnected_test_stream();
         set_local_stream_polling(&mut stream, true).unwrap();
         assert!(m827_is_nonblocking(&stream));
+        let expected = stream.read(&mut [0; 1]).unwrap_err();
         let error = poll_local_stream_read(&mut stream, &mut [0; 1])
             .err()
             .expect("an unconnected stream must preserve its read error");
-        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(error.raw_os_error(), expected.raw_os_error());
         assert!(m827_is_nonblocking(&stream));
     }
 

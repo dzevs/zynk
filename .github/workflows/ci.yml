@@ -2,15 +2,13 @@
 # See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 name: CI
 
-# Linux x86_64 is the only supported target; there are no other platform tiers and no multi-target build or
-# release workflow. Per-push CI runs `check-required`, the authoritative gate: `just check` on Ubuntu
-# (lint, TS tests, nextest, and the maintenance unittests), plus the conventional-commit check.
+# Both native targets must succeed for check-required.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master, main]
+    branches: [master, main, 'candidate/**']
     paths-ignore:
       - "website/**"
 
@@ -24,7 +22,7 @@ concurrency:
 jobs:
   conventional-commits:
     if: github.event_name != 'push' || github.ref_name == 'master' || github.ref_name == 'main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -40,15 +38,58 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 scripts/conventional_commits.py "${{ github.event.pull_request.title }}"
 
-  check-required:
-    name: check-required (ubuntu, just check)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  native:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            zig_platform: x86_64-linux
+            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+            gitleaks_platform: linux_x64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+            gitleaks_platform: darwin_arm64
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Assert source and native runner
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          git log -1 --format='%H %T %P'
+          printf 'ImageOS=%s ImageVersion=%s\n' "$ImageOS" "$ImageVersion"
+          uname -a
+          scratch="$(mktemp -d /tmp/zynk-ci.XXXXXX)"
+          printf 'TMPDIR=%s\nZYNK_TEST_ROOT=%s\n' "$scratch" "$scratch" >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_DIR=%s/zynk-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+            test -d "$DEVELOPER_DIR"
+            sw_vers
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            printf 'MACOSX_DEPLOYMENT_TARGET=15.0\n' >> "$GITHUB_ENV"
+            printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          else
+            cat /etc/os-release
+          fi
 
       # `rust-toolchain.toml` is the single source of truth for the toolchain version; rustup honors it on
       # the first cargo call regardless. Reading the channel here only pre-installs that exact toolchain
@@ -80,10 +121,29 @@ jobs:
         with:
           tool: just,cargo-nextest
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.15.2
+      - name: Install Zig (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          archive="zig-${{ matrix.zig_platform }}-0.15.2.tar.xz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://ziglang.org/download/0.15.2/$archive"
+          printf '%s  %s\n' "${{ matrix.zig_sha256 }}" "$archive" | shasum -a 256 -c -
+          tar -xf "$archive"
+          printf '%s/%s\n' "$RUNNER_TEMP" "${archive%.tar.xz}" >> "$GITHUB_PATH"
+
+      # The Homebrew Zig bottle has the macOS linker fixes needed by the build runner.
+      # This installs a CI tool, not a zynk distribution channel.
+      - name: Install Zig (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install zig@0.15
+          brew info --json=v2 zig@0.15
+          prefix="$(brew --prefix zig@0.15)"
+          test "$("$prefix/bin/zig" version)" = 0.15.2
+          printf '%s/bin\n' "$prefix" >> "$GITHUB_PATH"
 
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -94,17 +154,51 @@ jobs:
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           cache-bin: false
-          key: ubuntu-latest
+          key: ${{ matrix.target }}
 
-      # The gitleaks maintenance unittests skip without the binary; install it so every test executes.
       - name: Install gitleaks 8.30.0
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o /tmp/gitleaks.tgz
-          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
-          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
-          gitleaks version
+          dir="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_${{ matrix.gitleaks_platform }}.tar.gz" -o "$dir/gitleaks.tgz"
+          tar -xzf "$dir/gitleaks.tgz" -C "$dir" gitleaks
+          printf '%s\n' "$dir" >> "$GITHUB_PATH"
 
-      # `just check` = lint + TS tests + nextest + the maintenance unittests; `just ci` alone skips the
-      # maintenance unittests, so hosted Ubuntu never ran them before ADR 0012.
+      - name: Record toolchain and build
+        shell: bash
+        run: |
+          rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+          cargo --version
+          cargo clippy --version
+          cargo nextest --version
+          just --version
+          bun --version
+          gitleaks version
+          zig version
+          cargo build --locked --bin zynk
+
+      - name: Verify Mach-O architecture and deployment floor
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          binary="$CARGO_TARGET_DIR/debug/zynk"
+          file "$binary"
+          test "$(xcrun lipo -archs "$binary")" = arm64
+          xcrun vtool -show-build "$binary" | tee "$RUNNER_TEMP/zynk-mach-o.txt"
+          grep -Eq '^[[:space:]]*platform MACOS$' "$RUNNER_TEMP/zynk-mach-o.txt"
+          grep -Eq '^[[:space:]]*minos 15\.0$' "$RUNNER_TEMP/zynk-mach-o.txt"
+
       - name: Run the required suite
         run: just check
+
+  check-required:
+    # Preserve the existing branch-protection check context.
+    name: check-required (ubuntu, just check)
+    needs: native
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Require both native matrix entries
+        env:
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: test "$NATIVE_RESULT" = success

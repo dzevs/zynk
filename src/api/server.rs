@@ -1266,13 +1266,7 @@ mod tests {
     }
 
     fn m827_unconnected_stream() -> LocalStream {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        // SAFETY: socket returns a new descriptor, which is checked and owned below.
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0, "socket failed: {}", io::Error::last_os_error());
-        // SAFETY: this successful socket descriptor has no other owner.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        LocalStream::UdSocket(std::os::unix::net::UnixStream::from(owned).into())
+        crate::ipc::unconnected_test_stream()
     }
 
     struct M827InitialConnection {
@@ -1489,9 +1483,12 @@ mod tests {
 
     #[test]
     fn m827_initial_request_read_error_restores_blocking() {
+        use std::io::Read;
+
         let mut server = m827_unconnected_stream();
+        let expected = server.read(&mut [0; 1]).unwrap_err();
         let error = read_initial_request_line(&mut server).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(error.raw_os_error(), expected.raw_os_error());
         assert!(!m827_is_nonblocking(&server));
     }
 

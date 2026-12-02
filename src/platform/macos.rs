@@ -1,0 +1,545 @@
+// Modified by the zynk project: this file differs from the upstream version it was derived from.
+// See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+use std::{
+    ffi::{CStr, OsStr},
+    io,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    ptr,
+};
+
+use super::unix::{
+    bytes_match_image_signature, read_clipboard_image_with_command,
+    read_clipboard_text_with_command, run_clipboard_command, run_notification_command,
+};
+use super::{
+    available_pane_shell_from_job, c_path, read_limited_reader, ClipboardCommand, ClipboardImage,
+    ForegroundJob, ForegroundProcess, LimitedRead, ProcessInspection, ProcessPrincipal,
+};
+
+// libproc process-list selectors from <sys/proc_info.h>.
+const PROC_ALL_PIDS: u32 = 1;
+const PROC_PGRP_ONLY: u32 = 2;
+const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
+
+pub(crate) const fn pane_authority_unavailable_reason() -> Option<&'static str> {
+    Some("macOS cannot yet prove the socket caller's pane-tree identity (ADR 0014)")
+}
+
+pub(crate) fn atomic_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both pointers name valid NUL-terminated paths for this call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn raise_server_nofile_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // Darwin's launchd default soft limit can be too low for many panes.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        let wanted = limit.rlim_max.min(4096);
+        if wanted > limit.rlim_cur {
+            limit.rlim_cur = wanted;
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        }
+    }
+}
+
+pub(crate) fn should_draw_host_cursor_by_default() -> bool {
+    false
+}
+
+pub(crate) fn should_query_host_terminal_palette() -> bool {
+    true
+}
+
+pub fn current_uid() -> u32 {
+    // Compare effective UID with socket credentials, as on Linux.
+    unsafe { libc::geteuid() }
+}
+
+fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+    process_bsdinfo_with_zombies(pid, false)
+}
+
+fn process_bsdinfo_with_zombies(pid: u32, include_zombies: bool) -> Option<libc::proc_bsdinfo> {
+    let raw_pid = i32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    // SAFETY: the record is integer/char fields and a full record is required.
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
+    let len = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            u64::from(include_zombies),
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            len,
+        )
+    };
+    (read == len && info.pbi_pid == pid).then_some(info)
+}
+
+fn started_at(info: &libc::proc_bsdinfo) -> Option<u64> {
+    if info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
+        return None;
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
+}
+
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    started_at(&process_bsdinfo(pid)?)
+}
+
+pub fn process_parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
+    let info = process_bsdinfo(pid)?;
+    let start = started_at(&info)?;
+    (info.pbi_ppid != 0).then_some((info.pbi_ppid, start))
+}
+
+fn kern_procargs2(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        i32::try_from(pid).ok()?,
+    ];
+    let mut len = 0;
+    // SAFETY: first query writes a size only, second query is bounded by that size.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            ptr::null_mut(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || !(1..=MAX_PROCARGS_BYTES).contains(&len)
+    {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len > bytes.len()
+    {
+        return None;
+    }
+    bytes.truncate(len);
+    Some(bytes)
+}
+
+fn parse_procargs2(bytes: &[u8]) -> Option<(Vec<String>, &[u8])> {
+    let count = usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    // The format starts with argc, then the executable path and NUL padding.
+    let rest = bytes.get(4..)?;
+    let exec_end = rest.iter().position(|&byte| byte == 0)?;
+    let rest = &rest[exec_end..];
+    let mut rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+    if count == 0 || count > rest.len() || exec_end == 0 {
+        return None;
+    }
+    let mut argv = Vec::new();
+    for _ in 0..count {
+        let end = rest.iter().position(|&byte| byte == 0)?;
+        argv.push(String::from_utf8(rest[..end].to_vec()).ok()?);
+        rest = &rest[end + 1..];
+    }
+    Some((argv, rest))
+}
+
+pub(crate) fn process_inspection(pid: u32) -> Option<ProcessInspection> {
+    let before = process_parent_and_start_time(pid)?;
+    let bytes = kern_procargs2(pid)?;
+    let (argv, _) = parse_procargs2(&bytes)?;
+    (process_parent_and_start_time(pid)? == before).then_some(ProcessInspection {
+        principal: ProcessPrincipal {
+            pid,
+            start_time: before.1,
+        },
+        parent_pid: before.0,
+        argv,
+    })
+}
+
+pub(crate) fn process_codex_session_hints(
+    _: ProcessPrincipal,
+) -> Option<(Option<String>, Option<String>)> {
+    // No socket caller has a trusted principal on Darwin in M0a.
+    None
+}
+
+pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
+    let before = process_start_time(pid)?;
+    let bytes = kern_procargs2(pid)?;
+    let (_, env) = parse_procargs2(&bytes)?;
+    if process_start_time(pid)? != before {
+        return None;
+    }
+    let value = env
+        .split(|&byte| byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"ZYNK_AGENT="))?;
+    crate::detect::parse_agent_label(std::str::from_utf8(value).ok()?)
+}
+
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    let raw_pid = i32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    let start = process_start_time(pid)?;
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_vnodepathinfo>() };
+    let len = std::mem::size_of_val(&info) as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+            len,
+        )
+    };
+    if read != len || process_start_time(pid)? != start {
+        return None;
+    }
+    // SAFETY: the array of char arrays is contiguous and the byte view cannot outlive it.
+    let path = &info.pvi_cdir.vip_path;
+    let bytes =
+        unsafe { std::slice::from_raw_parts(path.as_ptr().cast(), std::mem::size_of_val(path)) };
+    let value = CStr::from_bytes_until_nul(bytes).ok()?.to_bytes();
+    (!value.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(value)))
+}
+
+fn list_pids(selector: u32, value: u32) -> Vec<u32> {
+    for count in [32, 128, 512, 2_048, 8_192, 32_768, 131_072] {
+        let mut pids = vec![0 as libc::pid_t; count];
+        let size = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        let len = unsafe { libc::proc_listpids(selector, value, pids.as_mut_ptr().cast(), size) };
+        if len <= 0 {
+            return Vec::new();
+        }
+        if len < size {
+            pids.truncate(len as usize / std::mem::size_of::<libc::pid_t>());
+            return pids
+                .into_iter()
+                .filter(|&pid| pid > 0)
+                .map(|pid| pid as u32)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn process_in_job(pid: u32, group: u32) -> Option<ForegroundProcess> {
+    let info = process_bsdinfo(pid)?;
+    if info.pbi_pgid != group || info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let start = started_at(&info)?;
+    let argv = kern_procargs2(pid).and_then(|bytes| parse_procargs2(&bytes).map(|parsed| parsed.0));
+    let after = process_bsdinfo(pid)?;
+    if started_at(&after)? != start || after.pbi_pgid != group || after.pbi_comm != info.pbi_comm {
+        return None;
+    }
+    let name = CStr::from_bytes_until_nul(&info.pbi_comm.map(|byte| byte as u8))
+        .ok()?
+        .to_str()
+        .ok()?
+        .to_owned();
+    let argv0 = argv
+        .as_ref()
+        .and_then(|v| v.first())
+        .and_then(|v| Path::new(v).file_name())
+        .and_then(OsStr::to_str)
+        .map(str::to_owned);
+    Some(ForegroundProcess {
+        pid,
+        name,
+        argv0,
+        cmdline: argv.as_ref().map(|parts| parts.join(" ")),
+        argv,
+    })
+}
+
+pub fn foreground_process_group_id(pid: u32) -> Option<u32> {
+    let pgid = process_bsdinfo(pid)?.e_tpgid;
+    i32::try_from(pgid).ok().filter(|&pgid| pgid > 0)?;
+    Some(pgid)
+}
+
+pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
+    let before = process_start_time(child_pid)?;
+    let group = foreground_process_group_id(child_pid)?;
+    let processes: Vec<_> = list_pids(PROC_PGRP_ONLY, group)
+        .into_iter()
+        .filter_map(|pid| process_in_job(pid, group))
+        .collect();
+    (!processes.is_empty()
+        && process_start_time(child_pid)? == before
+        && foreground_process_group_id(child_pid)? == group)
+        .then_some(ForegroundJob {
+            process_group_id: group,
+            processes,
+        })
+}
+
+pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJob> {
+    Some(ForegroundJob {
+        process_group_id,
+        processes: vec![process_in_job(process_group_id, process_group_id)?],
+    })
+}
+
+pub(crate) fn available_pane_shell(child_pid: u32) -> Result<String, String> {
+    let job = foreground_job(child_pid)
+        .ok_or_else(|| format!("foreground job unavailable for child pid {child_pid}"))?;
+    available_pane_shell_from_job(child_pid, job)
+}
+
+pub fn session_processes(child_pid: u32) -> Vec<u32> {
+    let Ok(child_pid) = i32::try_from(child_pid) else {
+        return Vec::new();
+    };
+    if child_pid <= 0 {
+        return Vec::new();
+    }
+    let sid = unsafe { libc::getsid(child_pid) };
+    if sid <= 0 {
+        return Vec::new();
+    }
+    list_pids(PROC_ALL_PIDS, 0)
+        .into_iter()
+        .filter(|&pid| unsafe { libc::getsid(pid as i32) } == sid)
+        .collect()
+}
+
+pub fn write_clipboard(bytes: &[u8]) -> bool {
+    run_clipboard_command(
+        &ClipboardCommand {
+            program: "/usr/bin/pbcopy",
+            args: &[],
+        },
+        bytes,
+    )
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    read_clipboard_text_with_command(&ClipboardCommand {
+        program: "/usr/bin/pbpaste",
+        args: &[],
+    })
+}
+
+pub fn open_url(url: &str) -> io::Result<Option<Child>> {
+    Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(Some)
+}
+
+pub fn read_clipboard_image() -> Option<ClipboardImage> {
+    const SCRIPT: &str = r#"
+        ObjC.import('AppKit');
+        var image = $.NSPasteboard.generalPasteboard.dataForType($.NSPasteboardTypePNG);
+        if (!image.isNil()) $.NSFileHandle.fileHandleWithStandardOutput.writeData(image);
+    "#;
+    let bytes = read_clipboard_image_with_command(
+        "/usr/bin/osascript",
+        &["-l", "JavaScript", "-e", SCRIPT],
+    )?;
+    bytes_match_image_signature("png", &bytes).then_some(ClipboardImage {
+        bytes,
+        extension: "png",
+    })
+}
+
+pub(crate) fn read_image_file(path: &Path, extension: &'static str) -> Option<ClipboardImage> {
+    use std::os::unix::fs::MetadataExt;
+
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !before.is_file() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let actual = file.metadata().ok()?;
+    if !actual.is_file() || (before.dev(), before.ino()) != (actual.dev(), actual.ino()) {
+        return None;
+    }
+    let LimitedRead::Complete(bytes) =
+        read_limited_reader(file, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD).ok()?
+    else {
+        return None;
+    };
+    bytes_match_image_signature(extension, &bytes).then_some(ClipboardImage { bytes, extension })
+}
+
+pub fn show_desktop_notification(title: &str, body: Option<&str>) -> io::Result<bool> {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        title,
+        body.unwrap_or_default(),
+    ]);
+    run_notification_command(command)
+}
+
+#[cfg(test)]
+pub(crate) fn test_process_state(pid: u32) -> Option<char> {
+    let info = process_bsdinfo_with_zombies(pid, true)?;
+    Some(if info.pbi_status == libc::SZOMB {
+        'Z'
+    } else {
+        'R'
+    })
+}
+
+#[cfg(test)]
+pub(crate) const TEST_SESSION_LAUNCHER: &str =
+    "/usr/bin/perl -MPOSIX -e 'POSIX::setsid() != -1 or die \"setsid: $!\"; exec @ARGV;'";
+
+#[cfg(test)]
+pub(crate) fn parent_pty_fd_targets() -> Vec<String> {
+    // TIOCPTYGNAME is _IOC(IOC_OUT, 't', 83, 128) in Darwin's <sys/ttycom.h>.
+    const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
+    for count in [32, 128, 512, 2048, 8192, 32768] {
+        let mut fds: Vec<libc::proc_fdinfo> = (0..count)
+            .map(|_| libc::proc_fdinfo {
+                proc_fd: -1,
+                proc_fdtype: 0,
+            })
+            .collect();
+        let size = std::mem::size_of_val(fds.as_slice()) as libc::c_int;
+        let len = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        assert!(len > 0, "proc_pidinfo(PROC_PIDLISTFDS) failed");
+        if len >= size {
+            continue;
+        }
+        fds.truncate(len as usize / std::mem::size_of::<libc::proc_fdinfo>());
+        let mut names = Vec::new();
+        for fd in fds {
+            let mut name = [0_u8; 128];
+            // The ioctl returns a slave path only for a PTY master.
+            if unsafe { libc::ioctl(fd.proc_fd, TIOCPTYGNAME, name.as_mut_ptr()) } == 0 {
+                if let Ok(path) = CStr::from_bytes_until_nul(&name) {
+                    names.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        names.sort();
+        return names;
+    }
+    panic!("could not enumerate test process descriptors within the buffer limit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn darwin_socket_refuses_adr_0014_authority_even_with_a_claimed_principal() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let methods = [
+            (
+                "pane.report_agent",
+                serde_json::json!({
+                    "pane_id": "w1:p1", "source": "zynk:pi", "agent": "pi", "state": "idle",
+                }),
+            ),
+            (
+                "pane.report_agent_session",
+                serde_json::json!({
+                    "pane_id": "w1:p1", "source": "zynk:pi", "agent": "pi", "agent_session_id": "local",
+                }),
+            ),
+            (
+                "zynk.message_received",
+                serde_json::json!({
+                    "pane_id": "w1:p1", "message_id": "m", "conversation_id": "c",
+                    "conversation_seq": 1, "runtime_session_id": "rt", "socket_namespace": "sock",
+                }),
+            ),
+            (
+                "pane.current",
+                serde_json::json!({"caller_pane_id": "w1:p1"}),
+            ),
+            (
+                "pane.input.set",
+                serde_json::json!({"pane_id": "w1:p1", "right_click": "pane"}),
+            ),
+        ];
+        let pid = std::process::id();
+        let caller = crate::api::ApiCaller::from_socket(Some(super::super::PeerCredentials {
+            pid,
+            uid: current_uid(),
+            start_time: process_start_time(pid),
+        }));
+        for (method, params) in methods {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": method, "method": method, "params": params,
+            }))
+            .unwrap();
+            let encoded = app.handle_api_request_from_socket(request, caller);
+            let response: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(response["id"], method);
+            assert_eq!(response["error"]["code"], "caller_outside_pane");
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("macOS"));
+        }
+    }
+
+    #[test]
+    fn procargs_preserves_argument_boundaries_without_reading_environment_as_argv() {
+        let mut bytes = 3_i32.to_ne_bytes().to_vec();
+        bytes.extend(b"/bin/codex\0\0codex\0\0two words\0ZYNK_AGENT=codex\0");
+        let (args, env) = parse_procargs2(&bytes).unwrap();
+        assert_eq!(args, ["codex", "", "two words"]);
+        assert_eq!(env, b"ZYNK_AGENT=codex\0");
+        bytes.truncate(19);
+        assert!(parse_procargs2(&bytes).is_none());
+    }
+}

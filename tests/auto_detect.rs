@@ -27,7 +27,6 @@ use support::{
 #[test]
 fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
     use std::io::Read;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -141,27 +140,7 @@ fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
     };
     wait_for_socket(&api_socket, Duration::from_secs(10));
     let peer = UnixStream::connect(&api_socket).unwrap();
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // The initialized output buffer and length match SO_PEERCRED's Linux ABI.
-    assert_eq!(
-        unsafe {
-            libc::getsockopt(
-                peer.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut credentials as *mut libc::ucred).cast(),
-                &mut size,
-            )
-        },
-        0
-    );
-    assert_eq!(credentials.pid as u32, pid);
-    assert_eq!(size as usize, std::mem::size_of::<libc::ucred>());
+    assert_socket_peer_pid(&peer, pid);
     assert!(process_exists(pid));
     assert!(!client_socket.exists());
     drop(peer);
@@ -279,6 +258,54 @@ fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
     );
     // Only the owned PTY reader runs between this input and the paint observation.
     assert!(wait_for_paint("rowsecondx", watermark) > watermark);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
+    use std::os::fd::AsRawFd;
+
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // The initialized output buffer and length match SO_PEERCRED's Linux ABI.
+    assert_eq!(
+        unsafe {
+            libc::getsockopt(
+                peer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut size,
+            )
+        },
+        0
+    );
+    assert_eq!(credentials.pid as u32, pid);
+    assert_eq!(size as usize, std::mem::size_of::<libc::ucred>());
+}
+
+#[cfg(target_os = "macos")]
+fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
+    use std::os::fd::AsRawFd;
+
+    // Diagnostic for this controlled fixture, not an authorization primitive.
+    let mut observed: libc::pid_t = 0;
+    let mut size = std::mem::size_of_val(&observed) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut observed as *mut libc::pid_t).cast(),
+            &mut size,
+        )
+    };
+    assert_eq!(result, 0);
+    assert_eq!(size as usize, std::mem::size_of_val(&observed));
+    assert_eq!(observed as u32, pid);
 }
 
 fn unique_test_dir() -> PathBuf {
