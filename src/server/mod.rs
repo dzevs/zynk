@@ -51,13 +51,38 @@ mod test_support {
         let exe = dir.0.join("probe");
         std::fs::write(
             &exe,
-            "#!/bin/sh\nps -o pid=,sid=,pgid= -p \"$$\" > \"$0.ids\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$0.pid\"\nwhile [ ! -f \"$0.release\" ]; do /bin/sleep 0.01; done\n",
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut child = ProbeChild(spawn(&exe).expect("spawn through the production launcher"));
         let pid = child.0.id() as i32;
         let deadline = Instant::now() + Duration::from_secs(3);
+        let pidfile = exe.with_extension("pid");
+        let observed = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(observed) = text.trim().parse::<i32>() {
+                    break observed;
+                }
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "session probe exited before readiness"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "session probe did not report its pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(observed, pid, "probe must measure the launched child");
+        // The readiness file and release barrier keep this owned child live for both queries.
+        let (sid, pgid, own_sid) =
+            unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
+        assert_eq!(sid, pid, "daemon child must lead a new session");
+        assert_eq!(pgid, pid, "daemon child must lead its process group");
+        assert_ne!(sid, own_sid);
+        std::fs::write(exe.with_extension("release"), b"").unwrap();
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert!(status.success(), "session probe failed: {status}");
@@ -66,15 +91,5 @@ mod test_support {
             assert!(Instant::now() < deadline, "session probe did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let observed: Vec<i32> = std::fs::read_to_string(dir.0.join("probe.ids"))
-            .unwrap()
-            .split_whitespace()
-            .map(|value| value.parse().unwrap())
-            .collect();
-        assert_eq!(observed.len(), 3, "PID/SID/PGID must all be observed");
-        assert_eq!(observed[0], pid, "probe must measure the launched child");
-        assert_eq!(observed[1], pid, "daemon child must lead a new session");
-        assert_eq!(observed[2], pid, "daemon child must lead its process group");
-        assert_ne!(observed[1], unsafe { libc::getsid(0) });
     }
 }

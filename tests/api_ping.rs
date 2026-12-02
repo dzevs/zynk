@@ -946,9 +946,8 @@ fn assert_new_terminal_cwd_follow(leader_matches_shell: bool) {
     }
     let script = base.join("leader.sh");
     fs::write(&script, format!(
-        "cd '{}' || exit 1\nprintf %s $$ > '{}/leader.pid'\n(cd '{}' && touch '{}/helper.ready' && exec sleep 30) &\nprintf %s $! > '{}/helper.pid'\nwhile [ ! -e '{}/helper.ready' ]; do sleep 0.01; done\ntouch '{}/leader.ready'\nwait\n",
-        leader_cwd.display(), base.display(), helper_cwd.display(), base.display(),
-        base.display(), base.display(), base.display()
+        "cd '{}' || exit 1\nprintf %s $$ > '{base}/leader.pid'\npwd -P > '{base}/leader.cwd'\n(cd '{}' && pwd -P > '{base}/helper.cwd' && touch '{base}/helper.ready' && exec sleep 30) &\nprintf %s $! > '{base}/helper.pid'\nwhile [ ! -e '{base}/helper.ready' ]; do sleep 0.01; done\ntouch '{base}/leader.ready'\nwait\n",
+        leader_cwd.display(), helper_cwd.display(), base = base.display()
     )).unwrap();
     let socket = base.join("runtime/zynk.sock");
     fixture.server = Some(spawn_zynk_with_shell(
@@ -978,7 +977,8 @@ fn assert_new_terminal_cwd_follow(leader_matches_shell: bool) {
     call(
         "pane.send_text",
         serde_json::json!({"pane_id": pane_id, "text": format!(
-            "printf %s $$ > '{}/shell.pid'; /bin/sh '{}'", base.display(), script.display()
+            "printf %s $$ > '{base}/shell.pid'; pwd -P > '{base}/shell.cwd'; /bin/sh '{}'",
+            script.display(), base = base.display()
         )}),
     );
     call(
@@ -993,20 +993,31 @@ fn assert_new_terminal_cwd_follow(leader_matches_shell: bool) {
             .unwrap()
     };
     let (shell, leader, helper) = (pid("shell"), pid("leader"), pid("helper"));
-    let observed: Vec<_> = [shell, leader, helper]
+    let observed: Vec<_> = [("shell", shell), ("leader", leader), ("helper", helper)]
         .into_iter()
-        .map(|pid| {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            let fields: Vec<_> = stat
-                .rsplit_once(") ")
+        .map(|(name, pid)| {
+            let status = std::process::Command::new("/bin/ps")
+                .args(["-p", &pid.to_string(), "-o", "pgid=", "-o", "tpgid="])
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "ps for {pid}: {:?}", status);
+            let fields: Vec<i32> = std::str::from_utf8(&status.stdout)
                 .unwrap()
-                .1
                 .split_whitespace()
+                .map(|value| value.parse().unwrap())
                 .collect();
-            let group: i32 = fields[2].parse().unwrap();
-            let foreground: i32 = fields[5].parse().unwrap();
-            let cwd = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
-            (pid, group, foreground, cwd)
+            let [group, foreground] = fields.as_slice() else {
+                panic!("ps for {pid} returned unexpected columns: {fields:?}");
+            };
+            // Each fixture records its physical CWD before announcing readiness.
+            let cwd = fs::read_to_string(base.join(format!("{name}.cwd"))).unwrap();
+            (
+                pid,
+                *group,
+                *foreground,
+                PathBuf::from(cwd.trim_end_matches('\n')),
+            )
         })
         .collect();
     assert_ne!(shell, leader, "{observed:?}");

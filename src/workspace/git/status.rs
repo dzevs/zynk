@@ -565,13 +565,21 @@ mod tests {
         let root = base.join(std::ffi::OsString::from_vec(vec![
             b'r', b'e', b'p', b'o', 0x80,
         ]));
-        write_fake_tracked_repo(&root);
-        let space = git_space_metadata(&root).expect("Git metadata");
-
-        assert_eq!(
-            git_status_cache_key_for_space(&space),
-            std::fs::canonicalize(&root).unwrap()
-        );
+        let (space, expected) = if cfg!(target_os = "macos") {
+            // APFS cannot create this path. Exercise the non-UTF-8 cache key without a
+            // filesystem witness; the Linux branch still asserts real discovery.
+            write_fake_tracked_repo(&base);
+            let mut space = git_space_metadata(&base).expect("Git metadata");
+            space.repo_root = root.clone();
+            (space, root)
+        } else {
+            write_fake_tracked_repo(&root);
+            (
+                git_space_metadata(&root).expect("Git metadata"),
+                std::fs::canonicalize(&root).unwrap(),
+            )
+        };
+        assert_eq!(git_status_cache_key_for_space(&space), expected);
 
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -985,15 +993,20 @@ mod tests {
         for name in ["with space", "with\ttab", "with\nnewline", "unicode-界"] {
             std::fs::write(root.join(name), "untracked\n").unwrap();
         }
-        std::fs::write(
-            root.join(std::ffi::OsString::from_vec(vec![
-                b'n', b'o', b'n', b'-', 0x80,
-            ])),
-            "untracked\n",
-        )
-        .unwrap();
-
-        assert_eq!(dirty_paths(&root).unwrap(), 7);
+        let expected = if cfg!(target_os = "macos") {
+            assert_eq!(parse_dirty_paths(b"?? non-\x80\0?? non-\x81\0").unwrap(), 2);
+            6
+        } else {
+            std::fs::write(
+                root.join(std::ffi::OsString::from_vec(vec![
+                    b'n', b'o', b'n', b'-', 0x80,
+                ])),
+                "untracked\n",
+            )
+            .unwrap();
+            7
+        };
+        assert_eq!(dirty_paths(&root).unwrap(), expected);
         std::fs::remove_dir_all(root).unwrap();
     }
 

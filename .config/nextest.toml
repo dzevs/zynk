@@ -1,6 +1,7 @@
 # M0b: every exact binary/test pair below needs successful ADR 0014 pane
 # authority or uses it directly in its fixture. Remove this entire override
 # once M0b passes these tests natively. The Linux default remains unfiltered.
+# The pane.input.set case is paired with darwin_pane_authority_refuses_without_changing_delivery.
 [[profile.default.overrides]]
 platform = "aarch64-apple-darwin"
 default-filter = '''
@@ -13,6 +14,9 @@ not (
         test(=pane_release_agent_suppresses_reacquire_during_graceful_exit) |
         test(=pane_report_agent_accepts_unknown_agent_labels) |
         test(=pane_report_agent_updates_effective_state)
+    )) |
+    (binary_id(=zynk::bin/zynk) and (
+        test(=server::headless::tests::mfinal_alt_screen_read_keeps_pane_input_set_immediate)
     )) |
     (binary_id(=zynk::cli_wrapper) and (
         test(=a_second_named_session_does_not_fail_a_peers_in_flight_send) |

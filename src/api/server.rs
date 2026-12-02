@@ -991,7 +991,7 @@ mod tests {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
         let (mut client, server) = m827_socket_pair();
         let caller = ApiCaller::from_socket(crate::ipc::stream_peer_credentials(&client));
-        assert!(caller.peer.is_some());
+        assert_eq!(caller.peer.is_some(), cfg!(target_os = "linux"));
         writeln!(
             client,
             "{}",
@@ -1075,7 +1075,7 @@ mod tests {
             let (mut client, server) = m827_socket_pair();
             let expected_caller =
                 ApiCaller::from_socket(crate::ipc::stream_peer_credentials(&client));
-            assert!(expected_caller.peer.is_some());
+            assert_eq!(expected_caller.peer.is_some(), cfg!(target_os = "linux"));
             let params = if method == "pane.graphics.set" {
                 serde_json::json!({"pane_id": "w1:p1", "format": "rgba",
                     "image_width": 1, "image_height": 1, "data_base64": "AQIDBA=="})
@@ -2706,7 +2706,7 @@ mod tests {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();
         let (mut client, server, path) = local_stream_pair("write-ack");
         let expected_caller = ApiCaller::from_socket(crate::ipc::stream_peer_credentials(&client));
-        assert!(expected_caller.peer.is_some());
+        assert_eq!(expected_caller.peer.is_some(), cfg!(target_os = "linux"));
         client
             .write_all(b"{\"id\":\"req_write\",\"method\":\"workspace.list\",\"params\":{}}\n")
             .unwrap();

@@ -3758,7 +3758,7 @@ mod tests {
             24,
             80,
             std::env::current_dir().unwrap(),
-            &["/usr/bin/sleep".into(), "30".into()],
+            &["/bin/sleep".into(), "30".into()],
             &PaneLaunchEnv::from_extra(vec![("ZYNK_AGENT".into(), "claude".into())]),
             AgentDetection::Enabled,
             0,
@@ -4128,7 +4128,7 @@ mod tests {
                 pixel_height: 0,
             })
             .unwrap();
-        let mut command = CommandBuilder::new("/usr/bin/sleep");
+        let mut command = CommandBuilder::new("/bin/sleep");
         command.arg("30");
         command.cwd(&cwd);
         probe.child = Some(pair.slave.spawn_command(command).unwrap());

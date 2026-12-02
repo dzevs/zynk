@@ -2468,18 +2468,52 @@ fn a_reparented_reporter_is_refused() {
     let fixture = spawn_untrusted_fixture();
     let pane = create_root_pane(&fixture.socket_path, "reparented-report");
     let result_file = fixture.base.join("detached-report.txt");
-    let result_path = result_file.display().to_string();
     let command = in_pane_report_command(&pane, "zynk:pi", "pi", Some("detached-1"));
 
-    // The inner process waits until its PPID has actually CHANGED before it
-    // connects, so the test asserts the reparented state and never races the
-    // moment before the parent exits. The wait is bounded so a shell without a
-    // usable `ps` fails the assertion rather than hanging.
+    // Exec a new shell so $$ identifies the reporter, not its enclosing shell.
+    // The launcher exits only once the reporter has observed its original PPID.
+    let launcher = fixture.base.join("launch-reporter.sh");
+    fs::write(
+        &launcher,
+        r#"root=${0%/*}
+(trap '' HUP; exec /bin/sh "$root/reporter.sh" "$$") </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -f "$root/reporter-armed" ]; do
+    [ "$i" -lt 100 ] || exit 1
+    /bin/sleep 0.02
+    i=$((i+1))
+done
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.base.join("reporter.sh"),
+        format!(
+            r#"root=${{0%/*}}
+exec >"$root/detached-report.txt" 2>&1
+ppid() {{ /bin/ps -o ppid= -p "$$" | /usr/bin/tr -d '[:space:]'; }}
+before=$(ppid)
+[ "$before" = "$1" ] || {{ printf 'original PPID: expected %s, got %s\n' "$1" "$before"; exit 1; }}
+: >"$root/reporter-armed"
+i=0
+while :; do
+    after=$(ppid)
+    [ -n "$after" ] || exit 1
+    [ "$after" = "$before" ] || break
+    [ "$i" -lt 100 ] || exit 1
+    /bin/sleep 0.02
+    i=$((i+1))
+done
+printf 'reparented from %s to %s\n' "$before" "$after"
+{command}
+printf 'rc=%s\n' "$?"
+"#
+        ),
+    )
+    .unwrap();
     let detach = format!(
-        "( ( orig=$(ps -o ppid= -p $$ | tr -d ' '); i=0; \
-         while [ \"$(ps -o ppid= -p $$ | tr -d ' ')\" = \"$orig\" ] && [ $i -lt 200 ]; \
-         do sleep 0.05; i=$((i+1)); done; \
-         {command} >{result_path} 2>&1; echo \"rc=$?\" >>{result_path} ) & )"
+        "/bin/sh '{}'",
+        launcher.to_str().unwrap().replace('\'', "'\\''")
     );
     let spawned = run_in_pane_for_status(&fixture, &pane, "spawn a detached reporter", &detach);
     assert_eq!(spawned, 0, "the detaching shell itself must succeed");
@@ -2499,6 +2533,7 @@ fn a_reparented_reporter_is_refused() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    assert!(outcome.contains("reparented from "), "{outcome:?}");
     assert!(
         outcome.contains("caller_outside_pane"),
         "a reparented reporter must be refused: {outcome:?}"
@@ -2507,6 +2542,11 @@ fn a_reparented_reporter_is_refused() {
         !outcome.contains("rc=0"),
         "a reparented reporter must not exit 0: {outcome:?}"
     );
+    if cfg!(target_os = "macos") {
+        assert!(outcome.contains("macOS cannot yet prove"), "{outcome:?}");
+    } else {
+        assert!(outcome.contains("is not inside pane"), "{outcome:?}");
+    }
     assert_eq!(
         pane_session_value(&fixture.socket_path, &pane),
         None,

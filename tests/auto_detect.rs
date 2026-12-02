@@ -140,7 +140,7 @@ fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
     };
     wait_for_socket(&api_socket, Duration::from_secs(10));
     let peer = UnixStream::connect(&api_socket).unwrap();
-    assert_socket_peer_pid(&peer, pid);
+    assert_eq!(socket_peer_pid(&peer) as u32, pid);
     assert!(process_exists(pid));
     assert!(!client_socket.exists());
     drop(peer);
@@ -261,7 +261,7 @@ fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
+fn socket_peer_pid(peer: &UnixStream) -> libc::pid_t {
     use std::os::fd::AsRawFd;
 
     let mut credentials = libc::ucred {
@@ -283,12 +283,12 @@ fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
         },
         0
     );
-    assert_eq!(credentials.pid as u32, pid);
     assert_eq!(size as usize, std::mem::size_of::<libc::ucred>());
+    credentials.pid
 }
 
 #[cfg(target_os = "macos")]
-fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
+fn socket_peer_pid(peer: &UnixStream) -> libc::pid_t {
     use std::os::fd::AsRawFd;
 
     // Diagnostic for this controlled fixture, not an authorization primitive.
@@ -305,7 +305,7 @@ fn assert_socket_peer_pid(peer: &UnixStream, pid: u32) {
     };
     assert_eq!(result, 0);
     assert_eq!(size as usize, std::mem::size_of_val(&observed));
-    assert_eq!(observed as u32, pid);
+    observed
 }
 
 fn unique_test_dir() -> PathBuf {
@@ -581,9 +581,6 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 /// and attaches as client.
 #[test]
 fn auto_detect_daemon_session_and_capability_match_kernel() {
-    use interprocess::local_socket::traits::StreamCommon as _;
-    use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
-
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
@@ -592,14 +589,9 @@ fn auto_detect_daemon_session_and_capability_match_kernel() {
     let client_socket = runtime_dir.join("zynk-client.sock");
     let client = spawn_zynk_auto(&config_home, &runtime_dir, &api_socket, &client_socket);
     wait_for_socket(&api_socket, Duration::from_secs(10));
-    let peer = Stream::connect(
-        api_socket
-            .as_path()
-            .to_fs_name::<GenericFilePath>()
-            .unwrap(),
-    )
-    .unwrap();
-    let daemon_pid = peer.peer_creds().unwrap().pid().unwrap();
+    let peer = UnixStream::connect(&api_socket).unwrap();
+    let daemon_pid = socket_peer_pid(&peer);
+    assert!(daemon_pid > 0);
     register_spawned_zynk_pid(Some(daemon_pid as u32));
     let daemon_sid = unsafe { libc::getsid(daemon_pid) };
     let daemon_pgid = unsafe { libc::getpgid(daemon_pid) };
@@ -610,7 +602,6 @@ fn auto_detect_daemon_session_and_capability_match_kernel() {
     drop(peer);
     cleanup_spawned_zynk(client, base);
 
-    assert!(daemon_pid > 0);
     assert_eq!(daemon_sid, daemon_pid, "real daemon must lead its session");
     assert_eq!(daemon_pgid, daemon_pid);
     assert_ne!(
