@@ -1298,6 +1298,15 @@ mod tests {
         fixture
     }
 
+    #[test]
+    #[ignore = "spawned as the foreground process by the m839 PTY fixture"]
+    fn m839_echo_foreground_fixture() {
+        if let Some(ready_path) = std::env::var_os("ZYNK_M839_ECHO_FIXTURE") {
+            std::fs::write(ready_path, b"ready").unwrap();
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()).unwrap();
+        }
+    }
+
     async fn m839_install_program(
         fixture: &mut crate::app::creation::tests::CwdFixture,
         tab_index: usize,
@@ -1316,12 +1325,14 @@ mod tests {
                 b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/m839-argv\"\nexec /bin/cat\n",
             )
             .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         } else {
-            std::fs::copy("/bin/cat", &executable).unwrap();
+            // System cat can be a multicall binary that exits when invoked as "codex".
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
         }
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (pane, terminal, _) = m839_fixture_tab_target(&fixture.app, tab_index);
         let cwd = fixture.app.state.terminals[&terminal].cwd.clone();
+        let echo_ready = fixture.root.join(format!("m839-echo-ready-{tab_index}"));
         let launch = crate::pane::PaneLaunchEnv::from_extra(vec![
             ("HOME".into(), fixture.root.display().to_string()),
             ("ENV".into(), "/dev/null".into()),
@@ -1332,6 +1343,10 @@ mod tests {
             ("PS2".into(), String::new()),
             ("PATH".into(), bin.display().to_string()),
             ("ZYNK_AGENT".into(), String::new()),
+            (
+                "ZYNK_M839_ECHO_FIXTURE".into(),
+                echo_ready.display().to_string(),
+            ),
         ])
         .without_pane_identity();
         let argv = if shell {
@@ -1343,7 +1358,13 @@ mod tests {
                 "-i".into(),
             ]
         } else {
-            vec![executable.display().to_string()]
+            vec![
+                executable.display().to_string(),
+                "--ignored".into(),
+                "--exact".into(),
+                "app::api::agents::tests::m839_echo_foreground_fixture".into(),
+                "--nocapture".into(),
+            ]
         };
         let runtime = crate::terminal::TerminalRuntime::spawn_argv_command(
             pane,
@@ -1378,7 +1399,8 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(job) = crate::detect::foreground_job(pid) {
+            let job = crate::detect::foreground_job(pid);
+            if let Some(job) = &job {
                 for process in &job.processes {
                     assert_eq!(crate::platform::process_agent_hint(process.pid), None);
                 }
@@ -1388,19 +1410,22 @@ mod tests {
                             .ok()
                             .as_deref()
                             == Some(b"ready".as_slice())
+                } else if !echo_ready.is_file() {
+                    false
                 } else if matches!(program, "codex" | "copilot") {
-                    crate::detect::identify_agent_in_job(&job).map(|(agent, _)| agent)
+                    crate::detect::identify_agent_in_job(job).map(|(agent, _)| agent)
                         == Some(if program == "codex" {
                             Agent::Codex
                         } else {
                             Agent::GithubCopilot
                         })
                 } else {
-                    crate::detect::identify_agent_in_job(&job).is_none()
-                        && job
-                            .processes
-                            .iter()
-                            .any(|process| process.pid == pid && process.name == "cat")
+                    crate::detect::identify_agent_in_job(job).is_none()
+                        && job.processes.iter().any(|process| {
+                            process.pid == pid
+                                && process.argv.as_deref().and_then(|args| args.first())
+                                    == argv.first()
+                        })
                 };
                 if ready {
                     break;
@@ -1408,7 +1433,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "m839 real foreground not ready: program={program} pid={pid}"
+                "m839 real foreground not ready: program={program} pid={pid} job={job:?}"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

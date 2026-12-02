@@ -651,6 +651,43 @@ fn receipt_request(sent: &Value, receiver_pane: &str) -> String {
     )
 }
 
+fn submit_to_plain_pane(fixture: &Fixture, pane: &str) -> Value {
+    start_passive_cat(fixture, pane);
+    let payload = "pending receipt";
+    let out = run_cli(fixture, None, &["pane", "run", pane, "--", payload]);
+    assert_eq!(
+        out.code, 0,
+        "ordinary pane delivery: stdout={} stderr={}",
+        out.stdout, out.stderr
+    );
+    let sent = parse_outcome(&out);
+    assert_eq!(sent["delivery_status"], "submitted", "{sent}");
+    assert_eq!(sent["proof"]["proof_source"], "pane.send_input", "{sent}");
+    assert!(
+        wait_for_pane_text(&fixture.socket_path, pane, payload, Duration::from_secs(5)),
+        "ordinary pane did not echo the submitted input: {:?}",
+        pane_recent_text(&fixture.socket_path, pane)
+    );
+    sent
+}
+
+#[test]
+fn ordinary_pane_delivery_does_not_require_agent_identity() {
+    let _guard = test_lock();
+    let fixture = spawn_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "ordinary-delivery-control");
+    let out = run_cli(&fixture, None, &["send", &pane, "--", "agent-only control"]);
+    assert_eq!(out.code, 1, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert_eq!(parse_outcome(&out)["error"]["code"], "target_not_found");
+    let sent = submit_to_plain_pane(&fixture, &pane);
+    assert_no_receipt_or_delivery_transition(
+        &fixture,
+        sent["message_id"].as_str().unwrap(),
+        "ordinary pane delivery without agent identity",
+    );
+    fixture.cleanup();
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn darwin_pane_authority_refuses_without_changing_delivery() {
@@ -658,10 +695,7 @@ fn darwin_pane_authority_refuses_without_changing_delivery() {
     // Even the pre-existing debug fixture cannot bypass the Darwin M0a gate.
     let fixture = spawn_fixture();
     let pane = create_root_pane(&fixture.socket_path, "darwin-no-peer-authority");
-    let out = run_cli(&fixture, None, &["send", &pane, "--", "pending receipt"]);
-    assert_eq!(out.code, 0, "ordinary pane delivery failed: {}", out.stderr);
-    let sent = parse_outcome(&out);
-    assert_eq!(sent["delivery_status"], "submitted");
+    let sent = submit_to_plain_pane(&fixture, &pane);
     let message_id = sent["message_id"].as_str().unwrap();
 
     let requests = [
