@@ -29,7 +29,7 @@ SIDEBAR_SOURCE = PROJECT_ROOT / "src" / "ui" / "sidebar.rs"
 GIT_REFRESH_SOURCE = PROJECT_ROOT / "src" / "app" / "git_refresh.rs"
 GIT_STATUS_SOURCE = PROJECT_ROOT / "src" / "workspace" / "git" / "status.rs"
 PLATFORM_SOURCE = PROJECT_ROOT / "src" / "platform" / "mod.rs"
-PLATFORM_LINUX_SOURCE = PROJECT_ROOT / "src" / "platform" / "linux.rs"
+PLATFORM_UNIX_SOURCE = PROJECT_ROOT / "src" / "platform" / "unix.rs"
 PLUGIN_RUNTIME_SOURCE = PROJECT_ROOT / "src" / "app" / "api" / "plugins" / "runtime.rs"
 TEST_MODULE = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\nmod\s+\w+\s*\{")
 INPUT_STATE_CALL = re.compile(r"(?:\.|::)input_state\b")
@@ -636,8 +636,8 @@ class UiHotPathArchitectureTests(unittest.TestCase):
         status = production_code(status_source)
         status_literals = status_source.split("\n#[cfg(test)]\nmod tests {", 1)[0]
         platform = production_code(PLATFORM_SOURCE.read_text(encoding="utf-8"))
-        platform_linux = production_code(
-            PLATFORM_LINUX_SOURCE.read_text(encoding="utf-8")
+        platform_unix = production_code(
+            PLATFORM_UNIX_SOURCE.read_text(encoding="utf-8")
         )
         plugin = production_code(PLUGIN_RUNTIME_SOURCE.read_text(encoding="utf-8"))
 
@@ -684,7 +684,7 @@ class UiHotPathArchitectureTests(unittest.TestCase):
             status,
             "dirty Git status must use the pipe-aware bounded child helper",
         )
-        pipe_wait = rust_function_body(platform_linux, "wait_for_bounded_child_output")
+        pipe_wait = rust_function_body(platform_unix, "wait_for_bounded_child_output")
         self.assertIn("libc::poll", pipe_wait)
         self.assertNotIn("thread::spawn", pipe_wait)
         self.assertNotIn(".join(", pipe_wait)

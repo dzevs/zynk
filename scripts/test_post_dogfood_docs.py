@@ -18,7 +18,7 @@ DETECT_SOURCE = "src/detect/mod.rs"
 GIT_STATUS_SOURCE = "src/workspace/git/status.rs"
 GIT_REFRESH_SOURCE = "src/app/git_refresh.rs"
 APP_API_SOURCE = "src/app/api.rs"
-PLATFORM_LINUX_SOURCE = "src/platform/linux.rs"
+PLATFORM_UNIX_SOURCE = "src/platform/unix.rs"
 F4_ROSTER_MARKER = "The complete F4 SendOutcome command roster is:"
 F4_CONTRACT_DOCUMENTS = (
     "CHANGELOG.md",
@@ -804,6 +804,8 @@ class PostDogfoodDocsTest(unittest.TestCase):
                 "Pi retains safe Tier-A flags",
             ),
             "README.md": (
+                "argv is read only from the exact process selected by leader-first or priority detection",
+                "a same-name job member cannot supply another process's flags",
                 "most recent live launch decides which flags survive",
                 "later canonical or rejected live command suppresses older privileged flags",
                 "resume through the official command name",
@@ -811,6 +813,8 @@ class PostDogfoodDocsTest(unittest.TestCase):
                 "exactly one `--no-daemon`",
             ),
             "docs/zynk/SPEC.md": (
+                "read argv from the exact process selected by leader-first or priority detection",
+                "no second same-name search can let a sibling add or remove another process's flags",
                 "present live foreground as authoritative",
                 "canonical-only or rejected launch records a tombstone",
                 "normalizes argv0 to the official agent command name",
@@ -990,7 +994,7 @@ class PostDogfoodDocsTest(unittest.TestCase):
         self.assertIn("GIT_CONFIG_GLOBAL", status_source)
         self.assertIn("GIT_CONFIG_SYSTEM", status_source)
 
-        platform_source = (ROOT / PLATFORM_LINUX_SOURCE).read_text(encoding="utf-8")
+        platform_source = (ROOT / PLATFORM_UNIX_SOURCE).read_text(encoding="utf-8")
         platform_body = declaration_body(
             platform_source,
             r"fn\s+wait_for_bounded_child_output(?:<[^>]+>)?\s*\([^{}]*\)[^{]*\{",
