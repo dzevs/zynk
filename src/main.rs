@@ -13,6 +13,7 @@ use crossterm::execute;
     all(
         target_os = "linux",
         target_arch = "x86_64",
+        target_pointer_width = "64",
         any(target_env = "gnu", target_env = "musl")
     ),
     all(target_os = "macos", target_arch = "aarch64"),

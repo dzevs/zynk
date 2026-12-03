@@ -23,6 +23,24 @@ pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn query_held_executable_version(
+    path: &std::path::Path,
+    executable: &std::path::Path,
+) -> io::Result<(String, std::process::Output)> {
+    let sha256 = crate::checksum::file_sha256(executable)?;
+    let output = Command::new(executable)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed to run {} --version: {err}", path.display()),
+            )
+        })?;
+    Ok((sha256, output))
+}
+
 pub(crate) fn create_remote_ssh_config_dir(control_socket_name: &str) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -201,7 +219,7 @@ pub(crate) const fn status_commands_supported() -> bool {
 
 pub(crate) fn kill_process_group(process_group_id: u32) -> std::io::Result<()> {
     let process_group_id = i32::try_from(process_group_id)
-        .map_err(|_| std::io::Error::other("process id exceeds Linux pid range"))?;
+        .map_err(|_| std::io::Error::other("process id exceeds native pid range"))?;
     let result = unsafe { libc::kill(-process_group_id, libc::SIGKILL) };
     if result == 0 {
         return Ok(());
@@ -216,7 +234,7 @@ pub(crate) fn kill_process_group(process_group_id: u32) -> std::io::Result<()> {
 
 fn process_group_exists(process_group_id: u32) -> io::Result<bool> {
     let process_group_id = i32::try_from(process_group_id)
-        .map_err(|_| io::Error::other("process id exceeds Linux pid range"))?;
+        .map_err(|_| io::Error::other("process id exceeds native pid range"))?;
     if unsafe { libc::kill(-process_group_id, 0) } == 0 {
         return Ok(true);
     }

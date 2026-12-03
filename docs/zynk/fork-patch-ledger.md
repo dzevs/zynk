@@ -8541,8 +8541,11 @@ fixtures exercise native descriptor and child-state facts. The Linux and
 macOS CI lanes check the same source SHA, with a Mach-O minimum of 15.0.
 The vendor bytes are unchanged. Darwin links only the Ghostty archive; the
 relocated executable launches with an empty environment and only system dylibs.
-The macOS-only ELF reader and temporary-file dependency bind SSH validation,
-digest and upload to one held Linux image before replacement on the Linux host.
+The bounded ELF reader and Darwin temporary-file dependency bind SSH validation,
+digest and upload to one held Linux image. The Linux test and release audit use
+the same reader on real build artifacts. On Darwin a reviewed replacement
+requires explicit pre-install consent to stop the server if needed; the remote
+staging channel owns cleanup even if reading its response fails.
 Darwin pane-bound socket requests fail
 closed with `caller_outside_pane` until M0b; this is not release acceptance.
 The aarch64-apple-darwin-only nextest override names the 103 cases requiring

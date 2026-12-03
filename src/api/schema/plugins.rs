@@ -354,11 +354,7 @@ pub enum PluginPlatform {
 
 impl PluginPlatform {
     pub(crate) const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Macos
-        } else {
-            Self::Linux
-        }
+        crate::platform::native_plugin_platform()
     }
 }
 

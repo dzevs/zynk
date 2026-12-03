@@ -386,7 +386,7 @@ fn terminate_and_reap_child_until(
         .then(|| {
             kill_process_group(child.id())
                 .err()
-                .filter(|error| deadline.is_none() || !dormant_process_group(error, child.id()))
+                .filter(|error| !dormant_process_group(error, child.id()))
         })
         .flatten();
     if let Err(err) = child.kill() {
@@ -495,10 +495,12 @@ fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Result<S
 
 mod unix;
 pub use unix::*;
+mod linux_image;
+pub(crate) use linux_image::{review_install_override, ReviewedImage};
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 pub use linux::*;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

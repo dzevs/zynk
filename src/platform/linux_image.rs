@@ -2,20 +2,29 @@
 
 use std::{fs::File, io, path::Path};
 
+#[cfg(target_os = "macos")]
+#[path = "linux_elf.rs"]
+mod elf_reader;
+#[cfg(any(target_os = "linux", test))]
+#[path = "linux_image_record.rs"]
+mod record;
+#[cfg(any(target_os = "linux", test))]
+use record::{IMAGE_METADATA_LEN, MAGIC};
+
 #[derive(Debug)]
-pub(super) struct ReviewedImage {
-    pub(super) bytes: File,
-    pub(super) sha256: String,
-    pub(super) build_sha: String,
+pub(crate) struct ReviewedImage {
+    pub(crate) bytes: File,
+    pub(crate) sha256: String,
+    pub(crate) build_sha: String,
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn review_install_override(_: Option<&Path>) -> io::Result<Option<ReviewedImage>> {
+pub(crate) fn review_install_override(_: Option<&Path>) -> io::Result<Option<ReviewedImage>> {
     Ok(None)
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn review_install_override(path: Option<&Path>) -> io::Result<Option<ReviewedImage>> {
+pub(crate) fn review_install_override(path: Option<&Path>) -> io::Result<Option<ReviewedImage>> {
     let path = path.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -35,9 +44,6 @@ static LINUX_IMAGE_METADATA: [u8; IMAGE_METADATA_LEN] = encode_image_metadata(
     option_env!("ZYNK_BUILD_SHA"),
     crate::protocol::PROTOCOL_VERSION,
 );
-
-const IMAGE_METADATA_LEN: usize = 128;
-const MAGIC: &[u8; 8] = b"ZYNKELF1";
 
 #[cfg(any(target_os = "linux", test))]
 const fn encode_image_metadata(
@@ -84,12 +90,7 @@ mod darwin {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
-    use object::read::{elf::ElfFile64, ReadCache};
-    use object::{
-        elf, Architecture, Object, ObjectKind, ObjectSection, ObjectSegment, SegmentFlags,
-    };
-
-    use super::{ReviewedImage, IMAGE_METADATA_LEN, MAGIC};
+    use super::{elf_reader, ReviewedImage};
 
     const MAX_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -106,15 +107,28 @@ mod darwin {
                 == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
     }
 
-    pub(in crate::remote) fn open_reviewed_linux_image(
+    pub(super) fn open_reviewed_linux_image(
         path: &Path,
         expected_sha: &str,
     ) -> io::Result<ReviewedImage> {
         // O_NONBLOCK ensures a supplied FIFO cannot hang before the fstat check.
         let source = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)?;
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "ZYNK_REMOTE_BINARY must not be a symbolic link: {}",
+                            path.display()
+                        ),
+                    )
+                } else {
+                    error
+                }
+            })?;
         reviewed_image_from_open_file(source, expected_sha)
     }
 
@@ -140,7 +154,23 @@ mod darwin {
         bytes.rewind()?;
         let sha256 = crate::checksum::reader_sha256(&mut bytes)?;
         bytes.rewind()?;
-        let build_sha = inspect_elf(&bytes, expected_sha)?;
+        let metadata = elf_reader::inspect_elf(&bytes)?;
+        if metadata.version != crate::build_info::BASE_VERSION
+            || metadata.protocol != crate::protocol::PROTOCOL_VERSION
+        {
+            return Err(invalid("version or protocol doesn't match this client"));
+        }
+        let build_sha = metadata.build_sha;
+        if let Some(problem) = crate::build_sha::attested_sha_problem(&build_sha) {
+            return Err(invalid(format!(
+                "Linux source cannot be attested: {problem}"
+            )));
+        }
+        if build_sha != expected_sha {
+            return Err(invalid(format!(
+                "Linux source {build_sha} doesn't match this client ({expected_sha})"
+            )));
+        }
         bytes.rewind()?;
         Ok(ReviewedImage {
             bytes,
@@ -149,87 +179,13 @@ mod darwin {
         })
     }
 
-    fn inspect_elf(bytes: &File, expected_sha: &str) -> io::Result<String> {
-        let cache = ReadCache::new(bytes);
-        let elf = ElfFile64::<object::LittleEndian, _>::parse(&cache)
-            .map_err(|error| invalid(format!("not an ELF64 little-endian file: {error}")))?;
-        if elf.architecture() != Architecture::X86_64
-            || !matches!(elf.kind(), ObjectKind::Executable | ObjectKind::Dynamic)
-            || elf.entry() == 0
-            || !matches!(
-                elf.elf_header().e_ident.os_abi,
-                elf::ELFOSABI_NONE | elf::ELFOSABI_GNU
-            )
-            || !elf.segments().any(|segment| {
-                let (_, file_size) = segment.file_range();
-                matches!(segment.flags(), SegmentFlags::Elf { p_type: elf::PT_LOAD, p_flags }
-                    if p_flags.0 & elf::PF_X.0 != 0)
-                    && elf
-                        .entry()
-                        .checked_sub(segment.address())
-                        .is_some_and(|offset| offset < file_size)
-            })
-        {
-            return Err(invalid("not a Linux x86-64 executable"));
-        }
-        let mut records = elf
-            .sections()
-            .filter(|section| section.name_bytes().ok() == Some(b".zynk.image"));
-        let section = records
-            .next()
-            .ok_or_else(|| invalid("missing build metadata"))?;
-        if records.next().is_some() || section.size() != IMAGE_METADATA_LEN as u64 {
-            return Err(invalid("ambiguous or oversized build metadata"));
-        }
-        let record = section.data().map_err(|error| invalid(error.to_string()))?;
-        validate_image_metadata(record, expected_sha)
-    }
-
-    fn validate_image_metadata(record: &[u8], expected_sha: &str) -> io::Result<String> {
-        fn field(field: &[u8]) -> io::Result<&str> {
-            let len = field
-                .iter()
-                .position(|&byte| byte == 0)
-                .unwrap_or(field.len());
-            if field[len..].iter().any(|&byte| byte != 0) {
-                return Err(invalid("nonzero padding in metadata"));
-            }
-            std::str::from_utf8(&field[..len]).map_err(|_| invalid("non-UTF-8 build metadata"))
-        }
-
-        if record.len() != IMAGE_METADATA_LEN
-            || &record[..8] != MAGIC
-            || record[12..16].iter().any(|&byte| byte != 0)
-            || record[112..].iter().any(|&byte| byte != 0)
-        {
-            return Err(invalid("unrecognized metadata format"));
-        }
-        let protocol = u32::from_le_bytes(record[8..12].try_into().expect("four bytes"));
-        if protocol != crate::protocol::PROTOCOL_VERSION
-            || field(&record[16..48])? != crate::build_info::BASE_VERSION
-        {
-            return Err(invalid("version or protocol doesn't match this client"));
-        }
-        let sha = field(&record[48..112])?;
-        if let Some(problem) = crate::build_sha::attested_sha_problem(sha) {
-            return Err(invalid(format!(
-                "Linux source cannot be attested: {problem}"
-            )));
-        }
-        if sha != expected_sha {
-            return Err(invalid(format!(
-                "Linux source {sha} doesn't match this client ({expected_sha})"
-            )));
-        }
-        Ok(sha.to_owned())
-    }
-
     #[cfg(test)]
     mod tests {
         use std::io::Write as _;
 
+        use super::super::{encode_image_metadata, IMAGE_METADATA_LEN};
         use super::*;
-        use crate::remote::linux_artifact::encode_image_metadata;
+        use object::elf;
 
         const EXPECTED_SHA: &str = "0123456789012345678901234567890123456789";
 
@@ -329,6 +285,26 @@ mod darwin {
                 let err = reviewed_image_from_open_file(source, EXPECTED_SHA).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
                 assert!(err.to_string().contains(reason), "{err}");
+            }
+        }
+
+        #[test]
+        fn linux_remote_review_rejects_oversized_elf_header_and_name_tables() {
+            for (offset, encoded, reason) in [
+                (60, u16::MAX.to_le_bytes().to_vec(), "header count"),
+                (
+                    224,
+                    u64::MAX.to_le_bytes().to_vec(),
+                    "oversized ELF section-name table",
+                ),
+            ] {
+                let mut data = image(Some(EXPECTED_SHA), crate::protocol::PROTOCOL_VERSION);
+                data[offset..offset + encoded.len()].copy_from_slice(&encoded);
+                let mut source = tempfile::tempfile().unwrap();
+                source.write_all(&data).unwrap();
+                source.rewind().unwrap();
+                let error = reviewed_image_from_open_file(source, EXPECTED_SHA).unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
             }
         }
     }

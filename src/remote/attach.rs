@@ -3,9 +3,9 @@
 //! Remote thin-client launcher over SSH command stdio.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Write as _};
+use std::io::{self, BufRead as _, BufReader, IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::ListenerNonblockingMode;
@@ -18,7 +18,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::linux_artifact::review_install_override;
+use crate::platform::{query_local_linux_custody, review_install_override, ReviewedImage};
 
 const BRIDGE_ACCEPT_POLL: Duration = Duration::from_millis(50);
 const BRIDGE_SOCKET_PERMISSION_MODE: u32 = 0o600;
@@ -465,28 +465,9 @@ trait RemoteSshConnection {
         image: &mut File,
         custody: &InstallCustody,
     ) -> io::Result<()> {
-        let suffix = shell_quote(&remote.install_suffix);
-        let output = self.sh_output(&format!(
-            r#"set -eu
-umask 077
-dest="$HOME/"{suffix}
-dir="${{dest%/*}}"
-mkdir -p "$dir"
-stage=$(mktemp -d "$dir/.zynk-stage.XXXXXXXX")
-printf '%s\0%s\0' "$stage/zynk" "$dest"
-"#
-        ))?;
-        if !output.status.success() {
-            return Err(command_failed(
-                "remote private install staging failed",
-                &output,
-            ));
-        }
-        let (tmp, dest) = parse_remote_install_paths(&output.stdout)?;
-        let tmp_parent = Path::new(&tmp)
-            .parent()
-            .and_then(Path::to_str)
-            .ok_or_else(|| io::Error::other("remote stage path has no parent"))?;
+        let mut stage =
+            ReviewedInstallStage(self.start_reviewed_stage(&reviewed_stage_script(remote))?);
+        let (tmp, dest) = stage.read_paths()?;
         let temp_remote = remote.clone().with_shell_path(shell_quote(&tmp));
         let result = (|| {
             self.stream_install(&tmp, image)?;
@@ -506,20 +487,107 @@ printf '%s\0%s\0' "$stage/zynk" "$dest"
             }
             Ok(())
         })();
-        let cleanup = self.sh_output(&format!(
-            "rm -f -- {}\nrmdir -- {}\n",
-            shell_quote(&tmp),
-            shell_quote(tmp_parent)
-        ));
+        let cleanup = stage.finish();
         result?;
-        let cleanup = cleanup?;
-        if !cleanup.status.success() {
-            return Err(command_failed(
-                "remote install stage cleanup failed",
-                &cleanup,
-            ));
+        cleanup
+    }
+
+    fn start_reviewed_stage(&self, script: &str) -> io::Result<Child> {
+        self.command()
+            .arg(format!("exec /bin/sh -c {}", shell_quote(script)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+    }
+}
+
+fn reviewed_stage_script(remote: &RemoteZynk) -> String {
+    let suffix = shell_quote(&remote.install_suffix);
+    format!(
+        r#"set -eu
+umask 077
+dest="$HOME/"{suffix}
+dir="${{dest%/*}}"
+stage=
+trap 'if [ -n "$stage" ]; then rm -f -- "$stage/zynk" && rmdir -- "$stage" || exit 1; fi' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$dir"
+stage=$(mktemp -d "$dir/.zynk-stage.XXXXXXXX")
+printf '%s\0%s\0' "$stage/zynk" "$dest"
+read -r _ || :
+"#
+    )
+}
+
+// The staging shell owns cleanup and keeps the directory alive only while
+// this SSH channel's stdin is open. No parsed path is needed to abort it.
+struct ReviewedInstallStage(Child);
+
+impl ReviewedInstallStage {
+    fn read_paths(&mut self) -> io::Result<(String, String)> {
+        let stdout = self
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("stage stdout missing"))?;
+        let mut input = BufReader::new(stdout.take(8193));
+        let mut frame = Vec::new();
+        for _ in 0..2 {
+            if input.read_until(0, &mut frame)? == 0
+                || frame.last() != Some(&0)
+                || frame.len() > 8192
+            {
+                return Err(io::Error::other("invalid remote stage path frame"));
+            }
         }
-        Ok(())
+        let (tmp, dest) = parse_remote_install_paths(&frame)?;
+        let tmp_path = Path::new(&tmp);
+        let dest_path = Path::new(&dest);
+        if !tmp_path.is_absolute()
+            || !dest_path.is_absolute()
+            || tmp_path.file_name() != Some(std::ffi::OsStr::new("zynk"))
+            || !tmp_path.parent().is_some_and(|stage| {
+                stage
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(".zynk-stage."))
+                    && stage.parent() == dest_path.parent()
+            })
+        {
+            return Err(io::Error::other("invalid remote staging directory"));
+        }
+        Ok((tmp, dest))
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "remote install stage exited with {status}"
+                    )))
+                };
+            }
+            if Instant::now() >= deadline {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "remote install stage cleanup timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ReviewedInstallStage {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 
@@ -564,10 +632,27 @@ fn prepare_remote_zynk(
     ssh: &(impl RemoteSshConnection + ?Sized),
     live_handoff_enabled: bool,
 ) -> io::Result<PreparedRemoteZynk> {
+    prepare_remote_zynk_with_review(
+        ssh,
+        live_handoff_enabled,
+        || {
+            let override_binary = remote_binary_override_path()?;
+            let reviewed = review_install_override(override_binary.as_deref())?;
+            Ok((override_binary, reviewed))
+        },
+        confirm_reviewed_remote_install,
+    )
+}
+
+fn prepare_remote_zynk_with_review(
+    ssh: &(impl RemoteSshConnection + ?Sized),
+    live_handoff_enabled: bool,
+    review: impl FnOnce() -> io::Result<(Option<PathBuf>, Option<ReviewedImage>)>,
+    confirm_reviewed: impl FnOnce(&str, &RemoteZynk) -> io::Result<()>,
+) -> io::Result<PreparedRemoteZynk> {
     let platform = detect_remote_platform(ssh)?;
     let remote_zynk = RemoteZynk::for_platform(platform);
-    let override_binary = remote_binary_override_path()?;
-    let mut reviewed = review_install_override(override_binary.as_deref())?;
+    let (override_binary, mut reviewed) = review()?;
     let remote_binary_candidates = remote_binary_candidates(ssh, &remote_zynk)?;
 
     // ADR 0013 Decision 3: reusing a binary that is already on the remote host is as much a
@@ -604,29 +689,28 @@ fn prepare_remote_zynk(
         }
     }
 
-    let mut stop_after_install_approved = false;
-    if let Some(status_probe_zynk) = reviewed
-        .is_none()
-        .then(|| {
-            remote_binary_candidates.first().or_else(|| {
-                remote_binary_exists(ssh, &remote_zynk)
-                    .ok()
-                    .and_then(|exists| exists.then_some(&remote_zynk))
-            })
-        })
-        .flatten()
-    {
-        stop_after_install_approved = confirm_remote_install_with_running_server(
+    let stop_after_install_approved = if reviewed.is_some() {
+        confirm_reviewed(ssh.target(), &remote_zynk)?;
+        true
+    } else {
+        let status_probe_zynk = remote_binary_candidates.first().or_else(|| {
+            remote_binary_exists(ssh, &remote_zynk)
+                .ok()
+                .and_then(|exists| exists.then_some(&remote_zynk))
+        });
+        let stop_approved = match status_probe_zynk {
+            Some(probe) => {
+                confirm_remote_install_with_running_server(ssh, probe, live_handoff_enabled)?
+            }
+            None => false,
+        };
+        confirm_remote_install(
             ssh,
-            status_probe_zynk,
-            live_handoff_enabled,
+            &remote_zynk,
+            &install_source_description(&remote_zynk.platform, override_binary.as_deref()),
         )?;
-    }
-    confirm_remote_install(
-        ssh,
-        &remote_zynk,
-        &install_source_description(&remote_zynk.platform, override_binary.as_deref()),
-    )?;
+        stop_approved
+    };
     let source = resolve_install_source(&remote_zynk.platform, override_binary)?;
     if source.path != custody_source {
         return Err(io::Error::other(format!(
@@ -1508,6 +1592,33 @@ fn confirm_remote_install(
     Ok(())
 }
 
+fn confirm_reviewed_remote_install(target: &str, remote: &RemoteZynk) -> io::Result<()> {
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other(format!(
+            "run from an interactive terminal to approve installing on {target} and stopping its running server if needed"
+        )));
+    }
+    eprintln!("Cannot inspect the running server using an unverified remote binary.");
+    eprint!(
+        "Install the reviewed image to {} on {target} and allow stopping the server if needed (this terminates its panes)? [y/N] ",
+        remote.shell_path,
+    );
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    require_reviewed_install_yes(&answer)
+}
+
+fn require_reviewed_install_yes(answer: &str) -> io::Result<()> {
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "remote zynk installation cancelled",
+    ))
+}
+
 /// ADR 0013 Decision 3: read what the reviewed local binary is, before letting it authorise
 /// anything. A version string is not custody — the exact source commit is — so a binary that cannot
 /// attest one, or whose attestation is dirty or malformed, is refused outright,
@@ -1528,60 +1639,6 @@ fn local_install_custody_from_open_file(path: &Path, source: &File) -> io::Resul
     }
 
     parse_local_custody_version(path, &output.stdout, sha256)
-}
-
-#[cfg(target_os = "linux")]
-fn query_local_linux_custody(path: &Path, source: &File) -> io::Result<(String, Output)> {
-    use std::os::fd::AsRawFd;
-    // The parent keeps this file open while both hashing and the child query run.
-    let executable = PathBuf::from(format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        source.as_raw_fd()
-    ));
-    query_held_executable_version(path, &executable)
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn query_local_linux_custody(_: &Path, _: &File) -> io::Result<(String, Output)> {
-    Err(io::Error::other(
-        "a macOS client cannot execute a Linux binary for custody (ADR 0013)",
-    ))
-}
-
-#[cfg(all(target_os = "macos", test))]
-fn query_local_linux_custody(path: &Path, mut source: &File) -> io::Result<(String, Output)> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-    // These compatibility fixtures supply native shell scripts, not Linux ELF.
-    let private = tempfile::tempdir()?;
-    let executable = private.path().join("held");
-    let mut copy = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&executable)?;
-    io::copy(&mut source, &mut copy)?;
-    let mut perms = copy.metadata()?.permissions();
-    perms.set_mode(0o500);
-    copy.set_permissions(perms)?;
-    drop(copy);
-    query_held_executable_version(path, &executable)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn query_held_executable_version(path: &Path, executable: &Path) -> io::Result<(String, Output)> {
-    let sha256 = crate::checksum::file_sha256(executable)?;
-    let output = Command::new(executable)
-        .arg("--version")
-        .output()
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("failed to run {} --version: {err}", path.display()),
-            )
-        })?;
-    Ok((sha256, output))
 }
 
 fn parse_local_custody_version(
@@ -3452,6 +3509,111 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    fn local_reviewed_stage(home: &Path, script: &str) -> io::Result<Child> {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+    }
+
+    #[test]
+    fn reviewed_stage_cleans_up_on_malformed_paths_or_interrupted_owner() {
+        let root = write_fake_zynk("stage-cleanup", "unused");
+        let home = root.parent().unwrap();
+        let script = reviewed_stage_script(&RemoteZynk::for_platform(RemotePlatform::linux_host()));
+        let broken = script.replace(
+            r#"printf '%s\0%s\0' "$stage/zynk" "$dest""#,
+            r#"printf '\377\0%s\0' "$dest""#,
+        );
+        assert_ne!(script, broken);
+        for (script, valid_paths) in [(&broken, false), (&script, true)] {
+            let mut stage = ReviewedInstallStage(local_reviewed_stage(home, script).unwrap());
+            assert_eq!(stage.read_paths().is_ok(), valid_paths);
+            let bin = home.join(".local/bin");
+            assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+            // A parse error or an early return before streaming closes the lease.
+            drop(stage);
+            assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn prepare_reviewed_remote_install_requires_explicit_early_stop_consent() {
+        struct ConsentSsh(std::cell::Cell<bool>);
+
+        impl RemoteSshConnection for ConsentSsh {
+            fn target(&self) -> &str {
+                "consent-fixture"
+            }
+
+            fn user_shell_output(&self, _: &str) -> io::Result<Output> {
+                Command::new("/bin/sh").args(["-c", "exit 1"]).output()
+            }
+
+            fn sh_output(&self, script: &str) -> io::Result<Output> {
+                if script.starts_with("uname") {
+                    return Command::new("/bin/sh")
+                        .args(["-c", "printf 'Linux\\nx86_64\\n'"])
+                        .output();
+                }
+                assert!(!script.contains("status server"), "{script}");
+                let command = if script.contains("exec 3<") {
+                    "exit 77"
+                } else {
+                    ":"
+                };
+                Command::new("/bin/sh").args(["-c", command]).output()
+            }
+
+            fn install_reviewed_image(
+                &self,
+                _: &RemoteZynk,
+                _: &mut File,
+                _: &InstallCustody,
+            ) -> io::Result<()> {
+                assert!(!self.0.replace(true));
+                Err(io::Error::other("reached install after consent"))
+            }
+        }
+
+        let source = write_fake_zynk("prepare-consent", "unused");
+        for (answer, approved) in [("", false), ("n", false), ("yes", true)] {
+            let ssh = ConsentSsh(std::cell::Cell::new(false));
+            let result = prepare_remote_zynk_with_review(
+                &ssh,
+                false,
+                || {
+                    Ok((
+                        Some(source.clone()),
+                        Some(ReviewedImage {
+                            bytes: File::open(&source)?,
+                            sha256: "a".repeat(64),
+                            build_sha: "d".repeat(40),
+                        }),
+                    ))
+                },
+                |target, _| {
+                    assert_eq!(target, "consent-fixture");
+                    assert!(!ssh.0.get(), "installation began before consent");
+                    require_reviewed_install_yes(answer)
+                },
+            );
+            assert_eq!(ssh.0.get(), approved);
+            let error = result.err().unwrap();
+            if approved {
+                assert_eq!(error.to_string(), "reached install after consent");
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            }
+        }
+        fs::remove_dir_all(source.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn reviewed_install_keeps_the_prior_image_until_the_staged_bytes_and_protocol_match() {
         struct LocalSsh {
@@ -3472,6 +3634,10 @@ mod tests {
                         ("PATH".into(), "/usr/bin:/bin".into()),
                     ],
                 )
+            }
+
+            fn start_reviewed_stage(&self, script: &str) -> io::Result<Child> {
+                local_reviewed_stage(&self.home, script)
             }
 
             fn stream_install(&self, path: &str, source: &mut dyn Read) -> io::Result<()> {
@@ -3544,7 +3710,7 @@ mod tests {
     }
 
     impl CustodyRaceFixture {
-        fn new() -> Self {
+        fn new_for_custody_race() -> Self {
             use std::os::unix::fs::PermissionsExt;
             let mut custody = custody_fixture();
             let path = write_fake_zynk("path-race", "unused");
@@ -3631,7 +3797,7 @@ mod tests {
 
     #[test]
     fn local_custody_uses_the_open_file_not_a_replaced_pathname() {
-        let fixture = CustodyRaceFixture::new();
+        let fixture = CustodyRaceFixture::new_for_custody_race();
         let source = File::open(&fixture.path).unwrap();
         fs::rename(&fixture.replacement, &fixture.path).unwrap();
         let custody = local_install_custody_from_open_file(&fixture.path, &source).unwrap();
@@ -3644,7 +3810,7 @@ mod tests {
 
     #[test]
     fn remote_reuse_keeps_the_executable_open_across_hash_and_metadata() {
-        let fixture = CustodyRaceFixture::new();
+        let fixture = CustodyRaceFixture::new_for_custody_race();
         assert!(fixture.run_probe(false, false));
         assert!(
             !fixture.marker.exists(),
@@ -3654,7 +3820,7 @@ mod tests {
 
     #[test]
     fn remote_post_copy_keeps_the_executable_open_across_hash_and_metadata() {
-        let fixture = CustodyRaceFixture::new();
+        let fixture = CustodyRaceFixture::new_for_custody_race();
         assert!(fixture.run_probe(true, false));
         assert!(
             !fixture.marker.exists(),
@@ -3665,7 +3831,7 @@ mod tests {
     #[test]
     fn remote_probe_checks_the_hash_before_executing_any_metadata() {
         for post_copy in [false, true] {
-            let fixture = CustodyRaceFixture::new();
+            let fixture = CustodyRaceFixture::new_for_custody_race();
             fs::rename(&fixture.replacement, &fixture.path).unwrap();
             assert!(!fixture.run_probe(post_copy, false));
             assert!(
@@ -3677,7 +3843,7 @@ mod tests {
 
     #[test]
     fn remote_bridge_revalidates_a_path_changed_after_preparation() {
-        let fixture = CustodyRaceFixture::new();
+        let fixture = CustodyRaceFixture::new_for_custody_race();
         fs::rename(&fixture.replacement, &fixture.path).unwrap();
         let output = fixture.run_bridge(crate::session::DEFAULT_SESSION_NAME);
         assert!(
@@ -3689,7 +3855,7 @@ mod tests {
 
     #[test]
     fn remote_bridge_executes_the_hashed_inode_even_if_its_path_is_replaced() {
-        let mut fixture = CustodyRaceFixture::new();
+        let mut fixture = CustodyRaceFixture::new_for_custody_race();
         let quoted_path = fixture.path.with_file_name("zynk's reviewed binary");
         fs::rename(&fixture.path, &quoted_path).unwrap();
         fixture.path = quoted_path;
@@ -3713,7 +3879,7 @@ mod tests {
     #[test]
     fn a_failed_remote_hash_query_runs_no_binary_and_names_the_requirement() {
         for post_copy in [false, true] {
-            let fixture = CustodyRaceFixture::new();
+            let fixture = CustodyRaceFixture::new_for_custody_race();
             let mut env = fixture.env.clone();
             env.push(("HASH_FAIL".into(), "1".into()));
             SSH_SCRIPT_ENV.with(|slot| *slot.borrow_mut() = Some(env));
@@ -3740,7 +3906,7 @@ mod tests {
 
     #[test]
     fn remote_handoff_import_path_names_the_descriptor_holder() {
-        let fixture = CustodyRaceFixture::new();
+        let fixture = CustodyRaceFixture::new_for_custody_race();
         SSH_SCRIPT_ENV.with(|slot| *slot.borrow_mut() = Some(fixture.env.clone()));
         // The fake CLI executes the received --import-exe in a child process. The
         // path must still refer to the SSH shell's held inode after replacement.

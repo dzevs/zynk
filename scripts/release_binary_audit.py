@@ -413,6 +413,8 @@ def main(argv=None):
         failures, report = audit(binary, args.source_root)
     if sys.platform == "darwin":
         failures += check_macos_standalone(binary, report)
+    elif sys.platform == "linux" and not failures:
+        failures += check_linux_image_metadata(binary, args.source_root, report)
     for line in report:
         print(line)
     if failures:
@@ -422,6 +424,28 @@ def main(argv=None):
         return 1
     print("release-binary audit: clean")
     return 0
+
+
+def check_linux_image_metadata(binary, source_root, report):
+    # The same bounded reader is compiled into the Darwin attach path.
+    try:
+        check = subprocess.run(
+            [
+                "cargo", "test", "--locked", "--test", "linux_image_artifact",
+                "linux_image_metadata_matches_built_artifact", "--", "--exact",
+            ],
+            cwd=source_root,
+            env={**os.environ, "ZYNK_TEST_LINUX_IMAGE": str(binary.resolve())},
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return [f"could not check Linux ELF custody metadata: {error}"]
+    if check.returncode != 0 or "1 passed; 0 failed" not in check.stdout:
+        return [f"Linux ELF custody metadata check failed:\n{check.stdout}{check.stderr}"]
+    report.append("  Linux ELF custody: one 128-byte .zynk.image record matches version, protocol, and build SHA")
+    return []
 
 
 if __name__ == "__main__":

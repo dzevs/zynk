@@ -92,6 +92,9 @@ fastembed = { version = "5", optional = true }
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
+
 [features]
 # zynk M5b B5 (ADR 0006): the real `fastembed` embedder is OPT-IN and absent from the
 # DEFAULT compiled graph — `just test`/`just check` stay 100% network-free and hermetic

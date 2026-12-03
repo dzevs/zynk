@@ -2,12 +2,47 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use std::{
     ffi::{CStr, OsStr},
+    fs::File,
     io,
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     ptr,
 };
+
+pub(crate) const fn native_plugin_platform() -> crate::api::schema::PluginPlatform {
+    crate::api::schema::PluginPlatform::Macos
+}
+
+#[cfg(not(test))]
+pub(crate) fn query_local_linux_custody(_: &Path, _: &File) -> io::Result<(String, Output)> {
+    Err(io::Error::other(
+        "a macOS client cannot execute a Linux binary for custody (ADR 0013)",
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn query_local_linux_custody(
+    path: &Path,
+    mut source: &File,
+) -> io::Result<(String, Output)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // These compatibility fixtures supply native shell scripts, not Linux ELF.
+    let private = tempfile::tempdir()?;
+    let executable = private.path().join("held");
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&executable)?;
+    io::copy(&mut source, &mut copy)?;
+    let mut perms = copy.metadata()?.permissions();
+    perms.set_mode(0o500);
+    copy.set_permissions(perms)?;
+    drop(copy);
+    super::unix::query_held_executable_version(path, &executable)
+}
 
 use super::unix::{
     bytes_match_image_signature, read_clipboard_image_with_command,
@@ -161,23 +196,35 @@ fn kern_procargs2(pid: u32) -> Option<Vec<u8>> {
         libc::KERN_PROCARGS2,
         i32::try_from(pid).ok()?,
     ];
-    let mut len = 0;
-    // SAFETY: first query writes a size only, second query is bounded by that size.
+    let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut argmax_len = size_of::<libc::c_int>();
+    // SAFETY: KERN_ARGMAX writes one native int into the buffer.
     if unsafe {
         libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            ptr::null_mut(),
-            &mut len,
+            argmax_mib.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut argmax_len,
             ptr::null_mut(),
             0,
         )
     } != 0
-        || !(1..=MAX_PROCARGS_BYTES).contains(&len)
+        || argmax_len != size_of::<libc::c_int>()
     {
         return None;
     }
-    let mut bytes = vec![0u8; len];
+    let argmax = usize::try_from(argmax).ok()?;
+    if !(1..=MAX_PROCARGS_BYTES).contains(&argmax) {
+        return None;
+    }
+    // XNU subtracts the argc prefix before applying ARG_MAX. A per-PID
+    // length query cannot bound the data if the process execs before the read.
+    let capacity = argmax + size_of::<libc::c_int>();
+    let mut len = capacity;
+    let mut bytes = Vec::<u8>::with_capacity(capacity);
+    // SAFETY: the buffer has capacity for len bytes; its length is set only
+    // after a successful bounded write by sysctl.
     if unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -188,21 +235,25 @@ fn kern_procargs2(pid: u32) -> Option<Vec<u8>> {
             0,
         )
     } != 0
-        || len > bytes.len()
+        || !(size_of::<libc::c_int>()..=capacity).contains(&len)
     {
         return None;
     }
-    bytes.truncate(len);
+    unsafe { bytes.set_len(len) };
     Some(bytes)
 }
 
 fn parse_procargs2(bytes: &[u8]) -> Option<(Vec<String>, &[u8])> {
     let count = usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
-    // The format starts with argc, then the executable path and NUL padding.
+    // XNU aligns the end of the terminated executable path to the target's
+    // pointer size before argv. Supported Darwin processes have 64-bit argv.
     let rest = bytes.get(4..)?;
     let exec_end = rest.iter().position(|&byte| byte == 0)?;
-    let rest = &rest[exec_end..];
-    let mut rest = &rest[rest.iter().position(|&byte| byte != 0)?..];
+    let argv_at = (exec_end + 1).next_multiple_of(size_of::<u64>());
+    if rest.get(exec_end..argv_at)?.iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let mut rest = rest.get(argv_at..)?;
     if count == 0 || count > rest.len() || exec_end == 0 {
         return None;
     }
@@ -367,10 +418,18 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid <= 0 {
         return Vec::new();
     }
-    let sid = unsafe { libc::getsid(child_pid) };
-    if sid <= 0 {
-        return Vec::new();
-    }
+    let sid = match unsafe { libc::getsid(child_pid) } {
+        sid if sid > 0 => sid,
+        _ if process_bsdinfo_with_zombies(child_pid as u32, true).is_some_and(|info| {
+            info.pbi_status == libc::SZOMB && info.pbi_pgid == child_pid as u32
+        }) =>
+        {
+            // The PTY child creates its own session and group. Unlike Linux,
+            // Darwin's getsid stops finding the leader while it is a zombie.
+            child_pid
+        }
+        _ => return Vec::new(),
+    };
     list_pids(PROC_ALL_PIDS, 0)
         .into_iter()
         .filter(|&pid| unsafe { libc::getsid(pid as i32) } == sid)
@@ -430,7 +489,7 @@ pub(crate) fn read_image_file(path: &Path, extension: &'static str) -> Option<Cl
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     let actual = file.metadata().ok()?;
@@ -618,12 +677,91 @@ mod tests {
     #[test]
     fn procargs_preserves_argument_boundaries_without_reading_environment_as_argv() {
         let mut bytes = 3_i32.to_ne_bytes().to_vec();
-        bytes.extend(b"/bin/codex\0\0codex\0\0two words\0ZYNK_AGENT=codex\0");
+        bytes.extend(b"/bin/codex\0");
+        bytes.resize(4 + 16, 0);
+        bytes.extend(b"codex\0\0two words\0ZYNK_AGENT=codex\0");
         let (args, env) = parse_procargs2(&bytes).unwrap();
         assert_eq!(args, ["codex", "", "two words"]);
         assert_eq!(env, b"ZYNK_AGENT=codex\0");
         bytes.truncate(19);
         assert!(parse_procargs2(&bytes).is_none());
+    }
+
+    #[test]
+    fn procargs_keeps_empty_argv0_and_rejects_nonzero_alignment_padding() {
+        let mut bytes = 2_i32.to_ne_bytes().to_vec();
+        bytes.extend(b"/bin/codex\0");
+        bytes.resize(4 + 16, 0);
+        bytes.extend(b"\0second\0ZYNK_AGENT=codex\0");
+        let (args, env) = parse_procargs2(&bytes).unwrap();
+        assert_eq!(args, ["", "second"]);
+        assert_eq!(env, b"ZYNK_AGENT=codex\0");
+        bytes[19] = b'x';
+        assert!(parse_procargs2(&bytes).is_none());
+    }
+
+    #[test]
+    fn darwin_plugin_cleanup_reaps_a_group_leader_that_already_exited() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        wait_for_zombie(child.id());
+        assert!(super::super::terminate_and_reap_child(&mut child, true)
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn darwin_session_processes_reaches_descendants_of_zombie_leader() {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 5 </dev/null >/dev/null 2>&1 & echo $!"])
+            .stdout(Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let descendant: u32 = line.trim().parse().unwrap();
+        wait_for_zombie(child.id());
+        let observed = session_processes(child.id());
+        assert_eq!(unsafe { libc::kill(descendant as i32, libc::SIGKILL) }, 0);
+        assert!(child.wait().unwrap().success());
+        assert!(
+            observed.contains(&descendant),
+            "{observed:?} lacks {descendant}"
+        );
+    }
+
+    fn wait_for_zombie(pid: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if process_bsdinfo_with_zombies(pid, true)
+                .is_some_and(|info| info.pbi_status == libc::SZOMB)
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid {pid} did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

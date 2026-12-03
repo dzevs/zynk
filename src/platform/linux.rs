@@ -2,12 +2,31 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use std::{
     collections::HashMap,
+    fs::File,
     io,
-    path::PathBuf,
-    process::{Command, Stdio},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     sync::{Mutex, Once, OnceLock},
     time::{Duration, Instant},
 };
+
+pub(crate) const fn native_plugin_platform() -> crate::api::schema::PluginPlatform {
+    crate::api::schema::PluginPlatform::Linux
+}
+
+pub(crate) fn query_local_linux_custody(
+    path: &Path,
+    source: &File,
+) -> io::Result<(String, Output)> {
+    // The parent keeps this file open while both hashing and the child query run.
+    let executable = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        source.as_raw_fd()
+    ));
+    super::unix::query_held_executable_version(path, &executable)
+}
 
 use super::unix::{
     bytes_match_image_signature, read_clipboard_image_with_command,

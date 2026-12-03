@@ -27,33 +27,39 @@ ALLOWED_UNIX_CFG_ITEMS = {
 
 ALLOWED_PLATFORM_CFG_ITEMS = {
     ("src/main.rs", "cfg",
-     'not(any(all(target_os="linux",target_arch="x86_64",any(target_env="gnu",target_env="musl")),'
+     'not(any(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",'
+     'any(target_env="gnu",target_env="musl")),'
      'all(target_os="macos",target_arch="aarch64"),))'),
-    ("src/platform/mod.rs", "cfg", 'not(all(target_os="macos",target_arch="aarch64"))'),
-    ("src/platform/mod.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
-    ("src/api/schema/plugins.rs", "cfg!", 'target_os="macos"'),
-    ("src/api/server.rs", "cfg!", 'target_os="linux"'),  # Socket credential tests.
-    ("src/remote/attach.rs", "cfg", 'target_os="macos"'),  # Remote script fixtures.
-    ("src/remote/attach.rs", "cfg", 'target_os="linux"'),
-    ("src/remote/attach.rs", "cfg", 'all(target_os="macos",not(test))'),
-    ("src/remote/attach.rs", "cfg", 'all(target_os="macos",test)'),
-    ("src/remote/attach.rs", "cfg", 'any(target_os="linux",test)'),
-    ("src/remote/attach.rs", "cfg!", 'target_os="macos"'),
-    ("src/remote/linux_artifact.rs", "cfg", 'target_os="linux"'),
-    ("src/remote/linux_artifact.rs", "cfg", 'any(target_os="linux",test)'),
-    ("src/remote/linux_artifact.rs", "cfg", 'target_os="macos"'),
-    ("src/workspace/git/status.rs", "cfg!", 'target_os="macos"'),  # APFS fixtures.
-    ("tests/auto_detect.rs", "cfg", 'target_os="linux"'),
-    ("tests/auto_detect.rs", "cfg", 'target_os="macos"'),
-    ("tests/zynk_receipt.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
-    ("tests/zynk_receipt.rs", "cfg!", 'all(target_os="macos",target_arch="aarch64")'),
-    ("tests/zynk_receipt.rs", "cfg!", 'target_os="macos"'),
-    ("tests/live_handoff.rs", "cfg", 'target_os="linux"'),
-    ("tests/live_handoff.rs", "cfg", 'target_os="macos"'),
-    ("tests/cli_wrapper.rs", "cfg!", 'target_os="macos"'),
-    ("tests/client_image_drop.rs", "cfg!", 'target_os="macos"'),
-    ("tests/support/mod.rs", "cfg", 'target_os="linux"'),
-    ("tests/support/mod.rs", "cfg", 'target_os="macos"'),
+}
+
+ALLOWED_PLATFORM_TEST_ITEMS = {
+    "src/api/server.rs": {
+        "m832b_stream_socket_preserves_caller_and_invalidates_before_close_response",
+        "m832a_static_socket_dispatch_preserves_caller_completion_and_response",
+        "m829_socket_response_completion_preserves_caller_and_response",
+    },
+    "src/remote/attach.rs": {
+        "execute_remote_fixture", "assert_only_status_used_held_image",
+        "new_for_custody_race", "run_bridge",
+    },
+    "src/workspace/git/status.rs": {
+        "cache_key_from_space_preserves_non_utf8_checkout_path",
+        "dirty_status_counts_rename_sides_and_non_utf8_names",
+    },
+    "tests/auto_detect.rs": {"socket_peer_pid"},
+    "tests/cli_wrapper.rs": {"a_remote_bridge_bootstraps_its_running_image_after_path_replacement"},
+    "tests/client_image_drop.rs": {"await_terminal_setup"},
+    "tests/linux_image_artifact.rs": {"<file>"},
+    "tests/live_handoff.rs": {"server_ptmx_fd_count"},
+    "tests/support/mod.rs": {
+        "iter_worktree_server_pids", "proc_link_target", "read_cmdline",
+        "read_process_environment", "darwin_process",
+    },
+    "tests/zynk_receipt.rs": {
+        "darwin_pane_authority_refuses_without_changing_delivery",
+        "an_identity_report_from_outside_the_pane_is_refused",
+        "a_reparented_reporter_is_refused",
+    },
 }
 
 
@@ -231,11 +237,44 @@ def _forbidden_cfgs(path, source):
             )
         )
         allowed = (path, construct["form"], compact)
-        if forbidden and allowed not in ALLOWED_PLATFORM_CFG_ITEMS:
+        if (
+            forbidden
+            and not path.startswith("src/platform/")
+            and allowed not in ALLOWED_PLATFORM_CFG_ITEMS
+            and not _is_named_platform_test(path, source, construct)
+        ):
             offenders.append(
                 f'{path}:{construct["line"]}:{construct["form"]}({compact})'
             )
     return offenders
+
+
+def _is_named_platform_test(path, source, construct):
+    items = ALLOWED_PLATFORM_TEST_ITEMS.get(path, ())
+    if not items:
+        return False
+    lines = source.splitlines()
+    before = lines[:construct["line"] - 1]
+    if path.startswith("src/") and not re.search(
+        r"(?m)^#\[cfg\(test\)\]\nmod tests\s*\{", "\n".join(before)
+    ):
+        return False
+    if construct["inner"]:
+        return "<file>" in items
+    item_pattern = r"\b(?:fn|mod)\s+([A-Za-z0-9_]+)\s*[({]"
+    if construct["form"] == "cfg":
+        for line in lines[construct["line"]:]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            match = re.search(item_pattern, line)
+            if match:
+                return match.group(1) in items
+            break
+    for line in reversed(before):
+        match = re.search(r"\bfn\s+([A-Za-z0-9_]+)\s*\(", line)
+        if match:
+            return match.group(1) in items
+    return False
 
 
 class PlatformSourceTests(unittest.TestCase):
@@ -285,6 +324,12 @@ const TEXT: &str = "cfg!(target_os = \\"macos\\")";
 /* #[cfg_attr(windows, allow(dead_code))] */
 '''
         self.assertEqual(_forbidden_cfgs("ignored.rs", source), [])
+
+    def test_named_test_exception_does_not_allow_production_selector(self):
+        source = 'fn execute_remote_fixture() { let _ = cfg!(target_os = "macos"); }'
+        self.assertTrue(_forbidden_cfgs("src/remote/attach.rs", source))
+        test_source = '#[cfg(test)]\nmod tests {\nfn unreviewed() {\nlet _ = cfg!(target_os = "macos");\n}\n}'
+        self.assertTrue(_forbidden_cfgs("src/remote/attach.rs", test_source))
 
     def test_cfg_attribute_parser_matches_every_line_start_attribute(self):
         pattern = re.compile(
