@@ -669,24 +669,18 @@ fn exchange_handshake(
     stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
+    set_handshake_recv_timeout(
+        stream,
+        Some(handshake_read_timeout()),
+        "client handshake read timeout unavailable",
+    )?;
 
     // Send the protocol-19-compatible Hello envelope first. Optional protocol-20
     // capabilities are enabled only after a compatible Welcome.
     protocol::write_message(stream, &hello)
         .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
 
-    // Read Welcome.
-    set_handshake_recv_timeout(
-        stream,
-        Some(handshake_read_timeout()),
-        "client handshake read timeout unavailable",
-    )?;
     let welcome: ServerMessage = protocol::read_message(stream, MAX_FRAME_SIZE)?;
-    set_handshake_recv_timeout(
-        stream,
-        None,
-        "failed to clear client handshake read timeout",
-    )?;
 
     match welcome {
         ServerMessage::Welcome {
@@ -705,6 +699,13 @@ fn exchange_handshake(
                     ),
                 });
             }
+            // An incompatible server can close immediately after its final Welcome.
+            // Only the compatible path keeps using the stream.
+            set_handshake_recv_timeout(
+                stream,
+                None,
+                "failed to clear client handshake read timeout",
+            )?;
             if enable_direct_graphics {
                 protocol::write_message(stream, &ClientMessage::EnableDirectGraphics)
                     .map_err(|e| ClientError::ConnectionFailed(io::Error::other(e.to_string())))?;
@@ -2308,11 +2309,14 @@ mod tests {
                 RenderEncoding::SemanticFrame,
                 direct_attach,
             );
-            assert!(matches!(
-                result,
-                Err(ClientError::HandshakeRejected { version: 19, error })
-                    if error.contains("newer than server version 19")
-            ));
+            assert!(
+                matches!(
+                    &result,
+                    Err(ClientError::HandshakeRejected { version: 19, error })
+                        if error.contains("newer than server version 19")
+                ),
+                "unexpected handshake result: {result:?}",
+            );
             peer.join().expect("legacy peer");
         }
     }
