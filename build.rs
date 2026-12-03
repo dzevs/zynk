@@ -190,6 +190,9 @@ fn export_build_sha() {
 }
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bin=zynk=-Wl,-u,zynk_linux_image_metadata");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build_sha.rs");
     println!("cargo:rerun-if-changed=vendor/libghostty-vt.vendor.json");

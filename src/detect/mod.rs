@@ -1543,19 +1543,33 @@ mod tests {
         let pair = open_test_pty();
 
         // Spawn a shell, then run a command inside it
-        let cmd = CommandBuilder::new("sh");
+        let cmd = CommandBuilder::new("/bin/sh");
         let mut child = pair.slave.spawn_command(cmd).expect("failed to spawn");
+        drop(pair.slave);
         let pid = child.process_id().expect("no pid");
 
         // Write a command to the shell
         let mut writer = pair.master.take_writer().expect("no writer");
-        // Use exec so sleep replaces sh as the foreground process
-        writer.write_all(b"exec sleep 999\n").ok();
+        // Keep the master writer alive: its destructor writes EOF to the PTY.
+        writer.write_all(b"exec /bin/sleep 999\n").unwrap();
+        writer.flush().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let job = loop {
+            let job = foreground_job(pid);
+            if std::time::Instant::now() >= deadline
+                || job
+                    .as_ref()
+                    .is_some_and(|job| job.processes.iter().any(|p| p.name == "sleep"))
+            {
+                break job;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         drop(writer);
-
-        std::thread::sleep(std::time::Duration::from_millis(100));
-
-        let job = foreground_job(pid).expect("expected foreground job");
+        drop(pair.master);
+        child.kill().ok();
+        child.wait().ok();
+        let job = job.expect("expected foreground job");
         assert!(
             job.processes.iter().any(|p| p.name == "sleep"),
             "expected sleep in {job:?}"
@@ -1565,9 +1579,6 @@ mod tests {
             None,
             "sleep should not map to an agent"
         );
-
-        child.kill().ok();
-        child.wait().ok();
     }
 
     #[test]

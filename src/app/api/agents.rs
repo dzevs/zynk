@@ -1328,7 +1328,11 @@ mod tests {
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         } else {
             // System cat can be a multicall binary that exits when invoked as "codex".
-            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
+            // A hard link keeps the actual fixture basename in Darwin's proc_bsdinfo.
+            let image = std::env::current_exe().unwrap();
+            if std::fs::hard_link(&image, &executable).is_err() {
+                std::fs::copy(&image, &executable).unwrap();
+            }
         }
         let (pane, terminal, _) = m839_fixture_tab_target(&fixture.app, tab_index);
         let cwd = fixture.app.state.terminals[&terminal].cwd.clone();

@@ -195,7 +195,7 @@ fn create_committed_repo(path: &Path) {
 }
 
 struct SpawnedZynk {
-    _master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -217,6 +217,7 @@ impl Drop for SpawnedServerProcess {
 
 impl Drop for SpawnedZynk {
     fn drop(&mut self) {
+        drop(self.master.take());
         let pid = self.child.process_id();
         let _ = self.child.kill();
 
@@ -659,11 +660,28 @@ fn m826_config_check_honors_override_and_read_errors() {
         .into_iter()
         .map(|path| config_check_outcome(fixture.run(&["config", "check"], Some(path))))
         .collect();
-    assert_eq!(observed, vec![
-        (Some(0), "config: ok\n".into(), String::new()),
-        (Some(1), "config: issues found\nconfig read error: Is a directory (os error 21); using defaults\n".into(), String::new()),
-        (Some(1), "config: issues found\nconfig read error: Too many levels of symbolic links (os error 40); using defaults\n".into(), String::new()),
-    ]);
+    assert_eq!(
+        observed,
+        vec![
+            (Some(0), "config: ok\n".into(), String::new()),
+            (
+                Some(1),
+                format!(
+                    "config: issues found\nconfig read error: {}; using defaults\n",
+                    std::io::Error::from_raw_os_error(libc::EISDIR)
+                ),
+                String::new()
+            ),
+            (
+                Some(1),
+                format!(
+                    "config: issues found\nconfig read error: {}; using defaults\n",
+                    std::io::Error::from_raw_os_error(libc::ELOOP)
+                ),
+                String::new()
+            ),
+        ]
+    );
 }
 
 fn run_named_cli_with_socket_override(
@@ -788,7 +806,7 @@ fn spawn_zynk_with_config_and_env(
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_zynk_pid(child.process_id());
     SpawnedZynk {
-        _master: pair.master,
+        master: Some(pair.master),
         child,
     }
 }
@@ -3355,6 +3373,39 @@ fn status_commands_report_client_and_server_versions() {
 
 #[test]
 fn a_remote_bridge_bootstraps_its_running_image_after_path_replacement() {
+    if cfg!(target_os = "macos") {
+        // The bridge runs on a Linux host. Exercise the Darwin held-image
+        // replacement primitive natively without pretending it has procfs.
+        let base = unique_test_dir();
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("image");
+        fs::copy(env!("CARGO_BIN_EXE_zynk"), &path).unwrap();
+        let mut image = fs::File::open(&path).unwrap();
+        let replacement = base.join("replacement");
+        fs::write(&replacement, b"substituted path").unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let held = base.join("held-image");
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&held)
+            .unwrap();
+        std::io::copy(&mut image, &mut output).unwrap();
+        drop(output);
+        let query = Command::new(&held)
+            .env_clear()
+            .arg("--version")
+            .output()
+            .unwrap();
+        let replaced = fs::read(&path).unwrap();
+        cleanup_test_base(&base);
+        assert_eq!(replaced, b"substituted path");
+        assert!(query.status.success(), "{query:?}");
+        assert!(query.stdout.starts_with(b"zynk "), "{query:?}");
+        return;
+    }
     use interprocess::local_socket::traits::StreamCommon as _;
     use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
     use std::os::fd::AsRawFd;
@@ -3516,6 +3567,9 @@ fn server_stop_command_shuts_down_running_server() {
         "client socket should be removed or stale before server stop returns"
     );
 
+    // This fixture does not read terminal output. Close the master after the
+    // stop acknowledgement so Darwin can finish draining the orphaned tty.
+    drop(zynk.master.take());
     let pid = zynk.child.process_id();
     let started = Instant::now();
     let exit_status = loop {
@@ -3590,8 +3644,19 @@ fn server_stop_then_restart_restores_pane_history() {
         String::from_utf8_lossy(&stopped.stderr)
     );
 
+    drop(zynk.master.take());
     let pid = zynk.child.process_id();
-    let exit_status = zynk.child.wait().unwrap();
+    let started = Instant::now();
+    let exit_status = loop {
+        if let Some(status) = zynk.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "server did not exit after stop"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
     unregister_spawned_zynk_pid(pid);
     assert!(exit_status.success(), "server stop should exit cleanly");
     drop(zynk);
@@ -5428,6 +5493,7 @@ fn mock_snapshot_cli(
                         Err(err) => panic!("snapshot mock accept: {err}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -9861,6 +9927,7 @@ fn m840_sqlite_fixture_wait_records_busy_attempts_and_phase() {
     let db = base.join("fixture-wait.db");
     plant_sqlite(&db, "CREATE TABLE probe (value TEXT NOT NULL)");
     let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
     let holder_db = db.clone();
     let holder = thread::spawn(move || {
         sqlite_block_on(async move {
@@ -9872,7 +9939,7 @@ fn m840_sqlite_fixture_wait_records_busy_attempts_and_phase() {
                 .unwrap();
             connection.execute("BEGIN IMMEDIATE").await.unwrap();
             locked_tx.send(()).unwrap();
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            release_rx.recv_timeout(M839_SQLITE_PHASE_TIMEOUT).unwrap();
             connection.execute("ROLLBACK").await.unwrap();
             connection.close().await.unwrap();
         });
@@ -9880,18 +9947,30 @@ fn m840_sqlite_fixture_wait_records_busy_attempts_and_phase() {
     locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
     let write_db = db.clone();
+    let attempt_start = Instant::now();
+    let mut release = Some(release_tx);
     let result = m839_sqlite_phase("fixture write-lock holder active", move || {
         let db = write_db.clone();
+        let tx = (attempt_start.elapsed() >= Duration::from_millis(200))
+            .then(|| release.take())
+            .flatten();
         async move {
             let options = sqlx::sqlite::SqliteConnectOptions::new()
                 .filename(db)
-                .busy_timeout(Duration::from_millis(200));
-            let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
-            sqlx::query("INSERT INTO probe (value) VALUES ('recorded')")
-                .execute(&mut connection)
-                .await?;
-            connection.close().await?;
-            Ok(())
+                .busy_timeout(Duration::ZERO);
+            let attempt = async {
+                let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
+                sqlx::query("INSERT INTO probe (value) VALUES ('recorded')")
+                    .execute(&mut connection)
+                    .await?;
+                connection.close().await
+            }
+            .await;
+            if let Some(tx) = tx {
+                assert!(attempt.as_ref().is_err_and(m839_sqlite_is_busy));
+                tx.send(()).unwrap();
+            }
+            attempt
         }
     });
     holder.join().unwrap();

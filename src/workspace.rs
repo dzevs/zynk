@@ -140,6 +140,7 @@ impl DirtyPipeFixture {
         std::fs::write(
             &wrapper,
             r#"#!/bin/sh
+printf '%s\n' "$*" >> "${ZYNK_DIRTY_PIPE_DIRECT_SENTINEL}.calls"
 is_status=no
 is_porcelain=no
 for argument in "$@"; do
@@ -160,6 +161,9 @@ if [ "$is_status" = yes ] && [ "$is_porcelain" = yes ]; then
             ;;
         escaped)
             @SESSION_LAUNCHER@ /bin/sh -c 'printf "%s\n" "$$" > "$ZYNK_DIRTY_PIPE_SENTINEL"; exec /bin/sleep 2' 2>/dev/null &
+            while [ ! -s "$ZYNK_DIRTY_PIPE_SENTINEL" ]; do
+                /bin/sleep 0.001
+            done
             ;;
         escaped-custody)
             while [ ! -e "$ZYNK_DIRTY_PIPE_RELEASE_SENTINEL" ]; do
@@ -223,6 +227,10 @@ exec /usr/bin/git "$@"
             .ok()
     }
 
+    pub(crate) fn git_calls(&self) -> String {
+        std::fs::read_to_string(self.direct_sentinel.with_extension("pid.calls"))
+            .unwrap_or_default()
+    }
     pub(crate) fn release_direct_child(&self) {
         std::fs::write(&self.release_sentinel, b"release\n").unwrap();
     }

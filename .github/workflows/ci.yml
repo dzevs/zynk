@@ -41,18 +41,20 @@ jobs:
   native:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-26.04
+            timeout: 35
             target: x86_64-unknown-linux-gnu
             arch: x86_64
             zig_platform: x86_64-linux
             zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
             gitleaks_platform: linux_x64
           - runner: macos-15
+            timeout: 50
             target: aarch64-apple-darwin
             arch: arm64
             gitleaks_platform: darwin_arm64
@@ -208,6 +210,10 @@ jobs:
 
       - name: Run the required suite
         run: just check
+
+      - name: Audit the native macOS release executable
+        if: runner.os == 'macOS'
+        run: just release-audit
 
   check-required:
     # Preserve the existing branch-protection check context.

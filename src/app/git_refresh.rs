@@ -912,13 +912,16 @@ mod tests {
         assert!(app.git_refresh_in_flight);
         let outer_deadline = started + std::time::Duration::from_secs(3);
         let event = loop {
-            if let Ok(event) = app.event_rx.try_recv() {
-                break event;
-            }
             assert!(
                 Instant::now() < outer_deadline,
                 "dirty pipe worker never emitted completion"
             );
+            if let Ok(event) = app.event_rx.try_recv() {
+                if matches!(event, AppEvent::GitStatusRefreshed { .. }) {
+                    break event;
+                }
+                app.handle_internal_event(event);
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         let elapsed = started.elapsed();
@@ -931,7 +934,8 @@ mod tests {
         );
         assert!(
             escaped_descendant_alive,
-            "worker waited for the escaped descendant instead of closing its pipe"
+            "escaped descendant was not alive after completion: direct={:?} escaped={:?} elapsed={elapsed:?} calls={:?}",
+            fixture.direct_pid(), fixture.descendant_pid(), fixture.git_calls()
         );
         assert!(
             !app.git_refresh_in_flight,

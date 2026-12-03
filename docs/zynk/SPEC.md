@@ -503,7 +503,11 @@ until the Darwin peer-authority milestone is complete.
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,
 installs helpers by portable atomic replacement, and falls back to `sh` for path discovery. Accepted bridge
-streams are restored to blocking mode before forwarding. The split Linux attach/host implementation retains
+streams are restored to blocking mode before forwarding. The SSH host remains Linux x86_64. macOS clients
+require an explicit reviewed Linux image via `ZYNK_REMOTE_BINARY`, from the client's own clean commit,
+and parse its ELF metadata without running it locally. The same held copy supplies the SHA-256 and
+the transferred bytes; Linux verifies the staged bytes and live metadata before replacing the install.
+The split attach/host implementation retains
 private paths, same-source custody, peer checks, cleanup, and no implicit local live-server launch. Test
 fixtures bind HOME, XDG, and inherited `ZYNK_*` variables to sentinel roots and prove that no helper path
 escapes them.

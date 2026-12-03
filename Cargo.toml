@@ -22,7 +22,7 @@ readme = "README.md"
 # (libghostty-vt's Zig deps are fetched into Zig's global cache; `--offline` is unsupported, so the build is not
 # hermetic). `publish = ["crates-io"]` enables `cargo publish` (and `--dry-run`) to crates.io ONLY; the actual
 # publish and the version tag are separate operator-gated steps run from the tagged release commit
-# (WORKFLOW.md). zynk builds for Linux x86_64 only (ADR 0013) and ships no binaries.
+# (WORKFLOW.md). ADR 0016 adds Apple Silicon builds on macOS 15 or newer.
 publish = ["crates-io"]
 include = [
     "/src/**/*",
@@ -87,6 +87,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-width = "0.2"
 fastembed = { version = "5", optional = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
+tempfile = "3"
 
 [features]
 # zynk M5b B5 (ADR 0006): the real `fastembed` embedder is OPT-IN and absent from the

@@ -3,7 +3,7 @@
 //! Remote thin-client launcher over SSH command stdio.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Write as _};
+use std::io::{self, IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -17,6 +17,8 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use super::linux_artifact::review_install_override;
 
 const BRIDGE_ACCEPT_POLL: Duration = Duration::from_millis(50);
 const BRIDGE_SOCKET_PERMISSION_MODE: u32 = 0o600;
@@ -198,7 +200,7 @@ struct RemotePlatform {
 }
 
 impl RemotePlatform {
-    /// ADR 0013: zynk is Linux x86_64 only, so a remote host is supported only when its `uname`
+    /// The SSH host role stays Linux x86_64 (ADR 0013), so a host is supported only when its `uname`
     /// says exactly that. Every other operating system and architecture is refused here rather
     /// than mapped to a platform zynk never builds for.
     fn from_uname(os: &str, arch: &str) -> Option<Self> {
@@ -213,9 +215,8 @@ impl RemotePlatform {
         Some(Self { os, arch })
     }
 
-    /// The local platform. ADR 0013 makes any other `target_os`/`target_arch` a `compile_error!`,
-    /// so this build can only ever be Linux x86_64.
-    fn local() -> Self {
+    /// The platform of the image that is seeded onto the remote server.
+    fn linux_host() -> Self {
         Self {
             os: "linux",
             arch: "x86_64",
@@ -407,19 +408,34 @@ trait RemoteSshConnection {
                 return Err(err);
             }
         };
+        if let Err(err) = self.stream_install(&tmp_path, &mut source) {
+            let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
+            return Err(err);
+        }
+
+        let output = self.sh_output(&remote_install_commit_script(&tmp_path, &dest_path))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let err = command_failed("remote install commit failed", &output);
+            let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
+            Err(err)
+        }
+    }
+
+    fn stream_install(&self, tmp_path: &str, source: &mut dyn Read) -> io::Result<()> {
         let mut child = self
             .command()
-            .arg(remote_install_stream_command(&tmp_path))
+            .arg(remote_install_stream_command(tmp_path))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|err| {
-                let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
                 io::Error::new(err.kind(), format!("failed to start ssh install: {err}"))
             })?;
         let copy_result = if let Some(mut stdin) = child.stdin.take() {
-            io::copy(&mut source, &mut stdin).map(|_| ())
+            io::copy(source, &mut stdin).map(|_| ())
         } else {
             Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -431,29 +447,79 @@ trait RemoteSshConnection {
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
                 return Err(err);
             }
         };
-        if let Err(err) = copy_result {
-            let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
-            return Err(err);
-        }
+        copy_result?;
         if !status.success() {
-            let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
             return Err(io::Error::other(format!(
                 "remote install exited with {status}"
             )));
         }
+        Ok(())
+    }
 
-        let output = self.sh_output(&remote_install_commit_script(&tmp_path, &dest_path))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            let err = command_failed("remote install commit failed", &output);
-            let _ = self.sh_output(&remote_install_abort_script(&tmp_path));
-            Err(err)
+    fn install_reviewed_image(
+        &self,
+        remote: &RemoteZynk,
+        image: &mut File,
+        custody: &InstallCustody,
+    ) -> io::Result<()> {
+        let suffix = shell_quote(&remote.install_suffix);
+        let output = self.sh_output(&format!(
+            r#"set -eu
+umask 077
+dest="$HOME/"{suffix}
+dir="${{dest%/*}}"
+mkdir -p "$dir"
+stage=$(mktemp -d "$dir/.zynk-stage.XXXXXXXX")
+printf '%s\0%s\0' "$stage/zynk" "$dest"
+"#
+        ))?;
+        if !output.status.success() {
+            return Err(command_failed(
+                "remote private install staging failed",
+                &output,
+            ));
         }
+        let (tmp, dest) = parse_remote_install_paths(&output.stdout)?;
+        let tmp_parent = Path::new(&tmp)
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| io::Error::other("remote stage path has no parent"))?;
+        let temp_remote = remote.clone().with_shell_path(shell_quote(&tmp));
+        let result = (|| {
+            self.stream_install(&tmp, image)?;
+            let output = self.sh_output(&format!("chmod 700 {}\n", shell_quote(&tmp)))?;
+            if !output.status.success() {
+                return Err(command_failed(
+                    "remote install stage could not be made executable",
+                    &output,
+                ));
+            }
+            verify_remote_custody(self, &temp_remote, custody)?;
+            let promote = remote_install_commit_script(&tmp, &dest);
+            let script = remote_executable_script(&temp_remote, &custody.sha256, &promote);
+            let output = self.sh_output(&script)?;
+            if !output.status.success() {
+                return Err(command_failed("remote install commit failed", &output));
+            }
+            Ok(())
+        })();
+        let cleanup = self.sh_output(&format!(
+            "rm -f -- {}\nrmdir -- {}\n",
+            shell_quote(&tmp),
+            shell_quote(tmp_parent)
+        ));
+        result?;
+        let cleanup = cleanup?;
+        if !cleanup.status.success() {
+            return Err(command_failed(
+                "remote install stage cleanup failed",
+                &cleanup,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -501,6 +567,7 @@ fn prepare_remote_zynk(
     let platform = detect_remote_platform(ssh)?;
     let remote_zynk = RemoteZynk::for_platform(platform);
     let override_binary = remote_binary_override_path()?;
+    let mut reviewed = review_install_override(override_binary.as_deref())?;
     let remote_binary_candidates = remote_binary_candidates(ssh, &remote_zynk)?;
 
     // ADR 0013 Decision 3: reusing a binary that is already on the remote host is as much a
@@ -508,9 +575,17 @@ fn prepare_remote_zynk(
     // decision. A local build that cannot attest a clean, well-formed source commit authorises
     // neither — it cannot say what the far end would have to match.
     let custody_source = custody_source_path(override_binary.as_deref())?;
-    let custody = local_install_custody(&custody_source)?;
+    let custody = match &reviewed {
+        Some(image) => InstallCustody {
+            sha256: image.sha256.clone(),
+            build_sha: image.build_sha.clone(),
+            version: current_version(),
+            protocol: CURRENT_PROTOCOL,
+        },
+        None => local_install_custody(&custody_source)?,
+    };
 
-    if override_binary.is_none() {
+    if override_binary.is_none() || reviewed.is_some() {
         for candidate in &remote_binary_candidates {
             if remote_binary_is_the_reviewed_one(ssh, candidate, &custody).unwrap_or(false) {
                 return Ok(PreparedRemoteZynk {
@@ -530,11 +605,17 @@ fn prepare_remote_zynk(
     }
 
     let mut stop_after_install_approved = false;
-    if let Some(status_probe_zynk) = remote_binary_candidates.first().or_else(|| {
-        remote_binary_exists(ssh, &remote_zynk)
-            .ok()
-            .and_then(|exists| exists.then_some(&remote_zynk))
-    }) {
+    if let Some(status_probe_zynk) = reviewed
+        .is_none()
+        .then(|| {
+            remote_binary_candidates.first().or_else(|| {
+                remote_binary_exists(ssh, &remote_zynk)
+                    .ok()
+                    .and_then(|exists| exists.then_some(&remote_zynk))
+            })
+        })
+        .flatten()
+    {
         stop_after_install_approved = confirm_remote_install_with_running_server(
             ssh,
             status_probe_zynk,
@@ -554,7 +635,11 @@ fn prepare_remote_zynk(
             custody_source.display()
         )));
     }
-    install_remote_zynk(ssh, &remote_zynk, &source.path)?;
+    if let Some(image) = reviewed.as_mut() {
+        ssh.install_reviewed_image(&remote_zynk, &mut image.bytes, &custody)?;
+    } else {
+        install_remote_zynk(ssh, &remote_zynk, &source.path)?;
+    }
     // The same comparator the reuse decision uses, over the same single round trip: bytes, source
     // commit, version and protocol. The version-only re-check this replaces was both weaker than
     // custody and a second probe, so a binary swapped between the two could pass the pair.
@@ -900,7 +985,7 @@ fn resolve_install_source(
         return Ok(InstallSource::persistent(path));
     }
 
-    if *platform == RemotePlatform::local() {
+    if *platform == RemotePlatform::linux_host() {
         let path = std::env::current_exe()?;
         if !crate::update::is_package_manager_managed_exe_path(&path) {
             return Ok(InstallSource::persistent(path));
@@ -916,7 +1001,7 @@ fn resolve_install_source(
 }
 
 fn local_binary_can_seed_remote(platform: &RemotePlatform) -> bool {
-    if *platform != RemotePlatform::local() {
+    if *platform != RemotePlatform::linux_host() {
         return false;
     }
 
@@ -1434,6 +1519,19 @@ fn local_install_custody(path: &Path) -> io::Result<InstallCustody> {
 }
 
 fn local_install_custody_from_open_file(path: &Path, source: &File) -> io::Result<InstallCustody> {
+    let (sha256, output) = query_local_linux_custody(path, source)?;
+    if !output.status.success() {
+        return Err(command_failed(
+            &format!("{} --version failed", path.display()),
+            &output,
+        ));
+    }
+
+    parse_local_custody_version(path, &output.stdout, sha256)
+}
+
+#[cfg(target_os = "linux")]
+fn query_local_linux_custody(path: &Path, source: &File) -> io::Result<(String, Output)> {
     use std::os::fd::AsRawFd;
     // The parent keeps this file open while both hashing and the child query run.
     let executable = PathBuf::from(format!(
@@ -1441,9 +1539,40 @@ fn local_install_custody_from_open_file(path: &Path, source: &File) -> io::Resul
         std::process::id(),
         source.as_raw_fd()
     ));
-    let sha256 = crate::checksum::file_sha256(&executable)?;
+    query_held_executable_version(path, &executable)
+}
 
-    let output = Command::new(&executable)
+#[cfg(all(target_os = "macos", not(test)))]
+fn query_local_linux_custody(_: &Path, _: &File) -> io::Result<(String, Output)> {
+    Err(io::Error::other(
+        "a macOS client cannot execute a Linux binary for custody (ADR 0013)",
+    ))
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn query_local_linux_custody(path: &Path, mut source: &File) -> io::Result<(String, Output)> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    // These compatibility fixtures supply native shell scripts, not Linux ELF.
+    let private = tempfile::tempdir()?;
+    let executable = private.path().join("held");
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&executable)?;
+    io::copy(&mut source, &mut copy)?;
+    let mut perms = copy.metadata()?.permissions();
+    perms.set_mode(0o500);
+    copy.set_permissions(perms)?;
+    drop(copy);
+    query_held_executable_version(path, &executable)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn query_held_executable_version(path: &Path, executable: &Path) -> io::Result<(String, Output)> {
+    let sha256 = crate::checksum::file_sha256(executable)?;
+    let output = Command::new(executable)
         .arg("--version")
         .output()
         .map_err(|err| {
@@ -1452,14 +1581,15 @@ fn local_install_custody_from_open_file(path: &Path, source: &File) -> io::Resul
                 format!("failed to run {} --version: {err}", path.display()),
             )
         })?;
-    if !output.status.success() {
-        return Err(command_failed(
-            &format!("{} --version failed", path.display()),
-            &output,
-        ));
-    }
+    Ok((sha256, output))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+fn parse_local_custody_version(
+    path: &Path,
+    stdout: &[u8],
+    sha256: String,
+) -> io::Result<InstallCustody> {
+    let stdout = String::from_utf8_lossy(stdout);
     let line = stdout.lines().next().unwrap_or_default();
     let (_, build_sha) = parse_version_line(line).ok_or_else(|| {
         io::Error::other(format!(
@@ -2617,7 +2747,7 @@ mod tests {
 
     #[test]
     fn b3_remote_path_discovery_reads_package_candidates_and_skips_mise_shims() {
-        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::local());
+        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::linux_host());
         let candidates = remote_zynks_from_path_discovery(
             &remote_zynk,
             "/home/user/.local/share/mise/shims/zynk\n/home/user/.local/share/mise/installs/zynk/3.1.0/bin/zynk\n/home/linuxbrew/.linuxbrew/bin/zynk\nrelative/zynk\n",
@@ -2633,7 +2763,7 @@ mod tests {
             "/home/linuxbrew/.linuxbrew/bin/zynk"
         );
 
-        let script = known_remote_binary_candidate_script(&RemotePlatform::local());
+        let script = known_remote_binary_candidate_script(&RemotePlatform::linux_host());
         assert!(script.contains("$home/.local/bin/zynk"));
         assert!(script.contains("$home/.local/share/mise/installs/zynk/$version/bin/zynk"));
         assert!(script.contains("$home/.local/share/mise/installs/zynk/$version/zynk"));
@@ -2643,7 +2773,7 @@ mod tests {
 
     #[test]
     fn b3_remote_install_scripts_use_portable_atomic_replacement() {
-        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::local());
+        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::linux_host());
         let prepare = remote_install_prepare_script(&remote_zynk);
 
         assert!(prepare.contains("mkdir -p \"$dir\""));
@@ -2713,7 +2843,7 @@ mod tests {
 
     #[test]
     fn remote_path_discovery_keeps_the_linux_platform_key() {
-        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::local());
+        let remote_zynk = RemoteZynk::for_platform(RemotePlatform::linux_host());
         let remote_zynk = remote_zynk_from_path_discovery(&remote_zynk, "/usr/local/bin/zynk\n")
             .expect("path binary");
 
@@ -3057,7 +3187,7 @@ mod tests {
                 sha256: crate::checksum::file_sha256(&path).unwrap(),
                 ..custody_fixture()
             };
-            let remote = RemoteZynk::for_platform(RemotePlatform::local())
+            let remote = RemoteZynk::for_platform(RemotePlatform::linux_host())
                 .with_shell_path(shell_quote(path.to_str().unwrap()))
                 .with_custody(&custody);
             Self {
@@ -3158,7 +3288,7 @@ mod tests {
 
     #[test]
     fn install_source_description_uses_override_binary() {
-        let platform = RemotePlatform::local();
+        let platform = RemotePlatform::linux_host();
         assert_eq!(
             install_source_description_for(&platform, Some(Path::new("/tmp/zynk-linux")), false),
             "ZYNK_REMOTE_BINARY (/tmp/zynk-linux)"
@@ -3167,7 +3297,7 @@ mod tests {
 
     #[test]
     fn install_source_description_uses_local_binary_when_allowed() {
-        let platform = RemotePlatform::local();
+        let platform = RemotePlatform::linux_host();
 
         assert_eq!(
             install_source_description_for(&platform, None, true),
@@ -3179,7 +3309,7 @@ mod tests {
     fn install_source_description_has_no_source_when_local_binary_cannot_seed_remote() {
         // ADR 0013 removed the release-asset download path: an unusable local binary leaves
         // ZYNK_REMOTE_BINARY as the only source, and the description says so.
-        let platform = RemotePlatform::local();
+        let platform = RemotePlatform::linux_host();
 
         assert_eq!(
             install_source_description_for(&platform, None, false),
@@ -3322,6 +3452,79 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[test]
+    fn reviewed_install_keeps_the_prior_image_until_the_staged_bytes_and_protocol_match() {
+        struct LocalSsh {
+            home: PathBuf,
+            corrupt: bool,
+        }
+
+        impl RemoteSshConnection for LocalSsh {
+            fn target(&self) -> &str {
+                "isolated-install-fixture"
+            }
+
+            fn sh_output(&self, script: &str) -> io::Result<Output> {
+                execute_remote_fixture(
+                    script,
+                    &[
+                        ("HOME".into(), self.home.display().to_string()),
+                        ("PATH".into(), "/usr/bin:/bin".into()),
+                    ],
+                )
+            }
+
+            fn stream_install(&self, path: &str, source: &mut dyn Read) -> io::Result<()> {
+                let mut file = File::create(path)?;
+                io::copy(source, &mut file)?;
+                if self.corrupt {
+                    file.write_all(b"substituted stream")?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut custody = custody_fixture();
+        let source = write_fake_zynk("stage-install", "unused");
+        let root = source.parent().unwrap();
+        let dest = root.join(".local/bin/zynk");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"prior contents").unwrap();
+        for (protocol, corrupt, accepted) in [
+            (CURRENT_PROTOCOL, true, false),
+            (CURRENT_PROTOCOL + 1, false, false),
+            (CURRENT_PROTOCOL, false, true),
+        ] {
+            fs::write(&source, format!(
+                "#!/bin/sh\ncase \"$*\" in\n--version) printf '%s\\n' {};;\n'status client --json') printf '%s\\n' {};;\n*) exit 42;;\nesac\n",
+                shell_quote(&format!("zynk {} ({})", custody.version, custody.build_sha)),
+                shell_quote(&format!(r#"{{"protocol":{protocol}}}"#)),
+            )).unwrap();
+            custody.sha256 = crate::checksum::file_sha256(&source).unwrap();
+            let ssh = LocalSsh {
+                home: root.into(),
+                corrupt,
+            };
+            let mut image = File::open(&source).unwrap();
+            let outcome = ssh.install_reviewed_image(
+                &RemoteZynk::for_platform(RemotePlatform::linux_host()),
+                &mut image,
+                &custody,
+            );
+            assert_eq!(outcome.is_ok(), accepted, "{outcome:?}");
+            assert_eq!(
+                fs::read(&dest).unwrap(),
+                if accepted {
+                    fs::read(&source).unwrap()
+                } else {
+                    b"prior contents".to_vec()
+                },
+            );
+            assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn custody_fixture() -> InstallCustody {
         InstallCustody {
             sha256: "a".repeat(64),
@@ -3381,7 +3584,7 @@ mod tests {
                 ("TARGET".into(), path.display().to_string()),
                 ("SWAP_AFTER_HASH".into(), "1".into()),
             ];
-            let remote = RemoteZynk::for_platform(RemotePlatform::local())
+            let remote = RemoteZynk::for_platform(RemotePlatform::linux_host())
                 .with_shell_path(shell_quote(path.to_str().unwrap()))
                 .with_custody(&custody);
             Self {
@@ -3555,7 +3758,7 @@ mod tests {
     }
 
     fn probe_remote_zynk() -> RemoteZynk {
-        RemoteZynk::for_platform(RemotePlatform::local())
+        RemoteZynk::for_platform(RemotePlatform::linux_host())
             .with_shell_path("'/opt/foreign/zynk'".to_string())
     }
 
@@ -3790,7 +3993,7 @@ mod tests {
 
     #[test]
     fn resolve_install_source_uses_override_binary() {
-        let platform = RemotePlatform::local();
+        let platform = RemotePlatform::linux_host();
         let source = resolve_install_source(&platform, Some(PathBuf::from("/tmp/zynk-linux")))
             .expect("override source");
         assert_eq!(source.path, PathBuf::from("/tmp/zynk-linux"));

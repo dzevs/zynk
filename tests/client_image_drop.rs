@@ -4,12 +4,14 @@ mod support;
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::de::DeserializeOwned;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\noriginal image bytes";
@@ -41,13 +43,12 @@ impl Drop for TestRoot {
 }
 
 struct ClientProcess {
-    child: Box<dyn Child + Send + Sync>,
-    _master: Box<dyn MasterPty + Send>,
+    child: std::process::Child,
 }
 
 impl Drop for ClientProcess {
     fn drop(&mut self) {
-        let pid = self.child.process_id();
+        let pid = Some(self.child.id());
         let _ = self.child.kill();
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(2) {
@@ -70,12 +71,41 @@ impl Drop for ClientProcess {
     }
 }
 
+fn open_client_pty() -> (fs::File, fs::File) {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: both out-parameters are writable; null requests default termios.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
+    // SAFETY: successful openpty returned two owned descriptors.
+    let (master, slave) = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    for file in [&master, &slave] {
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    (master, slave)
+}
+
 struct ClientPeer {
+    master: fs::File,
+    stream: UnixStream,
     process: ClientProcess,
     _root: TestRoot,
-    reader: Box<dyn Read + Send>,
-    writer: Box<dyn Write + Send>,
-    stream: UnixStream,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,8 +126,8 @@ impl ClientPeer {
         let socket = root.0.join("runtime/c.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let fd = pair.master.as_raw_fd().unwrap();
+        let (mut master, slave) = open_client_pty();
+        let fd = master.as_raw_fd();
         // SAFETY: this fixture owns the live master; preserve its existing flags.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert_ne!(flags, -1);
@@ -111,12 +141,10 @@ impl ClientPeer {
             unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK,
             0
         );
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
         command.arg("client");
         command.env_clear();
-        command.cwd(&root.0);
+        command.current_dir(&root.0);
         command.env("HOME", root.0.join("home"));
         command.env("PATH", root.0.join("no-providers"));
         command.env("TERM", "xterm-256color");
@@ -126,6 +154,7 @@ impl ClientPeer {
         command.env("ZYNK_CONFIG_PATH", root.0.join("config/config.toml"));
         command.env("ZYNK_HOME", root.0.join("home"));
         command.env("ZYNK_SQLITE_HOME", root.0.join("home/sqlite"));
+        command.env("ZYNK_LOG", "debug");
         for (key, directory) in [
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_RUNTIME_DIR", "runtime"),
@@ -138,13 +167,23 @@ impl ClientPeer {
         if remote {
             command.env("ZYNK_REMOTE_KEYBINDINGS", "server");
         }
-        let child = pair.slave.spawn_command(command).unwrap();
-        support::register_spawned_zynk_pid(child.process_id());
-        let mut process = ClientProcess {
-            child,
-            _master: pair.master,
-        };
-        drop(pair.slave);
+        command
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: the post-fork closure only calls native session/tty syscalls.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(command);
+        support::register_spawned_zynk_pid(Some(child.id()));
+        let mut process = ClientProcess { child };
         let started = Instant::now();
         let mut stream = loop {
             match listener.accept() {
@@ -153,7 +192,7 @@ impl ClientPeer {
                     assert!(started.elapsed() < WAIT, "client handshake deadline");
                     if let Some(status) = process.child.try_wait().unwrap() {
                         let mut output = [0; 8192];
-                        let n = reader.read(&mut output).unwrap_or(0);
+                        let n = master.read(&mut output).unwrap_or(0);
                         panic!(
                             "client exited before Hello ({status:?}): {}",
                             String::from_utf8_lossy(&output[..n])
@@ -164,6 +203,7 @@ impl ClientPeer {
                 Err(error) => panic!("accept client: {error}"),
             }
         };
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
         let (variant, hello) = support::read_server_message(&mut stream).unwrap();
@@ -178,8 +218,7 @@ impl ClientPeer {
         let mut peer = Self {
             process,
             _root: root,
-            reader,
-            writer,
+            master,
             stream,
         };
         peer.await_terminal_setup();
@@ -201,15 +240,19 @@ impl ClientPeer {
                 started.elapsed() < WAIT,
                 "raw-mode setup deadline: {output:?}"
             );
-            match self.reader.read(&mut bytes) {
+            match self.master.read(&mut bytes) {
                 Ok(0) => panic!("client closed before terminal setup: {output:?}"),
                 Ok(n) => {
                     output.extend_from_slice(&bytes[..n]);
                     assert!(output.len() <= 64 * 1024, "bounded setup output");
-                    if output
+                    let paste_ready = output
                         .windows(b"\x1b[?2004h".len())
-                        .any(|w| w == b"\x1b[?2004h")
-                    {
+                        .any(|w| w == b"\x1b[?2004h");
+                    let palette_ready = !cfg!(target_os = "macos")
+                        || output
+                            .windows(b"\x1b]4;255;?\x1b\\".len())
+                            .any(|w| w == b"\x1b]4;255;?\x1b\\");
+                    if paste_ready && palette_ready {
                         return;
                     }
                 }
@@ -223,24 +266,58 @@ impl ClientPeer {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-        self.writer.flush().unwrap();
+        self.master.write_all(bytes).unwrap();
     }
 
     fn next_input(&mut self) -> InputMessage {
-        for _ in 0..16 {
-            let (variant, bytes) = support::read_server_message(&mut self.stream).unwrap();
-            match variant {
-                1 => return InputMessage::Raw(decode_fields(&bytes)),
-                2 => {
-                    let (extension, data) = decode_fields(&bytes);
-                    return InputMessage::Image(extension, data);
+        let mut fds = [
+            libc::pollfd {
+                fd: self.master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let deadline = Instant::now() + WAIT;
+        let mut resizes = 0;
+        while Instant::now() < deadline {
+            // A small Darwin tty queue can fill before the client forwards input.
+            // Use the master and socket together as a real terminal would.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 20) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+                continue;
+            }
+            if fds[0].revents & libc::POLLIN != 0 {
+                let _ = self.master.read(&mut [0; 2048]);
+            }
+            if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let (variant, bytes) = support::read_server_message(&mut self.stream).unwrap();
+                match variant {
+                    1 => return InputMessage::Raw(decode_fields(&bytes)),
+                    2 => {
+                        let (extension, data) = decode_fields(&bytes);
+                        return InputMessage::Image(extension, data);
+                    }
+                    3 => {
+                        resizes += 1;
+                        assert!(resizes < 16, "too many resizes without input");
+                    }
+                    _ => panic!("unexpected client message {variant}: {bytes:?}"),
                 }
-                3 => continue, // Initial geometry may be reported independently of input.
-                _ => panic!("unexpected client message {variant}: {bytes:?}"),
             }
         }
-        panic!("too many resizes without input");
+        let log = fs::read_to_string(self._root.0.join("config/zynk-dev/zynk-client.log"))
+            .unwrap_or_default();
+        panic!(
+            "client input deadline; status: {:?}; log: {log}",
+            self.process.child.try_wait()
+        );
     }
 
     fn finish(mut self) {
@@ -252,6 +329,8 @@ impl ClientPeer {
             .unwrap();
         let started = Instant::now();
         loop {
+            let mut terminal_output = [0; 2048];
+            let _ = self.master.read(&mut terminal_output);
             if let Some(status) = self.process.child.try_wait().unwrap() {
                 assert!(status.success(), "client exit: {status:?}");
                 return;

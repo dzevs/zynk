@@ -31,12 +31,27 @@ ALLOWED_PLATFORM_CFG_ITEMS = {
      'all(target_os="macos",target_arch="aarch64"),))'),
     ("src/platform/mod.rs", "cfg", 'not(all(target_os="macos",target_arch="aarch64"))'),
     ("src/platform/mod.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
+    ("src/api/schema/plugins.rs", "cfg!", 'target_os="macos"'),
+    ("src/api/server.rs", "cfg!", 'target_os="linux"'),  # Socket credential tests.
+    ("src/remote/attach.rs", "cfg", 'target_os="macos"'),  # Remote script fixtures.
+    ("src/remote/attach.rs", "cfg", 'target_os="linux"'),
+    ("src/remote/attach.rs", "cfg", 'all(target_os="macos",not(test))'),
+    ("src/remote/attach.rs", "cfg", 'all(target_os="macos",test)'),
+    ("src/remote/attach.rs", "cfg", 'any(target_os="linux",test)'),
+    ("src/remote/attach.rs", "cfg!", 'target_os="macos"'),
+    ("src/remote/linux_artifact.rs", "cfg", 'target_os="linux"'),
+    ("src/remote/linux_artifact.rs", "cfg", 'any(target_os="linux",test)'),
+    ("src/remote/linux_artifact.rs", "cfg", 'target_os="macos"'),
+    ("src/workspace/git/status.rs", "cfg!", 'target_os="macos"'),  # APFS fixtures.
     ("tests/auto_detect.rs", "cfg", 'target_os="linux"'),
     ("tests/auto_detect.rs", "cfg", 'target_os="macos"'),
     ("tests/zynk_receipt.rs", "cfg", 'all(target_os="macos",target_arch="aarch64")'),
     ("tests/zynk_receipt.rs", "cfg!", 'all(target_os="macos",target_arch="aarch64")'),
+    ("tests/zynk_receipt.rs", "cfg!", 'target_os="macos"'),
     ("tests/live_handoff.rs", "cfg", 'target_os="linux"'),
     ("tests/live_handoff.rs", "cfg", 'target_os="macos"'),
+    ("tests/cli_wrapper.rs", "cfg!", 'target_os="macos"'),
+    ("tests/client_image_drop.rs", "cfg!", 'target_os="macos"'),
     ("tests/support/mod.rs", "cfg", 'target_os="linux"'),
     ("tests/support/mod.rs", "cfg", 'target_os="macos"'),
 }

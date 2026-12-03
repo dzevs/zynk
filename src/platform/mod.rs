@@ -369,7 +369,11 @@ fn terminate_and_reap_child_until(
     deadline: Option<std::time::Instant>,
 ) -> std::io::Result<std::process::ExitStatus> {
     let mut termination_error = terminate_process_group
-        .then(|| kill_process_group(child.id()).err())
+        .then(|| {
+            kill_process_group(child.id())
+                .err()
+                .filter(|error| deadline.is_none() || !dormant_process_group(error, child.id()))
+        })
         .flatten();
     if let Err(err) = child.kill() {
         if err.kind() != std::io::ErrorKind::InvalidInput {

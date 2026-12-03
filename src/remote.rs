@@ -2,6 +2,7 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 mod attach;
 mod host_unix;
+mod linux_artifact;
 
 pub(crate) use attach::*;
 pub(crate) use host_unix::run_remote_client_bridge;

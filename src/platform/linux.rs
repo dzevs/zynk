@@ -295,6 +295,14 @@ pub(crate) const fn pane_authority_unavailable_reason() -> Option<&'static str> 
     None
 }
 
+pub(crate) fn socket_recv_timeout_rejected_after_close(_: &std::io::Error) -> bool {
+    false
+}
+
+pub(super) fn process_group_only_has_zombies(_: u32) -> bool {
+    false
+}
+
 fn foreground_job_with(
     observed_group: Option<u32>,
     mode: impl FnOnce() -> ProcessDetectionMode,

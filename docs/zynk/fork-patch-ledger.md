@@ -8539,9 +8539,13 @@ unchanged Linux `renameat2(RENAME_NOREPLACE)`; and shares the Unix bounded
 child validator and cleanup loop across both targets. The PTY and dirty-query
 fixtures exercise native descriptor and child-state facts. The Linux and
 macOS CI lanes check the same source SHA, with a Mach-O minimum of 15.0.
-No vendor or Cargo.lock change. Darwin pane-bound socket requests fail
+The vendor bytes are unchanged. Darwin links only the Ghostty archive; the
+relocated executable launches with an empty environment and only system dylibs.
+The macOS-only ELF reader and temporary-file dependency bind SSH validation,
+digest and upload to one held Linux image before replacement on the Linux host.
+Darwin pane-bound socket requests fail
 closed with `caller_outside_pane` until M0b; this is not release acceptance.
-The aarch64-apple-darwin-only nextest override names the 102 cases requiring
+The aarch64-apple-darwin-only nextest override names the 103 cases requiring
 positive ADR 0014 authorization, including direct fixture dependencies.
 The native refusal test exercises the socket handlers and verifies that
 no receipt or further delivery event is stored. M0b must remove the override.

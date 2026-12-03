@@ -221,11 +221,18 @@ fn process_group_exists(process_group_id: u32) -> io::Result<bool> {
         return Ok(true);
     }
     let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
+    if err.raw_os_error() == Some(libc::ESRCH)
+        || dormant_process_group(&err, process_group_id as u32)
+    {
         Ok(false)
     } else {
         Err(err)
     }
+}
+
+pub(super) fn dormant_process_group(error: &io::Error, process_group_id: u32) -> bool {
+    error.raw_os_error() == Some(libc::EPERM)
+        && super::process_group_only_has_zombies(process_group_id)
 }
 
 struct NonblockingPipe<R> {

@@ -597,9 +597,20 @@ fn with_timed_read_setup<T>(
     match setup {
         Ok(()) => {
             let result = read(stream, ReadWait::SocketTimeout);
-            finish_timed_read(result, || stream.set_recv_timeout(None))
+            finish_timed_read(result, || {
+                stream.set_recv_timeout(None).or_else(|err| {
+                    if crate::platform::socket_recv_timeout_rejected_after_close(&err) {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                })
+            })
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported
+                || crate::platform::socket_recv_timeout_rejected_after_close(&err) =>
+        {
             stream.set_nonblocking(true)?;
             let result = read(stream, ReadWait::Poll(PollBackoff::new()));
             finish_timed_read(result, || stream.set_nonblocking(false))
@@ -842,6 +853,25 @@ mod tests {
                 m836_timeout(&stream),
                 if outcome == 0 { installed } else { None }
             );
+        }
+    }
+
+    #[test]
+    fn timed_reads_preserve_buffered_bytes_when_peer_closes() {
+        for close_before_read in [true, false] {
+            let (mut peer, mut stream, _path) = local_stream_pair("buffered-close");
+            peer.write_all(b"Z").unwrap();
+            let mut peer = Some(peer);
+            if close_before_read {
+                drop(peer.take());
+            }
+            let result = with_timed_reads(&mut stream, |stream, _| {
+                let mut byte = [0];
+                stream.read_exact(&mut byte)?;
+                drop(peer.take());
+                Ok(Some(byte))
+            });
+            assert_eq!(result.unwrap(), Some(*b"Z"));
         }
     }
 

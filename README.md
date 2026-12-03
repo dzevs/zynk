@@ -146,6 +146,8 @@ Remote attach reuses one managed SSH connection by default, preserves the underl
 diagnostic, discovers package-manager and canonical mise installs, and installs helpers with an atomic
 POSIX-shell replacement. Bridge streams return to blocking mode before forwarding. The remote host must run
 the same reviewed Linux x86_64 source build; these conveniences do not weaken the existing custody checks.
+From macOS, set `ZYNK_REMOTE_BINARY` to a reviewed Linux x86_64 executable built from the same clean
+commit as your client. zynk verifies the held image without trying to execute the Linux file on macOS.
 
 Removing a linked worktree returns focus to its surviving parent workspace in
 the same worktree group, even if another workspace became active during removal.

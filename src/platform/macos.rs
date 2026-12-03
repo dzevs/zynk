@@ -27,6 +27,48 @@ pub(crate) const fn pane_authority_unavailable_reason() -> Option<&'static str> 
     Some("macOS cannot yet prove the socket caller's pane-tree identity (ADR 0014)")
 }
 
+pub(crate) fn socket_recv_timeout_rejected_after_close(error: &io::Error) -> bool {
+    // XNU rejects SO_RCVTIMEO on a disconnected Unix stream, even while it
+    // still has buffered bytes. The caller supplies a known-valid timeval.
+    error.raw_os_error() == Some(libc::EINVAL)
+}
+
+pub(super) fn process_group_only_has_zombies(group: u32) -> bool {
+    fn snapshot(group: u32) -> Option<Vec<u32>> {
+        // A full buffer is ambiguous, and proc_listpids reports both an
+        // empty list and an error as zero. Check this thread's errno.
+        let mut pids = [0i32; 128];
+        let size = std::mem::size_of_val(&pids) as libc::c_int;
+        let errno = unsafe { libc::__error() };
+        let previous = unsafe { errno.read() };
+        unsafe { errno.write(0) };
+        let len =
+            unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), size) };
+        let failed = unsafe { errno.replace(previous) } != 0;
+        if failed || !(0..size).contains(&len) || len % size_of::<i32>() as i32 != 0 {
+            return None;
+        }
+        pids[..len as usize / size_of::<i32>()]
+            .iter()
+            .map(|&pid| u32::try_from(pid).ok().filter(|&pid| pid > 0))
+            .collect()
+    }
+
+    let Some(before) = snapshot(group) else {
+        return false;
+    };
+    let zombies: Vec<_> = before
+        .into_iter()
+        .filter(|&pid| {
+            process_bsdinfo_with_zombies(pid, true)
+                .is_some_and(|info| info.pbi_pgid == group && info.pbi_status == libc::SZOMB)
+        })
+        .collect();
+    // Recheck membership after the observations. A listed zombie cannot
+    // fork or join another group, but init may have reaped it by now.
+    snapshot(group).is_some_and(|after| after.iter().all(|pid| zombies.contains(pid)))
+}
+
 pub(crate) fn atomic_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both pointers name valid NUL-terminated paths for this call.

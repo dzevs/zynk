@@ -26,11 +26,14 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> io::Result<()> {
 }
 
 pub(crate) fn file_sha256(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    reader_sha256(File::open(path)?)
+}
+
+pub(crate) fn reader_sha256(mut reader: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }

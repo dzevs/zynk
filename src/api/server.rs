@@ -963,16 +963,24 @@ mod tests {
                 if lf {
                     bytes.push(b'\n');
                 }
-                let mut socket = m827_queued_stream(&bytes);
-                let result = super::pane_graphics_stream::read_line(
-                    &mut socket,
-                    &running,
-                    &active,
-                    cap,
-                    Duration::from_secs(1),
-                    Duration::from_secs(2),
-                )
-                .map_err(|e| e.kind());
+                let (mut client, mut socket) = m827_socket_pair();
+                // The 64 KiB case exceeds the Darwin socket's send buffer.
+                let data = bytes.as_slice();
+                let result = std::thread::scope(|scope| {
+                    let sender = scope.spawn(move || client.write_all(data));
+                    let result = super::pane_graphics_stream::read_line(
+                        &mut socket,
+                        &running,
+                        &active,
+                        cap,
+                        Duration::from_secs(1),
+                        Duration::from_secs(2),
+                    )
+                    .map_err(|e| e.kind());
+                    drop(socket);
+                    sender.join().unwrap().unwrap();
+                    result
+                });
                 let expected = if bytes.len() > cap {
                     Err(io::ErrorKind::InvalidData)
                 } else if lf {

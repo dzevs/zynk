@@ -295,16 +295,20 @@ mod tests {
         let target = unsafe { libc::pthread_self() };
         let done = AtomicBool::new(false);
         let (result, elapsed) = std::thread::scope(|scope| {
-            let sender = scope.spawn(|| {
-                for _ in 0..20 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if done.load(Ordering::Acquire) {
+            let (ready, ready_rx) = std::sync::mpsc::sync_channel(0);
+            let done_ref = &done;
+            let sender = scope.spawn(move || {
+                ready.send(()).unwrap();
+                for _ in 0..64 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if done_ref.load(Ordering::Acquire) {
                         break;
                     }
                     // Only this test thread is signalled; no process-wide kill.
                     assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGUSR1) }, 0);
                 }
             });
+            ready_rx.recv().unwrap();
             let start = Instant::now();
             let result = poll_pty_and_wake(
                 socket.as_raw_fd(),
