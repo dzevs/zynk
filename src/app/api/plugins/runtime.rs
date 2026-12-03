@@ -140,7 +140,19 @@ impl App {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn();
-            let finished = match child {
+            let (status, stdout, stderr) = match child {
+                Ok(mut child) if is_startup => {
+                    let output = crate::platform::wait_for_plugin_startup(
+                        &mut child,
+                        PLUGIN_STARTUP_TIMEOUT,
+                        PLUGIN_COMMAND_OUTPUT_MAX_BYTES,
+                    );
+                    (
+                        output.status,
+                        format_startup_output(&output.stdout),
+                        format_startup_output(&output.stderr),
+                    )
+                }
                 Ok(mut child) => {
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
@@ -154,81 +166,38 @@ impl App {
                             read_capped_plugin_output(stderr, PLUGIN_COMMAND_OUTPUT_MAX_BYTES)
                         })
                     });
-                    match crate::platform::wait_for_bounded_child(
+                    let status = crate::platform::wait_for_bounded_child(
                         &mut child,
                         crate::platform::BoundedChildWaitOptions {
-                            timeout: is_startup.then_some(PLUGIN_STARTUP_TIMEOUT),
-                            terminate_process_group: is_startup,
+                            timeout: None,
+                            terminate_process_group: false,
                             cancel: None,
                         },
-                    ) {
-                        Ok(crate::platform::BoundedChildWait::Exited(status)) => {
-                            crate::events::AppEvent::PluginCommandFinished {
-                                log_id,
-                                finished_unix_ms: current_unix_ms(),
-                                exit_code: status.code(),
-                                stdout: stdout_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                stderr: stderr_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                error: None,
-                            }
-                        }
-                        Ok(crate::platform::BoundedChildWait::TimedOut(status)) => {
-                            crate::events::AppEvent::PluginCommandFinished {
-                                log_id,
-                                finished_unix_ms: current_unix_ms(),
-                                exit_code: status.code(),
-                                stdout: stdout_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                stderr: stderr_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                error: Some(format!(
-                                    "plugin startup command timed out after {} ms",
-                                    PLUGIN_STARTUP_TIMEOUT.as_millis()
-                                )),
-                            }
-                        }
-                        Ok(crate::platform::BoundedChildWait::Cancelled(status)) => {
-                            crate::events::AppEvent::PluginCommandFinished {
-                                log_id,
-                                finished_unix_ms: current_unix_ms(),
-                                exit_code: status.code(),
-                                stdout: stdout_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                stderr: stderr_reader
-                                    .and_then(|reader| reader.join().ok())
-                                    .unwrap_or_default(),
-                                error: Some("plugin command was cancelled".to_string()),
-                            }
-                        }
-                        Err(err) => crate::events::AppEvent::PluginCommandFinished {
-                            log_id,
-                            finished_unix_ms: current_unix_ms(),
-                            exit_code: None,
-                            stdout: stdout_reader
-                                .and_then(|reader| reader.join().ok())
-                                .unwrap_or_default(),
-                            stderr: stderr_reader
-                                .and_then(|reader| reader.join().ok())
-                                .unwrap_or_default(),
-                            error: Some(err.to_string()),
-                        },
-                    }
+                    )
+                    .map(|outcome| match outcome {
+                        crate::platform::BoundedChildWait::Exited(status)
+                        | crate::platform::BoundedChildWait::TimedOut(status)
+                        | crate::platform::BoundedChildWait::Cancelled(status) => status,
+                    });
+                    (
+                        status,
+                        stdout_reader
+                            .and_then(|reader| reader.join().ok())
+                            .unwrap_or_default(),
+                        stderr_reader
+                            .and_then(|reader| reader.join().ok())
+                            .unwrap_or_default(),
+                    )
                 }
-                Err(err) => crate::events::AppEvent::PluginCommandFinished {
-                    log_id,
-                    finished_unix_ms: current_unix_ms(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    error: Some(err.to_string()),
-                },
+                Err(err) => (Err(err), String::new(), String::new()),
+            };
+            let finished = crate::events::AppEvent::PluginCommandFinished {
+                log_id,
+                finished_unix_ms: current_unix_ms(),
+                exit_code: status.as_ref().ok().and_then(|status| status.code()),
+                stdout,
+                stderr,
+                error: status.err().map(|err| err.to_string()),
             };
             let _ = event_tx.blocking_send(finished);
         });
@@ -365,7 +334,16 @@ pub(super) fn read_capped_plugin_output(mut reader: impl Read, cap: usize) -> St
             Err(_) => break,
         }
     }
-    let mut output = String::from_utf8_lossy(&kept).into_owned();
+    format_plugin_output(&kept, cap, truncated)
+}
+
+fn format_startup_output(bytes: &[u8]) -> String {
+    let cap = PLUGIN_COMMAND_OUTPUT_MAX_BYTES;
+    format_plugin_output(&bytes[..bytes.len().min(cap)], cap, bytes.len() > cap)
+}
+
+fn format_plugin_output(bytes: &[u8], cap: usize, truncated: bool) -> String {
+    let mut output = String::from_utf8_lossy(bytes).into_owned();
     if truncated {
         output.push_str(&format!(
             "\n[zynk truncated plugin output after {cap} bytes]"
@@ -422,25 +400,17 @@ mod tests {
         command
             .args(["-c", "sleep 5 & wait"])
             .process_group(0)
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
         let started = std::time::Instant::now();
-        let outcome = crate::platform::wait_for_bounded_child(
-            &mut child,
-            crate::platform::BoundedChildWaitOptions {
-                timeout: Some(Duration::from_millis(30)),
-                terminate_process_group: true,
-                cancel: None,
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            outcome,
-            crate::platform::BoundedChildWait::TimedOut(_)
-        ));
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).unwrap();
+        let output =
+            crate::platform::wait_for_plugin_startup(&mut child, Duration::from_millis(30), 64);
+        assert_eq!(
+            output.status.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(output.stdout.is_empty());
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(child.try_wait().unwrap().is_some());
     }

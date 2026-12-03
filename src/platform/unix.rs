@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{
-    read_limited_reader, terminate_and_reap_child_until, BoundedChildOutput,
+    read_limited_reader, reap_child_until, terminate_and_reap_child_until, BoundedChildOutput,
     BoundedChildOutputError, BoundedChildOutputOptions, ChildCleanupFailure, ClipboardCommand,
     LimitedRead, RemoteSshConfigPaths, Signal,
 };
@@ -321,6 +321,47 @@ impl<R: AsRawFd + Read> NonblockingPipe<R> {
             LimitedRead::Complete(self.bytes)
         }
     }
+
+    fn drain_startup(&mut self, deadline: Instant) -> io::Result<()> {
+        let mut buffer = [0_u8; 8192];
+        while !self.eof && Instant::now() < deadline {
+            match self.reader.read(&mut buffer) {
+                Ok(0) => self.eof = true,
+                Ok(count) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let remaining = self
+                        .max_bytes
+                        .saturating_add(1)
+                        .saturating_sub(self.bytes.len());
+                    self.bytes
+                        .extend_from_slice(&buffer[..count.min(remaining)]);
+                    // Keep one byte as the truncation marker, then discard at most
+                    // one chunk per pass so noisy output cannot delay the exit check.
+                    if count >= remaining {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_fd(&self) -> libc::pollfd {
+        libc::pollfd {
+            fd: if self.eof {
+                -1
+            } else {
+                self.reader.as_raw_fd()
+            },
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +459,140 @@ pub(super) fn group_cleanup_outcome(
 
 fn poll_timeout(remaining: Duration) -> libc::c_int {
     remaining.as_millis().clamp(1, 10) as libc::c_int
+}
+
+pub(crate) struct PluginStartupOutput {
+    pub status: io::Result<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub(crate) fn wait_for_plugin_startup(
+    child: &mut Child,
+    timeout: Duration,
+    output_limit: usize,
+) -> PluginStartupOutput {
+    let deadline = Instant::now() + timeout;
+    let pipes = child
+        .stdout
+        .take()
+        .zip(child.stderr.take())
+        .ok_or_else(|| io::Error::other("plugin startup output pipes missing"))
+        .and_then(|(stdout, stderr)| {
+            Ok((
+                NonblockingPipe::new(stdout, output_limit)?,
+                NonblockingPipe::new(stderr, output_limit)?,
+            ))
+        });
+    let (observation, stdout, stderr) = match pipes {
+        Ok((mut stdout, mut stderr)) => {
+            let result = collect_startup_output(child, &mut stdout, &mut stderr, deadline);
+            (result, stdout.bytes, stderr.bytes)
+        }
+        Err(err) => (Err(err), Vec::new(), Vec::new()),
+    };
+    // The pipe ends are closed before either reap path. A zero exit observed
+    // before the bound remains success even when a daemon keeps a pipe open.
+    let status = finish_plugin_startup(child, observation).map_err(|err| {
+        if err.kind() == io::ErrorKind::TimedOut {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "plugin startup command timed out after {} ms",
+                    timeout.as_millis()
+                ),
+            )
+        } else {
+            err
+        }
+    });
+    PluginStartupOutput {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+fn collect_startup_output(
+    child: &Child,
+    stdout: &mut NonblockingPipe<ChildStdout>,
+    stderr: &mut NonblockingPipe<ChildStderr>,
+    deadline: Instant,
+) -> io::Result<ChildExitObservation> {
+    let mut observation = None;
+    loop {
+        if Instant::now() >= deadline {
+            return observation.ok_or_else(|| io::ErrorKind::TimedOut.into());
+        }
+        if observation.is_none() {
+            match observe_child_exit_without_reaping(child) {
+                Ok(exit) => observation = exit,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        stdout.drain_startup(deadline)?;
+        stderr.drain_startup(deadline)?;
+        if let Some(exit) = observation {
+            if exit == ChildExitObservation::Failure || (stdout.eof && stderr.eof) {
+                return Ok(exit);
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        let mut fds = [stdout.poll_fd(), stderr.poll_fd()];
+        // SAFETY: fds contains the live pipe descriptors and is writable by poll.
+        if unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                poll_timeout(remaining),
+            )
+        } < 0
+        {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        } else if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+            return Err(io::Error::other("invalid plugin startup output descriptor"));
+        }
+    }
+}
+
+fn finish_plugin_startup(
+    child: &mut Child,
+    observation: io::Result<ChildExitObservation>,
+) -> io::Result<std::process::ExitStatus> {
+    let cleanup_deadline = Instant::now() + Duration::from_millis(250);
+    let original_error = match observation {
+        Ok(ChildExitObservation::Success) => {
+            match reap_child_until(child, Some(cleanup_deadline)) {
+                Ok(status) => return Ok(status),
+                Err(err) => Some(err),
+            }
+        }
+        Ok(ChildExitObservation::Failure) => None,
+        Err(err) => Some(err),
+    };
+    if original_error
+        .as_ref()
+        .is_some_and(|err| err.raw_os_error() == Some(libc::ECHILD))
+    {
+        // Without the waitable leader there is no longer custody of its PGID.
+        return Err(io::Error::from_raw_os_error(libc::ECHILD));
+    }
+    let status =
+        terminate_and_reap_child_until(child, true, Some(cleanup_deadline)).map_err(|err| {
+            io::Error::other(format!(
+                "plugin startup cleanup {:?}: {}",
+                err.stage, err.source
+            ))
+        })?;
+    original_error.map_or(Ok(status), Err)
 }
 
 pub(crate) fn wait_for_bounded_child_output<T>(
@@ -619,26 +794,7 @@ pub(crate) fn wait_for_bounded_child_output<T>(
             );
         }
 
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: if stdout.eof {
-                    -1
-                } else {
-                    stdout.reader.as_raw_fd()
-                },
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if stderr.eof {
-                    -1
-                } else {
-                    stderr.reader.as_raw_fd()
-                },
-                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            },
-        ];
+        let mut poll_fds = [stdout.poll_fd(), stderr.poll_fd()];
         let timeout = poll_timeout(options.deadline.saturating_duration_since(now));
         let result = unsafe {
             libc::poll(

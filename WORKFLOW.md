@@ -26,7 +26,7 @@ the original reviewers; transferring implementation ownership never approves inh
 2. No "ready to merge" claim until every gate required by the confirmed tier approves.
 3. Pi must not edit source files or write code; Pi coordinates and verifies read-only.
 4. On any gate/check failure: STOP and follow **Stops and cost ceiling** below. Never bypass (`--no-verify` is
-   forbidden). Every check is required — zynk builds for one target (ADR 0013), so there is no informational tier.
+   forbidden). Every check is required, including both native lanes: Linux x86_64 and macOS arm64 (ADR 0016).
 5. Local builds/tests use an isolated `CARGO_TARGET_DIR`, never the live runtime.
    macOS-affecting candidates run `just check` and `just release-audit` natively on macOS at the exact SHA before a hosted push.
 6. The host is shared. Agents coordinate only inside their own project workspace; never pause, schedule around,
@@ -118,14 +118,14 @@ Run whole-tree with `just gate`. On any failure: STOP, fix the root cause, never
 
 A version bump commit, signed `vX.Y.Z` tag, crates.io publish (`cargo publish`), and GitHub release each need a
 separate explicit operator approval. Never tag / release / publish / yank / bump-version / force-push without
-one. Released tags are immutable provenance anchors. zynk builds for Linux x86_64 only (ADR 0013): one target,
-no release artifacts to verify.
+one. Released tags are immutable provenance anchors. ADR 0016 requires native checks on Linux x86_64 and
+macOS arm64. Prebuilt release artifacts remain gated on M0b, R, and operator release approval.
 
 The proven order is bump commit → hosted CI green → signed tag → crates.io publish → GitHub release
 (source-only). Each step is an operator gate. No reviewer machinery runs between these release gates.
 
 **Release gates** (a failure stops the release, never bypassed): `just check` — the same path as CI
-`check-required` (`just check` on Ubuntu); `just gate` (the private-content gates, `gates.yml`); conventional
+`check-required` (`just check` on Ubuntu and macOS); `just gate` (the private-content gates, `gates.yml`); conventional
 commits; tier-required review on exact SHAs; and the operator merge/push gate. Fedora validation is the
 operator's dogfood of a binary built locally from the exact reviewed SHA, recorded in the gate with that SHA,
 the binary's sha256, the version and the exercised session/send/receipt/recovery flows; the installed live

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+**Fixed**
+
+- A failed plugin startup signals its process group before reaping the command. Startup output capture
+  ends by the deadline even if a descendant holds a pipe; a successful startup does not signal the group.
+
 **Removed**
 
 - `zynk update` no longer special-cases Homebrew-managed installs. A binary under a Homebrew-style prefix now

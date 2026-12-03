@@ -870,7 +870,8 @@ fn remote_zynk_from_path(remote_zynk: &RemoteZynk, path: &str) -> Option<RemoteZ
 
 /// Open fd 3 INSIDE the remote shell, hash it, and run every command through that
 /// same descriptor. Atomic pathname replacement cannot change the inode selected.
-/// This trusts the SSH account/kernel and tools, not a hostile in-place writer.
+/// The SSH account, kernel, and tools are trusted. A hostile same-account
+/// process replacing the installed path is outside the custody threat model.
 fn remote_executable_script(remote_zynk: &RemoteZynk, sha256: &str, body: &str) -> String {
     format!(
         r#"test -d /proc/self/fd || {{ printf '%s\n' 'ADR 0013 remote custody requires mounted procfs with /proc/self/fd access' >&2; exit 78; }}

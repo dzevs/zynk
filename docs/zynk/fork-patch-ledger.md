@@ -8561,3 +8561,12 @@ Darwin. Linux retains its Wait classification. Darwin can hide the process
 environment of system executables: an unreadable agent hint is absence, not
 identity. The managed-launch positive fixture keeps its marker visible on a
 user-owned executable and still checks the exact child arguments.
+
+Gate-3 correction (`msg_f9ea06ff459c49b0`): the bounded Unix wait in
+`src/platform/unix.rs` and the plugin runtime keep startup pipe collection inside
+its deadline, signal failed groups before reaping, and leave successful
+groups alone. The plugin tests exercise the completion event and slot release
+with inherited pipes. README, WORKFLOW, SPEC and CHANGELOG reflect the
+Darwin refusals, required checks, and startup policy; the remote attach
+comment documents the same-account trust boundary without changing behavior.
+`tests/build_script_targets.rs` names the ADR 0016 test in its run example.

@@ -24,7 +24,7 @@
 //! ```bash
 //! cargo test --locked --test build_script_targets -- --ignored --nocapture
 //! # or, under nextest:
-//! cargo nextest run --locked --run-ignored all -E 'test(adr_0013)'
+//! cargo nextest run --locked --run-ignored all -E 'test(=adr_0016_compile_error_is_what_an_unsupported_target_reports)'
 //! ```
 //!
 //! The throwaway target directory is created under `$CARGO_TARGET_DIR` (or `target/`) and removed

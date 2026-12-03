@@ -1313,6 +1313,129 @@ command = ["sh", "-c", "printf started > {}"]
     }
 
     #[test]
+    fn failed_plugin_startup_kills_pipe_holder_and_releases_slot() {
+        assert_plugin_startup_with_pipe_holder(7, false);
+    }
+
+    #[test]
+    fn successful_plugin_startup_releases_slot_without_killing_pipe_holder() {
+        assert_plugin_startup_with_pipe_holder(0, true);
+    }
+
+    fn assert_plugin_startup_with_pipe_holder(exit_code: i32, holder_survives: bool) {
+        use crate::api::schema::PluginCommandStatus;
+        use std::time::{Duration, Instant};
+
+        struct Fixture(std::path::PathBuf);
+        impl Fixture {
+            fn holder_pid(&self) -> Option<i32> {
+                std::fs::read_to_string(self.0.join("holder"))
+                    .ok()?
+                    .parse()
+                    .ok()
+                    .filter(|&pid| pid > 1)
+            }
+
+            fn is_live(&self) -> bool {
+                let Some(pid) = self.holder_pid() else {
+                    return false;
+                };
+                let result = std::process::Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .unwrap();
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout)
+                        .trim_start()
+                        .starts_with(|c: char| c != 'Z')
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Some(pid) = self.holder_pid().filter(|_| self.is_live()) {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let mut app = test_app();
+        let fixture = Fixture(unique_temp_path("plugin-startup-pipe"));
+        let plugin_id = format!("example.startup-pipe-{exit_code}");
+        write_manifest_content(
+            &fixture.0,
+            &format!(
+                r#"
+id = "{plugin_id}"
+name = "Startup Pipe Holder"
+version = "0.1.0"
+min_zynk_version = "0.6.10"
+platforms = ["linux", "macos"]
+"#,
+            ),
+        );
+        link_manifest(&mut app, &fixture.0);
+        let plugin = app.state.installed_plugins[&plugin_id].clone();
+        let context = app.current_plugin_context("plugin.startup");
+        let script = r#"/bin/sleep 20 &
+printf %s "$!" > holder.tmp
+/bin/mv holder.tmp holder
+printf stdout
+printf stderr >&2
+exit "$1""#;
+        let started = Instant::now();
+        let log = app
+            .start_plugin_command(
+                &plugin,
+                None,
+                Some("startup".into()),
+                ["/bin/sh", "-c", script, "sh"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain([exit_code.to_string()])
+                    .collect(),
+                &context,
+                None,
+            )
+            .unwrap();
+        assert_eq!(app.state.plugin_commands_in_flight, 1);
+        read_capture_when_ready(&fixture.0.join("holder"), || {});
+        assert!(fixture.holder_pid().is_some(), "missing fixture PID");
+
+        let deadline = started + Duration::from_secs(12);
+        while app.state.plugin_commands_in_flight > 0 && Instant::now() < deadline {
+            app.drain_all_internal_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.state.plugin_commands_in_flight, 0,
+            "PluginCommandFinished did not release the slot before the deadline"
+        );
+        let finished = app
+            .state
+            .plugin_command_logs
+            .iter()
+            .find(|entry| entry.log_id == log.log_id)
+            .unwrap();
+        assert!(matches!(
+            (&finished.status, holder_survives),
+            (PluginCommandStatus::Succeeded, true) | (PluginCommandStatus::Failed, false)
+        ));
+        assert_eq!(finished.exit_code, Some(exit_code));
+        assert_eq!(finished.stdout.as_deref(), Some("stdout"));
+        assert_eq!(finished.stderr.as_deref(), Some("stderr"));
+        assert!(
+            finished.finished_unix_ms.is_some(),
+            "completion event must finish the log"
+        );
+        let kill_deadline = Instant::now() + Duration::from_millis(250);
+        while !holder_survives && fixture.is_live() && Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fixture.is_live(), holder_survives);
+    }
+
+    #[test]
     fn plugin_link_rejects_invalid_github_source_path() {
         let mut app = test_app();
         let root = unique_temp_path("plugin-invalid-source");

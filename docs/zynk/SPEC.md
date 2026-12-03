@@ -507,6 +507,9 @@ streams are restored to blocking mode before forwarding. The SSH host remains Li
 require an explicit reviewed Linux image via `ZYNK_REMOTE_BINARY`, from the client's own clean commit,
 and parse its ELF metadata without running it locally. The same held copy supplies the SHA-256 and
 the transferred bytes; Linux verifies the staged bytes and live metadata before replacing the install.
+Replacement of the install path by a hostile process in the same remote account is outside the threat
+model: zynk refuses unverified bytes for execution or reuse, and any post-promotion verification failure
+aborts attach.
 The split attach/host implementation retains
 private paths, same-source custody, peer checks, cleanup, and no implicit local live-server launch. Test
 fixtures bind HOME, XDG, and inherited `ZYNK_*` variables to sentinel roots and prove that no helper path
@@ -836,10 +839,12 @@ explicit isolated registry root; test code never falls back to the user's live c
 
 Manifest build, action, event, pane, and startup commands are nonempty argv vectors. Arguments are never
 flattened into a shell string. A relative program containing `/` resolves from the plugin root while its
-arguments and environment remain distinct. Startup commands are Linux-filtered, failure-isolated, capped to 32
+arguments and environment remain distinct. Startup commands are platform-filtered, failure-isolated, capped to 32
 concurrent plugin commands and 64 KiB per output stream, and bounded to 10 seconds. They run once per actual
 server process after registry refresh, not during CLI-only linking, restore replay, or handoff import. Startup
-logs redact command argv; one failed hook does not prevent another hook or server readiness.
+logs redact command argv; one failed hook does not prevent another hook or server readiness. A failed startup
+signals its process group before reaping; a successful one leaves its group alone. In both cases output
+capture ends by the startup deadline, even if a descendant still holds a pipe.
 
 `agent.view.set` installs one bounded, typed projection with recursive filters over status, workspace, tab,
 pane, agent kind, seen state, state sequence, or metadata tokens, plus stable sort fields. `agent.view.clear`
