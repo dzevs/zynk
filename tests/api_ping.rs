@@ -1030,17 +1030,46 @@ fn assert_new_terminal_cwd_follow(leader_matches_shell: bool) {
             (helper, leader, leader, helper_cwd.clone()),
         ]
     );
-    let reported = call("pane.get", serde_json::json!({"pane_id": pane_id}));
-    assert_eq!(reported["pane"]["cwd"], shell_cwd.to_str().unwrap());
-    assert_eq!(
-        reported["pane"]["foreground_cwd"],
-        if leader_matches_shell {
-            helper_cwd.to_str().unwrap()
-        } else {
-            leader_cwd.to_str().unwrap()
-        },
-        "{observed:?}"
-    );
+    let expected_foreground = if leader_matches_shell {
+        &helper_cwd
+    } else {
+        &leader_cwd
+    };
+    assert_ne!(expected_foreground, &shell_cwd, "{observed:?}");
+    let expected_foreground = expected_foreground.to_str().unwrap();
+    let request = serde_json::json!({
+        "id": "follow", "method": "pane.get", "params": {"pane_id": pane_id},
+    })
+    .to_string();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut last_foreground = serde_json::Value::Null;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "expected foreground CWD {expected_foreground:?}; last={last_foreground}; {observed:?}"
+        );
+        let mut reader = JsonLineReader::connect(&socket);
+        reader.send_line(&request);
+        let response = reader.try_read_json_line(remaining).unwrap_or_else(|| {
+            panic!("no pane.get response; expected {expected_foreground:?}; last={last_foreground}; {observed:?}")
+        });
+        assert!(response.get("error").is_none(), "{response}; {observed:?}");
+        let pane = &response["result"]["pane"];
+        assert_eq!(pane["cwd"], shell_cwd.to_str().unwrap(), "{observed:?}");
+        last_foreground = pane["foreground_cwd"].clone();
+        if last_foreground.as_str() == Some(expected_foreground) {
+            break;
+        }
+        // Only the nonleader observation reads the warm membership cache.
+        assert!(
+            leader_matches_shell,
+            "expected leader CWD {expected_foreground:?}; last={last_foreground}; {observed:?}"
+        );
+        thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
     let other = call(
         "workspace.create",
         serde_json::json!({"cwd": other_cwd, "focus": true}),

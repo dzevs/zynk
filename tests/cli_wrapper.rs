@@ -1311,6 +1311,13 @@ fn run_shell_hook_with_env(
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    stream.set_read_timeout(Some(remaining)).unwrap();
+                    stream.set_write_timeout(Some(remaining)).unwrap();
                     let mut line = String::new();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     reader.read_line(&mut line).unwrap();
@@ -6047,6 +6054,7 @@ fn mock_event_wait_cli(response: serde_json::Value) -> (serde_json::Value, std::
                     Err(err) => panic!("mock accept: {err}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
@@ -6561,6 +6569,7 @@ fn m835_scripted_cli_with_env(
                     }
                     Err(e) => panic!("compat accept: {e}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut line = String::new();
@@ -6806,6 +6815,7 @@ fn m835_f4_refusal(verb: &[&str], late: bool, wrong_protocol: u32) {
                     }
                     Err(e) => panic!("F4 accept: {e}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut line = String::new();
@@ -8073,6 +8083,7 @@ where
                     }
                     Err(err) => panic!("m839 accept: {err}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();

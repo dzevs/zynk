@@ -1480,6 +1480,11 @@ fn live_handoff_preserves_python_http_server() {
         .unwrap()
         .to_string();
 
+    let python = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
     assert_ok(request(
         &api_socket,
         serde_json::json!({
@@ -1487,7 +1492,7 @@ fn live_handoff_preserves_python_http_server() {
             "method": "pane.send_input",
             "params": {
                 "pane_id": pane_id,
-                "text": format!("python3 -m http.server {port} --bind 127.0.0.1"),
+                "text": format!("{python} -m http.server {port} --bind 127.0.0.1"),
                 "keys": ["Enter"]
             }
         }),

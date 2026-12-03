@@ -135,10 +135,14 @@ impl Fixture {
                 let started = Instant::now();
                 let mut request = None;
                 let mut decoy_connections = 0;
-                while !done.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(8) {
+                while !done.load(Ordering::Acquire) {
+                    if request.is_none() && started.elapsed() >= Duration::from_secs(8) {
+                        break;
+                    }
                     if let Some(accepted) = api.as_ref().map(UnixListener::accept) {
                         match accepted {
                             Ok((mut stream, _)) if request.is_none() => {
+                                stream.set_nonblocking(false).unwrap();
                                 stream
                                     .set_read_timeout(Some(Duration::from_secs(3)))
                                     .unwrap();

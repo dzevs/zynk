@@ -3751,15 +3751,31 @@ mod tests {
         assert_eq!(fresh_runtime.foreground_process_observation(), None);
     }
 
+    const NATIVE_PROBE_CHILD: &str = "ZYNK_TEST_NATIVE_PROBE_CHILD";
+
     async fn runtime_with_native_probe_child() -> (PaneRuntime, mpsc::Receiver<AppEvent>) {
         let (events, rx) = mpsc::channel(16);
+        // Darwin can hide the environment of system binaries such as /bin/sleep.
+        // Run the same user-owned fixture on both platforms.
+        let argv = [
+            std::env::current_exe()
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            "--exact".into(),
+            "pane::tests::spawn_detector_records_native_owner_process_proof".into(),
+        ];
         let runtime = PaneRuntime::spawn_argv_command(
             PaneId::alloc(),
             24,
             80,
             std::env::current_dir().unwrap(),
-            &["/bin/sleep".into(), "30".into()],
-            &PaneLaunchEnv::from_extra(vec![("ZYNK_AGENT".into(), "claude".into())]),
+            &argv,
+            &PaneLaunchEnv::from_extra(vec![
+                ("ZYNK_AGENT".into(), "claude".into()),
+                (NATIVE_PROBE_CHILD.into(), "1".into()),
+            ]),
             AgentDetection::Enabled,
             0,
             crate::terminal_theme::TerminalTheme::default(),
@@ -3822,6 +3838,10 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_detector_records_native_owner_process_proof() {
+        if std::env::var(NATIVE_PROBE_CHILD).as_deref() == Ok("1") {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
         let (runtime, _rx) = runtime_with_native_probe_child().await;
         wait_for_native_owner_proof(&runtime).await;
         let pid = runtime.child_pid.load(Ordering::Acquire);
