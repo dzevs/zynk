@@ -1691,10 +1691,7 @@ fn ssh_sh_output(ssh: &(impl RemoteSshConnection + ?Sized), script: &str) -> io:
     }
     #[cfg(test)]
     if let Some(env) = SSH_SCRIPT_ENV.with(|slot| slot.borrow_mut().take()) {
-        return Command::new("/bin/sh")
-            .args(["-c", script])
-            .envs(env)
-            .output();
+        return tests::execute_remote_fixture(script, &env);
     }
     // Feed POSIX bootstrap scripts to /bin/sh so the user's login shell only
     // has to parse a simple executable invocation.
@@ -1720,14 +1717,18 @@ fn ssh_sh_output(ssh: &(impl RemoteSshConnection + ?Sized), script: &str) -> io:
 }
 
 fn remote_bridge_command(remote_zynk: &RemoteZynk, session_name: &str) -> io::Result<String> {
+    let script = remote_bridge_script(remote_zynk, session_name)?;
+    Ok(format!("exec /bin/sh -c {}", shell_quote(&script)))
+}
+
+fn remote_bridge_script(remote_zynk: &RemoteZynk, session_name: &str) -> io::Result<String> {
     let mut command = "exec /proc/self/fd/3".to_string();
     if session_name != crate::session::DEFAULT_SESSION_NAME {
         command.push_str(" --session ");
         command.push_str(&shell_quote(session_name));
     }
     command.push_str(" remote-client-bridge");
-    let script = prepared_remote_script(remote_zynk, &command)?;
-    Ok(format!("exec /bin/sh -c {}", shell_quote(&script)))
+    prepared_remote_script(remote_zynk, &command)
 }
 
 fn reattach_command(
@@ -2989,6 +2990,61 @@ mod tests {
         remote: RemoteZynk,
     }
 
+    pub(super) fn execute_remote_fixture(
+        script: &str,
+        env: &[(String, String)],
+    ) -> io::Result<Output> {
+        #[cfg(target_os = "macos")]
+        if script.lines().any(|line| line.starts_with("exec 3<")) {
+            use std::os::unix::fs::DirBuilderExt as _;
+            struct PrivateCopy(PathBuf);
+            impl Drop for PrivateCopy {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("zr-{}-{stamp}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            let private = PrivateCopy(path);
+
+            // Darwin runs the same hash-before-execution shell logic, using a copy
+            // from the opened fd to emulate Linux's executable procfs view.
+            let mut adapted = String::from(
+                "if ! command -v sha256sum >/dev/null; then sha256sum() { /usr/bin/shasum -a 256 \"$@\"; }; fi\n",
+            );
+            for line in script.lines() {
+                let line = line
+                    .replace("test -d /proc/self/fd ", "test -d /dev/fd ")
+                    .replace("\"/proc/$$/fd/3\"", "\"$ZYNK_TEST_REMOTE_HELD\"")
+                    .replace("/proc/self/fd/3", "\"$ZYNK_TEST_REMOTE_HELD\"");
+                adapted.push_str(&line);
+                adapted.push('\n');
+                if line.starts_with("exec 3<") {
+                    adapted.push_str("/bin/cat <&3 >\"$ZYNK_TEST_REMOTE_HELD\" && /bin/chmod 500 \"$ZYNK_TEST_REMOTE_HELD\" || exit 78\n");
+                }
+            }
+            return Command::new("/bin/sh")
+                .args(["-c", &adapted])
+                .envs(
+                    env.iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .env("ZYNK_TEST_REMOTE_HELD", private.0.join("held"))
+                .output();
+        }
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .envs(
+                env.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .output()
+    }
+
     impl RemoteStatusFixture {
         fn new(status: serde_json::Value) -> Self {
             let path = write_fake_zynk("install-decision", "unused");
@@ -3022,6 +3078,19 @@ mod tests {
             });
             confirm_remote_install_with_running_server("isolated-shell", &self.remote, enabled)
         }
+
+        fn assert_only_status_used_held_image(&self) {
+            let calls = fs::read_to_string(&self.calls).unwrap();
+            let lines: Vec<_> = calls.lines().collect();
+            assert_eq!(lines.len(), 2, "{calls:?}");
+            assert_eq!(lines[1], "status server --json", "{calls:?}");
+            if cfg!(target_os = "macos") {
+                assert!(lines[0].ends_with("/held"), "{calls:?}");
+                assert_ne!(Path::new(lines[0]), self.path);
+            } else {
+                assert_eq!(lines[0], "/proc/self/fd/3");
+            }
+        }
     }
 
     impl Drop for RemoteStatusFixture {
@@ -3053,11 +3122,7 @@ mod tests {
                         "{error}"
                     );
                 }
-                assert_eq!(
-                    fs::read_to_string(&fixture.calls).unwrap(),
-                    "/proc/self/fd/3\nstatus server --json\n",
-                    "decision may query only the pinned executable; no stop/install/handoff"
-                );
+                fixture.assert_only_status_used_held_image();
             }
         }
         let fixture = RemoteStatusFixture::new(serde_json::json!({
@@ -3068,10 +3133,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("approve stopping"));
-        assert_eq!(
-            fs::read_to_string(&fixture.calls).unwrap(),
-            "/proc/self/fd/3\nstatus server --json\n"
-        );
+        fixture.assert_only_status_used_held_image();
     }
 
     #[test]
@@ -3306,7 +3368,12 @@ mod tests {
             let tools = root.join("tools");
             fs::create_dir(&tools).unwrap();
             let hasher = tools.join("sha256sum");
-            fs::write(&hasher, "#!/bin/sh\nif test \"$HASH_FAIL\" = 1; then exit 42; fi\n/usr/bin/sha256sum \"$@\" || exit $?\nif test \"$SWAP_AFTER_HASH\" = 1 && test -e \"$REPLACEMENT\"; then mv -- \"$REPLACEMENT\" \"$TARGET\"; fi\n").unwrap();
+            let hash_command = if cfg!(target_os = "macos") {
+                "/usr/bin/shasum -a 256"
+            } else {
+                "/usr/bin/sha256sum"
+            };
+            fs::write(&hasher, format!("#!/bin/sh\nif test \"$HASH_FAIL\" = 1; then exit 42; fi\n{hash_command} \"$@\" || exit $?\nif test \"$SWAP_AFTER_HASH\" = 1 && test -e \"$REPLACEMENT\"; then mv -- \"$REPLACEMENT\" \"$TARGET\"; fi\n")).unwrap();
             fs::set_permissions(&hasher, fs::Permissions::from_mode(0o755)).unwrap();
             let env = vec![
                 ("PATH".into(), format!("{}:/usr/bin:/bin", tools.display())),
@@ -3340,6 +3407,16 @@ mod tests {
                 remote_binary_is_the_reviewed_one("isolated-shell", &self.remote, &self.custody)
                     .unwrap()
             }
+        }
+
+        fn run_bridge(&self, session_name: &str) -> Output {
+            let command = if cfg!(target_os = "macos") {
+                remote_bridge_script(&self.remote, session_name)
+            } else {
+                remote_bridge_command(&self.remote, session_name)
+            }
+            .unwrap();
+            execute_remote_fixture(&command, &self.env).unwrap()
         }
     }
 
@@ -3399,13 +3476,7 @@ mod tests {
     fn remote_bridge_revalidates_a_path_changed_after_preparation() {
         let fixture = CustodyRaceFixture::new();
         fs::rename(&fixture.replacement, &fixture.path).unwrap();
-        let command =
-            remote_bridge_command(&fixture.remote, crate::session::DEFAULT_SESSION_NAME).unwrap();
-        let output = Command::new("/bin/sh")
-            .args(["-c", &command])
-            .envs(fixture.env.clone())
-            .output()
-            .unwrap();
+        let output = fixture.run_bridge(crate::session::DEFAULT_SESSION_NAME);
         assert!(
             !output.status.success(),
             "bridge ran changed bytes after preparation: {output:?}"
@@ -3423,12 +3494,7 @@ mod tests {
         fixture
             .env
             .push(("TARGET".into(), fixture.path.display().to_string()));
-        let command = remote_bridge_command(&fixture.remote, "work 'one'").unwrap();
-        let output = Command::new("/bin/sh")
-            .args(["-c", &command])
-            .envs(fixture.env.clone())
-            .output()
-            .unwrap();
+        let output = fixture.run_bridge("work 'one'");
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
