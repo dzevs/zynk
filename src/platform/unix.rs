@@ -10,8 +10,8 @@ use std::{
 
 use super::{
     read_limited_reader, terminate_and_reap_child_until, BoundedChildOutput,
-    BoundedChildOutputError, BoundedChildOutputOptions, ClipboardCommand, LimitedRead,
-    RemoteSshConfigPaths, Signal,
+    BoundedChildOutputError, BoundedChildOutputOptions, ChildCleanupFailure, ClipboardCommand,
+    LimitedRead, RemoteSshConfigPaths, Signal,
 };
 
 pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
@@ -358,24 +358,43 @@ fn cleanup_bounded_child<T>(
 ) -> Result<T, BoundedChildOutputError> {
     let cleanup_deadline = Instant::now() + cleanup_grace;
     let process_group_id = child.id();
-    if terminate_and_reap_child_until(child, true, Some(cleanup_deadline)).is_err() {
-        return Err(BoundedChildOutputError::Wait);
+    if let Err(failure) = terminate_and_reap_child_until(child, true, Some(cleanup_deadline)) {
+        return Err(bounded_cleanup_output_error(failure.stage));
     }
     loop {
-        match process_group_exists(process_group_id) {
-            Ok(false) => return Err(error),
-            Ok(true) => {}
-            Err(_) => return Err(BoundedChildOutputError::Wait),
-        }
+        let probe = process_group_exists(process_group_id);
         let now = Instant::now();
-        if now >= cleanup_deadline {
-            return Err(error);
+        if let Some(outcome) = group_cleanup_outcome(probe, now < cleanup_deadline, error) {
+            return Err(outcome);
         }
         std::thread::sleep(
             cleanup_deadline
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(2)),
         );
+    }
+}
+
+pub(super) fn bounded_cleanup_output_error(stage: ChildCleanupFailure) -> BoundedChildOutputError {
+    if super::BOUNDED_CLEANUP_REPORT_STAGE {
+        BoundedChildOutputError::Cleanup(stage)
+    } else {
+        BoundedChildOutputError::Wait
+    }
+}
+
+pub(super) fn group_cleanup_outcome(
+    probe: io::Result<bool>,
+    grace_remaining: bool,
+    original: BoundedChildOutputError,
+) -> Option<BoundedChildOutputError> {
+    match probe {
+        Ok(true) if grace_remaining => None,
+        Ok(_) => Some(original),
+        Err(err) if grace_remaining && super::retry_bounded_cleanup_group_probe(&err) => None,
+        Err(_) => Some(bounded_cleanup_output_error(
+            ChildCleanupFailure::GroupProbe,
+        )),
     }
 }
 

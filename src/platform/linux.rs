@@ -303,6 +303,12 @@ pub(super) fn process_group_only_has_zombies(_: u32) -> bool {
     false
 }
 
+pub(super) const BOUNDED_CLEANUP_REPORT_STAGE: bool = false;
+
+pub(super) fn retry_bounded_cleanup_group_probe(_: &std::io::Error) -> bool {
+    false
+}
+
 fn foreground_job_with(
     observed_group: Option<u32>,
     mode: impl FnOnce() -> ProcessDetectionMode,
@@ -1176,6 +1182,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn linux_bounded_cleanup_preserves_wait_failure_class() {
+        use super::super::unix::{bounded_cleanup_output_error, group_cleanup_outcome};
+        use super::super::{BoundedChildOutputError as OutputError, ChildCleanupFailure};
+
+        for stage in [
+            ChildCleanupFailure::Signal,
+            ChildCleanupFailure::Reap,
+            ChildCleanupFailure::GroupProbe,
+        ] {
+            assert_eq!(bounded_cleanup_output_error(stage), OutputError::Wait);
+        }
+        assert_eq!(
+            group_cleanup_outcome(
+                Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                true,
+                OutputError::Validation,
+            ),
+            Some(OutputError::Wait),
+        );
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 

@@ -33,6 +33,14 @@ pub(crate) fn socket_recv_timeout_rejected_after_close(error: &io::Error) -> boo
     error.raw_os_error() == Some(libc::EINVAL)
 }
 
+pub(super) const BOUNDED_CLEANUP_REPORT_STAGE: bool = true;
+
+pub(super) fn retry_bounded_cleanup_group_probe(error: &io::Error) -> bool {
+    // After a successful signal and reap, XNU can return EPERM for the
+    // terminating group before it becomes provably empty or zombie-only.
+    error.raw_os_error() == Some(libc::EPERM)
+}
+
 pub(super) fn process_group_only_has_zombies(group: u32) -> bool {
     fn snapshot(group: u32) -> Option<Vec<u32>> {
         // A full buffer is ambiguous, and proc_listpids reports both an
@@ -513,6 +521,39 @@ pub(crate) fn parent_pty_fd_targets() -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn darwin_bounded_cleanup_only_retries_inconclusive_group_probe_within_grace() {
+        use super::super::unix::{bounded_cleanup_output_error, group_cleanup_outcome};
+        use super::super::{BoundedChildOutputError as OutputError, ChildCleanupFailure};
+
+        let permission = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        let original = OutputError::Validation;
+        assert_eq!(group_cleanup_outcome(permission(), true, original), None);
+        assert_eq!(
+            group_cleanup_outcome(Ok(false), true, original),
+            Some(original)
+        );
+        let failed_probe = Some(OutputError::Cleanup(ChildCleanupFailure::GroupProbe));
+        assert_eq!(
+            group_cleanup_outcome(permission(), false, original),
+            failed_probe,
+        );
+        assert_eq!(
+            group_cleanup_outcome(
+                Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                true,
+                original
+            ),
+            failed_probe,
+        );
+        for stage in [ChildCleanupFailure::Signal, ChildCleanupFailure::Reap] {
+            assert_eq!(
+                bounded_cleanup_output_error(stage),
+                OutputError::Cleanup(stage)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn darwin_socket_refuses_adr_0014_authority_even_with_a_claimed_principal() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -583,5 +624,38 @@ mod tests {
         assert_eq!(env, b"ZYNK_AGENT=codex\0");
         bytes.truncate(19);
         assert!(parse_procargs2(&bytes).is_none());
+    }
+
+    #[test]
+    fn darwin_platform_binary_uses_only_visible_agent_hint() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = Command::new("/bin/cat")
+            .env_clear()
+            .env("ZYNK_AGENT", "codex")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("launch system cat");
+        let pid = child.id();
+        let observed = Command::new("/bin/ps")
+            .args(["eww", "-p", &pid.to_string()])
+            .output();
+        let hint = process_agent_hint(pid);
+        let known_name = foreground_group_leader_job(pid)
+            .as_ref()
+            .and_then(crate::detect::identify_agent_in_job);
+        drop(child.stdin.take());
+        let status = child.wait().expect("reap system cat after stdin closes");
+
+        assert!(status.success());
+        let observed = observed.expect("inspect the system process with ps");
+        assert!(observed.status.success());
+        let marker_visible = String::from_utf8_lossy(&observed.stdout)
+            .split_ascii_whitespace()
+            .any(|field| field == "ZYNK_AGENT=codex");
+        assert_eq!(hint, marker_visible.then_some(crate::detect::Agent::Codex));
+        assert_eq!(known_name, None, "cat must not be identified by its argv");
     }
 }

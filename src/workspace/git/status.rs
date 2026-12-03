@@ -251,7 +251,7 @@ where
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum DirtyStatusError {
     Spawn,
     Wait,
@@ -259,6 +259,25 @@ enum DirtyStatusError {
     Output,
     Exit,
     Malformed,
+    CleanupSignal,
+    CleanupReap,
+    CleanupGroupProbe,
+}
+
+impl From<crate::platform::BoundedChildOutputError> for DirtyStatusError {
+    fn from(error: crate::platform::BoundedChildOutputError) -> Self {
+        use crate::platform::{BoundedChildOutputError as OutputError, ChildCleanupFailure};
+        match error {
+            OutputError::Wait => Self::Wait,
+            OutputError::Timeout => Self::Timeout,
+            OutputError::Output => Self::Output,
+            OutputError::Exit => Self::Exit,
+            OutputError::Validation => Self::Malformed,
+            OutputError::Cleanup(ChildCleanupFailure::Signal) => Self::CleanupSignal,
+            OutputError::Cleanup(ChildCleanupFailure::Reap) => Self::CleanupReap,
+            OutputError::Cleanup(ChildCleanupFailure::GroupProbe) => Self::CleanupGroupProbe,
+        }
+    }
 }
 
 fn dirty_status_command(cwd: &Path) -> Command {
@@ -320,13 +339,7 @@ fn run_dirty_status_command(mut command: Command) -> Result<usize, DirtyStatusEr
         },
         validate_dirty_status_output,
     )
-    .map_err(|error| match error {
-        crate::platform::BoundedChildOutputError::Wait => DirtyStatusError::Wait,
-        crate::platform::BoundedChildOutputError::Timeout => DirtyStatusError::Timeout,
-        crate::platform::BoundedChildOutputError::Output => DirtyStatusError::Output,
-        crate::platform::BoundedChildOutputError::Exit => DirtyStatusError::Exit,
-        crate::platform::BoundedChildOutputError::Validation => DirtyStatusError::Malformed,
-    })
+    .map_err(DirtyStatusError::from)
 }
 
 fn validate_dirty_status_output(
@@ -1191,6 +1204,33 @@ mod tests {
     }
 
     #[test]
+    fn dirty_status_retains_wait_validation_and_cleanup_failure_classes() {
+        use crate::platform::{BoundedChildOutputError as OutputError, ChildCleanupFailure};
+
+        for (platform, dirty) in [
+            (OutputError::Wait, DirtyStatusError::Wait),
+            (OutputError::Timeout, DirtyStatusError::Timeout),
+            (OutputError::Output, DirtyStatusError::Output),
+            (OutputError::Exit, DirtyStatusError::Exit),
+            (OutputError::Validation, DirtyStatusError::Malformed),
+            (
+                OutputError::Cleanup(ChildCleanupFailure::Signal),
+                DirtyStatusError::CleanupSignal,
+            ),
+            (
+                OutputError::Cleanup(ChildCleanupFailure::Reap),
+                DirtyStatusError::CleanupReap,
+            ),
+            (
+                OutputError::Cleanup(ChildCleanupFailure::GroupProbe),
+                DirtyStatusError::CleanupGroupProbe,
+            ),
+        ] {
+            assert_eq!(DirtyStatusError::from(platform), dirty);
+        }
+    }
+
+    #[test]
     fn every_dirty_failure_class_hides_first_value_and_uses_failure_backoff() {
         for (index, error) in [
             DirtyStatusError::Spawn,
@@ -1199,6 +1239,9 @@ mod tests {
             DirtyStatusError::Output,
             DirtyStatusError::Exit,
             DirtyStatusError::Malformed,
+            DirtyStatusError::CleanupSignal,
+            DirtyStatusError::CleanupReap,
+            DirtyStatusError::CleanupGroupProbe,
         ]
         .into_iter()
         .enumerate()

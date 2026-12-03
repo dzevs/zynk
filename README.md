@@ -502,6 +502,8 @@ conversation layer in one tool that stays out of your way.
 ## Supported agents
 
 Automatic detection works out of the box — process-name matching plus terminal-output heuristics.
+On macOS, the OS can hide environment hints such as `ZYNK_AGENT` for system executables. An unreadable hint
+does not identify an agent or grant pane authority.
 
 | agent | idle / done | working | blocked |
 |-------|:-----------:|:-------:|:-------:|

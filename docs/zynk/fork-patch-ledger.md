@@ -8549,3 +8549,12 @@ The aarch64-apple-darwin-only nextest override names the 103 cases requiring
 positive ADR 0014 authorization, including direct fixture dependencies.
 The native refusal test exercises the socket handlers and verifies that
 no receipt or further delivery event is stored. M0b must remove the override.
+
+Darwin dirty-query cleanup keeps the signal-before-reap order and original
+deadline. After successful termination and reap, an inconclusive group probe
+returning EPERM is retried within the existing grace; it does not prove the
+group is gone. Signal, reap, and group-probe failures remain distinct on
+Darwin. Linux retains its Wait classification. Darwin can hide the process
+environment of system executables: an unreadable agent hint is absence, not
+identity. The managed-launch positive fixture keeps its marker visible on a
+user-owned executable and still checks the exact child arguments.

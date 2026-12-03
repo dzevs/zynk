@@ -4298,13 +4298,18 @@ fn tab_management_commands_work() {
 #[test]
 fn m839a_agent_start_cli_uses_existing_pane_and_preserves_child_arguments() {
     use std::os::unix::fs::PermissionsExt;
+    if std::env::var("ZYNK_TEST_M839_AGENT_CHILD").as_deref() == Ok("1") {
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+        return;
+    }
     let base = unique_test_dir();
     fs::create_dir_all(base.join("bin")).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), base.join("owned-agent")).unwrap();
     let shell = base.join("shell");
     fs::write(&shell, b"#!/bin/sh\nroot=${0%/*}\nexport HOME=\"$root\" PATH=\"$root/bin\" ZYNK_AGENT= ENV=/dev/null BASH_ENV=/dev/null INPUTRC=/dev/null PROMPT_COMMAND= PS1= PS2=\nexec /bin/bash --noprofile --norc --noediting -i\n").unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     let agent = base.join("bin/codex");
-    fs::write(&agent, b"#!/bin/sh\nexport ZYNK_AGENT=codex\nprintf '%s\\n' \"$@\" > \"$HOME/child-args\"\nprintf '\\033]2;m839-native-idle\\007'\nexec /bin/cat\n").unwrap();
+    fs::write(&agent, b"#!/bin/sh\nexport ZYNK_AGENT=codex ZYNK_TEST_M839_AGENT_CHILD=1\nprintf '%s\\n' \"$@\" > \"$HOME/child-args\"\nprintf '\\033]2;m839-native-idle\\007'\nexec \"$HOME/owned-agent\" --exact m839a_agent_start_cli_uses_existing_pane_and_preserves_child_arguments\n").unwrap();
     fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
     let config_home = base.join("config");
     let runtime = base.join("runtime");

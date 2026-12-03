@@ -304,6 +304,19 @@ pub(crate) enum BoundedChildOutputError {
     Output,
     Exit,
     Validation,
+    Cleanup(ChildCleanupFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildCleanupFailure {
+    Signal,
+    Reap,
+    GroupProbe,
+}
+
+struct ChildTerminationError {
+    stage: ChildCleanupFailure,
+    source: std::io::Error,
 }
 
 pub(crate) struct BoundedChildOutputOptions {
@@ -361,13 +374,14 @@ fn terminate_and_reap_child(
     terminate_process_group: bool,
 ) -> std::io::Result<std::process::ExitStatus> {
     terminate_and_reap_child_until(child, terminate_process_group, None)
+        .map_err(|failure| failure.source)
 }
 
 fn terminate_and_reap_child_until(
     child: &mut std::process::Child,
     terminate_process_group: bool,
     deadline: Option<std::time::Instant>,
-) -> std::io::Result<std::process::ExitStatus> {
+) -> Result<std::process::ExitStatus, ChildTerminationError> {
     let mut termination_error = terminate_process_group
         .then(|| {
             kill_process_group(child.id())
@@ -380,10 +394,27 @@ fn terminate_and_reap_child_until(
             termination_error.get_or_insert(err);
         }
     }
-    let status = if let Some(deadline) = deadline {
+    let status = reap_child_until(child, deadline).map_err(|source| ChildTerminationError {
+        stage: ChildCleanupFailure::Reap,
+        source,
+    })?;
+    if let Some(source) = termination_error {
+        return Err(ChildTerminationError {
+            stage: ChildCleanupFailure::Signal,
+            source,
+        });
+    }
+    Ok(status)
+}
+
+fn reap_child_until(
+    child: &mut std::process::Child,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(deadline) = deadline {
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => return Ok(status),
                 Ok(None) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
                     if std::time::Instant::now() >= deadline {
@@ -409,19 +440,14 @@ fn terminate_and_reap_child_until(
                     .min(std::time::Duration::from_millis(2)),
             );
         }
-    } else {
-        loop {
-            match child.wait() {
-                Ok(status) => break status,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-    };
-    if let Some(err) = termination_error {
-        return Err(err);
     }
-    Ok(status)
+    loop {
+        match child.wait() {
+            Ok(status) => return Ok(status),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn c_path(path: &std::path::Path) -> std::io::Result<std::ffi::CString> {
