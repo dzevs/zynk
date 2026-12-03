@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+**Changed**
+
+- ADR 0017 specifies Darwin's caller-bound Mach transport with 1 MiB requests and 8 MiB replies.
+  Oversized replies refuse with `response_too_large` and actual/limit byte counts, without truncation or
+  Unix-authority fallback; mutating calls must establish the reply budget before applying changes.
+  Linux, the Unix socket and other methods retain their current behavior and limits.
+
 **Fixed**
 
 - A failed plugin startup signals its process group before reaping the command. Startup output capture

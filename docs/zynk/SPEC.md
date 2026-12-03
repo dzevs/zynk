@@ -500,6 +500,13 @@ The source maintenance gate confines target declarations to the two supported ba
 fixtures. On macOS, requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`
 until the Darwin peer-authority milestone is complete.
 
+ADR 0017 defines that milestone's Mach-only caller-bound transport: 1 MiB requests and one bounded
+OOL reply of at most 8 MiB. Oversized serialized replies return `response_too_large` with actual and
+limit byte counts in context, without truncation or Unix-authority fallback. The four mutating methods
+(`pane.report_agent`, `pane.report_agent_session`, `zynk.message_received`, `pane.input.set`) must prove
+their success reply fits or check the reply size before any side effect; read-only `pane.current` may
+refuse after serialization. Linux, the Unix socket and every other method retain their current limits.
+
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,
 installs helpers by portable atomic replacement, and falls back to `sh` for path discovery. Accepted bridge

@@ -71,11 +71,16 @@ server or monolithic TUI, or weakening the pane-tree receipt contract.
    integration retry on initializing refusal. Measure setup latency at
    the initial checkpoint; a median above about 500 ms requires review.
 
-6. **Bounds and helpers.** Request/reply limits of 1 MiB apply only to the
-   Mach caller-bound path. Prove each of the five responses fits well
-   under that limit without reducing another method's contract; otherwise
-   seek an operator decision. Bound queues, rights, OOL regions and all
-   deadlines. A bundled integration helper accepts exactly one typed
+6. **Bounds and helpers.** The Mach caller-bound path accepts requests up
+   to 1 MiB and replies up to 8 MiB in one bounded OOL region. An oversized
+   serialized reply returns `response_too_large` with actual and limit byte
+   counts in context; never truncate or fall back to Unix authority.
+   For `pane.report_agent`, `pane.report_agent_session`,
+   `zynk.message_received` and `pane.input.set`, prove the success reply
+   fits or check its size before any side effect. Read-only `pane.current`
+   may refuse after serialization. Linux, Unix and other methods acquire
+   no new limit. Bound queues, rights, OOL regions and all deadlines.
+   A bundled integration helper accepts exactly one typed
    request on stdin, permits only this roster and has a hard timeout.
    Spawn it as a real pane descendant, without a shell, detach or generic
    relay. Bump changed integration assets and verify parity.
@@ -101,6 +106,10 @@ server or monolithic TUI, or weakening the pane-tree receipt contract.
    form the initial checkpoint, not final M0b acceptance.
 
 ## Consequences
+
+- The initial 1 MiB reply proposal was disproved by valid existing label
+  and custom-agent fields. The operator selected the 8 MiB Mach-only
+  reply contract on 2026-12-04 before transport implementation.
 
 - Native Darwin integrations use Mach only where caller authority is
   required; old direct-Unix callers retain explicit refusal.

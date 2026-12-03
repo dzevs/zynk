@@ -8589,3 +8589,10 @@ handoff fence and native positive-coverage requirements. Gate-1 authority
 `msg_29bb0ac0e051e5ed`; revised cross-domain test scope
 `msg_00638589c21cf062`. This first documentation commit does not implement
 or grant Darwin authority.
+
+The operator's A4 decision (`msg_5ded68f5a2e4764d`) supersedes the initial
+1 MiB reply proposal in the new ADR 0017: Mach requests remain 1 MiB;
+replies use one bounded OOL region up to 8 MiB, with typed oversize refusal
+and pre-side-effect budgeting for mutations. ADR 0017, SPEC and CHANGELOG
+record this Mach-only contract before implementation; Linux, Unix and
+other methods retain their limits.
