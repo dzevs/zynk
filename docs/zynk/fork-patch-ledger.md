@@ -8579,3 +8579,13 @@ plugin fixtures in `src/app/api/plugins/mod.rs` release their holders
 cooperatively instead of signalling a recorded PID; `WORKFLOW.md` names
 the 3.x source-only release sequence and gates future binary releases on
 the release specification, M0b and R.
+
+## Upstream catch-up: M0b
+
+ADR 0017 (`docs/zynk/decisions/0017-darwin-per-message-pane-authority.md`)
+records the accepted Darwin per-message Mach authority, transient registrar,
+generation-pinned namespace ownership, graceful unavailability, mixed-version
+handoff fence and native positive-coverage requirements. Gate-1 authority
+`msg_29bb0ac0e051e5ed`; revised cross-domain test scope
+`msg_00638589c21cf062`. This first documentation commit does not implement
+or grant Darwin authority.
