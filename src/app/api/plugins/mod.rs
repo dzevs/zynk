@@ -1322,45 +1322,47 @@ command = ["sh", "-c", "printf started > {}"]
         assert_plugin_startup_with_pipe_holder(0, true);
     }
 
+    struct PluginPipeFixture(std::path::PathBuf);
+
+    impl PluginPipeFixture {
+        fn holder_pid(&self) -> Option<i32> {
+            std::fs::read_to_string(self.0.join("holder"))
+                .ok()?
+                .parse()
+                .ok()
+                .filter(|&pid| pid > 1)
+        }
+
+        fn is_live(&self) -> bool {
+            let Some(pid) = self.holder_pid() else {
+                return false;
+            };
+            let result = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout)
+                    .trim_start()
+                    .starts_with(|c: char| c != 'Z')
+        }
+    }
+
+    impl Drop for PluginPipeFixture {
+        fn drop(&mut self) {
+            if let Some(pid) = self.holder_pid().filter(|_| self.is_live()) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn assert_plugin_startup_with_pipe_holder(exit_code: i32, holder_survives: bool) {
         use crate::api::schema::PluginCommandStatus;
         use std::time::{Duration, Instant};
 
-        struct Fixture(std::path::PathBuf);
-        impl Fixture {
-            fn holder_pid(&self) -> Option<i32> {
-                std::fs::read_to_string(self.0.join("holder"))
-                    .ok()?
-                    .parse()
-                    .ok()
-                    .filter(|&pid| pid > 1)
-            }
-
-            fn is_live(&self) -> bool {
-                let Some(pid) = self.holder_pid() else {
-                    return false;
-                };
-                let result = std::process::Command::new("/bin/ps")
-                    .args(["-o", "stat=", "-p", &pid.to_string()])
-                    .output()
-                    .unwrap();
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout)
-                        .trim_start()
-                        .starts_with(|c: char| c != 'Z')
-            }
-        }
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                if let Some(pid) = self.holder_pid().filter(|_| self.is_live()) {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
         let mut app = test_app();
-        let fixture = Fixture(unique_temp_path("plugin-startup-pipe"));
+        let fixture = PluginPipeFixture(unique_temp_path("plugin-startup-pipe"));
         let plugin_id = format!("example.startup-pipe-{exit_code}");
         write_manifest_content(
             &fixture.0,
@@ -1433,6 +1435,100 @@ exit "$1""#;
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(fixture.is_live(), holder_survives);
+    }
+
+    #[test]
+    fn ordinary_plugin_finish_time_precedes_pipe_holder_release() {
+        use std::time::{Duration, Instant};
+
+        let mut app = test_app();
+        let fixture = PluginPipeFixture(unique_temp_path("plugin-ordinary-pipe"));
+        let plugin_id = "example.ordinary-pipe";
+        write_manifest_content(
+            &fixture.0,
+            r#"
+id = "example.ordinary-pipe"
+name = "Ordinary Pipe Holder"
+version = "0.1.0"
+min_zynk_version = "0.6.10"
+platforms = ["linux", "macos"]
+"#,
+        );
+        link_manifest(&mut app, &fixture.0);
+        let plugin = app.state.installed_plugins[plugin_id].clone();
+        let context = app.current_plugin_context("plugin.action.run");
+        let script = r#"(
+    remaining=400
+    while [ ! -e release ] && [ "$remaining" -gt 0 ]; do
+        /bin/sleep 0.02
+        remaining=$((remaining - 1))
+    done
+    [ -e release ] && printf released
+) &
+printf %s "$!" > holder
+printf %s "$$" > leader.tmp
+/bin/mv leader.tmp leader
+exit 0"#;
+        let log = app
+            .start_plugin_command(
+                &plugin,
+                Some("ordinary".into()),
+                None,
+                ["/bin/sh", "-c", script].map(str::to_owned).into(),
+                &context,
+                None,
+            )
+            .unwrap();
+        let leader: i32 = read_capture_when_ready(&fixture.0.join("leader"), || {})
+            .parse()
+            .unwrap();
+        assert!(leader > 1 && fixture.is_live());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(leader, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "ordinary leader was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Keep the pipe open after reap so both timestamp samples cannot fall
+        // in the same millisecond, even if the worker resumes after the probe.
+        std::thread::sleep(Duration::from_millis(250));
+        app.drain_all_internal_events();
+        assert_eq!(app.state.plugin_commands_in_flight, 1);
+        let released_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        std::fs::write(fixture.0.join("release"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.drain_all_internal_events();
+            if app.state.plugin_commands_in_flight == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ordinary completion did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = app
+            .state
+            .plugin_command_logs
+            .iter()
+            .find(|entry| entry.log_id == log.log_id)
+            .unwrap();
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.stdout.as_deref(), Some("released"));
+        let finished_unix_ms = u128::from(finished.finished_unix_ms.unwrap());
+        assert!(
+            finished_unix_ms < released_unix_ms,
+            "ordinary finish time {finished_unix_ms} was not before pipe release {released_unix_ms}"
+        );
     }
 
     #[test]

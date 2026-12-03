@@ -140,7 +140,7 @@ impl App {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn();
-            let (status, stdout, stderr) = match child {
+            let (status, stdout, stderr, finished_unix_ms) = match child {
                 Ok(mut child) if is_startup => {
                     let output = crate::platform::wait_for_plugin_startup(
                         &mut child,
@@ -151,6 +151,7 @@ impl App {
                         output.status,
                         format_startup_output(&output.stdout),
                         format_startup_output(&output.stderr),
+                        current_unix_ms(),
                     )
                 }
                 Ok(mut child) => {
@@ -179,6 +180,8 @@ impl App {
                         | crate::platform::BoundedChildWait::TimedOut(status)
                         | crate::platform::BoundedChildWait::Cancelled(status) => status,
                     });
+                    // Ordinary actions report process completion, not pipe EOF.
+                    let finished_unix_ms = current_unix_ms();
                     (
                         status,
                         stdout_reader
@@ -187,13 +190,14 @@ impl App {
                         stderr_reader
                             .and_then(|reader| reader.join().ok())
                             .unwrap_or_default(),
+                        finished_unix_ms,
                     )
                 }
-                Err(err) => (Err(err), String::new(), String::new()),
+                Err(err) => (Err(err), String::new(), String::new(), current_unix_ms()),
             };
             let finished = crate::events::AppEvent::PluginCommandFinished {
                 log_id,
-                finished_unix_ms: current_unix_ms(),
+                finished_unix_ms,
                 exit_code: status.as_ref().ok().and_then(|status| status.code()),
                 stdout,
                 stderr,
