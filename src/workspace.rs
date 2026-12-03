@@ -189,6 +189,19 @@ exec /usr/bin/git "$@"
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+        // The first execution of a new script can outlast the query budget on Darwin.
+        // Preflight the fixture without running status or starting the pipe holder.
+        let probe = std::process::Command::new(&wrapper)
+            .arg("--version")
+            .env("ZYNK_DIRTY_PIPE_DIRECT_SENTINEL", &direct_sentinel)
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "fixture git startup: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+
         let previous_path = std::env::var_os("PATH");
         let previous_mode = std::env::var_os("ZYNK_DIRTY_PIPE_MODE");
         let previous_sentinel = std::env::var_os("ZYNK_DIRTY_PIPE_SENTINEL");

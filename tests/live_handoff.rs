@@ -560,6 +560,15 @@ fn unused_local_port() -> u16 {
         .port()
 }
 
+fn python_http_server_command(port: u16) -> String {
+    let python = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    format!("{python} -m http.server {port} --bind 127.0.0.1")
+}
+
 fn wait_for_http_contains(port: u16, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     let mut last_response = String::new();
@@ -1480,11 +1489,6 @@ fn live_handoff_preserves_python_http_server() {
         .unwrap()
         .to_string();
 
-    let python = if Path::new("/usr/bin/python3").is_file() {
-        "/usr/bin/python3"
-    } else {
-        "python3"
-    };
     assert_ok(request(
         &api_socket,
         serde_json::json!({
@@ -1492,7 +1496,7 @@ fn live_handoff_preserves_python_http_server() {
             "method": "pane.send_input",
             "params": {
                 "pane_id": pane_id,
-                "text": format!("{python} -m http.server {port} --bind 127.0.0.1"),
+                "text": python_http_server_command(port),
                 "keys": ["Enter"]
             }
         }),
@@ -1573,7 +1577,7 @@ fn live_handoff_preserves_http_servers_across_multiple_sessions() {
                 "method": "pane.send_input",
                 "params": {
                     "pane_id": pane_id,
-                    "text": format!("python3 -m http.server {port} --bind 127.0.0.1"),
+                    "text": python_http_server_command(port),
                     "keys": ["Enter"]
                 }
             }),
