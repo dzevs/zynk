@@ -28,6 +28,7 @@ the original reviewers; transferring implementation ownership never approves inh
 4. On any gate/check failure: STOP and follow **Stops and cost ceiling** below. Never bypass (`--no-verify` is
    forbidden). Every check is required — zynk builds for one target (ADR 0013), so there is no informational tier.
 5. Local builds/tests use an isolated `CARGO_TARGET_DIR`, never the live runtime.
+   macOS-affecting candidates run `just check` and `just release-audit` natively on macOS at the exact SHA before a hosted push.
 6. The host is shared. Agents coordinate only inside their own project workspace; never pause, schedule around,
    or request pauses from another project's agents. A Major-tier CPU measurement step enforces its own quiet-host
    check by observing load and retrying later; it never asks other agents to stop.

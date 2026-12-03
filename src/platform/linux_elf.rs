@@ -8,9 +8,7 @@ use object::read::{
     ReadCache,
 };
 
-#[path = "linux_image_record.rs"]
-mod record;
-use record::{IMAGE_METADATA_LEN, MAGIC};
+use super::record::{IMAGE_METADATA_LEN, MAGIC};
 
 const MAX_PROGRAM_HEADERS: u16 = 128;
 const MAX_SECTION_HEADERS: u16 = 1024;

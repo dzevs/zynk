@@ -5,7 +5,6 @@ use std::{fs::File, io, path::Path};
 #[cfg(target_os = "macos")]
 #[path = "linux_elf.rs"]
 mod elf_reader;
-#[cfg(any(target_os = "linux", test))]
 #[path = "linux_image_record.rs"]
 mod record;
 #[cfg(any(target_os = "linux", test))]

@@ -6,6 +6,8 @@ use std::{fs::File, path::PathBuf};
 mod build_sha;
 #[path = "../src/platform/linux_elf.rs"]
 mod linux_elf;
+#[path = "../src/platform/linux_image_record.rs"]
+mod record;
 #[path = "../src/protocol/version.rs"]
 mod version;
 
