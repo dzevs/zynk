@@ -1350,8 +1350,10 @@ command = ["sh", "-c", "printf started > {}"]
 
     impl Drop for PluginPipeFixture {
         fn drop(&mut self) {
-            if let Some(pid) = self.holder_pid().filter(|_| self.is_live()) {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            let _ = std::fs::write(self.0.join("release"), "");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self.is_live() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -1379,7 +1381,13 @@ platforms = ["linux", "macos"]
         link_manifest(&mut app, &fixture.0);
         let plugin = app.state.installed_plugins[&plugin_id].clone();
         let context = app.current_plugin_context("plugin.startup");
-        let script = r#"/bin/sleep 20 &
+        let script = r#"(
+    remaining=1000
+    while [ ! -e release ] && [ -d "$PWD" ] && [ "$remaining" -gt 0 ]; do
+        /bin/sleep 0.02
+        remaining=$((remaining - 1))
+    done
+) &
 printf %s "$!" > holder.tmp
 /bin/mv holder.tmp holder
 printf stdout
@@ -1459,7 +1467,7 @@ platforms = ["linux", "macos"]
         let context = app.current_plugin_context("plugin.action.run");
         let script = r#"(
     remaining=400
-    while [ ! -e release ] && [ "$remaining" -gt 0 ]; do
+    while [ ! -e release ] && [ -d "$PWD" ] && [ "$remaining" -gt 0 ]; do
         /bin/sleep 0.02
         remaining=$((remaining - 1))
     done

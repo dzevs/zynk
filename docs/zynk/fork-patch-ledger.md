@@ -8570,3 +8570,12 @@ with inherited pipes. README, WORKFLOW, SPEC and CHANGELOG reflect the
 Darwin refusals, required checks, and startup policy; the remote attach
 comment documents the same-account trust boundary without changing behavior.
 `tests/build_script_targets.rs` names the ADR 0016 test in its run example.
+
+Gate-3 R10 correction (`msg_1886aaba81687402`): `src/platform/unix.rs`
+performs one final nonblocking WNOWAIT observation before classifying an
+unobserved startup as timed out, without reading output past its deadline.
+Its regression preserves an exited-success leader's pipe holder. The
+plugin fixtures in `src/app/api/plugins/mod.rs` release their holders
+cooperatively instead of signalling a recorded PID; `WORKFLOW.md` names
+the 3.x source-only release sequence and gates future binary releases on
+the release specification, M0b and R.

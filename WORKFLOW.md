@@ -121,8 +121,9 @@ separate explicit operator approval. Never tag / release / publish / yank / bump
 one. Released tags are immutable provenance anchors. ADR 0016 requires native checks on Linux x86_64 and
 macOS arm64. Prebuilt release artifacts remain gated on M0b, R, and operator release approval.
 
-The proven order is bump commit → hosted CI green → signed tag → crates.io publish → GitHub release
-(source-only). Each step is an operator gate. No reviewer machinery runs between these release gates.
+The proven 3.x source-only sequence is bump commit → hosted CI green → signed tag → crates.io publish →
+GitHub release. A future release with binaries follows its release specification after M0b and R.
+Each step is an operator gate. No reviewer machinery runs between these release gates.
 
 **Release gates** (a failure stops the release, never bypassed): `just check` — the same path as CI
 `check-required` (`just check` on Ubuntu and macOS); `just gate` (the private-content gates, `gates.yml`); conventional

@@ -522,6 +522,11 @@ fn collect_startup_output(
     let mut observation = None;
     loop {
         if Instant::now() >= deadline {
+            if observation.is_none() {
+                // One nonblocking check closes the last-poll race without
+                // extending capture or retrying EINTR past the deadline.
+                observation = observe_child_exit_without_reaping(child)?;
+            }
             return observation.ok_or_else(|| io::ErrorKind::TimedOut.into());
         }
         if observation.is_none() {
@@ -1135,6 +1140,79 @@ pub(super) fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_startup_preserves_success_at_capture_deadline() {
+        use std::os::unix::process::CommandExt as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct ReleaseDir(PathBuf);
+        impl Drop for ReleaseDir {
+            fn drop(&mut self) {
+                let _ = std::fs::write(self.0.join("release"), "");
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zynk-startup-deadline-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = ReleaseDir(dir);
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"(
+    : > holding
+    remaining=400
+    while [ ! -e release ] && [ -d "$PWD" ] && [ "$remaining" -gt 0 ]; do
+        /bin/sleep 0.02
+        remaining=$((remaining - 1))
+    done
+    [ ! -e release ] || : > survived
+) &
+exit 0"#,
+            ])
+            .current_dir(&fixture.0)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if fixture.0.join("holding").is_file()
+                && observe_child_exit_without_reaping(&child).unwrap()
+                    == Some(ChildExitObservation::Success)
+            {
+                break;
+            }
+            if Instant::now() >= ready_deadline {
+                let _ = wait_for_plugin_startup(&mut child, Duration::ZERO, 64);
+                panic!("fixture did not reach a waitable success with the pipes held open");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let output = wait_for_plugin_startup(&mut child, Duration::ZERO, 64);
+        assert!(output.status.unwrap().success());
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+
+        std::fs::write(fixture.0.join("release"), "").unwrap();
+        let release_deadline = Instant::now() + Duration::from_secs(2);
+        while !fixture.0.join("survived").is_file() {
+            assert!(
+                Instant::now() < release_deadline,
+                "the holder did not survive successful startup"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn nonblocking_pipe_checks_deadline_before_reading() {
