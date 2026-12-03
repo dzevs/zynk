@@ -508,11 +508,6 @@ fn normalize_platforms(
     }
 }
 
-/// Returns the platform the current binary was compiled for.
-fn current_platform() -> PluginPlatform {
-    PluginPlatform::Linux
-}
-
 /// Resolve the effective platforms for an action or event: use the item's own
 /// platforms if declared, otherwise inherit from the plugin-level platforms.
 /// Returns a reference to whichever `Option<Vec<PluginPlatform>>` applies.
@@ -532,7 +527,7 @@ pub(super) fn ensure_platform_supported(
     subject: &str,
 ) -> Result<(), (&'static str, String)> {
     if let Some(platforms) = platforms {
-        let host = current_platform();
+        let host = PluginPlatform::current();
         if !platforms.contains(&host) {
             return Err((
                 "platform_unsupported",

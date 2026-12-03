@@ -1298,7 +1298,7 @@ fn m839a_live_handoff_keeps_imported_launch_pane_after_command_exits() {
     fs::create_dir_all(&plugin).unwrap();
     let manifest = serde_json::json!({
         "id":"m839-launch", "name":"M839 launch preservation", "version":"0.1.0",
-        "min_zynk_version":"3.1.0", "platforms":["linux"],
+        "min_zynk_version":"3.1.0", "platforms":["linux", "macos"],
         "panes":[{"id":"command", "title":"launch witness", "placement":"split",
             "command":["/bin/sh",script,started_marker,release_marker,exited_marker]}],
     });

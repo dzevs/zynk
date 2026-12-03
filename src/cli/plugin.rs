@@ -1254,7 +1254,7 @@ fn print_install_preview(
         } else {
             format!(
                 " (skipped on {})",
-                plugin_platform_name(current_plugin_platform())
+                plugin_platform_name(PluginPlatform::current())
             )
         };
         eprintln!("    build{}: {}", support, build.command.join(" "));
@@ -1543,11 +1543,7 @@ fn build_platform_supported(
     platforms
         .as_ref()
         .or(plugin_platforms.as_ref())
-        .is_none_or(|platforms| platforms.contains(&current_plugin_platform()))
-}
-
-fn current_plugin_platform() -> PluginPlatform {
-    PluginPlatform::Linux
+        .is_none_or(|platforms| platforms.contains(&PluginPlatform::current()))
 }
 
 fn plugin_platform_name(platform: PluginPlatform) -> &'static str {

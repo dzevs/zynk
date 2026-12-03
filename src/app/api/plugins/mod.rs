@@ -731,7 +731,7 @@ mod tests {
     name = "Popup Fixture"
     version = "0.1.0"
     min_zynk_version = "0.6.10"
-    platforms = ["linux"]
+    platforms = ["linux", "macos"]
     [[panes]]
     id = "board"
     title = "Popup"
@@ -1256,7 +1256,7 @@ id = "example.startup"
 name = "Startup"
 version = "0.1.0"
 min_zynk_version = "0.6.10"
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 
 [[startup]]
 command = ["missing-zynk-startup-program", "private-argument"]
@@ -2719,7 +2719,7 @@ id = "example.layout"
 name = "Layout Plugin"
 version = "0.1.0"
 min_zynk_version = "0.6.10"
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 [[panes]]
 id = "view"
 title = "Layout"
@@ -3247,14 +3247,31 @@ command = ["run.bat"]
     }
 
     #[test]
+    fn native_plugin_platform_distinguishes_linux_from_macos() {
+        use crate::api::schema::PluginPlatform;
+        let (current, other) = match std::env::consts::OS {
+            "linux" => (PluginPlatform::Linux, PluginPlatform::Macos),
+            "macos" => (PluginPlatform::Macos, PluginPlatform::Linux),
+            os => panic!("unsupported native test platform {os}"),
+        };
+        assert_eq!(
+            manifest::ensure_platform_supported(&Some(vec![current]), "test"),
+            Ok(())
+        );
+        assert!(matches!(
+            manifest::ensure_platform_supported(&Some(vec![other]), "test"),
+            Err(("platform_unsupported", _))
+        ));
+    }
+
+    #[test]
     fn invoke_on_unsupported_platform_returns_error() {
         let mut app = test_app();
         let root = unique_temp_path("plugin-platform-reject");
         std::fs::create_dir_all(&root).unwrap();
 
-        // Declare only platforms that are NOT the Linux build target so the
-        // invoke is guaranteed to be rejected.
-        let excluded_platforms = r#"platforms = ["macos", "windows"]"#;
+        // Windows is never a supported host.
+        let excluded_platforms = r#"platforms = ["windows"]"#;
 
         std::fs::write(
             root.join("zynk-plugin.toml"),
@@ -3312,8 +3329,8 @@ command = ["act"]
         let root = unique_temp_path("plugin-platform-action-override");
         std::fs::create_dir_all(&root).unwrap();
 
-        // Plugin declares all platforms; action declares only the non-Linux platforms.
-        let excluded_platforms = r#"platforms = ["macos", "windows"]"#;
+        // The action overrides the plugin with a non-host platform.
+        let excluded_platforms = r#"platforms = ["windows"]"#;
 
         std::fs::write(
             root.join("zynk-plugin.toml"),
