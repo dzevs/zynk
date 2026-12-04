@@ -4,7 +4,7 @@
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // ZYNK_INTEGRATION_ID=opencode
-// ZYNK_INTEGRATION_VERSION=12
+// ZYNK_INTEGRATION_VERSION=13
 
 import net from "node:net";
 import { execFile } from "node:child_process";
@@ -109,7 +109,8 @@ function requestOnce(method, params) {
 
   if (process.platform === "darwin" &&
       (method === "pane.report_agent" || method === "pane.report_agent_session")) {
-    return authorityAttempt(request, 500);
+    return authorityAttempt(request, 500).then((delivered) =>
+      delivered || authorityAttempt(request, 1500));
   }
 
   return new Promise((resolve) => {

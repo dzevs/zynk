@@ -229,6 +229,11 @@ pub fn prepare_for_agent(socket: &Path, binary: &str, pane: &str) {
     if !cfg!(target_os = "macos") {
         return;
     }
+    prepare_integration_driver(socket, binary, pane);
+}
+
+/// Also usable on Linux when comparing the actual installed assets on both OSes.
+pub fn prepare_integration_driver(socket: &Path, binary: &str, pane: &str) {
     let root = driver_root(socket, pane);
     if root.join("ready").exists() {
         return;

@@ -8686,3 +8686,20 @@ the timed spawn and its observation budget remain unchanged. Server/TUI, registr
 Linux, assets, request/reply limits and timeout budgets are unchanged.
 `scripts/test_linux_only_source.py` names the three new test-only platform
 items; production platform allowances and native exclusions are unchanged.
+
+M0b Gate-2 R3 shell-asset routing (IMPLEMENTED / PENDING VERIFICATION), under
+`msg_ec61ddcd1f63948b` and the corrected parity contract in
+`msg_988bb8681ee7c8ac`: the ten bundled shell assets in
+`src/integration/assets/{claude,codex,kimi,mastracode,antigravity_cli,copilot,cursor,devin,droid,grok}/zynk-agent-state.sh`
+route Darwin identity/state reports through the owned `__authority-call` helper,
+with a no-shell subprocess and bounded 500/1500 ms attempts. Their existing Linux
+Unix branches remain intact. Kilo and OpenCode's Darwin backend helpers use the
+same retry policy; OpenCode's TUI marker, all changed asset markers and the Rust
+constants/parity checks in `src/integration/{mod,tests}.rs` move together.
+`src/integration/assets/{authority.mock.ts,opencode/zynk-agent-state.test.ts}`
+pin the failed-first helper retry. `tests/{zynk_receipt.rs,support/pane_authority.rs}`
+exercise the ten real shell assets plus Qwen/Qodercli from real pane descendants
+on both OSes: persisted session, whoami/who parity, Codex resume flags and the
+unchanged per-agent receipt admission. `scripts/test_linux_only_source.py` names
+that test's platform-only teardown. Receipt/identity classifications and lifecycle
+policy are unchanged; the dormant receipt capability is not enabled by this work.

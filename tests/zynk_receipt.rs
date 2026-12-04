@@ -3039,6 +3039,272 @@ fn pane_session_value(socket_path: &Path, pane_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[test]
+fn shipped_shell_hooks_preserve_native_identity_and_receipt_admission() {
+    let _guard = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let source = fixture.base.join("passive-agent.c");
+    let executable = fixture.base.join("passive-agent");
+    // An owned image exposes real argv (including Codex flags), without depending on
+    // the process facts macOS exposes for a protected system executable.
+    fs::write(
+        &source,
+        r#"#include <unistd.h>
+int main(void) {
+    char bytes[4096];
+    ssize_t n;
+    while ((n = read(0, bytes, sizeof(bytes))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t written = write(1, bytes + off, (size_t)(n - off));
+            if (written <= 0) return 1;
+            off += written;
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/integration/assets");
+    let mut failures = Vec::new();
+    let mut codex_pane = None;
+    for (integration, agent, action, filename, receipt_capable) in [
+        ("claude", "claude", "session", "zynk-agent-state.sh", false),
+        ("codex", "codex", "session", "zynk-agent-state.sh", false),
+        ("kimi", "kimi", "idle", "zynk-agent-state.sh", true),
+        (
+            "mastracode",
+            "mastracode",
+            "idle",
+            "zynk-agent-state.sh",
+            true,
+        ),
+        (
+            "antigravity_cli",
+            "agy",
+            "session",
+            "zynk-agent-state.sh",
+            true,
+        ),
+        (
+            "copilot",
+            "copilot",
+            "session",
+            "zynk-agent-state.sh",
+            false,
+        ),
+        ("cursor", "cursor", "session", "zynk-agent-state.sh", false),
+        ("devin", "devin", "session", "zynk-agent-state.sh", false),
+        ("droid", "droid", "session", "zynk-agent-state.sh", false),
+        ("grok", "grok", "session", "zynk-agent-state.sh", false),
+        // These already use the CLI route: keep native positives beside the ten
+        // migrated assets, rather than assuming that a CLI call implies authority.
+        ("qwen", "qwen", "session", "zynk-agent-session.sh", true),
+        (
+            "qodercli",
+            "qodercli",
+            "session",
+            "zynk-agent-state.sh",
+            false,
+        ),
+    ] {
+        let pane = create_root_pane(&fixture.socket_path, integration);
+        support::pane_authority::prepare_integration_driver(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+        );
+        let owned = fixture.base.join(agent);
+        fs::copy(&executable, &owned).unwrap();
+        let flags = if agent == "codex" {
+            " --no-daemon --yolo"
+        } else {
+            ""
+        };
+        let marker = format!("__zynk_{agent}_ready__");
+        run_in_pane_until_ready(
+            &fixture,
+            &pane,
+            &format!("owned {agent}"),
+            &format!(
+                "stty -echo 2>/dev/null; printf '__zynk''_{agent}_ready__\\n'; '{}'{flags}",
+                owned.display()
+            ),
+            &marker,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = pane_get(&fixture.socket_path, &pane);
+            if got.pointer("/result/pane/agent").and_then(Value::as_str) == Some(agent) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owned {agent} not detected: {got}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let session = format!("shell-hook-{integration}");
+        let payload = serde_json::json!({
+            "hook_event_name": if agent == "cursor" { "sessionStart" } else { "SessionStart" },
+            "session_id": session,
+            "conversationId": session,
+            "source": "startup",
+            "transcript_path": fixture.base.join(format!("{integration}.jsonl")),
+        });
+        let asset = assets.join(integration).join(filename);
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "python3",
+            r#"import json, os, subprocess, sys
+env = dict(os.environ)
+env.pop("CODEX_THREAD_ID", None)
+env.pop("GROK_SESSION_ID", None)
+result = subprocess.run(["/bin/sh", sys.argv[1], sys.argv[2]],
+    input=sys.argv[3].encode(), capture_output=True, env=env, timeout=4)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+raise SystemExit(result.returncode)
+"#,
+            &[asset.to_str().unwrap(), action, &payload.to_string()],
+        );
+        let got = pane_get(&fixture.socket_path, &pane);
+        let identity = got.pointer("/result/pane/agent_session");
+        let whoami = run_cli(&fixture, Some(&pane), &["whoami", "--json"]);
+        let whoami_value = parse_outcome(&whoami);
+        let who = run_cli(&fixture, None, &["who", "--json"]);
+        let who_value = parse_outcome(&who);
+        let participant = who_value["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|participant| participant["pane_id"] == pane)
+            .unwrap();
+        let persisted = identity.and_then(|v| v["value"].as_str()) == Some(session.as_str())
+            && identity.and_then(|v| v["source"].as_str())
+                == Some(format!("zynk:{integration}").as_str());
+        let whoami_matches = whoami.code == 0
+            && whoami_value["agent_session"]["value"] == session
+            && whoami_value["agent_session"] == *identity.unwrap_or(&Value::Null);
+        let who_matches = who.code == 0
+            && participant["agent_session"]["value"] == session
+            && participant["agent_session"] == *identity.unwrap_or(&Value::Null)
+            && participant["authoritative"] == true;
+        if output.code != 0 || !persisted || !whoami_matches || !who_matches {
+            failures.push(format!(
+                "{integration}: persisted={persisted} whoami={whoami_matches} who={who_matches}; exit={} stdout={} stderr={} pane={got} whoami_reply={whoami_value} who_participant={participant}",
+                output.code, output.stdout, output.stderr,
+            ));
+            continue;
+        }
+        let sent = run_cli(&fixture, None, &["send", &pane, "--", "shell hook receipt"]);
+        let sent = parse_outcome(&sent);
+        assert_eq!(sent["delivery_status"], "submitted", "{sent}");
+        let receipt = support::pane_authority::cli_from_pane(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+            &[
+                "zynk",
+                "message-received",
+                "--pane-id",
+                &pane,
+                "--message-id",
+                sent["message_id"].as_str().unwrap(),
+                "--conversation-id",
+                sent["conversation_id"].as_str().unwrap(),
+                "--conversation-seq",
+                &sent["conversation_seq"].to_string(),
+                "--runtime-session-id",
+                sent["runtime_session_id"].as_str().unwrap(),
+                "--socket-namespace",
+                sent["socket_namespace"].as_str().unwrap(),
+            ],
+        );
+        let receipt_value: Value = serde_json::from_str(&receipt.stdout).unwrap();
+        let event = latest_event(&fixture, sent["message_id"].as_str().unwrap()).0;
+        let expected_event = if receipt_capable {
+            "received"
+        } else {
+            "submitted"
+        };
+        if receipt.code != i32::from(!receipt_capable)
+            || event != expected_event
+            || !receipt_capable && receipt_value["error"]["code"] != "receiver_identity_unverified"
+        {
+            failures.push(format!(
+                "{integration}: receipt={} stderr={} event={event}",
+                receipt.stdout, receipt.stderr
+            ));
+        }
+        if agent == "codex" {
+            codex_pane = Some(pane);
+        }
+        eprintln!("shell hook {integration}: persisted/whoami/who match, receipt_capable={receipt_capable}, delivery={event}");
+    }
+    #[cfg(target_os = "macos")]
+    stop_darwin_fixture_server(&mut fixture);
+    #[cfg(target_os = "linux")]
+    {
+        let stopped = run_cli(&fixture, None, &["server", "stop"]);
+        assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture
+            .server
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "owned Linux fixture did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fixture.server.take();
+    }
+    if let Some(pane) = codex_pane {
+        let snapshot: Value = serde_json::from_slice(
+            &fs::read(fixture.config_home.join(app_dir()).join("session.json")).unwrap(),
+        )
+        .unwrap();
+        let saved = snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|workspace| workspace["tabs"].as_array().unwrap())
+            .flat_map(|tab| tab["panes"].as_object().unwrap().values())
+            .find(|saved| saved["agent_session"]["value"] == "shell-hook-codex")
+            .unwrap_or_else(|| panic!("saved Codex pane {pane} missing: {snapshot}"));
+        let argv = saved["launch_argv"].as_array().unwrap();
+        assert_eq!(
+            argv.iter().filter(|arg| **arg == "--no-daemon").count(),
+            1,
+            "{saved}"
+        );
+        assert!(argv.iter().any(|arg| *arg == "--yolo"), "{saved}");
+        assert_eq!(saved["agent_session"]["value"], "shell-hook-codex");
+    }
+    fixture.cleanup();
+    assert!(
+        failures.is_empty(),
+        "shipped shell hook identity failures:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// Start `session_id` through the shipped plugin's `hook` and return the pane's session
 /// identity once it settles.
 ///

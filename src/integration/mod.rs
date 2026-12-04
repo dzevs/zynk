@@ -33,13 +33,13 @@ pub(crate) const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/zynk-agent
 pub(crate) const OMP_INTEGRATION_VERSION: u32 = 8;
 pub(crate) const CLAUDE_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const CLAUDE_HOOK_ASSET: &str = include_str!("assets/claude/zynk-agent-state.sh");
-pub(crate) const CLAUDE_INTEGRATION_VERSION: u32 = 8;
+pub(crate) const CLAUDE_INTEGRATION_VERSION: u32 = 9;
 pub(crate) const CODEX_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const CODEX_HOOK_ASSET: &str = include_str!("assets/codex/zynk-agent-state.sh");
-pub(crate) const CODEX_INTEGRATION_VERSION: u32 = 8;
+pub(crate) const CODEX_INTEGRATION_VERSION: u32 = 9;
 pub(crate) const KIMI_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const KIMI_HOOK_ASSET: &str = include_str!("assets/kimi/zynk-agent-state.sh");
-pub(crate) const KIMI_INTEGRATION_VERSION: u32 = 6;
+pub(crate) const KIMI_INTEGRATION_VERSION: u32 = 7;
 pub(crate) const KIMI_CONFIG_BLOCK_BEGIN: &str = "# >>> zynk kimi integration";
 pub(crate) const KIMI_CONFIG_BLOCK_END: &str = "# <<< zynk kimi integration";
 // Pre-rebrand kimi config-block fences; removal strips them too (migration compat).
@@ -75,7 +75,7 @@ pub(crate) const KIMI_HOOK_EVENTS: [(&str, Option<&str>, &str); 12] = [
 ];
 pub(crate) const COPILOT_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const COPILOT_HOOK_ASSET: &str = include_str!("assets/copilot/zynk-agent-state.sh");
-pub(crate) const COPILOT_INTEGRATION_VERSION: u32 = 3;
+pub(crate) const COPILOT_INTEGRATION_VERSION: u32 = 4;
 pub(crate) const COPILOT_HOOK_EVENTS: [&str; 1] = ["SessionStart"];
 pub(crate) const COPILOT_REMOVED_LIFECYCLE_HOOK_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
@@ -90,7 +90,7 @@ pub(crate) const COPILOT_REMOVED_LIFECYCLE_HOOK_EVENTS: [&str; 9] = [
 ];
 pub(crate) const DEVIN_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const DEVIN_HOOK_ASSET: &str = include_str!("assets/devin/zynk-agent-state.sh");
-pub(crate) const DEVIN_INTEGRATION_VERSION: u32 = 2;
+pub(crate) const DEVIN_INTEGRATION_VERSION: u32 = 3;
 pub(crate) const DEVIN_HOOK_EVENTS: [(&str, &str); 6] = [
     ("SessionStart", "session"),
     ("UserPromptSubmit", "session"),
@@ -109,7 +109,7 @@ pub(crate) const DEVIN_REMOVED_LIFECYCLE_HOOK_EVENTS: [(&str, &str); 6] = [
 ];
 pub(crate) const DROID_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const DROID_HOOK_ASSET: &str = include_str!("assets/droid/zynk-agent-state.sh");
-pub(crate) const DROID_INTEGRATION_VERSION: u32 = 3;
+pub(crate) const DROID_INTEGRATION_VERSION: u32 = 4;
 pub(crate) const DROID_HOOK_EVENTS: [(&str, &str); 1] = [("SessionStart", "session")];
 pub(crate) const DROID_REMOVED_LIFECYCLE_HOOK_EVENTS: [(&str, &str); 9] = [
     ("SessionStart", "idle"),
@@ -128,10 +128,10 @@ pub(crate) const OPENCODE_TUI_PLUGIN_INSTALL_NAME: &str = "zynk-tui-session.js";
 pub(crate) const OPENCODE_TUI_PLUGIN_SPEC: &str = "./zynk-tui-session.js";
 pub(crate) const OPENCODE_TUI_PLUGIN_ASSET: &str =
     include_str!("assets/opencode/zynk-tui-session.js");
-pub(crate) const OPENCODE_INTEGRATION_VERSION: u32 = 12;
+pub(crate) const OPENCODE_INTEGRATION_VERSION: u32 = 13;
 pub(crate) const KILO_PLUGIN_INSTALL_NAME: &str = "zynk-agent-state.js";
 pub(crate) const KILO_PLUGIN_ASSET: &str = include_str!("assets/kilo/zynk-agent-state.js");
-pub(crate) const KILO_INTEGRATION_VERSION: u32 = 4;
+pub(crate) const KILO_INTEGRATION_VERSION: u32 = 5;
 pub(crate) const HERMES_PLUGIN_INSTALL_NAME: &str = "zynk-agent-state";
 // Legacy hermes plugin name written by pre-rebrand installs; uninstall strips it
 // from the user's config + removes its plugin dir (bounded migration cleanup).
@@ -167,11 +167,11 @@ pub(crate) const QWEN_INTEGRATION_VERSION: u32 = 1;
 pub(crate) const QWEN_HOOK_EVENTS: [(&str, &str); 1] = [("SessionStart", "session")];
 pub(crate) const CURSOR_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const CURSOR_HOOK_ASSET: &str = include_str!("assets/cursor/zynk-agent-state.sh");
-pub(crate) const CURSOR_INTEGRATION_VERSION: u32 = 1;
+pub(crate) const CURSOR_INTEGRATION_VERSION: u32 = 2;
 pub(crate) const MASTRACODE_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const MASTRACODE_HOOK_ASSET: &str =
     include_str!("assets/mastracode/zynk-agent-state.sh");
-pub(crate) const MASTRACODE_INTEGRATION_VERSION: u32 = 1;
+pub(crate) const MASTRACODE_INTEGRATION_VERSION: u32 = 2;
 pub(crate) const MASTRACODE_HOOK_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const MASTRACODE_HOOK_EVENTS: [(&str, &str); 12] = [
     ("SessionStart", "idle"),
@@ -190,7 +190,7 @@ pub(crate) const MASTRACODE_HOOK_EVENTS: [(&str, &str); 12] = [
 pub(crate) const ANTIGRAVITY_CLI_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const ANTIGRAVITY_CLI_HOOK_ASSET: &str =
     include_str!("assets/antigravity_cli/zynk-agent-state.sh");
-pub(crate) const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 2;
+pub(crate) const ANTIGRAVITY_CLI_INTEGRATION_VERSION: u32 = 3;
 /// Antigravity CLI keys `hooks.json` by hook name, so every zynk entry lives
 /// under one zynk-owned block that install rewrites and uninstall removes.
 pub(crate) const ANTIGRAVITY_CLI_HOOK_BLOCK_NAME: &str = "zynk";
@@ -208,7 +208,7 @@ pub(crate) const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 1] = [("PreInvocati
 pub(crate) const GROK_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const GROK_HOOK_CONFIG_INSTALL_NAME: &str = "zynk.json";
 pub(crate) const GROK_HOOK_ASSET: &str = include_str!("assets/grok/zynk-agent-state.sh");
-pub(crate) const GROK_INTEGRATION_VERSION: u32 = 1;
+pub(crate) const GROK_INTEGRATION_VERSION: u32 = 2;
 pub(crate) const INTEGRATION_VERSION_MARKER: &str = "ZYNK_INTEGRATION_VERSION=";
 // Pre-rebrand installs embedded `ZYNK_INTEGRATION_VERSION=`. status() still
 // recognizes it (legacy installs surface as Outdated → prompt reinstall) and

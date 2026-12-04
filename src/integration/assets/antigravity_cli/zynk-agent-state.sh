@@ -5,7 +5,7 @@
 # managed by zynk; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # ZYNK_INTEGRATION_ID=antigravity_cli
-# ZYNK_INTEGRATION_VERSION=2
+# ZYNK_INTEGRATION_VERSION=3
 
 # Session-only: this hook reports the Antigravity conversation so zynk can
 # resume the pane. Lifecycle state comes from zynk's screen detection.
@@ -29,6 +29,7 @@ python3 -c '
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 
@@ -66,6 +67,23 @@ request = json.dumps({
     "method": "pane.report_agent_session",
     "params": params,
 })
+if sys.platform == "darwin":
+    authority_request = json.loads(request) if isinstance(request, str) else request
+    if authority_request["method"] in ("pane.report_agent", "pane.report_agent_session"):
+        for timeout in (0.5, 1.5):
+            try:
+                result = subprocess.run(
+                    [os.environ.get("ZYNK_BIN_PATH") or "zynk", "__authority-call"],
+                    input=json.dumps(authority_request).encode(),
+                    capture_output=True, timeout=timeout, check=False,
+                )
+                response = json.loads(result.stdout)
+                if result.returncode == 0 and response.get("id") == authority_request["id"] and not response.get("error"):
+                    break
+            except Exception:
+                pass
+        raise SystemExit(0)
+
 try:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(0.5)

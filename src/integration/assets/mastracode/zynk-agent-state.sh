@@ -3,7 +3,7 @@
 # managed by zynk; reinstalling or updating the integration overwrites this file.
 # add custom hooks beside this file instead of editing it.
 # ZYNK_INTEGRATION_ID=mastracode
-# ZYNK_INTEGRATION_VERSION=1
+# ZYNK_INTEGRATION_VERSION=2
 
 set -eu
 
@@ -27,6 +27,8 @@ import json
 import os
 import random
 import socket
+import subprocess
+import sys
 import time
 
 source = "zynk:mastracode"
@@ -80,6 +82,23 @@ else:
     }
     if agent_session_id:
         request["params"]["agent_session_id"] = agent_session_id
+
+if sys.platform == "darwin":
+    authority_request = json.loads(request) if isinstance(request, str) else request
+    if authority_request["method"] in ("pane.report_agent", "pane.report_agent_session"):
+        for timeout in (0.5, 1.5):
+            try:
+                result = subprocess.run(
+                    [os.environ.get("ZYNK_BIN_PATH") or "zynk", "__authority-call"],
+                    input=json.dumps(authority_request).encode(),
+                    capture_output=True, timeout=timeout, check=False,
+                )
+                response = json.loads(result.stdout)
+                if result.returncode == 0 and response.get("id") == authority_request["id"] and not response.get("error"):
+                    break
+            except Exception:
+                pass
+        raise SystemExit(0)
 
 try:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

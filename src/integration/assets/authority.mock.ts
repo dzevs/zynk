@@ -4,7 +4,7 @@ import { mock, expect } from "bun:test";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 
-export function mockAuthorityHelperThroughSocketSink() {
+export function mockAuthorityHelperThroughSocketSink(acceptAttempt: (timeoutMs: number) => boolean = () => true) {
   mock.module("node:child_process", () => ({
     execFile(_binary, args, options, callback) {
       expect(args).toEqual(["__authority-call"]);
@@ -16,6 +16,10 @@ export function mockAuthorityHelperThroughSocketSink() {
       stdin.end = (bytes) => {
         const request = JSON.parse(bytes);
         expect(["pane.report_agent", "pane.report_agent_session"]).toContain(request.method);
+        if (!acceptAttempt(options.timeout)) {
+          queueMicrotask(() => callback(new Error("helper attempt not delivered"), ""));
+          return;
+        }
         let done = false;
         const socket = net.createConnection(process.env.ZYNK_SOCKET_PATH!, () => socket.write(`${bytes}\n`));
         const finish = (error = null) => {

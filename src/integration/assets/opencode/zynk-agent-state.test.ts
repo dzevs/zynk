@@ -8,6 +8,8 @@ const clients: FakeClient[] = [];
 const requestWaiters: Array<() => void> = [];
 let autoAcknowledge = true;
 let importCounter = 0;
+const helperTimeouts: number[] = [];
+let dropFirstHelper = false;
 
 type FakeClient = {
   emit: (event: string) => void;
@@ -41,13 +43,18 @@ mock.module("node:net", () => ({
   },
 }));
 
-mockAuthorityHelperThroughSocketSink();
+mockAuthorityHelperThroughSocketSink((timeoutMs) => {
+  helperTimeouts.push(timeoutMs);
+  return !dropFirstHelper || helperTimeouts.length > 1;
+});
 
 beforeEach(() => {
   requests.length = 0;
   clients.length = 0;
   requestWaiters.length = 0;
   autoAcknowledge = true;
+  helperTimeouts.length = 0;
+  dropFirstHelper = false;
   process.env.ZYNK_ENV = "1";
   process.env.ZYNK_SOCKET_PATH = "test.sock";
   process.env.ZYNK_PANE_ID = "test:p1";
@@ -61,6 +68,29 @@ async function loadPlugin() {
 
 function waitForNextRequest(): Promise<void> {
   return new Promise((resolve) => requestWaiters.push(resolve));
+}
+
+for (const integration of ["opencode", "kilo"]) {
+  test(`${integration} retries a failed Darwin helper once without Unix fallback`, async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    dropFirstHelper = true;
+    try {
+      importCounter += 1;
+      const path = integration === "opencode" ? "./zynk-agent-state.js" : "../kilo/zynk-agent-state.js";
+      const { ZynkAgentStatePlugin } = await import(`${path}?retry-test=${importCounter}`);
+      const plugin = await ZynkAgentStatePlugin();
+      await plugin["chat.message"]({ sessionID: "retry-session" });
+      expect(helperTimeouts).toEqual([500, 1500]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        method: "pane.report_agent",
+        params: { agent_session_id: "retry-session", state: "working" },
+      });
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
 }
 
 test("stays disabled without the zynk socket environment", async () => {
