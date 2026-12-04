@@ -532,6 +532,7 @@ fn stream_set_message(
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     (
         api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: id.into(),
                 method: api::schema::Method::PaneGraphicsStreamSet(
@@ -756,6 +757,7 @@ fn stream_set_has_graphics_only_render_impact() {
     server.app.pane_graphics.clear();
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
     let impact = server.handle_api_request_with_render_impact(api::ApiRequestMessage {
+        mach_admission: None,
         request: api::schema::Request {
             id: "direct-frame".into(),
             method: api::schema::Method::PaneGraphicsSet(api::schema::PaneGraphicsSetParams {
@@ -790,6 +792,7 @@ fn rejected_or_stale_requests_do_not_schedule_rendering() {
 
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        mach_admission: None,
         request: api::schema::Request {
             id: "disabled-set".into(),
             method: api::schema::Method::PaneGraphicsSet(api::schema::PaneGraphicsSetParams {
@@ -834,6 +837,7 @@ fn rejected_or_stale_requests_do_not_schedule_rendering() {
     server.app.pane_graphics.slots.insert(key.clone(), slot);
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     let impact = server.handle_api_request_with_render_impact(api::ApiRequestMessage {
+        mach_admission: None,
         request: api::schema::Request {
             id: "stale-close".into(),
             method: api::schema::Method::PaneGraphicsStreamClose(

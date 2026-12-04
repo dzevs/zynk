@@ -288,10 +288,33 @@ pub(crate) fn process_inspection(pid: u32) -> Option<ProcessInspection> {
 }
 
 pub(crate) fn process_codex_session_hints(
-    _: ProcessPrincipal,
+    principal: ProcessPrincipal,
 ) -> Option<(Option<String>, Option<String>)> {
-    // No socket caller has a trusted principal on Darwin in M0a.
-    None
+    let before = process_parent_and_start_time(principal.pid)?;
+    if before.1 != principal.start_time {
+        return None;
+    }
+    let bytes = kern_procargs2(principal.pid)?;
+    let (_, environment) = parse_procargs2(&bytes)?;
+    if process_parent_and_start_time(principal.pid)? != before {
+        return None;
+    }
+    let mut thread_id = None;
+    let mut session_id = None;
+    for entry in environment.split(|&byte| byte == 0) {
+        let Some(separator) = entry.iter().position(|&byte| byte == b'=') else {
+            continue;
+        };
+        let destination = match &entry[..separator] {
+            b"CODEX_THREAD_ID" => &mut thread_id,
+            b"CODEX_SESSION_ID" => &mut session_id,
+            _ => continue,
+        };
+        if let Ok(value) = std::str::from_utf8(&entry[separator + 1..]) {
+            *destination = Some(value.to_owned());
+        }
+    }
+    Some((thread_id, session_id))
 }
 
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
@@ -769,6 +792,71 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn codex_hint_reader_child() {
+        use std::io::Read as _;
+        let Some(marker) = std::env::var_os("ZYNK_TEST_CODEX_HINT_CHILD") else {
+            return;
+        };
+        std::fs::write(marker, b"ready").unwrap();
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+    }
+
+    #[test]
+    fn codex_hints_read_only_the_pinned_real_child_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("ready");
+        struct Owned(Child);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::macos::tests::codex_hint_reader_child"])
+            .env("ZYNK_TEST_CODEX_HINT_CHILD", &marker)
+            .env("CODEX_THREAD_ID", "thread-session")
+            .env("CODEX_SESSION_ID", "thread-session")
+            .env("SHOULD_NOT_BE_RETAINED", "private-value")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = Owned(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited before ready"
+            );
+            assert!(std::time::Instant::now() < deadline, "child not ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pid = child.0.id();
+        let principal = ProcessPrincipal {
+            pid,
+            start_time: process_start_time(pid).unwrap(),
+        };
+        assert_eq!(
+            process_codex_session_hints(principal),
+            Some((Some("thread-session".into()), Some("thread-session".into())))
+        );
+        assert_eq!(
+            process_codex_session_hints(ProcessPrincipal {
+                start_time: principal.start_time.wrapping_add(1),
+                ..principal
+            }),
+            None,
+            "a stale principal must not inherit environment hints"
+        );
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        assert_eq!(process_codex_session_hints(principal), None);
     }
 
     #[test]

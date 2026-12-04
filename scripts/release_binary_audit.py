@@ -56,6 +56,7 @@ FORBIDDEN_ENV_NAMES = (
     # ADR 0014 peer-trust test seam (src/api/mod.rs).
     "ZYNK_TEST_TRUST_PEER_PID",
     "ZYNK_TEST_HANDOFF_IMPORT_HOLD",
+    "ZYNK_TEST_AUTHORITY_HANDOFF_BARRIER",
 )
 
 # Sources whose `const …_URL: &str = "https://…";` declarations must not survive into the binary.

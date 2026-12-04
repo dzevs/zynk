@@ -2,6 +2,43 @@ use crate::api::schema::{Method, ResponseResult, SuccessResponse};
 
 pub(crate) const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
+/// A Mach request is either claimed by the app or cancelled before dispatch.
+/// Claim and cancellation cannot both succeed, including during handoff.
+#[derive(Default)]
+pub(crate) struct MachAdmission(std::sync::atomic::AtomicU8);
+
+impl MachAdmission {
+    pub(crate) fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                0,
+                2,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+pub(crate) fn handoff_not_submitted(id: &str) -> String {
+    serde_json::json!({"id":id,"error":{
+        "code":"authority_initializing",
+        "message":"Darwin authority handoff in progress; request not submitted"
+    }})
+    .to_string()
+}
+
 /// The single caller-bound roster. Transport choice cannot expand this set.
 pub(crate) fn pane_bound_target(method: &Method) -> Option<(&'static str, &str)> {
     match method {
@@ -59,6 +96,17 @@ pub(crate) fn preflight_reply(id: &str, result: ResponseResult) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mach_admission_cancellation_and_app_claim_are_exclusive() {
+        let cancelled = MachAdmission::default();
+        assert!(cancelled.cancel());
+        assert!(!cancelled.claim());
+        let claimed = MachAdmission::default();
+        assert!(claimed.claim());
+        assert!(!claimed.cancel());
+        assert!(!claimed.claim());
+    }
 
     #[test]
     fn mach_fixed_mutation_reply_fits_even_a_maximum_unescaped_request_id() {

@@ -1085,6 +1085,87 @@ fn caller_bound_mutation_replies_fit_valid_large_request_ids() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn darwin_assets_find_path_helper_after_image_path_is_removed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _guard = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let bin = fixture.base.join("path-bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_zynk"), bin.join("zynk")).unwrap();
+    let removed = fixture.base.join("removed-zynk");
+    fs::write(&removed, b"not the helper").unwrap();
+    fs::set_permissions(&removed, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(&removed).unwrap();
+    let mut failures = Vec::new();
+    for agent in ["claude", "pi"] {
+        let pane = create_root_pane(&fixture.socket_path, agent);
+        support::pane_authority::prepare_integration_driver(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+        );
+        let session = format!("fallback-{agent}");
+        let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/integration/assets")
+            .join(agent)
+            .join(if agent == "pi" {
+                "zynk-agent-state.ts"
+            } else {
+                "zynk-agent-state.sh"
+            });
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "python3",
+            r#"import json, os, subprocess, sys
+asset, agent, session, removed, bin = sys.argv[1:]
+env = dict(os.environ, ZYNK_BIN_PATH=removed, PATH=bin + os.pathsep + os.environ['PATH'])
+if agent == 'claude':
+    args = ['/bin/sh', asset, 'session']
+    data = json.dumps({'session_id':session}).encode()
+else:
+    host = '''const [asset, session] = process.argv.slice(1);
+const mod = await import(asset);
+const handlers = new Map();
+mod.default({on(name, handler) {handlers.set(name, handler);}, events:{on(){}}});
+const ctx = {hasUI:true, mode:'tui', isIdle:()=>false,
+  sessionManager:{getSessionId:()=>session, getSessionFile:()=>undefined}};
+await handlers.get('session_start')({reason:'new'}, ctx);
+await handlers.get('agent_start')({}, ctx);
+'''
+    args, data = ['bun', '-e', host, asset, session], b''
+result = subprocess.run(args, input=data, capture_output=True, env=env, timeout=5)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+raise SystemExit(result.returncode)
+"#,
+            &[
+                asset.to_str().unwrap(),
+                agent,
+                &session,
+                removed.to_str().unwrap(),
+                bin.to_str().unwrap(),
+            ],
+        );
+        let state = pane_get(&fixture.socket_path, &pane);
+        if output.code != 0 || state["result"]["pane"]["agent_session"]["value"] != session {
+            failures.push(format!(
+                "{agent}: exit={} stdout={} stderr={} state={state}",
+                output.code, output.stdout, output.stderr
+            ));
+        }
+    }
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+    assert!(
+        failures.is_empty(),
+        "removed helper path:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback() {
     let _lock = test_lock();
     let fixture = spawn_untrusted_fixture();
@@ -1531,6 +1612,100 @@ fn darwin_mach_handoff_ignores_a_queued_dead_reply_port() {
         "{ping}"
     );
     assert!(survived.get("error").is_none(), "{survived}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_handoff_refuses_an_inflight_report_without_waiting_on_app() {
+    let _guard = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    stop_darwin_fixture_server(&mut fixture);
+    let barrier = fixture.base.join("authority-barrier");
+    fs::create_dir(&barrier).unwrap();
+    struct Cleanup<'a>(&'a Fixture, &'a Path, bool);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.1.join("release"), b"");
+            if self.2 {
+                let _ = run_cli(self.0, None, &["server", "stop"]);
+            }
+        }
+    }
+    fixture.server = Some(spawn_server_process_with_env(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+        &[(
+            "ZYNK_TEST_AUTHORITY_HANDOFF_BARRIER",
+            barrier.to_str().unwrap(),
+        )],
+    ));
+    let pane = create_root_pane(&fixture.socket_path, "inflight-report");
+    support::pane_authority::prepare_integration_driver(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
+    );
+    let mut cleanup = Cleanup(&fixture, &barrier, true);
+    let (handoff, report) = std::thread::scope(|scope| {
+        let report = scope.spawn(|| {
+            bound_request(
+                &fixture.socket_path,
+                &pane,
+                &serde_json::json!({
+                    "id":"inflight-report","method":"pane.report_agent_session","params":{
+                        "pane_id":pane,"source":"zynk:custom","agent":"custom",
+                        "agent_session_id":"must-not-apply"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !barrier.join("admitted").exists() {
+            assert!(Instant::now() < deadline, "Mach report not admitted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let handoff = scope.spawn(|| {
+            send_json(
+                &fixture.socket_path,
+                r#"{"id":"handoff","method":"server.live_handoff","params":{}}"#,
+            )
+        });
+        while !barrier.join("quiescing").exists() {
+            assert!(Instant::now() < deadline, "handoff did not reach quiesce");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(barrier.join("release"), b"").unwrap();
+        (handoff.join().unwrap(), report.join())
+    });
+    let joined_ms: u64 = fs::read_to_string(barrier.join("joined-ms"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    eprintln!("handoff worker join {joined_ms} ms; handoff={handoff}; report={report:?}");
+    assert!(
+        joined_ms < 1000,
+        "handoff waited on app dispatch: {joined_ms} ms"
+    );
+    let session = pane_session_value(&fixture.socket_path, &pane);
+    cleanup.2 = false;
+    drop(cleanup);
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+    assert!(handoff.get("error").is_none(), "{handoff}");
+    let report = report.unwrap();
+    assert_eq!(
+        report["error"]["code"], "authority_initializing",
+        "{report}"
+    );
+    assert!(report["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not submitted"));
+    assert_eq!(session, None, "refused report entered the handoff snapshot");
 }
 
 #[cfg(target_os = "macos")]
@@ -3200,6 +3375,164 @@ fn pane_session_value(socket_path: &Path, pane_id: &str) -> Option<String> {
         .pointer("/result/pane/agent_session/value")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+#[test]
+fn real_pane_codex_hints_match_linux_identity_and_current_session_rules() {
+    let _guard = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let cases = [
+        ("contradictory", Some("other-session"), None, true),
+        (
+            "mutually-conflicting",
+            Some("reported-session"),
+            Some("other-session"),
+            true,
+        ),
+        ("absent", None, None, false),
+        (
+            "matching",
+            Some("reported-session"),
+            Some("reported-session"),
+            false,
+        ),
+    ];
+    let call = |pane: &str, request: &Value, thread: Option<&str>, session: Option<&str>| {
+        let hints = serde_json::json!({"CODEX_THREAD_ID":thread,"CODEX_SESSION_ID":session});
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            pane,
+            "python3",
+            r#"import json, os, socket, subprocess, sys
+binary, address, request, hints = sys.argv[1:]
+env = dict(os.environ)
+for name, value in json.loads(hints).items():
+    env.pop(name, None)
+    if value is not None:
+        env[name] = value
+raw = '''import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+    stream.connect(os.environ['ZYNK_SOCKET_PATH'])
+    stream.sendall(sys.stdin.buffer.read() + b'\\n')
+    data = b''
+    while b'\\n' not in data:
+        part = stream.recv(4096)
+        if not part: break
+        data += part
+    sys.stdout.buffer.write(data)
+'''
+argv = [binary, '__authority-call'] if sys.platform == 'darwin' else [sys.executable, '-c', raw]
+result = subprocess.run(argv, input=request.encode(), capture_output=True, env=env, timeout=5)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+"#,
+            &[
+                env!("CARGO_BIN_EXE_zynk"),
+                fixture.socket_path.to_str().unwrap(),
+                &request.to_string(),
+                &hints.to_string(),
+            ],
+        );
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        serde_json::from_str::<Value>(&output.stdout).unwrap_or_else(|error| {
+            panic!("hint JSON {error}: {} {}", output.stdout, output.stderr)
+        })
+    };
+    let mut failures = Vec::new();
+    for method in ["pane.report_agent_session", "pane.report_agent"] {
+        for (name, thread, session, conflict) in cases {
+            let pane = create_root_pane(&fixture.socket_path, name);
+            let reported_session = format!("reported-{pane}");
+            let resolved = |hint| match hint {
+                Some("reported-session") => Some(reported_session.as_str()),
+                other => other,
+            };
+            support::pane_authority::prepare_integration_driver(
+                &fixture.socket_path,
+                env!("CARGO_BIN_EXE_zynk"),
+                &pane,
+            );
+            let mut request = serde_json::json!({
+                "id":name,"method":method,"params":{
+                    "pane_id":pane,"source":"zynk:codex","agent":"codex",
+                    "seq":1,"agent_session_id":reported_session
+                }
+            });
+            if method == "pane.report_agent" {
+                request["params"]["state"] = serde_json::json!("idle");
+            }
+            let before =
+                pane_get(&fixture.socket_path, &pane)["result"]["pane"]["agent_session"].clone();
+            let reply = call(&pane, &request, resolved(thread), resolved(session));
+            let after =
+                pane_get(&fixture.socket_path, &pane)["result"]["pane"]["agent_session"].clone();
+            let valid = if conflict {
+                reply["error"]["code"] == "caller_identity_conflict" && after == before
+            } else {
+                reply.get("error").is_none() && after["value"] == reported_session
+            };
+            eprintln!("{method} {name}: {reply}, session={after}");
+            if !valid {
+                failures.push(format!(
+                    "{method} {name}: {reply}; before={before} after={after}"
+                ));
+            }
+        }
+    }
+    let pane = create_root_pane(&fixture.socket_path, "receipt-hints");
+    let reported_session = format!("receipt-{pane}");
+    support::pane_authority::prepare_integration_driver(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
+    );
+    start_detected_agent(&fixture, &pane, "codex");
+    let reported = call(
+        &pane,
+        &serde_json::json!({
+            "id":"current-session","method":"pane.report_agent_session","params":{
+                "pane_id":pane,"source":"zynk:codex","agent":"codex",
+                    "seq":1,"agent_session_id":reported_session
+            }
+        }),
+        None,
+        None,
+    );
+    assert!(reported.get("error").is_none(), "{reported}");
+    let sent = parse_outcome(&run_cli(
+        &fixture,
+        None,
+        &["send", &pane, "--", "hint receipt"],
+    ));
+    assert_eq!(sent["delivery_status"], "submitted", "{sent}");
+    let receipt: Value = serde_json::from_str(&receipt_request(&sent, &pane)).unwrap();
+    for (name, thread, session, conflict) in cases {
+        let resolved = |hint| match hint {
+            Some("reported-session") => Some(reported_session.as_str()),
+            other => other,
+        };
+        let reply = call(&pane, &receipt, resolved(thread), resolved(session));
+        let expected = if conflict {
+            "caller_identity_conflict"
+        } else {
+            "receiver_identity_unverified"
+        };
+        eprintln!("zynk.message_received {name}: {reply}");
+        if reply["error"]["code"] != expected {
+            failures.push(format!("receipt {name}: expected {expected}; {reply}"));
+        }
+        assert_no_receipt_or_delivery_transition(
+            &fixture,
+            sent["message_id"].as_str().unwrap(),
+            name,
+        );
+    }
+    fixture.cleanup();
+    assert!(
+        failures.is_empty(),
+        "real Codex hint parity:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]

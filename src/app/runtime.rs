@@ -62,6 +62,14 @@ impl App {
         &mut self,
         msg: crate::api::ApiRequestMessage,
     ) -> bool {
+        if !msg.claim_mach_admission() {
+            let _ = msg
+                .respond_to
+                .send(crate::api::authority::handoff_not_submitted(
+                    &msg.request.id,
+                ));
+            return false;
+        }
         let mut changed = self.sync_pane_graphics_streams();
         changed |= self.expire_due_metadata(Instant::now());
         changed |= crate::api::request_changes_ui(&msg.request);
@@ -755,6 +763,7 @@ mod tests {
         let (respond_to, replies) = std::sync::mpsc::channel();
         for request in [set, late] {
             tx.send(crate::api::ApiRequestMessage {
+                mach_admission: None,
                 request,
                 respond_to: respond_to.clone(),
                 caller: Default::default(),
@@ -878,6 +887,7 @@ mod tests {
         let (respond_to, replies) = std::sync::mpsc::channel();
         for n in 0..3 {
             tx.send(crate::api::ApiRequestMessage {
+                mach_admission: None,
                 request: serde_json::from_value(
                     serde_json::json!({"id":format!("ping-{n}"),"method":"ping","params":{}}),
                 )
@@ -906,6 +916,7 @@ mod tests {
     ) -> serde_json::Value {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         app.handle_api_request_message(crate::api::ApiRequestMessage {
+            mach_admission: None,
             request: serde_json::from_value(
                 serde_json::json!({"id": "m828c", "method": method, "params": params}),
             )
@@ -1275,6 +1286,7 @@ mod tests {
         let sequence = app.event_hub.current_sequence();
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         app.handle_api_request_message(crate::api::ApiRequestMessage {
+                mach_admission: None,
             request: serde_json::from_value(serde_json::json!({"id": "m828b-read", "method": "pane.get", "params": {"pane_id": target}})).unwrap(),
             respond_to,
             caller: crate::api::ApiCaller::default(),
@@ -1342,6 +1354,7 @@ mod tests {
         let sequence = app.event_hub.current_sequence();
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         app.handle_api_request_message(crate::api::ApiRequestMessage {
+                mach_admission: None,
             request: serde_json::from_value(serde_json::json!({
                 "id": "m828a-read", "method": "workspace.get", "params": {"workspace_id": workspace_id}
             })).unwrap(),

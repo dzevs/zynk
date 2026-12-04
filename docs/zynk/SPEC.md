@@ -509,6 +509,13 @@ refuse after serialization. Linux, the Unix socket and every other method retain
 Fresh Darwin authority setup waits for an orderly predecessor's namespace lease only within its existing
 five-second setup deadline; a lease still held at that deadline degrades authority without stopping panes.
 Darwin live handoff requires `import_exe` to name the directly executed zynk binary; wrappers are refused before authority transfers, with the old server restored on failure.
+Darwin reads only `CODEX_THREAD_ID` and `CODEX_SESSION_ID` from the verified caller's bounded
+environment, with parent/start-time revalidation around the read, matching Linux hint consistency.
+Handoff loans neither the namespace guard nor the receive right before the exact child's audited,
+image-pinned offer and its stream generation match; rollback refuses readiness if a fresh contender
+does not prove the lease remains held. Mach admission is claimed by the app before the snapshot or
+cancelled with an explicit not-submitted refusal, so joining the worker never waits on app dispatch.
+Darwin hooks use an executable regular `ZYNK_BIN_PATH`, otherwise `zynk` on PATH, with the same bounds.
 
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,

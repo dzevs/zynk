@@ -63,6 +63,8 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "read_process_environment", "darwin_process",
     },
     "tests/zynk_receipt.rs": {
+        "darwin_handoff_refuses_an_inflight_report_without_waiting_on_app",
+        "darwin_assets_find_path_helper_after_image_path_is_removed",
         "darwin_mach_handoff_ignores_a_queued_dead_reply_port",
         "darwin_mach_symlink_server_image_keeps_authority_ready",
         "darwin_mach_symlink_import_handoff_preserves_unix_refusal",

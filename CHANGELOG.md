@@ -14,6 +14,10 @@
 
 **Fixed**
 
+- Darwin caller-bound requests validate Codex session hints from the pinned process, matching Linux.
+- Darwin live handoff verifies the importer and descriptor channel before loaning authority custody,
+  refuses readiness after a lost lease, and quiesces pending Mach requests without waiting on app dispatch.
+- Darwin integration helpers fall back to `zynk` on PATH when the inherited executable path is gone.
 - Fresh Darwin authority setup waits for orderly predecessor teardown within the existing five-second
   setup budget, so an immediate server stop/start does not permanently lose authority to that lease race.
 - Agent acquisition retries a first unidentified foreground child across exec within its existing window;

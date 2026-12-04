@@ -148,12 +148,21 @@ impl ApiCaller {
 }
 
 pub struct ApiRequestMessage {
+    pub(crate) mach_admission: Option<std::sync::Arc<authority::MachAdmission>>,
     pub request: Request,
     pub respond_to: std::sync::mpsc::Sender<String>,
     pub response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     /// The connection this request arrived on (ADR 0014). Pane-bound methods
     /// refuse a caller that cannot be placed inside the target pane's tree.
     pub caller: ApiCaller,
+}
+
+impl ApiRequestMessage {
+    pub(crate) fn claim_mach_admission(&self) -> bool {
+        self.mach_admission
+            .as_ref()
+            .is_none_or(|admission| admission.claim())
+    }
 }
 
 pub type ApiRequestSender = mpsc::UnboundedSender<ApiRequestMessage>;

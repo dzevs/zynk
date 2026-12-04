@@ -51,14 +51,28 @@ pub(crate) struct AuthorityServer;
 impl AuthorityServer {
     pub(crate) fn start(
         _: &Path,
-        _: impl Fn(crate::api::schema::Request, AuthorityProof) -> String + Send + Sync + 'static,
+        _: impl Fn(
+                crate::api::schema::Request,
+                AuthorityProof,
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+            ) -> String
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self
     }
 
     pub(crate) fn install_dispatch(
         &mut self,
-        _: impl Fn(crate::api::schema::Request, AuthorityProof) -> String + Send + Sync + 'static,
+        _: impl Fn(
+                crate::api::schema::Request,
+                AuthorityProof,
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+            ) -> String
+            + Send
+            + Sync
+            + 'static,
     ) {
     }
     pub(crate) fn prepare_handoff(

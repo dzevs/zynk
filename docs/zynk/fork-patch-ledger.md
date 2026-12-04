@@ -8743,3 +8743,23 @@ otherwise their Darwin branch resolves `zynk` on PATH. The same check applies to
 no-shell execution, Unix refusal and all Linux branches are unchanged. Existing
 unreleased markers/constants are not bumped again. Real-pane fallback coverage
 is included with the companion R4 native regression tests.
+
+M0b Gate-3 R4 authority corrections (IMPLEMENTED / PENDING VERIFICATION), under
+`msg_c43e8e69376350c0`: `src/platform/macos.rs` replaces the M0a Codex-hint stub
+with bounded, parent/start-time-pinned reads of only the two approved keys.
+`src/platform/macos/{authority,mach}.rs` verify the image-pinned child's audited
+offer and matching stream token before loaning a guard or receive right, and
+check that a fresh OFD still contends before rollback can resume authority.
+`src/api/{authority,mod,server}.rs` add Mach-only pending/claimed/cancelled
+admission; `src/app/runtime.rs` and `src/server/headless.rs` refuse cancelled
+requests before dispatch. This lets handoff join the Mach worker without waiting
+on the app loop. The ordinary Unix path and Linux handoff bytes are unchanged;
+`src/platform/linux.rs` updates only the uninhabited callback's type, and existing
+message constructors in `src/app/runtime.rs`, `src/server/headless.rs` and
+`src/server/headless/tests/{direct_graphics,pane_graphics}.rs` carry no token.
+`tests/zynk_receipt.rs` pins Linux/Darwin real-pane hint parity, current-session
+receipt refusal, native queued-report handoff and real shell/Pi PATH fallback.
+The debug-only handoff barrier is forbidden by `scripts/release_binary_audit.py`;
+`scripts/test_linux_only_source.py` names only the two new native test items.
+`CHANGELOG.md` and `docs/zynk/SPEC.md` describe the restored contracts. No receipt
+classification, timeout, retry, Linux authority, or Unix fallback change.

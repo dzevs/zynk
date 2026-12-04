@@ -121,7 +121,9 @@ fn start_server_inner(
     let identity = socket_file_identity(&path)?;
     let mach_tx = api_tx.clone();
     let mach_stop = server_stop.clone();
-    let dispatch = move |request: Request, proof: crate::platform::AuthorityProof| {
+    let dispatch = move |request: Request,
+                         proof: crate::platform::AuthorityProof,
+                         stopping: Arc<AtomicBool>| {
         if let Some(response) = priority_stop_response(&request, mach_stop.as_ref()) {
             return response;
         }
@@ -134,7 +136,7 @@ fn start_server_inner(
         };
         crate::api::authority::limit_reply(
             &id,
-            dispatch_to_app_with_timeout(request, &mach_tx, Some(APP_RESPONSE_TIMEOUT), caller),
+            dispatch_mach_to_app(request, &mach_tx, caller, &stopping),
         )
     };
     let authority = if let Some(authority) = existing_authority {
@@ -868,6 +870,85 @@ pub(super) fn dispatch_to_app_with_timeout(
     dispatch_to_app_with_timeout_and_write_completion(request, api_tx, timeout, caller, None)
 }
 
+fn dispatch_mach_to_app(
+    request: Request,
+    api_tx: &ApiRequestSender,
+    caller: ApiCaller,
+    stopping: &AtomicBool,
+) -> String {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let id = request.id.clone();
+    if stopping.load(Ordering::Acquire) {
+        return crate::api::authority::handoff_not_submitted(&id);
+    }
+    let admission = Arc::new(crate::api::authority::MachAdmission::default());
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    if let Err(error) = api_tx.send(ApiRequestMessage {
+        request,
+        respond_to,
+        caller,
+        response_write_complete: None,
+        mach_admission: Some(admission.clone()),
+    }) {
+        return error_response_json(
+            id,
+            "server_unavailable",
+            format!("failed to dispatch request: {error}"),
+        );
+    }
+    let deadline = Instant::now() + APP_RESPONSE_TIMEOUT;
+    loop {
+        match response_rx.try_recv() {
+            Ok(response) => return response,
+            Err(TryRecvError::Disconnected) => {
+                return error_response_json(
+                    id,
+                    "server_unavailable",
+                    "app response channel closed".into(),
+                )
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if stopping.load(Ordering::Acquire) {
+            if admission.cancel() {
+                return crate::api::authority::handoff_not_submitted(&id);
+            }
+            // App handling is serial: a claimed request precedes the handoff.
+            // Never wait for it from the thread that the handoff must join.
+            return response_rx.try_recv().unwrap_or_else(|_| {
+                error_response_json(
+                    id,
+                    "server_unavailable",
+                    "admitted Mach response unavailable; outcome unknown".into(),
+                )
+            });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            admission.cancel();
+            return error_response_json(
+                id,
+                "server_unavailable",
+                format!(
+                    "request handling failed: timed out waiting for app response after {} ms",
+                    APP_RESPONSE_TIMEOUT.as_millis(),
+                ),
+            );
+        }
+        match response_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(response) => return response,
+            Err(RecvTimeoutError::Disconnected) => {
+                return error_response_json(
+                    id,
+                    "server_unavailable",
+                    "app response channel closed".into(),
+                )
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 fn dispatch_to_app_with_timeout_and_write_completion(
     request: Request,
     api_tx: &ApiRequestSender,
@@ -882,6 +963,7 @@ fn dispatch_to_app_with_timeout_and_write_completion(
         respond_to,
         caller,
         response_write_complete,
+        mach_admission: None,
     }) {
         return error_response_json(
             request_id,
@@ -935,6 +1017,51 @@ fn error_response_json(id: String, code: &str, message: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mach_handoff_cancels_queued_work_before_the_app_can_claim_it() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = stopping.clone();
+        let worker = std::thread::spawn(move || {
+            let request = serde_json::from_value(serde_json::json!({
+                "id":"queued-mach", "method":"pane.report_agent_session", "params":{
+                    "pane_id":"w1:p1", "source":"zynk:custom", "agent":"custom",
+                    "agent_session_id":"not-applied"
+                }
+            }))
+            .unwrap();
+            dispatch_mach_to_app(request, &tx, ApiCaller::default(), &worker_stop)
+        });
+        let message = rx.blocking_recv().unwrap();
+        stopping.store(true, Ordering::Release);
+        let response: serde_json::Value = serde_json::from_str(&worker.join().unwrap()).unwrap();
+        assert_eq!(response["error"]["code"], "authority_initializing");
+        assert!(
+            !message.claim_mach_admission(),
+            "cancelled work could mutate after rollback"
+        );
+    }
+
+    #[test]
+    fn mach_handoff_preserves_the_reply_of_an_already_applied_request() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = stopping.clone();
+        let worker = std::thread::spawn(move || {
+            let request = serde_json::from_value(serde_json::json!({
+                "id":"applied-mach", "method":"pane.current", "params":{"caller_pane_id":"w1:p1"}
+            }))
+            .unwrap();
+            dispatch_mach_to_app(request, &tx, ApiCaller::default(), &worker_stop)
+        });
+        let message = rx.blocking_recv().unwrap();
+        assert!(message.claim_mach_admission());
+        let response = r#"{"id":"applied-mach","result":{"type":"ok"}}"#;
+        message.respond_to.send(response.into()).unwrap();
+        stopping.store(true, Ordering::Release);
+        assert_eq!(worker.join().unwrap(), response);
+    }
+
     #[test]
     fn m839a_legacy_start_is_invalid_before_app_dispatch() {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel();

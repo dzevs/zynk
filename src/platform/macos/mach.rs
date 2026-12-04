@@ -3,7 +3,7 @@ use std::{
     ffi::{CStr, CString, OsString},
     io,
     mem::size_of,
-    os::unix::ffi::OsStringExt,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
     path::PathBuf,
     time::Duration,
 };
@@ -124,6 +124,27 @@ fn milliseconds(timeout: Duration) -> u32 {
 }
 
 impl AuditToken {
+    pub(super) fn socket_peer(stream: &std::os::unix::net::UnixStream) -> io::Result<Self> {
+        let mut token = Self([0; 8]);
+        let mut size = size_of::<Self>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                0,
+                libc::LOCAL_PEERTOKEN,
+                (&mut token as *mut Self).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if size as usize != size_of::<Self>() || token.pid() == 0 {
+            return Err(io::Error::other("handoff stream peer token unavailable"));
+        }
+        Ok(token)
+    }
+
     pub(super) fn current() -> io::Result<Self> {
         let mut token = Self([0; 8]);
         let mut count = 8;

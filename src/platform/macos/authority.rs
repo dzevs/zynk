@@ -184,19 +184,25 @@ impl NamespaceGuard {
         if unsafe { libc::flock(guard.lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // A separately opened descriptor must contend with the inherited OFD.
+        guard.validate_lease()?;
+        Ok(guard)
+    }
+
+    fn validate_lease(&self) -> io::Result<()> {
+        self.validate()?;
+        // A fresh OFD must contend; never re-lock here to repair a lost lease.
         let contender = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(guard.directory.join("lock"))?;
+            .open(self.directory.join("lock"))?;
         if unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Err(io::Error::other("handoff namespace lock was not held"));
         }
         if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
             return Err(io::Error::last_os_error());
         }
-        Ok(guard)
+        Ok(())
     }
 
     fn acquire(socket: &Path, deadline: Instant, waited: &mut Duration) -> io::Result<Self> {
@@ -866,7 +872,7 @@ pub(crate) fn run_authority_mode(args: &[String]) -> Option<io::Result<()>> {
     })())
 }
 
-type Dispatch = Arc<dyn Fn(Request, AuthorityProof) -> String + Send + Sync>;
+type Dispatch = Arc<dyn Fn(Request, AuthorityProof, Arc<AtomicBool>) -> String + Send + Sync>;
 
 pub(crate) struct AuthorityServer {
     registration: Option<Registration>,
@@ -907,7 +913,7 @@ pub(crate) fn validate_authority_handoff(value: Option<&serde_json::Value>) -> i
 impl AuthorityServer {
     pub(crate) fn install_dispatch(
         &mut self,
-        dispatch: impl Fn(Request, AuthorityProof) -> String + Send + Sync + 'static,
+        dispatch: impl Fn(Request, AuthorityProof, Arc<AtomicBool>) -> String + Send + Sync + 'static,
     ) {
         self.dispatch = Some(Arc::new(dispatch));
     }
@@ -935,10 +941,26 @@ impl AuthorityServer {
             let witness = Port::lookup(&registration.record.label)?;
             self.custody_witness = Some(witness);
             self.stop.store(true, Ordering::Release);
+            #[cfg(debug_assertions)]
+            let checkpoint =
+                std::env::var_os("ZYNK_TEST_AUTHORITY_HANDOFF_BARRIER").map(PathBuf::from);
+            #[cfg(debug_assertions)]
+            let join_started = Instant::now();
+            #[cfg(debug_assertions)]
+            if let Some(root) = &checkpoint {
+                fs::write(root.join("quiescing"), b"")?;
+            }
             if let Some(worker) = self.worker.take() {
                 self.parked = worker
                     .join()
                     .map_err(|_| io::Error::other("authority worker panicked"))?;
+            }
+            #[cfg(debug_assertions)]
+            if let Some(root) = &checkpoint {
+                fs::write(
+                    root.join("joined-ms"),
+                    join_started.elapsed().as_millis().to_string(),
+                )?;
             }
             if self.parked.is_none() {
                 return Err(io::Error::other("authority receiver custody unavailable"));
@@ -970,7 +992,6 @@ impl AuthorityServer {
             return Ok(());
         };
         registration.guard.validate()?;
-        crate::server::handoff::send_fds(stream, &[registration.guard.lock.as_raw_fd()])?;
         let receiver = self
             .parked
             .as_ref()
@@ -1040,6 +1061,14 @@ impl AuthorityServer {
             let reply = request
                 .reply
                 .ok_or_else(|| io::Error::other("handoff offer reply absent"))?;
+            // The unreaped child's stream and audited offer must name the same
+            // generation before either descriptor or receive-right custody moves.
+            if AuditToken::socket_peer(stream)? != request.audit {
+                return Err(io::Error::other(
+                    "handoff stream is not the audited importer",
+                ));
+            }
+            crate::server::handoff::send_fds(stream, &[registration.guard.lock.as_raw_fd()])?;
             self.import_principal = Some(request.audit);
             let receiver = self
                 .parked
@@ -1088,19 +1117,6 @@ impl AuthorityServer {
             );
             return Ok(Some(server));
         };
-        let fds = crate::server::handoff::recv_fds(stream, 1)?;
-        let lock = unsafe { File::from_raw_fd(fds[0]) };
-        if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let guard = Arc::new(NamespaceGuard::from_handoff(
-            &crate::api::socket_path(),
-            lock,
-        )?);
-        let actual: OwnerRecord = read_record(&guard.directory.join("owner.json"))?;
-        if record.namespace != guard.namespace || actual != record {
-            return Err(io::Error::other("authority handoff owner changed"));
-        }
         record.owner.live_path()?;
         let executable_file = OpenOptions::new()
             .read(true)
@@ -1116,6 +1132,19 @@ impl AuthorityServer {
             record.generation.as_bytes(),
             SETUP_TIMEOUT,
         )?;
+        let fds = crate::server::handoff::recv_fds(stream, 1)?;
+        let lock = unsafe { File::from_raw_fd(fds[0]) };
+        if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = Arc::new(NamespaceGuard::from_handoff(
+            &crate::api::socket_path(),
+            lock,
+        )?);
+        let actual: OwnerRecord = read_record(&guard.directory.join("owner.json"))?;
+        if record.namespace != guard.namespace || actual != record {
+            return Err(io::Error::other("authority handoff owner changed"));
+        }
         let response = mach::receive(
             &reply,
             RECORD_LIMIT as usize,
@@ -1155,6 +1184,11 @@ impl AuthorityServer {
         if self.custody_witness.is_none() {
             return Ok(());
         }
+        self.registration
+            .as_ref()
+            .ok_or_else(|| io::Error::other("authority registration absent"))?
+            .guard
+            .validate_lease()?;
         if self.parked.is_none() {
             let witness = self
                 .custody_witness
@@ -1261,7 +1295,7 @@ impl AuthorityServer {
 
     pub(crate) fn start(
         socket: &Path,
-        dispatch: impl Fn(Request, AuthorityProof) -> String + Send + Sync + 'static,
+        dispatch: impl Fn(Request, AuthorityProof, Arc<AtomicBool>) -> String + Send + Sync + 'static,
     ) -> Self {
         let started = Instant::now();
         let mut lease_wait = Duration::ZERO;
@@ -1356,7 +1390,19 @@ impl AuthorityServer {
                             request.audit,
                             Instant::now() + REQUEST_TIMEOUT,
                         )?;
-                        Ok(dispatch(value, proof))
+                        #[cfg(debug_assertions)]
+                        if let Some(root) = std::env::var_os("ZYNK_TEST_AUTHORITY_HANDOFF_BARRIER") {
+                            let root = PathBuf::from(root);
+                            fs::write(root.join("admitted"), b"")?;
+                            let deadline = Instant::now() + REQUEST_TIMEOUT;
+                            while !root.join("release").exists() {
+                                if Instant::now() >= deadline {
+                                    return Err(io::Error::new(io::ErrorKind::TimedOut, "test authority barrier"));
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        Ok(dispatch(value, proof, stopping.clone()))
                     })();
                     let response = response.unwrap_or_else(|error| serde_json::json!({
                         "id": id, "error": {"code":"caller_outside_pane", "message": error.to_string()}
@@ -1502,6 +1548,73 @@ mod tests {
         let mut expired = proof;
         expired.deadline = Instant::now();
         assert!(expired.validate().is_none());
+    }
+
+    #[test]
+    fn handoff_does_not_loan_a_guard_to_an_unproven_importer() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = quiesced_test_authority(&root.path().join("api.sock"));
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (owner, importer) = std::os::unix::net::UnixStream::pair().unwrap();
+        importer
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let (loan, result) = std::thread::scope(|scope| {
+            let transfer = scope.spawn(|| server.transfer_handoff(&owner, &child));
+            let loan = crate::server::handoff::recv_fds(&importer, 1)
+                .ok()
+                .map(|fds| unsafe { File::from_raw_fd(fds[0]) });
+            (loan, transfer.join().unwrap())
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(result.is_err(), "an importer without an offer was accepted");
+        server.rollback_handoff().unwrap();
+        assert!(
+            loan.is_none(),
+            "an unproven importer received the namespace guard"
+        );
+    }
+
+    #[test]
+    fn rollback_reports_unavailable_when_the_namespace_lease_was_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = quiesced_test_authority(&root.path().join("api.sock"));
+        let lock = &server.registration.as_ref().unwrap().guard.lock;
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        let result = server.rollback_handoff();
+        let state = server.status.lock().unwrap().clone();
+        assert!(
+            result.is_err(),
+            "rollback resumed without the lease: {state:?}"
+        );
+        assert_eq!(state.state, "unavailable");
+        assert!(state.cause.unwrap().contains("lock was not held"));
+    }
+
+    fn quiesced_test_authority(socket: &Path) -> AuthorityServer {
+        let registration = Registration::create(
+            socket,
+            Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
+        )
+        .unwrap();
+        let receiver = Port::receive().unwrap();
+        let witness = receiver.make_send().unwrap();
+        AuthorityServer {
+            registration: Some(registration),
+            stop: Arc::new(AtomicBool::new(true)),
+            worker: None,
+            status: Arc::new(Mutex::new(PaneAuthorityStatus {
+                state: "initializing".into(),
+                cause: None,
+            })),
+            dispatch: Some(Arc::new(|_, _, _| "{}".into())),
+            parked: Some(receiver),
+            custody_witness: Some(witness),
+            import_principal: None,
+            import_image: None,
+        }
     }
 
     #[test]

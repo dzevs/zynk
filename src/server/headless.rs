@@ -1270,6 +1270,7 @@ impl HeadlessServer {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         self.handle_api_request_with_shutdown_check_inner(
             api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: id.to_string(),
                     method,
@@ -4245,6 +4246,14 @@ impl HeadlessServer {
         skip_default_workspace_for_request: bool,
         released_terminal_id: Option<&crate::terminal::TerminalId>,
     ) -> bool {
+        if !msg.claim_mach_admission() {
+            let _ = msg
+                .respond_to
+                .send(crate::api::authority::handoff_not_submitted(
+                    &msg.request.id,
+                ));
+            return false;
+        }
         // Socket-side stop preflights do not cover an item already dequeued by
         // this loop, so the shared atomic is part of this final admission.
         if self.shutting_down || self.should_quit.load(Ordering::Acquire) {
@@ -7365,6 +7374,7 @@ mod tests {
             let sequence = server.app.event_hub.current_sequence();
             let (respond_to, receiver) = std::sync::mpsc::channel();
             server.handle_api_request_with_shutdown_check_inner(api::ApiRequestMessage {
+                mach_admission: None,
                 request: serde_json::from_value(serde_json::json!({"id": "d2-virtual", "method": "pane.list", "params": {}})).unwrap(),
                 respond_to, caller: api::ApiCaller::default(),
                 response_write_complete: None,
@@ -7435,6 +7445,7 @@ mod tests {
             let (respond_to, response_rx) = std::sync::mpsc::channel();
             let changed = server.handle_api_request_with_shutdown_check_inner(
                 api::ApiRequestMessage {
+                    mach_admission: None,
                     request: serde_json::from_value(serde_json::json!({
                         "id": "m828c-headless", "method": "pane.list", "params": {}
                     }))
@@ -7554,6 +7565,7 @@ mod tests {
             server.should_quit.store(should_quit, Ordering::Release);
             let (respond_to, response_rx) = std::sync::mpsc::channel();
             let changed = server.handle_api_request_with_shutdown_check_inner(api::ApiRequestMessage {
+                mach_admission: None,
                 request: serde_json::from_value(serde_json::json!({"id": "m828b-read", "method": "pane.get", "params": {"pane_id": target}})).unwrap(),
                 respond_to,
                 caller: api::ApiCaller::default(),
@@ -7702,6 +7714,7 @@ mod tests {
             server.shutting_down = shutting_down;
             let (respond_to, response_rx) = std::sync::mpsc::channel();
             let changed = server.handle_api_request_with_shutdown_check_inner(api::ApiRequestMessage {
+                mach_admission: None,
                 request: serde_json::from_value(serde_json::json!({
                     "id": "m828a-headless-read", "method": "workspace.get", "params": {"workspace_id": workspace_id}
                 })).unwrap(),
@@ -7979,6 +7992,7 @@ mod tests {
             let (respond_to, _response_rx) = std::sync::mpsc::channel();
             api_tx
                 .send(api::ApiRequestMessage {
+                    mach_admission: None,
                     request: api::schema::Request {
                         id: format!("queued-{index}"),
                         method: api::schema::Method::WorkspaceList(
@@ -8045,6 +8059,7 @@ mod tests {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         api_tx
             .send(api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: "post-dequeue-stop".into(),
                     method: api::schema::Method::NotificationShow(
@@ -8088,6 +8103,7 @@ mod tests {
             let (respond_to, response_rx) = std::sync::mpsc::channel();
             api_tx
                 .send(api::ApiRequestMessage {
+                    mach_admission: None,
                     request: api::schema::Request {
                         id: format!("shutdown-{index}"),
                         method: api::schema::Method::WorkspaceList(
@@ -8224,6 +8240,7 @@ mod tests {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         api_tx
             .send(api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: "cleanup-api".into(),
                     method: api::schema::Method::WorkspaceList(api::schema::EmptyParams::default()),
@@ -8285,6 +8302,7 @@ mod tests {
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         assert!(
             server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: "headless_stop_after_events".into(),
                     method: api::schema::Method::ServerStop(api::schema::EmptyParams::default()),
@@ -10329,6 +10347,7 @@ next_tab = ""
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         (
             api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: id.into(),
                     method,
@@ -17641,6 +17660,7 @@ next_tab = ""
 
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: "notify".into(),
                 method: api::schema::Method::NotificationShow(
@@ -17728,6 +17748,7 @@ next_tab = ""
 
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: "notify".into(),
                 method: api::schema::Method::NotificationShow(
@@ -17781,6 +17802,7 @@ next_tab = ""
 
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: "notify".into(),
                 method: api::schema::Method::NotificationShow(
@@ -17814,6 +17836,7 @@ next_tab = ""
 
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: "notify".into(),
                 method: api::schema::Method::NotificationShow(
@@ -17852,6 +17875,7 @@ next_tab = ""
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         assert!(
             server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: "notify".into(),
                     method: api::schema::Method::NotificationShow(
@@ -17909,6 +17933,7 @@ next_tab = ""
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         assert!(
             server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                mach_admission: None,
                 request: api::schema::Request {
                     id: "notify".into(),
                     method: api::schema::Method::NotificationShow(
@@ -18180,6 +18205,7 @@ next_tab = ""
 
         let (respond_to, response_rx) = std::sync::mpsc::channel();
         let changed = server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            mach_admission: None,
             request: api::schema::Request {
                 id: "stale".into(),
                 method: api::schema::Method::PaneReportAgent(api::schema::PaneReportAgentParams {
