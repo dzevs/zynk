@@ -76,6 +76,7 @@ unsafe extern "C" {
         notify: u32,
     ) -> i32;
     fn mach_msg_destroy(message: *mut Header);
+    fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
     fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
     #[cfg(test)]
     fn mach_port_insert_right(task: u32, name: u32, poly: u32, disposition: u32) -> i32;
@@ -407,6 +408,49 @@ struct ReceiveBuffer {
 impl Drop for ReceiveBuffer {
     fn drop(&mut self) {
         if self.received {
+            // Every kernel-delivered OOL mapping belongs to this receiver, even
+            // PHYSICAL_COPY (deallocate=0) and VOLATILE (ignored by destroy).
+            // Port-array rights and their mapping stay together for destroy.
+            let header = unsafe { &*self.bytes.as_ptr().cast::<Header>() };
+            let end = (header.size as usize).min(self.bytes.len());
+            if header.bits & COMPLEX != 0 && end >= size_of::<Header>() + 4 {
+                let count =
+                    u32::from_ne_bytes(self.bytes[24..28].try_into().unwrap_or_default()) as usize;
+                let mut offset = 28;
+                for _ in 0..count.min((end - offset) / size_of::<PortDescriptor>()) {
+                    let Some(kind) = self.bytes.get(offset + 11).copied() else {
+                        break;
+                    };
+                    let length = match kind {
+                        0 => size_of::<PortDescriptor>(),
+                        1..=4 => size_of::<Ool>(),
+                        _ => break,
+                    };
+                    if offset + length > end {
+                        break;
+                    }
+                    if matches!(kind, 1 | 3) {
+                        let data =
+                            unsafe { &mut *self.bytes.as_mut_ptr().add(offset).cast::<Ool>() };
+                        if data.address != 0 && data.size != 0 {
+                            unsafe {
+                                mach_vm_deallocate(
+                                    mach_task_self_,
+                                    data.address,
+                                    u64::from(data.size),
+                                )
+                            };
+                        }
+                        data.address = 0;
+                        data.size = 0;
+                    } else if kind == 2 {
+                        // mach_msg_destroy releases every port and then this
+                        // received array; never unmap it before the port walk.
+                        self.bytes[offset + 8] = 1;
+                    }
+                    offset += length;
+                }
+            }
             unsafe { mach_msg_destroy(self.bytes.as_mut_ptr().cast()) };
         }
     }
@@ -429,6 +473,10 @@ pub(super) fn receive(port: &Port, max_bytes: usize, timeout: Duration) -> io::R
         )
     };
     finish_receive(&mut raw, result)?;
+    decode_received(&mut raw, max_bytes)
+}
+
+fn decode_received(raw: &mut ReceiveBuffer, max_bytes: usize) -> io::Result<Received> {
     let message = unsafe { &mut *raw.bytes.as_mut_ptr().cast::<WireMessage>() };
     if message.header.size as usize != size_of::<WireMessage>()
         || message.header.bits & COMPLEX == 0
@@ -531,6 +579,16 @@ mod tests {
     unsafe extern "C" {
         fn mach_port_type(task: u32, name: u32, kind: *mut u32) -> i32;
         fn mach_port_allocate_name(task: u32, kind: u32, name: u32) -> i32;
+        fn mach_port_get_refs(task: u32, name: u32, kind: u32, refs: *mut u32) -> i32;
+        fn mach_vm_region(
+            task: u32,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut i32,
+            count: *mut u32,
+            object: *mut u32,
+        ) -> i32;
     }
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -542,6 +600,30 @@ mod tests {
         let mut kind = 0;
         let code = unsafe { mach_port_type(mach_task_self_, name, &mut kind) };
         (code, kind)
+    }
+
+    fn mapping_contains(address: u64) -> bool {
+        let mut start = address;
+        let mut length = 0;
+        let mut info = [0; 32];
+        let mut count = info.len() as u32;
+        let mut object = 0;
+        let result = unsafe {
+            mach_vm_region(
+                mach_task_self_,
+                &mut start,
+                &mut length,
+                9,
+                info.as_mut_ptr(),
+                &mut count,
+                &mut object,
+            )
+        };
+        if object != 0 {
+            unsafe { mach_port_deallocate(mach_task_self_, object) };
+        }
+        assert!(matches!(result, 0 | 1), "VM region query: {result}");
+        result == 0 && start <= address && address < start + length
     }
 
     #[test]
@@ -578,6 +660,204 @@ mod tests {
                 .unwrap()
                 .bytes,
             b"next"
+        );
+    }
+
+    fn assert_physical_copy_mapping_is_released(kind: u8, oversized: bool) {
+        let _lock = test_lock();
+        let receiver = Port::receive().unwrap();
+        let sender = receiver.make_send().unwrap();
+        let payload = vec![0x5a; if oversized { 2048 } else { 512 }];
+        let mut message = WireMessage {
+            header: Header {
+                bits: COMPLEX | u32::from(COPY_SEND),
+                size: size_of::<WireMessage>() as u32,
+                remote: sender.name.get(),
+                id: MESSAGE_ID,
+                ..Header::default()
+            },
+            count: 2,
+            data: Ool {
+                address: payload.as_ptr() as u64,
+                size: payload.len() as u32,
+                copy: 0, // MACH_MSG_PHYSICAL_COPY, never sender-owned after receive.
+                kind,
+                ..Ool::default()
+            },
+            right: PortDescriptor {
+                disposition: MOVE_RECEIVE,
+                ..PortDescriptor::default()
+            },
+            version: 1,
+        };
+        check(
+            unsafe {
+                mach_msg(
+                    std::ptr::addr_of_mut!(message.header),
+                    1 | 0x10,
+                    size_of::<WireMessage>() as u32,
+                    0,
+                    0,
+                    1000,
+                    0,
+                )
+            },
+            "test physical-copy send",
+        )
+        .unwrap();
+        let mut raw = ReceiveBuffer {
+            bytes: [0; 256],
+            received: false,
+        };
+        let result = unsafe {
+            mach_msg(
+                raw.bytes.as_mut_ptr().cast(),
+                2 | 0x100 | (3 << 24),
+                0,
+                256,
+                receiver.name.get(),
+                1000,
+                0,
+            )
+        };
+        finish_receive(&mut raw, result).unwrap();
+        let message = unsafe { &*raw.bytes.as_ptr().cast::<WireMessage>() };
+        assert_eq!(message.header.id, MESSAGE_ID);
+        assert_eq!(
+            message.data.deallocate, 0,
+            "fixture must expose the missing ownership bit"
+        );
+        let address = message.data.address;
+        let size = message.data.size;
+        assert_eq!(size as usize > 1024, oversized);
+        assert!(
+            mapping_contains(address),
+            "kernel-delivered OOL was not mapped"
+        );
+        let decoded = decode_received(&mut raw, 1024);
+        if kind == 1 && !oversized {
+            assert_eq!(decoded.unwrap().bytes, payload);
+        } else {
+            assert!(decoded.is_err(), "invalid envelope was accepted");
+        }
+        // Both accepted and oversized envelopes take this exact owner Drop;
+        // rejection must not leave a kernel-delivered mapping behind either.
+        drop(raw);
+        let still_mapped = mapping_contains(address);
+        // Red runs also release the fixture's own mapping before asserting.
+        if still_mapped {
+            check(
+                unsafe { mach_vm_deallocate(mach_task_self_, address, u64::from(size)) },
+                "test leaked mapping cleanup",
+            )
+            .unwrap();
+        }
+        assert!(
+            !still_mapped,
+            "received physical-copy OOL mapping leaked: kind={kind} oversized={oversized}"
+        );
+    }
+
+    #[test]
+    fn mach_physical_copy_accepted_ool_is_unmapped_by_receiver() {
+        assert_physical_copy_mapping_is_released(1, false);
+    }
+
+    #[test]
+    fn mach_physical_copy_oversized_ool_is_unmapped_by_receiver() {
+        assert_physical_copy_mapping_is_released(1, true);
+    }
+
+    #[test]
+    fn mach_physical_copy_volatile_ool_is_unmapped_by_receiver() {
+        assert_physical_copy_mapping_is_released(3, true);
+    }
+
+    #[test]
+    fn mach_rejected_ool_port_array_releases_mapping_and_rights_once() {
+        let _lock = test_lock();
+        let receiver = Port::receive().unwrap();
+        let sender = receiver.make_send().unwrap();
+        let exported = Port::receive().unwrap();
+        let borrowed = exported.make_send().unwrap();
+        let refs = || {
+            let mut count = 0;
+            check(
+                unsafe { mach_port_get_refs(mach_task_self_, borrowed.name.get(), 0, &mut count) },
+                "test send references",
+            )
+            .unwrap();
+            count
+        };
+        let before = refs();
+        let ports = [borrowed.name.get()];
+        let mut message = WireMessage {
+            header: Header {
+                bits: COMPLEX | u32::from(COPY_SEND),
+                size: size_of::<WireMessage>() as u32,
+                remote: sender.name.get(),
+                id: MESSAGE_ID,
+                ..Header::default()
+            },
+            count: 2,
+            data: Ool {
+                address: ports.as_ptr() as u64,
+                size: 1,
+                copy: 0,
+                pad: COPY_SEND,
+                kind: 2,
+                ..Ool::default()
+            },
+            right: PortDescriptor {
+                disposition: MOVE_RECEIVE,
+                ..PortDescriptor::default()
+            },
+            version: 1,
+        };
+        check(
+            unsafe {
+                mach_msg(
+                    std::ptr::addr_of_mut!(message.header),
+                    1 | 0x10,
+                    size_of::<WireMessage>() as u32,
+                    0,
+                    0,
+                    1000,
+                    0,
+                )
+            },
+            "test OOL ports send",
+        )
+        .unwrap();
+        let mut raw = ReceiveBuffer {
+            bytes: [0; 256],
+            received: false,
+        };
+        let result = unsafe {
+            mach_msg(
+                raw.bytes.as_mut_ptr().cast(),
+                2 | 0x100 | (3 << 24),
+                0,
+                256,
+                receiver.name.get(),
+                1000,
+                0,
+            )
+        };
+        finish_receive(&mut raw, result).unwrap();
+        let address = unsafe { (*raw.bytes.as_ptr().cast::<WireMessage>()).data.address };
+        assert!(mapping_contains(address));
+        assert_eq!(refs(), before + 1);
+        assert!(decode_received(&mut raw, 1024).is_err());
+        drop(raw);
+        assert!(
+            !mapping_contains(address),
+            "received port array mapping leaked"
+        );
+        assert_eq!(
+            refs(),
+            before,
+            "port-array right was leaked or released twice"
         );
     }
 

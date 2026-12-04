@@ -1232,7 +1232,6 @@ fn assert_darwin_helper_alarm(disposition: libc::sighandler_t, block_alarm: bool
         .unwrap()
         .write_all(br#"{"id":"not-authority","method":"ping","params":{}}"#)
         .unwrap();
-    let status = relay.0.wait().unwrap();
     let mut stderr = String::new();
     relay
         .0
@@ -1241,6 +1240,7 @@ fn assert_darwin_helper_alarm(disposition: libc::sighandler_t, block_alarm: bool
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
+    let status = relay.0.wait().unwrap();
     assert!(!status.success());
     assert!(stderr.contains("only the five caller-bound methods"));
 
@@ -1368,6 +1368,169 @@ fn darwin_mach_authority_recovers_only_a_dead_owned_generation_after_crash() {
     assert_ne!(recovered["generation"], original["generation"]);
     stop_darwin_fixture_server(&mut fixture);
     fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_symlink_server_image_keeps_authority_ready() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    stop_darwin_fixture_server(&mut fixture);
+    let symlink = fixture.base.join("zynk-symlink");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_zynk"), &symlink).unwrap();
+    fixture.server = Some(spawn_server_process_image(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+        &[],
+        &symlink,
+    ));
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"symlink","method":"ping","params":{}}"#,
+    );
+    let ready = ping["result"]["capabilities"]["pane_authority"]["state"] == "ready";
+    if ready {
+        let pane = create_root_pane(&fixture.socket_path, "symlink-positive");
+        let status = run_in_pane_for_status(
+            &fixture,
+            &pane,
+            "symlink owner positive",
+            &in_pane_report_command(&pane, "zynk:custom", "symlink-agent", None),
+        );
+        assert_eq!(status, 0, "{}", pane_get(&fixture.socket_path, &pane));
+    }
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+    assert!(ready, "symlinked server lost authority: {ping}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_symlink_import_handoff_preserves_unix_refusal() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "symlink-import");
+    let symlink = fixture.base.join("zynk-import-symlink");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_zynk"), &symlink).unwrap();
+    let handoff = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"symlink-import", "method":"server.live_handoff", "params":{"import_exe":symlink}
+        })
+        .to_string(),
+    );
+    if handoff.get("error").is_none() {
+        let status = run_in_pane_for_status(
+            &fixture,
+            &pane,
+            "symlink importer positive",
+            &in_pane_report_command(&pane, "zynk:custom", "symlink-import-agent", None),
+        );
+        assert_eq!(status, 0, "{}", pane_get(&fixture.socket_path, &pane));
+        let refused = send_json(&fixture.socket_path, &serde_json::json!({
+            "id":"raw-after-handoff", "method":"pane.report_agent_session",
+            "params":{"pane_id":pane,"source":"zynk:custom","agent":"symlink-import-agent","agent_session_id":"forged","seq":1}
+        }).to_string());
+        assert_eq!(refused["error"]["code"], "caller_outside_pane", "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("macOS cannot yet prove"),
+            "{refused}"
+        );
+    }
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+    assert!(
+        handoff.get("error").is_none(),
+        "symlink import refused: {handoff}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_handoff_ignores_a_queued_dead_reply_port() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    stop_darwin_fixture_server(&mut fixture);
+    let hold = fixture.base.join("import-hold");
+    fs::create_dir(&hold).unwrap();
+    fixture.server = Some(spawn_server_process_with_env(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+        &[("ZYNK_TEST_HANDOFF_IMPORT_HOLD", hold.to_str().unwrap())],
+    ));
+    let pane = create_root_pane(&fixture.socket_path, "dead-reply-handoff");
+    let sender = fixture.base.join("dead-reply");
+    let compiled = Command::new("cc")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/darwin_dead_reply.c"))
+        .arg("-o")
+        .arg(&sender)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let record: Value = serde_json::from_slice(
+        &fs::read(darwin_authority_directory(&fixture).join("owner.json")).unwrap(),
+    )
+    .unwrap();
+    let socket = fixture.socket_path.clone();
+    let handoff = std::thread::spawn(move || {
+        send_json(
+            &socket,
+            r#"{"id":"dead-reply-handoff","method":"server.live_handoff","params":{}}"#,
+        )
+    });
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.join("import-now"), b"");
+        }
+    }
+    let release = Release(hold.clone());
+    support::wait_for_file(&hold.join("snapshot-taken"), Duration::from_secs(10));
+    let request = serde_json::json!({
+        "id":"gone-client", "method":"pane.report_agent",
+        "params":{"pane_id":pane,"source":"zynk:custom","agent":"outside","state":"idle","seq":1}
+    })
+    .to_string();
+    let malformed = Command::new(&sender)
+        .arg(record["label"].as_str().unwrap())
+        .arg(&request)
+        .arg("malformed")
+        .output()
+        .unwrap();
+    let queued = Command::new(&sender)
+        .arg(record["label"].as_str().unwrap())
+        .arg(request)
+        .output()
+        .unwrap();
+    drop(release);
+    let handoff = handoff.join().unwrap();
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"after-dead-reply","method":"ping","params":{}}"#,
+    );
+    let survived = pane_get(&fixture.socket_path, &pane);
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+    assert!(malformed.status.success(), "{malformed:?}");
+    assert!(queued.status.success(), "{queued:?}");
+    assert!(
+        handoff.get("error").is_none(),
+        "dead reply aborted handoff: {handoff}"
+    );
+    assert_eq!(
+        ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+        "{ping}"
+    );
+    assert!(survived.get("error").is_none(), "{survived}");
 }
 
 #[cfg(target_os = "macos")]

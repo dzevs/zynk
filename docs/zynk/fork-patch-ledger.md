@@ -8703,3 +8703,23 @@ on both OSes: persisted session, whoami/who parity, Codex resume flags and the
 unchanged per-agent receipt admission. `scripts/test_linux_only_source.py` names
 that test's platform-only teardown. Receipt/identity classifications and lifecycle
 policy are unchanged; the dormant receipt capability is not enabled by this work.
+
+M0b Gate-2 R3 Mach/authority corrections (IMPLEMENTED / PENDING VERIFICATION),
+under `msg_ec61ddcd1f63948b`: `src/platform/macos/mach.rs` bounds the received
+descriptor walk, releases every OOL/volatile mapping independently of its copy
+flag, and leaves port-array rights/memory to one destruction path. Native tests
+observe actual VM regions and send-right counts for accepted/rejected traffic.
+`src/platform/macos/authority.rs` resolves real image paths before no-follow
+opens, recovers a proven-dead generation even when its PID number is reused,
+recognizes only exact own-UID launchd absence diagnostics, and skips stray
+registrar/handoff messages within the existing deadline. Failed setup is no
+longer logged as completed. `src/api/{authority,server}.rs` keep the Unix 1 MiB
+literal independent from the unchanged Mach request budget, now Darwin-local;
+the mutation reply proof and native limit tests retain the approved byte limits.
+`tests/zynk_receipt.rs` adds real symlink-start/import positives, raw-Unix refusal
+after handoff, a held-import dead-reply/malformed-message regression, and drains
+the alarm fixture's stderr before waiting. `tests/support/darwin_dead_reply.c`
+supplies the native queued sender. `tests/support/darwin_launchd_absence.py` and
+`.github/workflows/ci.yml` retain the exact native launchctl diagnostics;
+`scripts/test_linux_only_source.py` names only the new test-local platform items.
+No identity-policy change, Unix authority fallback, exclusion or timeout widening.

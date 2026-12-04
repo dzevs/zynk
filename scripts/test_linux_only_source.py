@@ -62,6 +62,9 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "read_process_environment", "darwin_process",
     },
     "tests/zynk_receipt.rs": {
+        "darwin_mach_handoff_ignores_a_queued_dead_reply_port",
+        "darwin_mach_symlink_server_image_keeps_authority_ready",
+        "darwin_mach_symlink_import_handoff_preserves_unix_refusal",
         "shipped_shell_hooks_preserve_native_identity_and_receipt_admission",
         "current_reply_budget_is_mach_only_without_truncation_or_fallback",
         "darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback",

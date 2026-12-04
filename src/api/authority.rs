@@ -1,6 +1,5 @@
 use crate::api::schema::{Method, ResponseResult, SuccessResponse};
 
-pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The single caller-bound roster. Transport choice cannot expand this set.
@@ -64,7 +63,7 @@ mod tests {
     #[test]
     fn mach_fixed_mutation_reply_fits_even_a_maximum_unescaped_request_id() {
         let response = serde_json::to_vec(&SuccessResponse {
-            id: "\0".repeat(MAX_REQUEST_BYTES),
+            id: "\0".repeat(1024 * 1024), // ADR 0017's Mach-only request budget.
             result: ResponseResult::Ok {},
         })
         .unwrap();

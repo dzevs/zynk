@@ -25,7 +25,8 @@ use crate::{
 };
 
 const RECORD_LIMIT: u64 = 64 * 1024;
-use crate::api::authority::{MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
+use crate::api::authority::MAX_REPLY_BYTES;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -397,6 +398,9 @@ fn query_job(record: &OwnerRecord, deadline: Instant) -> io::Result<Option<JobSt
 
 fn job_is_absent(output: &std::process::Output, record: &OwnerRecord) -> bool {
     let uid = record.owner.uid();
+    if uid != unsafe { libc::geteuid() } {
+        return false;
+    }
     let domain = if record.domain == format!("gui/{uid}") {
         "user gui"
     } else if record.domain == format!("user/{uid}") {
@@ -404,14 +408,22 @@ fn job_is_absent(output: &std::process::Output, record: &OwnerRecord) -> bool {
     } else {
         return false;
     };
-    output.status.code() == Some(113)
-        && output.stdout.is_empty()
-        && String::from_utf8_lossy(&output.stderr)
-            == format!(
-                "Bad request.\nCould not find service \"{}\" in domain for {domain}: {}\n",
-                record.label,
-                record.owner.uid(),
-            )
+    if !output.stdout.is_empty() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+        Some(113) => {
+            stderr
+                == format!(
+                    "Bad request.\nCould not find service \"{}\" in domain for {domain}: {}\n",
+                    record.label,
+                    record.owner.uid(),
+                )
+        }
+        Some(112) => stderr == format!("Bad request.\nCould not find domain for {domain}: {uid}\n"),
+        _ => false,
+    }
 }
 
 fn pinned_executable(record: &OwnerRecord, token: AuditToken) -> io::Result<()> {
@@ -483,15 +495,6 @@ fn recover_stale(guard: &NamespaceGuard, deadline: Instant) -> io::Result<()> {
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
         Err(_) => return Err(io::Error::other("authority owner generation is unreadable")),
     }
-    let pid = i32::try_from(record.owner.pid()).map_err(io::Error::other)?;
-    if pid <= 0
-        || unsafe { libc::kill(pid, 0) } == 0
-        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    {
-        return Err(io::Error::other(
-            "authority owner PID exists or death is inconclusive",
-        ));
-    }
     guard.validate()?;
     if let Some(job) = query_job(&record, deadline)? {
         if job.running || job.pid.is_some() {
@@ -527,7 +530,7 @@ impl Registration {
 
     fn create_under_guard(guard: Arc<NamespaceGuard>, deadline: Instant) -> io::Result<Self> {
         let owner = AuditToken::current()?;
-        let executable = std::env::current_exe()?;
+        let executable = std::env::current_exe()?.canonicalize()?;
         let executable_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -730,6 +733,37 @@ impl Drop for Registration {
     }
 }
 
+fn receive_registrar_offer(
+    service: &Port,
+    record: &OwnerRecord,
+    deadline: Instant,
+) -> io::Result<mach::Received> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "authority registrar owner deadline",
+            ));
+        }
+        let offer = match mach::receive(
+            service,
+            RECORD_LIMIT as usize,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(offer) => offer,
+            Err(error) if mach::custody_is_unknown(&error) => return Err(error),
+            Err(_) => continue,
+        };
+        if offer.audit == record.owner
+            && offer.bytes == record.generation.as_bytes()
+            && offer.right.is_none()
+            && offer.reply.is_some()
+        {
+            return Ok(offer);
+        }
+    }
+}
+
 pub(crate) fn run_authority_mode(args: &[String]) -> Option<io::Result<()>> {
     if args.get(1).map(String::as_str) == Some("__authority-call") {
         return Some((|| {
@@ -805,13 +839,7 @@ pub(crate) fn run_authority_mode(args: &[String]) -> Option<io::Result<()>> {
         pinned_executable(&record, record.owner)?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
         let service = Port::check_in(&record.label)?;
-        let offer = mach::receive(&service, RECORD_LIMIT as usize, SETUP_TIMEOUT)?;
-        if offer.audit != record.owner
-            || offer.bytes != record.generation.as_bytes()
-            || offer.right.is_some()
-        {
-            return Err(io::Error::other("authority registrar owner mismatch"));
-        }
+        let offer = receive_registrar_offer(&service, &record, deadline)?;
         pinned_executable(&record, offer.audit)?;
         let reply = offer
             .reply
@@ -893,7 +921,8 @@ impl AuthorityServer {
             let path = import_exe
                 .map(Path::to_path_buf)
                 .map(Ok)
-                .unwrap_or_else(std::env::current_exe)?;
+                .unwrap_or_else(std::env::current_exe)?
+                .canonicalize()?;
             let image = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -948,11 +977,21 @@ impl AuthorityServer {
             .ok_or_else(|| io::Error::other("authority not quiesced"))?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
         loop {
-            let request = mach::receive(
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "authority handoff offer deadline",
+                ));
+            }
+            let request = match mach::receive(
                 receiver,
                 MAX_REQUEST_BYTES,
                 deadline.saturating_duration_since(Instant::now()),
-            )?;
+            ) {
+                Ok(request) => request,
+                Err(error) if mach::custody_is_unknown(&error) => return Err(error),
+                Err(_) => continue,
+            };
             if request.audit.pid() != child.id()
                 || request.audit.uid() != registration.record.owner.uid()
                 || request.bytes != registration.record.generation.as_bytes()
@@ -963,13 +1002,17 @@ impl AuthorityServer {
                         .map(|request| request.id)
                         .unwrap_or_default();
                     let response = serde_json::json!({"id":id, "error":{"code":"authority_initializing", "message":"Darwin authority handoff in progress; request not submitted"}}).to_string();
-                    mach::send(
+                    if let Err(error) = mach::send(
                         &reply,
                         None,
                         None,
                         response.as_bytes(),
                         deadline.saturating_duration_since(Instant::now()),
-                    )?;
+                    ) {
+                        if mach::custody_is_unknown(&error) {
+                            return Err(error);
+                        }
+                    }
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
@@ -1062,7 +1105,7 @@ impl AuthorityServer {
         let executable_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(std::env::current_exe()?)?;
+            .open(std::env::current_exe()?.canonicalize()?)?;
         let destination = Port::lookup(&record.label)?;
         let reply = Port::receive()?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -1247,13 +1290,15 @@ impl AuthorityServer {
         if let Err(error) = result {
             set_status(&server.status, "unavailable", Some(error.to_string()));
             server.registration.take();
-            tracing::warn!(%error, "Darwin pane authority unavailable");
+            tracing::warn!(%error, elapsed_ms = started.elapsed().as_millis() as u64,
+                lease_wait_ms = lease_wait.as_millis() as u64, "Darwin pane authority unavailable");
+        } else {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                lease_wait_ms = lease_wait.as_millis() as u64,
+                "Darwin authority setup completed"
+            );
         }
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            lease_wait_ms = lease_wait.as_millis() as u64,
-            "Darwin authority setup completed"
-        );
         server
     }
 
@@ -1460,6 +1505,12 @@ mod tests {
     }
 
     #[test]
+    fn mach_only_request_and_reply_budgets_match_adr_0017() {
+        assert_eq!(MAX_REQUEST_BYTES, 1024 * 1024);
+        assert_eq!(MAX_REPLY_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
     fn fresh_registration_waits_for_a_predecessor_namespace_lease() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
@@ -1636,6 +1687,115 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&descriptor).unwrap(), foreign_bytes);
         fs::write(descriptor, original).unwrap();
+    }
+
+    #[test]
+    fn stale_recovery_uses_the_dead_generation_not_a_reused_live_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let registration = Registration::create(
+            &root.path().join("api.sock"),
+            Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
+        )
+        .unwrap();
+        let mut stale = registration.record.clone();
+        let mut token = serde_json::to_value(stale.owner).unwrap();
+        token[7] = serde_json::json!(token[7].as_u64().unwrap() ^ 1);
+        stale.owner = serde_json::from_value(token).unwrap();
+        assert_eq!(stale.owner.pid(), std::process::id());
+        assert_eq!(
+            stale.owner.live_path().unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(unsafe { libc::kill(std::process::id() as i32, 0) }, 0);
+        let descriptor = registration.guard.directory.join("owner.json");
+        fs::write(&descriptor, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let result = recover_stale(&registration.guard, Instant::now() + SETUP_TIMEOUT);
+        assert!(
+            result.is_ok(),
+            "dead generation with reused PID was refused: {result:?}"
+        );
+        assert!(!descriptor.exists());
+    }
+
+    #[test]
+    fn absent_domain_diagnostic_requires_the_record_owners_own_uid() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let registration = Registration::create(
+            &root.path().join("api.sock"),
+            Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
+        )
+        .unwrap();
+        let mut record = registration.record.clone();
+        record.domain = format!("gui/{}", record.owner.uid());
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(112 << 8),
+            stdout: Vec::new(),
+            stderr: format!(
+                "Bad request.\nCould not find domain for user gui: {}\n",
+                record.owner.uid()
+            )
+            .into_bytes(),
+        };
+        assert!(
+            job_is_absent(&output, &record),
+            "recorded absent domain not recognized"
+        );
+        output.stderr.push(b'?');
+        assert!(!job_is_absent(&output, &record));
+        output.stderr.pop();
+        record.domain = format!("gui/{}", record.owner.uid() + 1);
+        assert!(!job_is_absent(&output, &record));
+        record.domain = format!("gui/{}", record.owner.uid());
+        output.status = std::process::ExitStatus::from_raw(125 << 8);
+        output.stderr =
+            b"Could not print domain: 125: Domain does not support specified action\n".to_vec();
+        assert!(
+            !job_is_absent(&output, &record),
+            "unsupported action is not proof of absence"
+        );
+    }
+
+    #[test]
+    fn registrar_ignores_a_stray_generation_before_the_real_owner_offer() {
+        let root = tempfile::tempdir().unwrap();
+        let registration = Registration::create(
+            &root.path().join("api.sock"),
+            Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
+        )
+        .unwrap();
+        let service = Port::receive().unwrap();
+        let sender = service.make_send().unwrap();
+        mach::send(
+            &sender,
+            None,
+            None,
+            b"stray generation",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let reply = Port::receive().unwrap();
+        mach::send(
+            &sender,
+            Some(&reply),
+            None,
+            registration.record.generation.as_bytes(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let result = receive_registrar_offer(
+            &service,
+            &registration.record,
+            Instant::now() + SETUP_TIMEOUT,
+        );
+        assert!(
+            result.is_ok(),
+            "stray message aborted the registrar: {:?}",
+            result.err()
+        );
     }
 
     #[test]

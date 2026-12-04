@@ -208,6 +208,10 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo nextest run --locked -E 'test(=darwin_pane_authority_refuses_without_changing_delivery)'
 
+      - name: Record native launchd absence diagnostics
+        if: runner.os == 'macOS'
+        run: python3 tests/support/darwin_launchd_absence.py
+
       - name: Verify Darwin authority across GUI and background domains
         if: runner.os == 'macOS'
         shell: bash
