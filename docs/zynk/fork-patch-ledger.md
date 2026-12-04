@@ -8673,3 +8673,16 @@ positives use a debug-only, READY_TIMEOUT-bounded entry hold in
 artifacts; `scripts/test_linux_only_source.py` names only test platform cases.
 The A9 checkpoint on 64fd12a7 is closed by `msg_015e3d0fc381c641`; complete
 M0b exact-SHA gates, fault custody, Gate-2 and Gate-3 remain required.
+
+M0b helper inherited-alarm correction (IMPLEMENTED / PENDING VERIFICATION),
+under `msg_b3d45176bb24bf7e`: `src/platform/macos/authority.rs` restores the
+fresh stdin helper's SIGALRM disposition and unblocks that signal before
+arming the unchanged five-second watchdog; setup errors refuse before input.
+`tests/zynk_receipt.rs` covers default, inherited-ignored and inherited-blocked
+signal states with async-signal-safe child setup and owned-child cleanup;
+every helper spawn scrubs pane-injected environment. Each case first completes
+the existing generic-relay refusal exchange, under `msg_88dd408607bcbdac`;
+the timed spawn and its observation budget remain unchanged. Server/TUI, registrar,
+Linux, assets, request/reply limits and timeout budgets are unchanged.
+`scripts/test_linux_only_source.py` names the three new test-only platform
+items; production platform allowances and native exclusions are unchanged.

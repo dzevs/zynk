@@ -741,6 +741,23 @@ pub(crate) fn run_authority_mode(args: &[String]) -> Option<io::Result<()>> {
             // This early helper mode is a fresh process, never a server/TUI.
             // Leave the watchdog armed through stdout flushing and main's exit.
             unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                if libc::sigemptyset(&mut action.sa_mask) != 0
+                    || libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut mask) != 0
+                    || libc::sigaddset(&mut mask, libc::SIGALRM) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let result = libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
+                if result != 0 {
+                    return Err(io::Error::from_raw_os_error(result));
+                }
                 libc::alarm(5);
             }
             let deadline = Instant::now() + REQUEST_TIMEOUT;

@@ -1184,25 +1184,27 @@ if (kind === 'pi' || kind === 'omp') {
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_authority_helper_refuses_generic_relay_and_bounds_stalled_stdin() {
+    assert_darwin_helper_alarm(libc::SIG_DFL, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_authority_helper_bounds_stdin_with_inherited_ignored_alarm() {
+    assert_darwin_helper_alarm(libc::SIG_IGN, false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_authority_helper_bounds_stdin_with_inherited_blocked_alarm() {
+    assert_darwin_helper_alarm(libc::SIG_DFL, true);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_darwin_helper_alarm(disposition: libc::sighandler_t, block_alarm: bool) {
+    use std::io::Read;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
-    support::scrub_pane_injected_env(&mut command);
-    let mut child = command
-        .arg("__authority-call")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"id":"not-authority","method":"ping","params":{}}"#)
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("only the five caller-bound methods"));
+
     struct OwnedChild(std::process::Child);
     impl Drop for OwnedChild {
         fn drop(&mut self) {
@@ -1212,26 +1214,81 @@ fn darwin_authority_helper_refuses_generic_relay_and_bounds_stalled_stdin() {
             let _ = self.0.wait();
         }
     }
-    let started = Instant::now();
-    let mut child = OwnedChild(
-        Command::new(env!("CARGO_BIN_EXE_zynk"))
+    let mut relay_command = Command::new(env!("CARGO_BIN_EXE_zynk"));
+    support::scrub_pane_injected_env(&mut relay_command);
+    let mut relay = OwnedChild(
+        relay_command
             .arg("__authority-call")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    relay
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"id":"not-authority","method":"ping","params":{}}"#)
+        .unwrap();
+    let status = relay.0.wait().unwrap();
+    let mut stderr = String::new();
+    relay
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(!status.success());
+    assert!(stderr.contains("only the five caller-bound methods"));
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
+    support::scrub_pane_injected_env(&mut command);
+    command
+        .arg("__authority-call")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Only async-signal-safe operations run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = disposition;
+            if libc::sigemptyset(&mut action.sa_mask) != 0
+                || libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut mask) != 0 || libc::sigaddset(&mut mask, libc::SIGALRM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let operation = if block_alarm {
+                libc::SIG_BLOCK
+            } else {
+                libc::SIG_UNBLOCK
+            };
+            let result = libc::pthread_sigmask(operation, &mask, std::ptr::null_mut());
+            if result != 0 {
+                return Err(std::io::Error::from_raw_os_error(result));
+            }
+            Ok(())
+        });
+    }
+    // The timed spawn follows a completed launch: a freshly linked image was observed to spend about 1 s before main.
+    let started = Instant::now();
+    let mut child = OwnedChild(command.spawn().unwrap());
     // Keep the writing end open: the production alarm must bound read_to_end.
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
-            use std::os::unix::process::ExitStatusExt;
             assert_eq!(status.signal(), Some(libc::SIGALRM));
             break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(6),
-            "helper exceeded its five-second alarm plus observation slack"
+            "helper exceeded its five-second alarm plus observation slack: disposition={disposition}, blocked={block_alarm}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
