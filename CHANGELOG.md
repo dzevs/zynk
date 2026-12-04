@@ -10,6 +10,7 @@
   Linux, the Unix socket and other methods retain their current behavior and limits.
 - Darwin live handoff requires both peers to support ADR 0017; M0a/M0b development servers cannot
   hand off across that boundary. Linux retains the version-2 handshake without the Darwin extension.
+- On macOS, live-handoff `--import-exe` must name the zynk binary itself; wrappers are refused and the old server keeps serving.
 
 **Fixed**
 

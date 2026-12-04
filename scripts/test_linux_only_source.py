@@ -33,6 +33,8 @@ ALLOWED_PLATFORM_CFG_ITEMS = {
 }
 
 ALLOWED_PLATFORM_TEST_ITEMS = {
+    "tests/support/pane_authority.rs": {"request_from_pane", "prepare_for_agent"},
+    "tests/zynk_native_cli.rs": {"run_cli"},
     "src/api/server.rs": {
         "m832b_stream_socket_preserves_caller_and_invalidates_before_close_response",
         "m832a_static_socket_dispatch_preserves_caller_completion_and_response",
@@ -48,17 +50,24 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
     },
     "tests/auto_detect.rs": {"socket_peer_pid"},
     "tests/cli_wrapper.rs": {
+        "run_caller_cli",
         "a_remote_bridge_bootstraps_its_running_image_after_path_replacement",
         "pane_input_current_authenticates_then_updates_the_canonical_pane",
     },
     "tests/client_image_drop.rs": {"await_terminal_setup"},
     "tests/linux_image_artifact.rs": {"<file>"},
-    "tests/live_handoff.rs": {"server_ptmx_fd_count"},
+    "tests/live_handoff.rs": {"server_ptmx_fd_count", "report_pi_agent", "handoff_receipt_after_snapshot", "darwin_wrapper_handoff_refuses_before_authority_transfer"},
     "tests/support/mod.rs": {
         "iter_worktree_server_pids", "proc_link_target", "read_cmdline",
         "read_process_environment", "darwin_process",
     },
     "tests/zynk_receipt.rs": {
+        "current_reply_budget_is_mach_only_without_truncation_or_fallback",
+        "darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback",
+        "darwin_authority_helper_refuses_generic_relay_and_bounds_stalled_stdin",
+        "run_cli",
+        "invoke_shipped_hermes_hook",
+        "opencode_child_prompt_through_the_real_asset",
         "darwin_mach_authority_is_ready_after_immediate_orderly_restart",
         "darwin_pane_input_current_updates_only_its_canonical_pane",
         "darwin_mach_authority_registers_existing_owner_and_keeps_unix_refused",

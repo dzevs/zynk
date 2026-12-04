@@ -230,8 +230,10 @@ fn report_agent_session(
     agent: &str,
     session_id: &str,
 ) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"sess\",\"method\":\"pane.report_agent_session\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"{source}\",\"agent\":\"{agent}\",\"agent_session_id\":\"{session_id}\"}}}}"
         ),
@@ -269,8 +271,10 @@ fn report_hook_agent_session(
     agent: &str,
     session_id: &str,
 ) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"sess\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"{source}\",\"agent\":\"{agent}\",\"state\":\"idle\",\"agent_session_id\":\"{session_id}\"}}}}"
         ),
@@ -317,6 +321,11 @@ fn pane_recent_text(socket_path: &Path, pane_id: &str) -> String {
 /// asserted substring may never be contiguous; `cat` echoes the delivered bytes verbatim, keeping the
 /// header contiguous while still exercising real CLI header injection into an agent-target PTY.
 fn start_passive_cat(fixture: &Fixture, pane: &str) {
+    support::pane_authority::prepare_for_agent(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane,
+    );
     // The ready marker is shell-quote-split so the ECHOED command line does not contain it verbatim —
     // only the `printf` output (emitted just before `exec cat`) does.
     let out = run_cli(

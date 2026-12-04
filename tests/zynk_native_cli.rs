@@ -232,8 +232,10 @@ fn create_root_pane(socket_path: &Path, label: &str) -> String {
 /// pane gains HOOK AUTHORITY and surfaces `agent_session.agent == label` (the
 /// hook-authoritative identity whoami/who must report). VERIFIED via `pane.get`.
 fn report_agent_session(socket_path: &Path, pane_id: &str, label: &str, session_id: &str) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"report\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"zynk:{label}\",\"agent\":\"{label}\",\"state\":\"idle\",\"agent_session_id\":\"{session_id}\"}}}}"
         ),
@@ -257,8 +259,10 @@ fn report_agent_session(socket_path: &Path, pane_id: &str, label: &str, session_
 }
 
 fn report_agent(socket_path: &Path, pane_id: &str, label: &str) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"report\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"hook\",\"agent\":\"{label}\",\"state\":\"idle\"}}}}"
         ),
@@ -301,6 +305,19 @@ struct CliOutput {
 /// Drive the binary against this fixture's isolated socket + DB. When
 /// `zynk_pane_id` is `Some`, set `ZYNK_PANE_ID` (the caller's source pane).
 fn run_cli(fixture: &Fixture, zynk_pane_id: Option<&str>, args: &[&str]) -> CliOutput {
+    if cfg!(target_os = "macos") && args.first() == Some(&"whoami") {
+        let output = support::pane_authority::cli_from_pane(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            zynk_pane_id.expect("whoami caller"),
+            args,
+        );
+        return CliOutput {
+            code: output.code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        };
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
     support::scrub_pane_injected_env(&mut command);
     command.args(args);
@@ -843,23 +860,7 @@ fn native_whoami_uses_zynk_pane_id() {
     let zynk_pane = create_root_pane(&fixture.socket_path, "native-whoami-zynk");
     report_agent_session(&fixture.socket_path, &zynk_pane, "kimi", "kimi-zps");
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
-    command.args(["whoami", "--json"]);
-    command.env("XDG_CONFIG_HOME", &fixture.config_home);
-    command.env("XDG_RUNTIME_DIR", &fixture.runtime_dir);
-    command.env("ZYNK_SOCKET_PATH", &fixture.socket_path);
-    command.env("ZYNK_SQLITE_HOME", &fixture.sqlite_home);
-    command.env_remove("ZYNK_HOME");
-    command.env_remove("ZYNK_CLIENT_SOCKET_PATH");
-    command.env_remove("ZYNK_ENV");
-    command.env("ZYNK_EMBED_PROVIDER", "fastembed");
-    command.env("ZYNK_PANE_ID", &zynk_pane);
-    let output = command.output().expect("run zynk whoami");
-    let out = CliOutput {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-    };
+    let out = run_cli(&fixture, Some(&zynk_pane), &["whoami", "--json"]);
     let v = parse_outcome(&out);
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(

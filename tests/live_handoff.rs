@@ -1238,8 +1238,9 @@ fn live_handoff_accepts_canonical_pane_id_from_child_env() {
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
 
-    assert_ok(request(
+    assert_ok(pane_request(
         &api_socket,
+        &old_pane_id,
         serde_json::json!({
             "id": "test:old-pane-report",
             "method": "pane.report_agent",
@@ -1841,8 +1842,9 @@ fn zynk_send(
 /// `hook` source cannot carry a session id, and a reserved-native label (claude/codex) gets its
 /// authority from the server's native path, so the tests report as `pi`.
 fn report_agent(api_socket: &Path, pane_id: &str, label: &str) {
-    assert_ok(request(
+    assert_ok(pane_request(
         api_socket,
+        pane_id,
         serde_json::json!({
             "id": "test:report-agent",
             "method": "pane.report_agent",
@@ -1855,6 +1857,15 @@ fn report_agent(api_socket: &Path, pane_id: &str, label: &str) {
             }
         }),
     ));
+}
+
+fn pane_request(api_socket: &Path, pane_id: &str, value: serde_json::Value) -> serde_json::Value {
+    support::pane_authority::request_from_pane(
+        api_socket,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
+        &value.to_string(),
+    )
 }
 
 /// The receipt request an agent hook sends for a delivered message.
@@ -2024,6 +2035,7 @@ fn handoff_fixture(extra_env: &[(&str, &str)]) -> HandoffFixture {
         .as_str()
         .unwrap()
         .to_string();
+    support::pane_authority::prepare_for_agent(&api_socket, env!("CARGO_BIN_EXE_zynk"), &pane_id);
     HandoffFixture {
         db: config_home.join("sqlite").join("zynk.db"),
         base,
@@ -2195,7 +2207,11 @@ fn db_workers_hand_over_a_blocked_job(commit_fails: bool) {
 
     // The serving server (replacement, or the restored old one) owns a working receipt worker ...
     report_agent(&f.api_socket, &f.pane_id, "pi");
-    let receipt = request(&f.api_socket, receipt_request(&sent, &f.pane_id));
+    let receipt = pane_request(
+        &f.api_socket,
+        &f.pane_id,
+        receipt_request(&sent, &f.pane_id),
+    );
     assert!(receipt.get("error").is_none(), "receipt failed: {receipt}");
     assert_eq!(
         receipt["result"]["delivery_status"], "received",
@@ -2296,7 +2312,11 @@ fn busy_db_workers_reject_a_live_handoff_within_the_deadline() {
     drop(f.spawned);
     wait_for_api(&f.api_socket, Duration::from_secs(10));
     report_agent(&f.api_socket, &f.pane_id, "pi");
-    let receipt = request(&f.api_socket, receipt_request(&sent, &f.pane_id));
+    let receipt = pane_request(
+        &f.api_socket,
+        &f.pane_id,
+        receipt_request(&sent, &f.pane_id),
+    );
     assert!(receipt.get("error").is_none(), "receipt failed: {receipt}");
     assert_eq!(
         embedding_job(&f.db, &message_id),
@@ -2343,7 +2363,11 @@ fn receipt_backlog_rejects_a_live_handoff_then_drains_and_hands_over() {
         .collect();
     // Three real receipts: each API call times out (the worker is blocked), each job stays queued.
     for message in &sent {
-        let response = request(&f.api_socket, receipt_request(message, &f.pane_id));
+        let response = pane_request(
+            &f.api_socket,
+            &f.pane_id,
+            receipt_request(message, &f.pane_id),
+        );
         assert_eq!(
             response["error"]["code"], "receipt_result_unknown",
             "{response}"
@@ -2417,7 +2441,11 @@ fn receipt_backlog_rejects_a_live_handoff_then_drains_and_hands_over() {
         &f.pane_id,
         "after handoff",
     );
-    let receipt = request(&f.api_socket, receipt_request(&later, &f.pane_id));
+    let receipt = pane_request(
+        &f.api_socket,
+        &f.pane_id,
+        receipt_request(&later, &f.pane_id),
+    );
     assert!(receipt.get("error").is_none(), "receipt failed: {receipt}");
 
     let _ = request(
@@ -2479,7 +2507,11 @@ fn legacy_handoff_destination_eof_is_reported_with_the_restart_hint() {
     );
     let later_id = later["message_id"].as_str().unwrap().to_string();
     wait_for_embedding_job(&f.db, &later_id, ("done", 1), Duration::from_secs(10));
-    let receipt = request(&f.api_socket, receipt_request(&sent, &f.pane_id));
+    let receipt = pane_request(
+        &f.api_socket,
+        &f.pane_id,
+        receipt_request(&sent, &f.pane_id),
+    );
     assert!(receipt.get("error").is_none(), "receipt failed: {receipt}");
 
     let _ = request(
@@ -2541,7 +2573,11 @@ fn legacy_handoff_sender_is_rejected_before_service_moves() {
     );
     let later_id = later["message_id"].as_str().unwrap().to_string();
     wait_for_embedding_job(&f.db, &later_id, ("done", 1), Duration::from_secs(10));
-    let receipt = request(&f.api_socket, receipt_request(&sent, &f.pane_id));
+    let receipt = pane_request(
+        &f.api_socket,
+        &f.pane_id,
+        receipt_request(&sent, &f.pane_id),
+    );
     assert!(receipt.get("error").is_none(), "receipt failed: {receipt}");
 
     let _ = request(
@@ -2737,8 +2773,9 @@ fn live_handoff_after_restored_failure_rolls_back_old_server() {
 /// hook identity, and something else the moment it does. That is the whole question
 /// these cases ask, and it needs no conversation to ask it.
 fn receipt_identity_error(api_socket: &Path, pane_id: &str) -> String {
-    let response = request(
+    let response = pane_request(
         api_socket,
+        pane_id,
         serde_json::json!({
             "id": "test:receipt",
             "method": "zynk.message_received",
@@ -2756,21 +2793,42 @@ fn receipt_identity_error(api_socket: &Path, pane_id: &str) -> String {
 }
 
 fn report_pi_agent(api_socket: &Path, pane_id: &str, seq: u64, session: &str) -> serde_json::Value {
-    request(
+    if cfg!(target_os = "macos") {
+        return support::pane_authority::outside_request(
+            api_socket,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pi_report_request(pane_id, seq, session).to_string(),
+        );
+    }
+    request(api_socket, pi_report_request(pane_id, seq, session))
+}
+
+fn report_pi_from_pane(
+    api_socket: &Path,
+    pane_id: &str,
+    seq: u64,
+    session: &str,
+) -> serde_json::Value {
+    pane_request(
         api_socket,
-        serde_json::json!({
-            "id": "test:report",
-            "method": "pane.report_agent",
-            "params": {
-                "pane_id": pane_id,
-                "source": "zynk:pi",
-                "agent": "pi",
-                "state": "working",
-                "seq": seq,
-                "agent_session_id": session
-            }
-        }),
+        pane_id,
+        pi_report_request(pane_id, seq, session),
     )
+}
+
+fn pi_report_request(pane_id: &str, seq: u64, session: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "test:report",
+        "method": "pane.report_agent",
+        "params": {
+            "pane_id": pane_id,
+            "source": "zynk:pi",
+            "agent": "pi",
+            "state": "working",
+            "seq": seq,
+            "agent_session_id": session
+        }
+    })
 }
 
 fn handoff_pane_with_pi_session(api_socket: &Path, seq: u64, session: &str) -> String {
@@ -2786,7 +2844,7 @@ fn handoff_pane_with_pi_session(api_socket: &Path, seq: u64, session: &str) -> S
         .as_str()
         .unwrap()
         .to_string();
-    assert_ok(report_pi_agent(api_socket, &pane_id, seq, session));
+    assert_ok(report_pi_from_pane(api_socket, &pane_id, seq, session));
     assert_ne!(
         receipt_identity_error(api_socket, &pane_id),
         "receiver_identity_unverified",
@@ -3234,7 +3292,7 @@ fn live_handoff_keeps_a_released_session_retired() {
 
     // The late callback the retirement exists to refuse: same session, higher sequence,
     // no session-start reason.
-    let late = report_pi_agent(&api_socket, &pane_id, 7, "pi-1");
+    let late = report_pi_from_pane(&api_socket, &pane_id, 7, "pi-1");
     assert!(late.get("error").is_none(), "{late}");
     let after = receipt_identity_error(&api_socket, &pane_id);
 
@@ -3280,7 +3338,7 @@ fn live_handoff_admits_a_genuinely_new_session() {
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
 
-    let restarted = report_pi_agent(&api_socket, &pane_id, 7, "pi-2");
+    let restarted = report_pi_from_pane(&api_socket, &pane_id, 7, "pi-2");
     assert!(restarted.get("error").is_none(), "{restarted}");
     let after = receipt_identity_error(&api_socket, &pane_id);
 
@@ -3324,11 +3382,11 @@ fn live_handoff_keeps_the_sequence_fence() {
         receipt_identity_error(&api_socket, &pane_id),
         "receiver_identity_unverified"
     );
-    let replayed = report_pi_agent(&api_socket, &pane_id, 3, "pi-1");
+    let replayed = report_pi_from_pane(&api_socket, &pane_id, 3, "pi-1");
     assert!(replayed.get("error").is_none(), "{replayed}");
     let behind_the_fence = receipt_identity_error(&api_socket, &pane_id);
 
-    let ahead = report_pi_agent(&api_socket, &pane_id, 6, "pi-1");
+    let ahead = report_pi_from_pane(&api_socket, &pane_id, 6, "pi-1");
     assert!(ahead.get("error").is_none(), "{ahead}");
     let ahead_of_the_fence = receipt_identity_error(&api_socket, &pane_id);
 
@@ -3388,7 +3446,13 @@ fn read_report_outcome(result_file: &Path) -> String {
 fn handoff_receipt_after_snapshot(agent_exits: bool) {
     use std::os::unix::fs::PermissionsExt;
     let _lock = test_lock();
-    let fixture = handoff_fixture(&[("ZYNK_TEST_TRUST_PEER_PID", "disabled")]);
+    let hold = cfg!(target_os = "macos").then(unique_test_dir);
+    let mut env = vec![("ZYNK_TEST_TRUST_PEER_PID", "disabled")];
+    if let Some(root) = &hold {
+        fs::create_dir_all(root).unwrap();
+        env.push(("ZYNK_TEST_HANDOFF_IMPORT_HOLD", root.to_str().unwrap()));
+    }
+    let fixture = handoff_fixture(&env);
     let HandoffFixture {
         base,
         config_home,
@@ -3468,26 +3532,35 @@ fn handoff_receipt_after_snapshot(agent_exits: bool) {
 
     // This wrapper is spawned only AFTER capture and runtime export. Hold it before
     // importer startup, so a kill here is unambiguously outside both snapshots.
-    let wrapper = base.join("import.sh");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\ntouch {}\nwhile ! test -f {}; do sleep .05; done\nexec {} \"$@\"\n",
-            path("snapshot-taken"),
-            path("import-now"),
-            quote(env!("CARGO_BIN_EXE_zynk")),
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let import_params = if cfg!(target_os = "macos") {
+        serde_json::json!({})
+    } else {
+        let wrapper = base.join("import.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntouch {}\nwhile ! test -f {}; do sleep .05; done\nexec {} \"$@\"\n",
+                path("snapshot-taken"),
+                path("import-now"),
+                quote(env!("CARGO_BIN_EXE_zynk")),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        serde_json::json!({"import_exe":wrapper})
+    };
+    let import_gate = hold.as_deref().unwrap_or(&base);
     let (tx, rx) = std::sync::mpsc::channel();
     let handoff_socket = api_socket.clone();
     thread::spawn(move || {
-        let _ = tx.send(request(&handoff_socket, serde_json::json!({
-            "id":"test:delayed-import", "method":"server.live_handoff", "params":{"import_exe":wrapper}
-        })));
+        let _ = tx.send(request(
+            &handoff_socket,
+            serde_json::json!({
+                "id":"test:delayed-import", "method":"server.live_handoff", "params":import_params
+            }),
+        ));
     });
-    support::wait_for_file(&base.join("snapshot-taken"), Duration::from_secs(10));
+    support::wait_for_file(&import_gate.join("snapshot-taken"), Duration::from_secs(10));
     if agent_exits {
         let killed = std::process::Command::new("kill")
             .args(["-TERM", &agent_pid.to_string()])
@@ -3495,13 +3568,21 @@ fn handoff_receipt_after_snapshot(agent_exits: bool) {
             .unwrap();
         assert!(killed.success());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Path::new(&format!("/proc/{agent_pid}")).exists() {
+        while if cfg!(target_os = "macos") {
+            let result = unsafe { libc::kill(agent_pid as i32, 0) };
+            assert!(
+                result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            );
+            result == 0
+        } else {
+            Path::new(&format!("/proc/{agent_pid}")).exists()
+        } {
             assert!(Instant::now() < deadline, "the test agent did not exit");
             thread::sleep(Duration::from_millis(25));
         }
         thread::sleep(Duration::from_millis(200));
     }
-    fs::write(base.join("import-now"), "").unwrap();
+    fs::write(import_gate.join("import-now"), "").unwrap();
     assert_ok(rx.recv_timeout(Duration::from_secs(15)).unwrap());
     register_replacement(&runtime_dir, spawned.child.process_id());
     drop(spawned);
@@ -3547,6 +3628,9 @@ fn handoff_receipt_after_snapshot(agent_exits: bool) {
         serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
     );
     cleanup_test_base(&base);
+    if let Some(root) = &hold {
+        cleanup_test_base(root);
+    }
     if agent_exits {
         assert!(
             result.contains("receiver_identity_unverified"),
@@ -3566,6 +3650,71 @@ fn handoff_receipt_after_snapshot(agent_exits: bool) {
 #[test]
 fn live_handoff_refuses_a_receipt_after_an_exit_after_snapshot() {
     handoff_receipt_after_snapshot(true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_wrapper_handoff_refuses_before_authority_transfer() {
+    use std::os::unix::fs::PermissionsExt;
+    struct StopFixture(PathBuf);
+    impl Drop for StopFixture {
+        fn drop(&mut self) {
+            if let Ok(mut socket) = UnixStream::connect(&self.0) {
+                let _ = socket.set_write_timeout(Some(Duration::from_millis(250)));
+                let _ = socket
+                    .write_all(b"{\"id\":\"cleanup\",\"method\":\"server.stop\",\"params\":{}}\n");
+            }
+        }
+    }
+    let _lock = test_lock();
+    let f = handoff_fixture(&[]);
+    let _stop = StopFixture(f.api_socket.clone());
+    report_agent(&f.api_socket, &f.pane_id, "pi");
+    let before = socket_ino(&f.api_socket).unwrap();
+    let wrapper = f.base.join("import-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_zynk").replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let refusal = request(
+        &f.api_socket,
+        serde_json::json!({
+            "id":"wrapper", "method":"server.live_handoff", "params":{"import_exe":wrapper}
+        }),
+    );
+    assert_eq!(refusal["error"]["code"], "handoff_failed", "{refusal}");
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("import executable must be the zynk binary itself on macOS"),
+        "{refusal}"
+    );
+    assert_eq!(socket_ino(&f.api_socket), Some(before));
+    let ping = request(
+        &f.api_socket,
+        serde_json::json!({"id":"after-wrapper", "method":"ping", "params":{}}),
+    );
+    assert_eq!(
+        ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+        "{ping}"
+    );
+    let pane = request(
+        &f.api_socket,
+        serde_json::json!({"id":"survivor", "method":"pane.get", "params":{"pane_id":f.pane_id}}),
+    );
+    assert_eq!(pane["result"]["pane"]["pane_id"], f.pane_id, "{pane}");
+    report_agent(&f.api_socket, &f.pane_id, "pi");
+    assert_ok(request(
+        &f.api_socket,
+        serde_json::json!({"id":"stop", "method":"server.stop", "params":{}}),
+    ));
+    cleanup_test_base(&f.base);
 }
 
 #[test]

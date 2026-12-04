@@ -203,7 +203,7 @@ fn print_agent_manifest_status(response: &serde_json::Value) {
 fn server_live_handoff(args: &[String]) -> std::io::Result<i32> {
     let Some(params) = parse_live_handoff_params(args) else {
         eprintln!(
-            "usage: zynk server live-handoff [--import-exe <path>] [--expected-protocol <n>] [--expected-version <version>]"
+            "usage: zynk server live-handoff [--import-exe <path>] [--expected-protocol <n>] [--expected-version <version>]\nmacOS: --import-exe must name the zynk binary itself (no wrappers)."
         );
         return Ok(2);
     };
@@ -263,6 +263,7 @@ fn print_server_help() {
     eprintln!("  zynk server                run as headless server");
     eprintln!("  zynk server stop           stop the running server via the API socket");
     eprintln!("  zynk server live-handoff   hand off live panes to a new local server");
+    eprintln!("    macOS: --import-exe must name the zynk binary itself (no wrappers).");
     eprintln!("  zynk server reload-config  reload config.toml in the running server");
     eprintln!("  zynk server agent-manifests [--json]  show agent detection manifest status");
     eprintln!(

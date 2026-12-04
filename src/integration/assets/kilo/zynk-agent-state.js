@@ -2,9 +2,30 @@
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // ZYNK_INTEGRATION_ID=kilo
-// ZYNK_INTEGRATION_VERSION=3
+// ZYNK_INTEGRATION_VERSION=4
 
 import net from "node:net";
+import { execFile } from "node:child_process";
+
+function authorityAttempt(request, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = execFile(
+      process.env.ZYNK_BIN_PATH || "zynk",
+      ["__authority-call"],
+      { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        try {
+          const response = JSON.parse(stdout);
+          resolve(!error && response.id === request.id && !response.error);
+        } catch {
+          resolve(false);
+        }
+      },
+    );
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(JSON.stringify(request));
+  });
+}
 
 const SOURCE = "zynk:kilo";
 const AGENT = "kilo";
@@ -62,6 +83,11 @@ function request(method, params) {
       ...params,
     },
   };
+
+  if (process.platform === "darwin" &&
+      (method === "pane.report_agent" || method === "pane.report_agent_session")) {
+    return authorityAttempt(request, 500);
+  }
 
   return new Promise((resolve) => {
     const client = net.createConnection(socketPath, () => {

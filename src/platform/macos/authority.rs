@@ -972,7 +972,9 @@ impl AuthorityServer {
             if image_identity(&observed) != image_identity(pinned)
                 || image_identity(&image.metadata()?) != image_identity(pinned)
             {
-                return Err(io::Error::other("handoff child executable changed"));
+                return Err(io::Error::other(
+                    "import executable must be the zynk binary itself on macOS",
+                ));
             }
             request.audit.live_path()?;
             let reply = request
@@ -1413,6 +1415,32 @@ pub(crate) fn request_authority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_proof_rejects_changed_generation_uid_start_time_and_deadline() {
+        let proof = AuthorityProof::capture(
+            AuditToken::current().unwrap(),
+            Instant::now() + REQUEST_TIMEOUT,
+        )
+        .unwrap();
+        assert!(proof.validate().is_some());
+        let mut generation = proof;
+        let mut value = serde_json::to_value(generation.audit).unwrap();
+        value[7] = serde_json::json!(value[7].as_u64().unwrap() ^ 1);
+        generation.audit = serde_json::from_value(value).unwrap();
+        assert!(generation.validate().is_none());
+        let mut foreign = proof;
+        let mut value = serde_json::to_value(foreign.audit).unwrap();
+        value[1] = serde_json::json!(value[1].as_u64().unwrap() + 1);
+        foreign.audit = serde_json::from_value(value).unwrap();
+        assert!(foreign.validate().is_none());
+        let mut changed_start = proof;
+        changed_start.principal.start_time ^= 1;
+        assert!(changed_start.validate().is_none());
+        let mut expired = proof;
+        expired.deadline = Instant::now();
+        assert!(expired.validate().is_none());
+    }
 
     #[test]
     fn fresh_registration_waits_for_a_predecessor_namespace_lease() {

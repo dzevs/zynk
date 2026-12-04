@@ -4,10 +4,31 @@
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // ZYNK_INTEGRATION_ID=omp
-// ZYNK_INTEGRATION_VERSION=7
+// ZYNK_INTEGRATION_VERSION=8
 // @ts-nocheck
 
 import net from "node:net";
+import { execFile } from "node:child_process";
+
+function authorityAttempt(request, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = execFile(
+      process.env.ZYNK_BIN_PATH || "zynk",
+      ["__authority-call"],
+      { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        try {
+          const response = JSON.parse(stdout);
+          resolve(!error && response.id === request.id && !response.error);
+        } catch {
+          resolve(false);
+        }
+      },
+    );
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(JSON.stringify(request));
+  });
+}
 import path from "node:path";
 
 const zynkEnv = process.env.ZYNK_ENV ?? process.env.ZYNK_ENV;
@@ -24,6 +45,11 @@ let requestQueue = Promise.resolve();
 function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolean> {
   if (!enabled()) {
     return Promise.resolve(true);
+  }
+
+  if (process.platform === "darwin" &&
+      (request.method === "pane.report_agent" || request.method === "pane.report_agent_session")) {
+    return authorityAttempt(request, timeoutMs);
   }
 
   return new Promise((resolve) => {

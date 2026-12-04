@@ -23,6 +23,9 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
+import { mockAuthorityHelperThroughSocketSink } from "../authority.mock";
+
+mockAuthorityHelperThroughSocketSink();
 
 const ASSET_PATH = join(import.meta.dir, "zynk-agent-state.ts");
 const ASSET_SRC = readFileSync(ASSET_PATH, "utf8");
@@ -76,9 +79,9 @@ describe("receiver/footer/receipt surface is fully removed (state-only)", () => 
 // ---------------------------------------------------------------------------
 
 describe("install markers + identity are preserved", () => {
-  test("integration id stays pi and version is bumped to 9", () => {
+  test("integration id stays pi and version is bumped to 10", () => {
     expect(ASSET_SRC).toContain("// ZYNK_INTEGRATION_ID=pi");
-    expect(ASSET_SRC).toContain("// ZYNK_INTEGRATION_VERSION=9");
+    expect(ASSET_SRC).toContain("// ZYNK_INTEGRATION_VERSION=10");
   });
 
   test("ZYNK_* env reads keep the ZYNK_* fallback", () => {

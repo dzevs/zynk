@@ -259,6 +259,8 @@ pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
 }
 
 pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
+    #[cfg(debug_assertions)]
+    hold_import_for_test()?;
     let mut stream = UnixStream::connect(socket_path)?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
@@ -295,6 +297,26 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
         stream,
         authority,
     })
+}
+
+#[cfg(debug_assertions)]
+fn hold_import_for_test() -> io::Result<()> {
+    let Some(root) = std::env::var_os("ZYNK_TEST_HANDOFF_IMPORT_HOLD") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let deadline = std::time::Instant::now() + READY_TIMEOUT;
+    std::fs::write(root.join("snapshot-taken"), b"")?;
+    while !root.join("import-now").try_exists()? {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "test handoff importer hold expired",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {

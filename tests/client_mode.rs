@@ -1313,11 +1313,10 @@ fn client_receives_notify_on_agent_state_change() {
     reader.read_line(&mut ws_response).unwrap();
 
     // Extract the workspace ID and pane ID from the response.
-    let ws_id = ws_response
-        .split('"')
-        .find(|s| s.starts_with("w_"))
-        .unwrap_or("w_1")
-        .to_string();
+    let ws_response: serde_json::Value = serde_json::from_str(&ws_response).unwrap();
+    let ws_id = ws_response["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap();
 
     // Get pane list to find a pane ID.
     let mut pane_stream = UnixStream::connect(&api_socket).expect("connect to API");
@@ -1328,23 +1327,23 @@ fn client_receives_notify_on_agent_state_change() {
     let mut pane_response = String::new();
     pane_reader.read_line(&mut pane_response).unwrap();
 
-    // Extract first pane ID (format: p_<ws>_<pane>).
-    let pane_id = pane_response
-        .split('"')
-        .find(|s| s.starts_with("p_"))
-        .unwrap_or("p_1_1")
-        .to_string();
+    let pane_response: serde_json::Value = serde_json::from_str(&pane_response).unwrap();
+    let pane_id = pane_response["result"]["panes"][0]["pane_id"]
+        .as_str()
+        .unwrap();
 
     // Report agent as Blocked via the API — this should trigger a
     // ServerMessage::Notify with kind=Sound (Request sound).
-    let mut report_stream = UnixStream::connect(&api_socket).expect("connect to API");
     let report_request = format!(
         r#"{{"id":"3","method":"pane.report_agent","params":{{"pane_id":"{pane_id}","agent":"pi","state":"blocked","source":"test"}}}}"#
     );
-    writeln!(report_stream, "{}", report_request).unwrap();
-    let mut report_reader = BufReader::new(report_stream);
-    let mut report_response = String::new();
-    report_reader.read_line(&mut report_response).unwrap();
+    let report_response = support::pane_authority::request_from_pane(
+        &api_socket,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
+        &report_request,
+    );
+    assert!(report_response.get("error").is_none(), "{report_response}");
 
     // Read messages from the client stream and look for Notify (variant 5).
     // Notify = ServerMessage variant index 5.
@@ -1385,11 +1384,10 @@ fn client_receives_notify_on_agent_state_change() {
     ws2_reader.read_line(&mut ws2_response).unwrap();
 
     // Focus the new workspace (making the first one background).
-    let ws2_id = ws2_response
-        .split('"')
-        .find(|s| s.starts_with("w_"))
-        .unwrap_or("w_2")
-        .to_string();
+    let ws2_response: serde_json::Value = serde_json::from_str(&ws2_response).unwrap();
+    let ws2_id = ws2_response["result"]["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap();
     let mut focus_stream = UnixStream::connect(&api_socket).expect("connect to API");
     let focus_request = format!(
         r#"{{"id":"5","method":"workspace.focus","params":{{"workspace_id":"{ws2_id}"}}}}"#
@@ -1408,14 +1406,16 @@ fn client_receives_notify_on_agent_state_change() {
 
     // Report agent as Working first, then Idle — this transition in a
     // background workspace should trigger a Done sound notification.
-    let mut work_stream = UnixStream::connect(&api_socket).expect("connect to API");
     let work_request = format!(
         r#"{{"id":"6","method":"pane.report_agent","params":{{"pane_id":"{pane_id}","agent":"pi","state":"working","source":"test"}}}}"#
     );
-    writeln!(work_stream, "{}", work_request).unwrap();
-    let mut work_reader = BufReader::new(work_stream);
-    let mut work_response = String::new();
-    work_reader.read_line(&mut work_response).unwrap();
+    let work_response = support::pane_authority::request_from_pane(
+        &api_socket,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
+        &work_request,
+    );
+    assert!(work_response.get("error").is_none(), "{work_response}");
 
     assert!(
         wait_until(Duration::from_secs(2), Duration::from_millis(25), || {
@@ -1424,14 +1424,16 @@ fn client_receives_notify_on_agent_state_change() {
         "server should stay responsive after working state report"
     );
 
-    let mut idle_stream = UnixStream::connect(&api_socket).expect("connect to API");
     let idle_request = format!(
         r#"{{"id":"7","method":"pane.report_agent","params":{{"pane_id":"{pane_id}","agent":"pi","state":"idle","source":"test"}}}}"#
     );
-    writeln!(idle_stream, "{}", idle_request).unwrap();
-    let mut idle_reader = BufReader::new(idle_stream);
-    let mut idle_response = String::new();
-    idle_reader.read_line(&mut idle_response).unwrap();
+    let idle_response = support::pane_authority::request_from_pane(
+        &api_socket,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
+        &idle_request,
+    );
+    assert!(idle_response.get("error").is_none(), "{idle_response}");
 
     // Read messages and look for Done sound notify.
     stream

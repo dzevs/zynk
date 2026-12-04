@@ -8637,3 +8637,39 @@ fork/exec trace replay pins the first-sample race; controls retain the initial
 shell and missing-snapshot idle paths, lifecycle/release suppression, existing
 intervals and window expiry. CHANGELOG records the fix. The debug-only in-memory
 diagnostic ring remains in an isolated author copy and never enters this tree.
+
+M0b restoration and reply-bound evidence (IMPLEMENTED / PENDING VERIFICATION),
+under `msg_015e3d0fc381c641` and `msg_9000be27f00ca407`: remove all 103
+Darwin default-filter exclusions (`.config/nextest.toml`).
+`tests/{api_ping,cli_wrapper,client_mode,cross_area,live_handoff,zynk_header,zynk_message,zynk_native_cli,zynk_query,zynk_receipt}.rs`
+and new `tests/support/pane_authority.rs` exercise positive caller-bound requests
+from real pane descendants, keep Unix and outside-principal negatives separate,
+and run the actual shipped assets inside their pane. `tests/support/mod.rs`
+exports that fixture; `Cargo.toml` makes the already locked tempfile crate a
+shared development dependency, without a lockfile or production dependency change.
+`src/server/headless.rs` retains exact deferred-queue/routing coverage while
+`tests/zynk_receipt.rs` rehomes the successful input-settings dispatch assertion
+to a controlled real PTY; the packet records the old/new test-ID mapping.
+
+`src/integration/assets/{pi,omp,opencode,kilo}/` selects the bounded, fixed
+stdin helper for the two Darwin caller-bound report methods, never as a Unix
+fallback; Linux and non-gated release reports keep their transport.
+`src/integration/mod.rs` and all changed asset markers advance together.
+`src/integration/tests.rs` retains Pi's state-only contract at the new version.
+The Bun suites use the test-only `src/integration/assets/authority.mock.ts`
+adapter for their lifecycle-ordering sinks; native Rust tests independently
+run all five real assets and check missing-helper/no-Unix-fallback behavior.
+
+`src/platform/macos/{authority,mach}.rs`, `src/app/api/zynk.rs` and the receipt
+tests pin stale/foreign/expired proof refusal, the exact 8 MiB OOL boundary,
+typed oversize refusal, immutable receipt preflight and valid large-ID mutation
+replies. Oversized persisted pane labels prove the Mach-only reply cap without
+truncating or narrowing Unix/Linux responses. `src/platform/macos/authority.rs`
+keeps the importer image pin and explains wrapper refusal; `src/cli/server.rs`,
+README, SPEC and CHANGELOG name the Darwin-only contract. The two delayed-import
+positives use a debug-only, READY_TIMEOUT-bounded entry hold in
+`src/server/handoff.rs` on Darwin; Linux keeps its original wrapper fixture.
+`scripts/release_binary_audit.py` forbids the new test-hook name in release
+artifacts; `scripts/test_linux_only_source.py` names only test platform cases.
+The A9 checkpoint on 64fd12a7 is closed by `msg_015e3d0fc381c641`; complete
+M0b exact-SHA gates, fault custody, Gate-2 and Gate-3 remain required.

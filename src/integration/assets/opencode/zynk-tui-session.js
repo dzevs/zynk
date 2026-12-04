@@ -3,9 +3,30 @@
 // installed by zynk
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // ZYNK_INTEGRATION_ID=opencode-tui
-// ZYNK_INTEGRATION_VERSION=11
+// ZYNK_INTEGRATION_VERSION=12
 
 import net from "node:net";
+import { execFile } from "node:child_process";
+
+function authorityAttempt(request, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = execFile(
+      process.env.ZYNK_BIN_PATH || "zynk",
+      ["__authority-call"],
+      { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        try {
+          const response = JSON.parse(stdout);
+          resolve(!error && response.id === request.id && !response.error);
+        } catch {
+          resolve(false);
+        }
+      },
+    );
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(JSON.stringify(request));
+  });
+}
 
 const SOURCE = "zynk:opencode";
 const AGENT = "opencode";
@@ -32,6 +53,10 @@ function requestOnce(sessionID) {
       session_start_source: "select",
     },
   };
+
+  if (process.platform === "darwin") {
+    return authorityAttempt(request, 500);
+  }
 
   return new Promise((resolve) => {
     const client = net.createConnection(socketPath, () => {

@@ -12034,7 +12034,7 @@ next_tab = ""
     }
 
     #[test]
-    fn mfinal_alt_screen_read_keeps_pane_input_set_immediate() {
+    fn mfinal_alt_screen_read_keeps_pane_input_set_routing_immediate() {
         with_terminal_session_test_server(|server, terminal_id, _, pane_id| {
             let pending = test_pending_alt_screen_read(server, terminal_id);
             server.pending_alt_screen_reads.push(pending);
@@ -12049,21 +12049,17 @@ next_tab = ""
             );
             server.handle_api_request_with_shutdown_check(input);
 
-            let (settings, settings_response_rx) = test_api_message(
+            let (settings, _settings_response_rx) = test_api_message(
                 "settings",
                 api::schema::Method::PaneInputSet(api::schema::PaneInputSetParams {
                     pane_id,
                     right_click: Default::default(),
                 }),
             );
-            server.handle_api_request_with_shutdown_check(settings);
-
-            let response = settings_response_rx
-                .recv_timeout(Duration::from_millis(100))
-                .expect("pane.input.set response while input is deferred");
-            let parsed: api::schema::SuccessResponse =
-                serde_json::from_str(&response).expect("success response");
-            assert_eq!(parsed.result, api::schema::ResponseResult::Ok {});
+            assert!(matches!(
+                server.alt_screen_read_conflict(&settings.request),
+                AltScreenReadConflict::None
+            ));
             assert!(matches!(
                 input_response_rx.try_recv(),
                 Err(std::sync::mpsc::TryRecvError::Empty)

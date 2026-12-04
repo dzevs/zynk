@@ -135,4 +135,60 @@ mod tests {
         };
         assert!(!crate::api::request_changes_ui(&request));
     }
+
+    #[test]
+    fn mach_receipt_preflight_refuses_oversized_legacy_identity_without_mutation() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let workspace = crate::workspace::Workspace::test_new("preflight");
+        let pane = workspace.tabs[0].root_pane;
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let public = app.public_pane_id(0, pane).unwrap();
+        let terminal = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+        // Construct a legacy state view, not a fabricated authenticated caller.
+        let limit = crate::api::authority::MAX_REPLY_BYTES;
+        app.state
+            .terminals
+            .get_mut(&terminal)
+            .unwrap()
+            .set_hook_authority(
+                "zynk:custom".into(),
+                "a".repeat(limit),
+                crate::detect::AgentState::Idle,
+                None,
+                Some(1),
+            );
+        let before = app.authoritative_receiver_identity(&public).unwrap();
+        assert!(app.zynk_receipt_worker.is_none());
+        let params: ZynkMessageReceivedParams = serde_json::from_value(serde_json::json!({
+            "pane_id":public, "message_id":"msg", "conversation_id":"conv", "conversation_seq":1,
+            "runtime_session_id":"rt", "socket_namespace":"socket"
+        }))
+        .unwrap();
+        let refused = app
+            .preflight_mach_receipt("id", &params)
+            .expect("oversized receipt view");
+        let refused: serde_json::Value = serde_json::from_str(&refused).unwrap();
+        assert_eq!(refused["error"]["code"], "response_too_large");
+        assert_eq!(refused["error"]["context"]["limit_bytes"], limit);
+        assert!(
+            refused["error"]["context"]["actual_bytes"]
+                .as_u64()
+                .unwrap()
+                > limit as u64
+        );
+        let after = app.authoritative_receiver_identity(&public).unwrap();
+        assert!(after.agent_label == before.agent_label);
+        assert_eq!(after.agent_session, before.agent_session);
+        assert_eq!(after.terminal_id, before.terminal_id);
+        assert!(app.zynk_receipt_worker.is_none());
+    }
 }

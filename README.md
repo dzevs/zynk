@@ -67,9 +67,10 @@ Build zynk from source; a published crate is on crates.io.
 **Released builds**: **Linux x86_64** (Fedora/Ubuntu), from source. The development branch also builds for
 **Apple Silicon on macOS 15 or newer** ([ADR 0016](docs/zynk/decisions/0016-apple-silicon-and-release-artifacts.md)).
 On macOS, `pane.report_agent`, `pane.report_agent_session`, `zynk.message_received`, `pane.input.set`,
-and authenticated `pane.current` remain unavailable pending peer-authority validation. CLI calls that
-require these methods, including authenticated `--current` pane lookup, are refused.
-Apple Silicon release binaries and installation instructions will follow after that validation.
+and authenticated `pane.current` use per-request Mach sender authority in development builds.
+The CLI and bundled integrations select that transport; direct Unix-socket callers remain refused.
+If authority setup is unavailable, `zynk status` reports its cause while panes and the terminal keep working.
+Apple Silicon release binaries and installation instructions remain behind M0b, R and the operator's release gates.
 
 **Build from source** — needs **Rust 1.98.0** (a git checkout pins it in `rust-toolchain.toml`, so rustup
 installs and selects that version for you and leaves your default toolchain alone), **Zig 0.15.2** (the bundled

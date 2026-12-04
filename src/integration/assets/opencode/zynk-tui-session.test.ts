@@ -1,6 +1,7 @@
 // Modified by the zynk project: this file differs from the upstream version it was derived from.
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { mockAuthorityHelperThroughSocketSink } from "../authority.mock";
 
 const requests: unknown[] = [];
 const activeDisposers: Array<() => void> = [];
@@ -31,6 +32,8 @@ mock.module("node:net", () => ({
     },
   },
 }));
+
+mockAuthorityHelperThroughSocketSink();
 
 beforeEach(() => {
   requests.length = 0;

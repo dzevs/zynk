@@ -2,6 +2,8 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 #![allow(dead_code)]
 
+pub mod pane_authority;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};

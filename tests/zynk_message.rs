@@ -222,8 +222,10 @@ fn split_pane(socket_path: &Path, pane_id: &str) -> String {
 /// Register a pane as an agent terminal under `label` so `agent.get`/`AgentGet`
 /// resolves it (sets the hook authority → `is_agent_terminal()` is true).
 fn report_agent(socket_path: &Path, pane_id: &str, label: &str) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"report\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"hook\",\"agent\":\"{label}\",\"state\":\"idle\"}}}}"
         ),
@@ -256,6 +258,11 @@ fn pane_recent_text(socket_path: &Path, pane_id: &str) -> String {
 /// Ubuntu CI rendered the body as `h` / `ello there`. With echo off, `cat` writes each delivered line
 /// verbatim and in order, which still exercises real dispatch into an agent-target PTY.
 fn start_passive_cat(fixture: &Fixture, pane: &str) {
+    support::pane_authority::prepare_for_agent(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane,
+    );
     // The ready marker is shell-quote-split so the ECHOED command line does not contain it verbatim —
     // only the `printf` output (emitted just before `exec cat`) does.
     let out = run_cli(

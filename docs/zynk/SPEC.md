@@ -497,8 +497,8 @@ WSL. WSL skips host palette queries without disabling ordinary theme synchroniza
 ADR 0016 adds an arm64 macOS backend for native process facts, PTY and clipboard support and atomic
 no-replace DB moves. Shared Unix child cleanup still signals the original group before reaping.
 The source maintenance gate confines target declarations to the two supported backends and named test
-fixtures. On macOS, requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`
-until the Darwin peer-authority milestone is complete.
+fixtures. On macOS, Unix requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`;
+the five caller-bound methods use the Mach path defined below, with no Unix-authority fallback.
 
 ADR 0017 defines that milestone's Mach-only caller-bound transport: 1 MiB requests and one bounded
 OOL reply of at most 8 MiB. Oversized serialized replies return `response_too_large` with actual and
@@ -508,6 +508,7 @@ their success reply fits or check the reply size before any side effect; read-on
 refuse after serialization. Linux, the Unix socket and every other method retain their current limits.
 Fresh Darwin authority setup waits for an orderly predecessor's namespace lease only within its existing
 five-second setup deadline; a lease still held at that deadline degrades authority without stopping panes.
+Darwin live handoff requires `import_exe` to name the directly executed zynk binary; wrappers are refused before authority transfers, with the old server restored on failure.
 
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,

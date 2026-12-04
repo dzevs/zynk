@@ -9,6 +9,9 @@ import { rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mockAuthorityHelperThroughSocketSink } from "./authority.mock";
+
+mockAuthorityHelperThroughSocketSink();
 
 const originalEnvironment = {
   ZYNK_ENV: process.env.ZYNK_ENV,

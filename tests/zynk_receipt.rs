@@ -121,6 +121,10 @@ fn spawn_untrusted_fixture() -> Fixture {
 }
 
 fn spawn_fixture_with_peer_trust(trust: PeerTrust) -> Fixture {
+    spawn_fixture_with_session(trust, None)
+}
+
+fn spawn_fixture_with_session(trust: PeerTrust, session: Option<&Value>) -> Fixture {
     let base = unique_base();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -136,6 +140,13 @@ fn spawn_fixture_with_peer_trust(trust: PeerTrust) -> Fixture {
         "onboarding = false\n",
     )
     .unwrap();
+    if let Some(session) = session {
+        fs::write(
+            config_home.join(app_dir()).join("session.json"),
+            serde_json::to_vec(session).unwrap(),
+        )
+        .unwrap();
+    }
 
     let server = spawn_server_process(
         &config_home,
@@ -270,18 +281,21 @@ fn create_root_pane(socket_path: &Path, label: &str) -> String {
         response.get("error").is_none(),
         "workspace.create: {response}"
     );
-    response
+    let pane = response
         .pointer("/result/root_pane/pane_id")
         .and_then(Value::as_str)
         .expect("root pane id")
-        .to_string()
+        .to_string();
+    support::pane_authority::prepare_for_agent(socket_path, env!("CARGO_BIN_EXE_zynk"), &pane);
+    pane
 }
 
 /// Register a pane as an agent terminal under `label` so `agent.get`/`AgentGet`
 /// resolves it (sets the hook authority → `is_agent_terminal()` is true).
 fn report_agent(socket_path: &Path, pane_id: &str, label: &str) {
-    let response = send_json(
+    let response = bound_request(
         socket_path,
+        pane_id,
         &format!(
             "{{\"id\":\"report\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"hook\",\"agent\":\"{label}\",\"state\":\"idle\"}}}}"
         ),
@@ -294,8 +308,9 @@ fn report_agent(socket_path: &Path, pane_id: &str, label: &str) {
 
 /// State-only report (hook authority for `agent`, no session).
 fn report_state(socket_path: &Path, pane_id: &str, source: &str, agent: &str) {
-    let response = send_json(
+    let response = bound_request(
         socket_path,
+        pane_id,
         &format!(
             "{{\"id\":\"state\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"{source}\",\"agent\":\"{agent}\",\"state\":\"idle\"}}}}"
         ),
@@ -308,8 +323,9 @@ fn report_state(socket_path: &Path, pane_id: &str, source: &str, agent: &str) {
 
 /// Session-only report (`pane.report_agent_session`): persists a session for `agent`.
 fn report_session(socket_path: &Path, pane_id: &str, source: &str, agent: &str, session: &str) {
-    let response = send_json(
+    let response = bound_request(
         socket_path,
+        pane_id,
         &format!(
             "{{\"id\":\"sess\",\"method\":\"pane.report_agent_session\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"{source}\",\"agent\":\"{agent}\",\"agent_session_id\":\"{session}\"}}}}"
         ),
@@ -328,8 +344,9 @@ fn report_session(socket_path: &Path, pane_id: &str, source: &str, agent: &str, 
 /// alone would set a persisted session only — no hook authority — so its receipt would
 /// be rejected.) Verified via `pane.get`.
 fn report_pi_agent_session(socket_path: &Path, pane_id: &str, session_id: &str) {
-    let response = send_json(
+    let response = bound_request(
         socket_path,
+        pane_id,
         &format!(
             "{{\"id\":\"sess\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"zynk:pi\",\"agent\":\"pi\",\"state\":\"idle\",\"agent_session_id\":\"{session_id}\"}}}}"
         ),
@@ -373,6 +390,11 @@ fn pane_recent_text(socket_path: &Path, pane_id: &str) -> String {
 /// Ubuntu CI rendered the body as `h` / `ello there`. With echo off, `cat` writes each delivered line
 /// verbatim and in order, which still exercises real dispatch into an agent-target PTY.
 fn start_passive_cat(fixture: &Fixture, pane: &str) {
+    support::pane_authority::prepare_for_agent(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane,
+    );
     // The ready marker is shell-quote-split so the ECHOED command line does not contain it verbatim —
     // only the `printf` output (emitted just before `exec cat`) does.
     run_in_pane_until_ready(
@@ -445,6 +467,23 @@ struct CliOutput {
 /// Drive the `zynk` CLI binary against this fixture's isolated socket. When
 /// `zynk_pane_id` is `Some`, set `ZYNK_PANE_ID`; when `None`, remove it.
 fn run_cli(fixture: &Fixture, zynk_pane_id: Option<&str>, args: &[&str]) -> CliOutput {
+    if cfg!(target_os = "macos") && args.get(1) == Some(&"message-received") {
+        let pane = args
+            .windows(2)
+            .find(|pair| pair[0] == "--pane-id")
+            .expect("receipt caller")[1];
+        let output = support::pane_authority::cli_from_pane(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            pane,
+            args,
+        );
+        return CliOutput {
+            code: output.code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+        };
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
     support::scrub_pane_injected_env(&mut command);
     command.args(args);
@@ -949,6 +988,255 @@ fn darwin_mach_authority_helper_preserves_large_current_response() {
     fixture.cleanup();
 }
 
+#[test]
+fn current_reply_budget_is_mach_only_without_truncation_or_fallback() {
+    let _lock = test_lock();
+    // A valid, owned persisted label need not fit an individual API request.
+    let label = "x".repeat(8 * 1024 * 1024 + 1);
+    let session = serde_json::json!({
+        "version":2, "workspaces":[{"custom_name":"reply-budget", "layout":{"Pane":0},
+            "panes":{"0":{"cwd":support::test_root(), "label":label}}, "zoomed":false, "focused":0, "root_pane":0}],
+        "active":0, "selected":0
+    });
+    let fixture = spawn_fixture_with_session(PeerTrust::PaneChild, Some(&session));
+    let ordinary = send_json(
+        &fixture.socket_path,
+        r#"{"id":"current","method":"pane.current","params":{}}"#,
+    );
+    let pane = ordinary["result"]["pane"]["pane_id"].as_str().unwrap();
+    assert_eq!(
+        ordinary["result"]["pane"]["label"].as_str().map(str::len),
+        Some(label.len())
+    );
+    assert!(ordinary["result"]["pane"]["label"].as_str() == Some(label.as_str()));
+    support::pane_authority::prepare_for_agent(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane,
+    );
+    let request = serde_json::json!({"id":"current", "method":"pane.current", "params":{"caller_pane_id":pane}}).to_string();
+    let response = bound_request(&fixture.socket_path, pane, &request);
+    if cfg!(target_os = "macos") {
+        assert_eq!(response["error"]["code"], "response_too_large");
+        assert!(response.get("result").is_none());
+        assert_eq!(response["error"]["context"]["limit_bytes"], 8 * 1024 * 1024);
+        assert!(
+            response["error"]["context"]["actual_bytes"]
+                .as_u64()
+                .unwrap()
+                > 8 * 1024 * 1024
+        );
+        // Raw Unix cannot be an authority fallback, even for this oversized view.
+        let raw = send_json(&fixture.socket_path, &request);
+        assert_eq!(raw["error"]["code"], "caller_outside_pane");
+    } else {
+        assert!(response.get("error").is_none());
+        assert!(response["result"]["pane"]["label"].as_str() == Some(label.as_str()));
+        assert!(serde_json::to_vec(&response).unwrap().len() > 8 * 1024 * 1024);
+    }
+    let after = send_json(
+        &fixture.socket_path,
+        r#"{"id":"current","method":"pane.current","params":{}}"#,
+    );
+    assert!(after["result"]["pane"]["label"].as_str() == Some(label.as_str()));
+    fixture.cleanup();
+}
+
+#[test]
+fn caller_bound_mutation_replies_fit_valid_large_request_ids() {
+    let _lock = test_lock();
+    let fixture = spawn_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "mutation-budgets");
+    let id = "\0".repeat(128 * 1024);
+    let requests = [
+        serde_json::json!({"id":id, "method":"pane.report_agent", "params":{"pane_id":pane,"source":"zynk:pi","agent":"pi","state":"idle","agent_session_id":"budget-session"}}),
+        serde_json::json!({"id":id, "method":"pane.report_agent_session", "params":{"pane_id":pane,"source":"zynk:pi","agent":"pi","agent_session_id":"budget-session"}}),
+        serde_json::json!({"id":id, "method":"pane.input.set", "params":{"pane_id":pane,"right_click":"pane"}}),
+    ];
+    for request in requests {
+        let bytes = serde_json::to_string(&request).unwrap();
+        assert!(bytes.len() < 1024 * 1024);
+        let response = bound_request(&fixture.socket_path, &pane, &bytes);
+        assert!(
+            response.get("error").is_none(),
+            "{} failed",
+            request["method"]
+        );
+        assert!(response["id"].as_str() == Some(id.as_str()));
+        assert_eq!(response["result"]["type"], "ok");
+        assert!(serde_json::to_vec(&response).unwrap().len() < 8 * 1024 * 1024);
+    }
+    let out = run_cli(&fixture, None, &["send", &pane, "--", "budget receipt"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let sent = parse_outcome(&out);
+    let message_id = sent["message_id"].as_str().unwrap();
+    let mut request: Value = serde_json::from_str(&receipt_request(&sent, &pane)).unwrap();
+    request["id"] = Value::String(id.clone());
+    let bytes = serde_json::to_string(&request).unwrap();
+    assert!(bytes.len() < 1024 * 1024);
+    let response = bound_request(&fixture.socket_path, &pane, &bytes);
+    assert!(response.get("error").is_none());
+    assert!(response["id"].as_str() == Some(id.as_str()));
+    assert_eq!(response["result"]["receipt_status"], "received");
+    assert!(serde_json::to_vec(&response).unwrap().len() < 8 * 1024 * 1024);
+    assert_eq!(latest_event(&fixture, message_id).0, "received");
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback() {
+    let _lock = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let script = r#"
+const [asset, kind, session, spy] = process.argv.slice(2);
+if (spy) {
+  process.env.ZYNK_SOCKET_PATH = spy;
+  process.env.ZYNK_BIN_PATH = spy + '.missing-helper';
+}
+const mod = await import(asset);
+if (kind === 'pi' || kind === 'omp') {
+  const handlers = new Map();
+  mod.default({on(name, handler) { handlers.set(name, handler); }, events: {on() {}}});
+  const ctx = {hasUI:true, mode:'tui', isIdle:()=>false,
+    sessionManager:{getSessionId:()=>session, getSessionFile:()=>undefined}};
+  await handlers.get('session_start')({reason:'new'}, ctx);
+  await handlers.get('agent_start')({}, ctx);
+} else if (kind === 'opencode-tui') {
+  let dispose;
+  await mod.default.tui({
+    route:{current:{name:'session', params:{sessionID:session}}},
+    state:{session:{get:(id)=>id === session ? {id} : undefined}},
+    lifecycle:{onDispose(fn) { dispose = fn; }}
+  });
+  dispose();
+} else {
+  const plugin = await mod.ZynkAgentStatePlugin();
+  await plugin['chat.message']({sessionID:session});
+}
+"#;
+    for (kind, asset, agent) in [
+        ("pi", "pi/zynk-agent-state.ts", "pi"),
+        ("omp", "omp/zynk-agent-state.ts", "omp"),
+        ("kilo", "kilo/zynk-agent-state.js", "kilo"),
+        ("opencode", "opencode/zynk-agent-state.js", "opencode"),
+        ("opencode-tui", "opencode/zynk-tui-session.js", "opencode"),
+    ] {
+        let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/integration/assets")
+            .join(asset);
+        let pane = create_root_pane(&fixture.socket_path, kind);
+        let session = format!("native-{kind}");
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "bun",
+            script,
+            &[asset.to_str().unwrap(), kind, &session],
+        );
+        assert_eq!(output.code, 0, "{kind}: {}", output.stderr);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = pane_get(&fixture.socket_path, &pane);
+            if state["result"]["pane"]["agent_session"]["value"] == session {
+                assert_eq!(
+                    state["result"]["pane"]["agent_session"]["agent"], agent,
+                    "{kind}: {state}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{kind} did not report its real in-pane session: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let refused_pane = create_root_pane(&fixture.socket_path, &format!("{kind}-no-fallback"));
+        let spy = fixture.base.join(format!("spy-{kind}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&spy).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let failed = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &refused_pane,
+            "bun",
+            script,
+            &[
+                asset.to_str().unwrap(),
+                kind,
+                &session,
+                spy.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(failed.code, 0, "{kind}: {}", failed.stderr);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "{kind} fell back to Unix"
+        );
+        assert_eq!(
+            pane_session_value(&fixture.socket_path, &refused_pane),
+            None,
+            "{kind}"
+        );
+    }
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_authority_helper_refuses_generic_relay_and_bounds_stalled_stdin() {
+    use std::process::Stdio;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
+    support::scrub_pane_injected_env(&mut command);
+    let mut child = command
+        .arg("__authority-call")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"id":"not-authority","method":"ping","params":{}}"#)
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("only the five caller-bound methods"));
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+    let started = Instant::now();
+    let mut child = OwnedChild(
+        Command::new(env!("CARGO_BIN_EXE_zynk"))
+            .arg("__authority-call")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Keep the writing end open: the production alarm must bound read_to_end.
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGALRM));
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "helper exceeded its five-second alarm plus observation slack"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_mach_authority_setup_failure_keeps_server_and_panes_usable() {
@@ -1363,6 +1651,11 @@ fn start_detected_qwen(fixture: &Fixture, pane: &str) {
 /// Keeping them apart is what identified the real cause of the ~1-in-5 failure under parallel suite
 /// load — the command always ran, so the deadline was never the problem.
 fn start_detected_agent(fixture: &Fixture, pane: &str, agent: &str) {
+    support::pane_authority::prepare_for_agent(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane,
+    );
     // The fake agent must run as a CHILD of the pane shell, never `exec` in place, because that is
     // the only shape the server's process probe reliably notices. `should_probe_foreground_job`
     // (`src/pane.rs`) re-probes a pane that has no agent yet only when the foreground PROCESS GROUP
@@ -1401,10 +1694,49 @@ fn start_detected_agent(fixture: &Fixture, pane: &str, agent: &str) {
         if got.pointer("/result/pane/agent").and_then(Value::as_str) == Some(agent) {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the fake {agent} process started (ready marker seen) but detection never reported it: {got}"
-        );
+        if Instant::now() >= deadline {
+            let snapshot = Command::new("ps")
+                .args(["-ww", "-axo", "pid,ppid,pgid,tpgid,stat,comm,args"])
+                .output()
+                .unwrap();
+            let snapshot = String::from_utf8_lossy(&snapshot.stdout);
+            let mut descendants = std::collections::BTreeSet::from([fixture
+                .server
+                .as_ref()
+                .unwrap()
+                .child
+                .process_id()
+                .unwrap()]);
+            loop {
+                let before = descendants.len();
+                for line in snapshot.lines().skip(1) {
+                    let mut fields = line.split_whitespace();
+                    if let (Some(Ok(pid)), Some(Ok(parent))) = (
+                        fields.next().map(str::parse::<u32>),
+                        fields.next().map(str::parse::<u32>),
+                    ) {
+                        if descendants.contains(&parent) {
+                            descendants.insert(pid);
+                        }
+                    }
+                }
+                if descendants.len() == before {
+                    break;
+                }
+            }
+            let owned: Vec<_> = snapshot
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .next()
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .is_some_and(|pid| descendants.contains(&pid))
+                })
+                .collect();
+            panic!(
+                "the fake {agent} process started (ready marker seen) but detection never reported it: {got}; owned process snapshot: {owned:#?}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -1420,8 +1752,9 @@ fn start_detected_agent(fixture: &Fixture, pane: &str, agent: &str) {
 /// installed pre-`5f1957c2` hermes plugin keeps sending, so the identity-only routing
 /// must keep accepting it: these tests are its characterization.
 fn report_identity_only_agent(socket_path: &Path, pane_id: &str, state: &str, session: &str) {
-    let response = send_json(
+    let response = bound_request(
         socket_path,
+        pane_id,
         &format!(
             "{{\"id\":\"hook\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"zynk:hermes\",\"agent\":\"hermes\",\"state\":\"{state}\",\"agent_session_id\":\"{session}\"}}}}"
         ),
@@ -1442,8 +1775,15 @@ fn pane_get(socket_path: &Path, pane_id: &str) -> Value {
     )
 }
 
-/// Build the raw `zynk.message_received` socket request from an F4 send outcome,
-/// receipted by `receiver_pane`.
+fn bound_request(socket: &Path, caller: &str, request: &str) -> Value {
+    support::pane_authority::request_from_pane(socket, env!("CARGO_BIN_EXE_zynk"), caller, request)
+}
+
+fn receipt_from_pane(fixture: &Fixture, sent: &Value, pane: &str) -> Value {
+    bound_request(&fixture.socket_path, pane, &receipt_request(sent, pane))
+}
+
+/// Build the `zynk.message_received` request without choosing its transport.
 fn receipt_request(sent: &Value, receiver_pane: &str) -> String {
     let message_id = sent["message_id"].as_str().expect("message_id");
     let conversation_id = sent["conversation_id"].as_str().expect("conversation_id");
@@ -1461,6 +1801,181 @@ fn receipt_request(sent: &Value, receiver_pane: &str) -> String {
 \"runtime_session_id\":\"{runtime_session_id}\",\
 \"socket_namespace\":\"{socket_namespace}\"}}}}"
     )
+}
+
+#[test]
+fn mfinal_alt_screen_read_keeps_pane_input_set_immediate() {
+    let _guard = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "input-set-during-read");
+    struct Release(std::path::PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.join("release"), b"");
+            let _ = fs::write(self.0.join("stop"), b"");
+        }
+    }
+    let control = fixture.base.join("tui-control");
+    fs::create_dir(&control).unwrap();
+    let release = Release(control.clone());
+    let script = fixture.base.join("controlled-tui.py");
+    fs::write(&script, r#"
+import json, os, pathlib, re, select, subprocess, sys, termios, time, tty
+root = pathlib.Path(sys.argv[1])
+binary, pane = os.environ['ZYNK_BIN_PATH'], os.environ['ZYNK_PANE_ID']
+old = termios.tcgetattr(0)
+rows = os.get_terminal_size().lines
+def draw(letter):
+    text = '\x1b[2J' + ''.join('\x1b[%d;1H%s-%02d %s' % (row, letter, row, letter * 50) for row in range(1, rows + 1))
+    os.write(1, text.encode())
+def cli(*args):
+    result = subprocess.run([binary, *args], capture_output=True, timeout=5)
+    return {'code': result.returncode, 'stdout': result.stdout.decode(), 'stderr': result.stderr.decode()}
+try:
+    tty.setraw(0)
+    os.write(1, b'\x1b[?1049h\x1b[?1000h\x1b[?1006h')
+    report = cli('pane', 'report-agent', pane, '--source', 'zynk:pi', '--agent', 'pi', '--state', 'idle')
+    (root / 'report').write_text(json.dumps(report))
+    draw('A')
+    (root / 'ready').touch()
+    buffer, input_bytes = b'', b''
+    shifted, restored, applied = False, False, False
+    while not (root / 'stop').exists():
+        if (root / 'release').exists() and not restored:
+            draw('A')
+            restored = True
+        if (root / 'apply').exists() and not applied:
+            result = cli('pane', 'input', '--current', '--right-click', 'pane')
+            (root / 'settings').write_text(json.dumps(result))
+            applied = True
+        if not select.select([0], [], [], 0.005)[0]:
+            continue
+        data = os.read(0, 4096)
+        if not data:
+            break
+        buffer += data
+        while True:
+            match = re.search(rb'\x1b\[<(\d+);\d+;\d+[Mm]', buffer)
+            if match is None:
+                break
+            input_bytes += buffer[:match.start()]
+            buffer = buffer[match.end():]
+            button = int(match[1])
+            if button == 65 and not shifted:
+                draw('B')
+                shifted = True
+            elif button == 64 and shifted and not restored:
+                (root / 'restore-held').touch()
+        # Preserve partial escape sequences, but record ordinary input promptly.
+        if b'\x1b' not in buffer:
+            input_bytes += buffer
+            buffer = b''
+        (root / 'input').write_bytes(input_bytes)
+finally:
+    os.write(1, b'\x1b[?1000l\x1b[?1006l\x1b[?1049l')
+    termios.tcsetattr(0, termios.TCSANOW, old)
+    (root / 'stopped').touch()
+"#).unwrap();
+    let quoted = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
+    let queued = send_json(&fixture.socket_path, &serde_json::json!({
+        "id":"tui", "method":"pane.send_input", "params":{"pane_id":pane, "text":format!("python3 {} {}", quoted(&script), quoted(&control)), "keys":["Enter"]}
+    }).to_string());
+    assert!(queued.get("error").is_none(), "{queued}");
+    support::wait_for_file(&control.join("ready"), Duration::from_secs(10));
+    let report: Value = serde_json::from_slice(&fs::read(control.join("report")).unwrap()).unwrap();
+    assert_eq!(report["code"], 0, "{report}");
+    let visible_text = || {
+        let response = send_json(&fixture.socket_path, &serde_json::json!({
+            "id":"observe", "method":"pane.read", "params":{"pane_id":pane, "source":"visible", "format":"text", "intent":"passive"}
+        }).to_string());
+        response["result"]["read"]["text"]
+            .as_str()
+            .expect("visible text")
+            .to_string()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !visible_text().contains("A-01") {
+        assert!(Instant::now() < deadline, "initial viewport did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let async_request = |value: Value| {
+        let socket = fixture.socket_path.clone();
+        let (sent, written) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            writeln!(stream, "{value}").unwrap();
+            sent.send(()).unwrap();
+            let mut response = String::new();
+            BufReader::new(stream).read_line(&mut response).unwrap();
+            done.send(serde_json::from_str::<Value>(&response).unwrap())
+                .unwrap();
+        });
+        written.recv_timeout(Duration::from_secs(3)).unwrap();
+        (thread, result)
+    };
+    let (read_thread, read) = async_request(serde_json::json!({
+        "id":"history", "method":"pane.read", "params":{"pane_id":pane, "source":"recent", "lines":120, "format":"text", "intent":"interactive"}
+    }));
+    support::wait_for_file(&control.join("restore-held"), Duration::from_secs(3));
+    let sentinel = "M0B_DEFERRED_INPUT_SENTINEL";
+    let (input_thread, input) = async_request(serde_json::json!({
+        "id":"deferred", "method":"pane.send_input", "params":{"pane_id":pane, "text":sentinel, "keys":[]}
+    }));
+    fs::write(control.join("apply"), b"").unwrap();
+    support::wait_for_file(&control.join("settings"), Duration::from_secs(3));
+    let settings: Value =
+        serde_json::from_slice(&fs::read(control.join("settings")).unwrap()).unwrap();
+    assert_eq!(settings["code"], 0, "{settings}");
+    assert!(
+        matches!(read.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "history completed before release"
+    );
+    assert!(
+        matches!(input.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "input completed before release"
+    );
+    assert!(!fs::read(control.join("input"))
+        .unwrap_or_default()
+        .windows(sentinel.len())
+        .any(|bytes| bytes == sentinel.as_bytes()));
+    let frozen = visible_text();
+    assert!(
+        frozen.contains("A-01") && !frozen.contains("B-01"),
+        "pending read lost its initial snapshot: {frozen}"
+    );
+    fs::write(control.join("release"), b"").unwrap();
+    let history = read.recv_timeout(Duration::from_secs(3)).unwrap();
+    let submitted = input.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(
+        history.get("error").is_none() && submitted.get("error").is_none(),
+        "history={history}, input={submitted}"
+    );
+    read_thread.join().unwrap();
+    input_thread.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let bytes = fs::read(control.join("input")).unwrap_or_default();
+        if bytes
+            .windows(sentinel.len())
+            .filter(|bytes| *bytes == sentinel.as_bytes())
+            .count()
+            == 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deferred input missing or duplicated: {bytes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(release);
+    support::wait_for_file(&control.join("stopped"), Duration::from_secs(3));
+    fixture.cleanup();
 }
 
 fn submit_to_plain_pane(fixture: &Fixture, pane: &str) -> Value {
@@ -1562,14 +2077,14 @@ fn receipt_from_a_same_label_pane_that_is_not_the_target_is_rejected() {
     assert_eq!(sent["delivery_status"], "submitted", "{sent}");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let wrong = send_json(&fixture.socket_path, &receipt_request(&sent, &impostor));
+    let wrong = receipt_from_pane(&fixture, &sent, &impostor);
     assert_eq!(
         wrong["error"]["code"], "receiver_identity_mismatch",
         "a same-label pane that is not the stored target must not receipt: {wrong}"
     );
     assert_eq!(latest_event(&fixture, &message_id).0, "submitted");
 
-    let right = send_json(&fixture.socket_path, &receipt_request(&sent, &target));
+    let right = receipt_from_pane(&fixture, &sent, &target);
     assert!(
         right.get("error").is_none(),
         "the target pane's receipt failed: {right}"
@@ -1596,8 +2111,9 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
     let fixture = spawn_fixture();
     let target = create_root_pane(&fixture.socket_path, "opencode-child");
     start_detected_agent(&fixture, &target, "opencode");
-    let anchored = send_json(
+    let anchored = bound_request(
         &fixture.socket_path,
+        &target,
         &serde_json::json!({
             "id": "anchor", "method": "pane.report_agent",
             "params": {"pane_id": target, "source": "zynk:opencode", "agent": "opencode",
@@ -1612,10 +2128,7 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
         &["send", &target, "--", "root receipt control"],
     );
     let control_sent = parse_outcome(&control);
-    let control_receipt = send_json(
-        &fixture.socket_path,
-        &receipt_request(&control_sent, &target),
-    );
+    let control_receipt = receipt_from_pane(&fixture, &control_sent, &target);
     assert_eq!(
         control_receipt["result"]["delivery_status"], "received",
         "initial root receipt must succeed: {control_receipt}"
@@ -1653,21 +2166,37 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
         "await plugin.event({{event: {{type: 'permission.asked', properties: {{sessionID: {}}}}}}});",
         serde_json::to_string(prompting_session).unwrap(),
     ));
-    let result = Command::new("bun")
-        .arg("-e")
-        .arg(script)
-        .env("ZYNK_ENV", "1")
-        .env("ZYNK_PANE_ID", &target)
-        .env("ZYNK_SOCKET_PATH", &fixture.socket_path)
-        .output()
-        .expect("run the bundled opencode asset under bun");
+    let result = if cfg!(target_os = "macos") {
+        use std::os::unix::process::ExitStatusExt;
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &target,
+            "bun",
+            &script,
+            &[],
+        );
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(output.code << 8),
+            stdout: output.stdout.into_bytes(),
+            stderr: output.stderr.into_bytes(),
+        }
+    } else {
+        Command::new("bun")
+            .arg("-e")
+            .arg(script)
+            .env("ZYNK_ENV", "1")
+            .env("ZYNK_PANE_ID", &target)
+            .env("ZYNK_SOCKET_PATH", &fixture.socket_path)
+            .output()
+            .expect("run the bundled opencode asset under bun")
+    };
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
     let pane = pane_get(&fixture.socket_path, &target);
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &target));
+    let receipt = receipt_from_pane(&fixture, &sent, &target);
     fixture.cleanup();
     (pane, receipt)
 }
@@ -1749,13 +2278,13 @@ fn a_session_persisted_for_another_owner_is_not_a_receipt_anchor() {
     assert_eq!(out.code, 0, "send must succeed: {}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let wrong = send_json(&fixture.socket_path, &receipt_request(&sent, &b));
+    let wrong = receipt_from_pane(&fixture, &sent, &b);
     assert_eq!(
         wrong["error"]["code"], "receiver_identity_mismatch",
         "another owner's persisted session anchored the receipt: {wrong}"
     );
     assert_eq!(latest_event(&fixture, &message_id).0, "submitted");
-    let right = send_json(&fixture.socket_path, &receipt_request(&sent, &a));
+    let right = receipt_from_pane(&fixture, &sent, &a);
     assert!(
         right.get("error").is_none(),
         "the addressee's own receipt failed: {right}"
@@ -1776,7 +2305,7 @@ fn a_coherent_persisted_session_still_anchors_the_receipt() {
     let sent = parse_outcome(&out);
     assert_eq!(out.code, 0, "send must succeed: {}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
-    let right = send_json(&fixture.socket_path, &receipt_request(&sent, &a));
+    let right = receipt_from_pane(&fixture, &sent, &a);
     assert!(right.get("error").is_none(), "receipt failed: {right}");
     assert_eq!(latest_event(&fixture, &message_id).0, "received");
 }
@@ -1823,7 +2352,7 @@ fn a_legacy_target_row_without_an_anchor_is_not_receipt_capable() {
          agent_session_value = NULL",
     );
     for pane in [&impostor, &target] {
-        let response = send_json(&fixture.socket_path, &receipt_request(&sent, pane));
+        let response = receipt_from_pane(&fixture, &sent, pane);
         assert_eq!(
             response["error"]["code"], "receiver_identity_mismatch",
             "an unanchored stored target must not be receipted: {response}"
@@ -1850,7 +2379,7 @@ fn a_partial_stored_session_triple_is_not_receipt_capable() {
     // Phase 1: terminal and value match the target, but the required source is absent.
     mutate_target_participant(&fixture, &message_id, "agent_session_source = NULL");
     for pane in [&target, &impostor] {
-        let response = send_json(&fixture.socket_path, &receipt_request(&sent, pane));
+        let response = receipt_from_pane(&fixture, &sent, pane);
         assert_eq!(
             response["error"]["code"], "receiver_identity_mismatch",
             "phase 1: a source-less stored session must not bind: {response}"
@@ -1865,7 +2394,7 @@ fn a_partial_stored_session_triple_is_not_receipt_capable() {
         "agent_session_value = 'pi-session-impostor'",
     );
     for pane in [&impostor, &target] {
-        let response = send_json(&fixture.socket_path, &receipt_request(&sent, pane));
+        let response = receipt_from_pane(&fixture, &sent, pane);
         assert_eq!(
             response["error"]["code"], "receiver_identity_mismatch",
             "phase 2: a partial value-only or terminal-only match must not bind: {response}"
@@ -1885,7 +2414,7 @@ fn receipt_records_received_via_raw_socket() {
     let sent = agent_send_codex(&fixture, "socket receipt body");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let response = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let response = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         response.get("error").is_none(),
         "receipt over socket failed: {response}"
@@ -1992,7 +2521,7 @@ fn duplicate_receipt_returns_already_received() {
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
     let request = receipt_request(&sent, &pane);
 
-    let first = send_json(&fixture.socket_path, &request);
+    let first = bound_request(&fixture.socket_path, &pane, &request);
     assert!(
         first.get("error").is_none(),
         "first receipt failed: {first}"
@@ -2007,7 +2536,7 @@ fn duplicate_receipt_returns_already_received() {
         "first receipt records received/pane_tree"
     );
 
-    let second = send_json(&fixture.socket_path, &request);
+    let second = bound_request(&fixture.socket_path, &pane, &request);
     assert!(
         second.get("error").is_none(),
         "duplicate receipt failed: {second}"
@@ -2043,7 +2572,7 @@ fn receipt_from_pane_without_hook_authority_is_unverified() {
 
     // Receipting from the plain pane (no hook authority) must be rejected before
     // any DB write.
-    let response = send_json(&fixture.socket_path, &receipt_request(&sent, &plain_pane));
+    let response = receipt_from_pane(&fixture, &sent, &plain_pane);
     assert!(
         response.get("result").is_none(),
         "unverified receiver must not succeed: {response}"
@@ -2094,14 +2623,15 @@ fn retired_session_must_not_receipt_after_a_late_report() {
         .to_string(),
     );
     assert!(released.get("error").is_none(), "{released}");
-    let before = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let before = receipt_from_pane(&fixture, &sent, &pane);
     assert_eq!(
         before["error"]["code"], "receiver_identity_unverified",
         "{before}"
     );
 
-    let late = send_json(
+    let late = bound_request(
         &fixture.socket_path,
+        &pane,
         &serde_json::json!({
             "id": "late", "method": "pane.report_agent", "params": {
                 "pane_id": pane, "source": "zynk:hermes", "agent": "hermes", "seq": 22,
@@ -2112,7 +2642,7 @@ fn retired_session_must_not_receipt_after_a_late_report() {
     );
     assert!(late.get("error").is_none(), "{late}");
 
-    let after = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let after = receipt_from_pane(&fixture, &sent, &pane);
     fixture.cleanup();
     assert_eq!(
         after["error"]["code"], "receiver_identity_unverified",
@@ -2155,8 +2685,9 @@ fn a_bare_same_session_resume_must_not_receipt_for_a_retired_session() {
     );
     assert!(released.get("error").is_none(), "{released}");
 
-    let resumed = send_json(
+    let resumed = bound_request(
         &fixture.socket_path,
+        &pane,
         &serde_json::json!({
             "id": "resume", "method": "pane.report_agent_session", "params": {
                 "pane_id": pane, "source": "zynk:hermes", "agent": "hermes", "seq": 22,
@@ -2167,7 +2698,7 @@ fn a_bare_same_session_resume_must_not_receipt_for_a_retired_session() {
     );
     assert!(resumed.get("error").is_none(), "{resumed}");
 
-    let after = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let after = receipt_from_pane(&fixture, &sent, &pane);
     fixture.cleanup();
     assert_eq!(
         after["error"]["code"], "receiver_identity_unverified",
@@ -2197,8 +2728,9 @@ fn both_report_shapes_bind_the_addressed_session_only() {
             if !session_only {
                 params["state"] = serde_json::json!("blocked");
             }
-            let report = send_json(
+            let report = bound_request(
                 &fixture.socket_path,
+                pane,
                 &serde_json::json!({
                     "id": "report", "method": method, "params": params
                 })
@@ -2209,8 +2741,8 @@ fn both_report_shapes_bind_the_addressed_session_only() {
         let out = run_cli(&fixture, None, &["send", &a, "--", "for a only"]);
         assert_eq!(out.code, 0, "{}", out.stderr);
         let sent = parse_outcome(&out);
-        let wrong = send_json(&fixture.socket_path, &receipt_request(&sent, &b));
-        let right = send_json(&fixture.socket_path, &receipt_request(&sent, &a));
+        let wrong = receipt_from_pane(&fixture, &sent, &b);
+        let right = receipt_from_pane(&fixture, &sent, &a);
         fixture.cleanup();
         assert_eq!(
             wrong["error"]["code"], "receiver_identity_mismatch",
@@ -2231,8 +2763,9 @@ fn identity_only_hook_report_keeps_its_session_identity() {
     let pane = create_root_pane(&fixture.socket_path, "identity-only-session");
     start_passive_cat(&fixture, &pane);
 
-    let report = send_json(
+    let report = bound_request(
         &fixture.socket_path,
+        &pane,
         &format!(
             "{{\"id\":\"hook\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane}\",\"source\":\"zynk:hermes\",\"agent\":\"hermes\",\"state\":\"idle\",\"agent_session_id\":\"hermes-session-1\"}}}}"
         ),
@@ -2298,7 +2831,7 @@ fn identity_only_hook_session_anchors_its_own_receipt() {
     assert_eq!(sent["delivery_status"], "submitted", "{sent}");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("error").is_none(),
         "the hook-identified addressee could not receipt its own message: {receipt}"
@@ -2346,7 +2879,7 @@ fn identity_only_shipped_reporter_path_anchors_its_receipt() {
     assert_eq!(sent["delivery_status"], "submitted", "{sent}");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("error").is_none(),
         "the shipped reporter path could not receipt its own message: {receipt}"
@@ -2403,6 +2936,21 @@ fn shipped_hermes_asset() -> PathBuf {
 /// shells out reaches THIS server rather than whatever `zynk` a PATH lookup finds.
 fn invoke_shipped_hermes_hook(fixture: &Fixture, pane: &str, hook: &str, session_id: &str) {
     let asset = shipped_hermes_asset();
+    if cfg!(target_os = "macos") {
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            pane,
+            "python3",
+            SHIPPED_HERMES_DRIVER,
+            &[asset.to_str().unwrap(), hook, session_id, "cli"],
+        );
+        assert_eq!(
+            output.code, 0,
+            "shipped Hermes host failed: stdout={} stderr={}",
+            output.stdout, output.stderr
+        );
+        return;
+    }
     let output = Command::new("python3")
         .args(["-c", SHIPPED_HERMES_DRIVER])
         .arg(&asset)
@@ -2507,7 +3055,7 @@ fn a_new_hermes_session_replaces_the_old_receipt_anchor() {
     );
 
     // The message addressed to the dead session can no longer be receipted.
-    let refused = send_json(&fixture.socket_path, &receipt_request(&stale_sent, &pane));
+    let refused = receipt_from_pane(&fixture, &stale_sent, &pane);
     assert_eq!(
         refused["error"]["code"], "receiver_identity_mismatch",
         "a message anchored to the replaced session must not receipt: {refused}"
@@ -2526,7 +3074,7 @@ fn a_new_hermes_session_replaces_the_old_receipt_anchor() {
         .as_str()
         .expect("message_id")
         .to_string();
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&fresh_sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &fresh_sent, &pane);
     assert!(
         receipt.get("error").is_none(),
         "the new session could not receipt its own message: {receipt}"
@@ -2591,14 +3139,14 @@ fn a_same_label_identity_only_pane_with_another_session_cannot_receipt() {
     assert_eq!(out.code, 0, "send: stderr={} {sent}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let wrong = send_json(&fixture.socket_path, &receipt_request(&sent, &impostor));
+    let wrong = receipt_from_pane(&fixture, &sent, &impostor);
     assert_eq!(
         wrong["error"]["code"], "receiver_identity_mismatch",
         "a same-label pane holding another session must not receipt: {wrong}"
     );
     assert_eq!(latest_event(&fixture, &message_id).0, "submitted");
 
-    let right = send_json(&fixture.socket_path, &receipt_request(&sent, &target));
+    let right = receipt_from_pane(&fixture, &sent, &target);
     assert!(
         right.get("error").is_none(),
         "the addressed session's own receipt failed: {right}"
@@ -2659,7 +3207,7 @@ fn antigravity_cli_session_report_anchors_its_receipt() {
     assert_eq!(sent["delivery_status"], "submitted", "{sent}");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("error").is_none(),
         "the hook-identified antigravity addressee could not receipt its own message: {receipt}"
@@ -2712,7 +3260,7 @@ fn a_detection_only_antigravity_cli_pane_is_not_receipt_capable() {
     assert_eq!(out.code, 0, "send: stderr={} {sent}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("result").is_none(),
         "a detection-only antigravity pane must not receipt: {receipt}"
@@ -2775,7 +3323,7 @@ fn qwen_session_report_anchors_its_receipt() {
     assert_eq!(sent["delivery_status"], "submitted", "{sent}");
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("error").is_none(),
         "the hook-identified qwen addressee could not receipt its own message: {receipt}"
@@ -2828,14 +3376,14 @@ fn a_same_label_qwen_pane_with_another_session_cannot_receipt() {
     assert_eq!(out.code, 0, "send: stderr={} {sent}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let wrong = send_json(&fixture.socket_path, &receipt_request(&sent, &impostor));
+    let wrong = receipt_from_pane(&fixture, &sent, &impostor);
     assert_eq!(
         wrong["error"]["code"], "receiver_identity_mismatch",
         "a same-label qwen pane holding another session must not receipt: {wrong}"
     );
     assert_eq!(latest_event(&fixture, &message_id).0, "submitted");
 
-    let right = send_json(&fixture.socket_path, &receipt_request(&sent, &target));
+    let right = receipt_from_pane(&fixture, &sent, &target);
     assert!(
         right.get("error").is_none(),
         "the addressed qwen session's own receipt failed: {right}"
@@ -2880,7 +3428,7 @@ fn a_detection_only_qwen_pane_is_not_receipt_capable() {
     assert_eq!(out.code, 0, "send: stderr={} {sent}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("result").is_none(),
         "a detection-only qwen pane must not receipt: {receipt}"
@@ -2928,7 +3476,7 @@ fn a_detection_only_agent_pane_is_still_not_receipt_capable() {
     assert_eq!(out.code, 0, "send: stderr={} {sent}", out.stderr);
     let message_id = sent["message_id"].as_str().expect("message_id").to_string();
 
-    let receipt = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let receipt = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         receipt.get("result").is_none(),
         "a detection-only pane must not receipt: {receipt}"
@@ -2990,7 +3538,7 @@ fn negative_receiver_seq_is_invalid_params() {
         rt = sent["runtime_session_id"].as_str().unwrap(),
         sock = sent["socket_namespace"].as_str().unwrap(),
     );
-    let response = send_json(&fixture.socket_path, &request);
+    let response = bound_request(&fixture.socket_path, &pane, &request);
     assert!(
         response.get("result").is_none(),
         "negative receiver_seq must not succeed: {response}"
@@ -3055,7 +3603,7 @@ fn message_received_api_remains_dormant_capability() {
 
     // The DORMANT server-authoritative receipt API still works when explicitly called
     // with valid hook-authority + the F4 IDs → exactly one received/pane_tree event.
-    let response = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let response = receipt_from_pane(&fixture, &sent, &pane);
     assert!(
         response.get("error").is_none(),
         "explicit receipt failed: {response}"
@@ -3071,7 +3619,7 @@ fn message_received_api_remains_dormant_capability() {
     );
 
     // Idempotent: a duplicate receipt is already_received, no second event.
-    let dup = send_json(&fixture.socket_path, &receipt_request(&sent, &pane));
+    let dup = receipt_from_pane(&fixture, &sent, &pane);
     assert_eq!(dup["result"]["receipt_status"], "already_received", "{dup}");
     assert_eq!(
         latest_event(&fixture, &message_id),

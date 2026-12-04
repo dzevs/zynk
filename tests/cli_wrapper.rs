@@ -811,6 +811,20 @@ fn spawn_zynk_with_config_and_env(
     }
 }
 
+fn run_caller_cli(socket_path: &Path, pane: &str, args: &[&str]) -> std::process::Output {
+    if !cfg!(target_os = "macos") {
+        return run_cli(socket_path, args);
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let output =
+        support::pane_authority::cli_from_pane(socket_path, env!("CARGO_BIN_EXE_zynk"), pane, args);
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(output.code << 8),
+        stdout: output.stdout.into_bytes(),
+        stderr: output.stderr.into_bytes(),
+    }
+}
+
 fn run_cli(socket_path: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
     support::scrub_pane_injected_env(&mut command);
@@ -2355,8 +2369,10 @@ fn concurrent_named_server_cold_starts_fail_each_old_orphan_exactly_once() {
         .as_str()
         .unwrap()
         .to_string();
-    let report = send_request(
+    let report = support::pane_authority::request_from_pane(
         &socket_seed,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
         &format!(
             r#"{{"id":"test:report","method":"pane.report_agent","params":{{"pane_id":"{pane}","source":"hook","agent":"codex","state":"idle"}}}}"#
         ),
@@ -2523,8 +2539,10 @@ fn a_second_named_session_does_not_fail_a_peers_in_flight_send() {
         .as_str()
         .unwrap()
         .to_string();
-    let report = send_request(
+    let report = support::pane_authority::request_from_pane(
         &socket_a,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
         &format!(
             r#"{{"id":"test:report","method":"pane.report_agent","params":{{"pane_id":"{pane}","source":"hook","agent":"codex","state":"idle"}}}}"#
         ),
@@ -2670,8 +2688,10 @@ fn a_second_named_session_never_reruns_a_job_another_server_owns() {
         .unwrap()
         .to_string();
     // The send target needs a hook-authoritative agent identity (what the agent hooks report).
-    let report = send_request(
+    let report = support::pane_authority::request_from_pane(
         &socket_a,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
         &format!(
             r#"{{"id":"test:report","method":"pane.report_agent","params":{{"pane_id":"{pane}","source":"hook","agent":"codex","state":"idle"}}}}"#
         ),
@@ -3200,7 +3220,7 @@ fn integration_commands_run_locally_when_server_is_missing() {
         .unwrap();
     assert_eq!(integration_status.status.code(), Some(0));
     let status_stdout = String::from_utf8_lossy(&integration_status.stdout);
-    assert!(status_stdout.contains("pi: current (v9)"));
+    assert!(status_stdout.contains("pi: current (v10)"));
     assert!(status_stdout.contains("claude: not installed"));
 
     let integration_uninstall = Command::new(env!("CARGO_BIN_EXE_zynk"))
@@ -3769,8 +3789,9 @@ fn server_start_restores_legacy_session_through_api_identity() {
             && pane["focused"] == true
     }));
 
-    let reported = run_cli(
+    let reported = run_caller_cli(
         &socket_path,
+        &focused_pane_id,
         &[
             "pane",
             "report-agent",
@@ -6268,8 +6289,10 @@ fn wait_agent_status_exits_immediately_when_status_already_matches() {
         .to_string();
     let pane_id = format!("{workspace_id}:p1");
 
-    let reported = send_request(
+    let reported = support::pane_authority::request_from_pane(
         &socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane_id,
         &format!(
             r#"{{"id":"req_cli_immediate_2","method":"pane.report_agent","params":{{"pane_id":"{}","source":"zynk:pi","agent":"pi","state":"idle"}}}}"#,
             pane_id

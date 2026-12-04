@@ -230,6 +230,15 @@ fn send_request(socket_path: &Path, json: &str) -> serde_json::Value {
     reader.read_json_line(Duration::from_secs(5))
 }
 
+fn pane_request(socket_path: &Path, caller: &str, request: &str) -> serde_json::Value {
+    support::pane_authority::request_from_pane(
+        socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        caller,
+        request,
+    )
+}
+
 fn open_subscription(socket_path: &Path, json: &str) -> JsonLineReader {
     let mut reader = JsonLineReader::connect(socket_path);
     reader.send_line(json);
@@ -723,10 +732,12 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
         .as_str()
         .unwrap()
         .to_string();
+    support::pane_authority::prepare_for_agent(&socket_path, env!("CARGO_BIN_EXE_zynk"), &pane_id);
     let command = format!(
-        "/bin/sh -c 'cd {} && printf %s $$ > {} && touch {} && sleep 30'",
+        "/bin/sh -c 'cd {} && printf %s $$ > {} && pwd -P > {} && touch {} && sleep 30'",
         foreground.display(),
         pid_file.display(),
+        base.join("foreground.cwd").display(),
         marker.display()
     );
     let send_text = send_request(
@@ -754,9 +765,12 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
 
     let foreground_pid: u32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
     assert_eq!(
-        fs::read_link(format!("/proc/{foreground_pid}/cwd")).unwrap(),
-        foreground
+        fs::read_to_string(base.join("foreground.cwd"))
+            .unwrap()
+            .trim_end(),
+        foreground.to_str().unwrap()
     );
+    assert_eq!(unsafe { libc::kill(foreground_pid as i32, 0) }, 0);
 
     let pane = send_request(
         &socket_path,
@@ -784,8 +798,9 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
         foreground.display().to_string()
     );
 
-    let reported = send_request(
+    let reported = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"fg_report","method":"pane.report_agent","params":{{"pane_id":"{}","source":"test","agent":"probe","state":"working"}}}}"#,
             pane_id
@@ -1248,8 +1263,9 @@ fn agent_methods_round_trip_over_socket() {
     );
     assert_eq!(renamed["result"]["pane"]["label"], "worker");
 
-    let reported = send_request(
+    let reported = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"agent_report","method":"pane.report_agent","params":{{"pane_id":"{}","source":"test","agent":"pi","state":"working"}}}}"#,
             pane_id
@@ -1324,8 +1340,9 @@ fn agent_methods_round_trip_over_socket() {
         .as_str()
         .unwrap();
 
-    let second_reported = send_request(
+    let second_reported = pane_request(
         &socket_path,
+        second_pane_id,
         &format!(
             r#"{{"id":"agent_second_report","method":"pane.report_agent","params":{{"pane_id":"{}","source":"test","agent":"codex","state":"idle"}}}}"#,
             second_pane_id
@@ -1772,6 +1789,7 @@ fn pane_report_agent_updates_effective_state() {
         .unwrap()
         .to_string();
 
+    support::pane_authority::prepare_for_agent(&socket_path, env!("CARGO_BIN_EXE_zynk"), &pane_id);
     let send_pi = send_request(
         &socket_path,
         &format!(
@@ -1809,8 +1827,9 @@ fn pane_report_agent_updates_effective_state() {
     }
 
     let session_path = base.join("pi-session.jsonl");
-    let hook = send_request(
+    let hook = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"req_hook_5","method":"pane.report_agent","params":{{"pane_id":"{}","source":"zynk:pi","agent":"pi","state":"working","message":"thinking","agent_session_path":"{}"}}}}"#,
             pane_id,
@@ -1956,8 +1975,9 @@ fn pane_report_agent_accepts_unknown_agent_labels() {
         .unwrap()
         .to_string();
 
-    let hook = send_request(
+    let hook = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"req_hook_generic_2","method":"pane.report_agent","params":{{"pane_id":"{}","source":"custom:hermes","agent":"hermes","state":"working"}}}}"#,
             pane_id
@@ -2027,6 +2047,7 @@ fn pane_release_agent_suppresses_reacquire_during_graceful_exit() {
         .unwrap()
         .to_string();
 
+    support::pane_authority::prepare_for_agent(&socket_path, env!("CARGO_BIN_EXE_zynk"), &pane_id);
     let send_pi = send_request(
         &socket_path,
         &format!(
@@ -2063,8 +2084,9 @@ fn pane_release_agent_suppresses_reacquire_during_graceful_exit() {
         thread::sleep(Duration::from_millis(100));
     }
 
-    let hook = send_request(
+    let hook = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"req_release_4","method":"pane.report_agent","params":{{"pane_id":"{}","source":"zynk:pi","agent":"pi","state":"working"}}}}"#,
             pane_id
@@ -2165,6 +2187,7 @@ fn pane_clear_agent_authority_restores_fallback_state() {
         .unwrap()
         .to_string();
 
+    support::pane_authority::prepare_for_agent(&socket_path, env!("CARGO_BIN_EXE_zynk"), &pane_id);
     let send_pi = send_request(
         &socket_path,
         &format!(
@@ -2213,8 +2236,9 @@ fn pane_clear_agent_authority_restores_fallback_state() {
         .unwrap()
         .to_string();
 
-    let hook = send_request(
+    let hook = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"req_clear_4","method":"pane.report_agent","params":{{"pane_id":"{}","source":"zynk:pi","agent":"pi","state":"idle"}}}}"#,
             pane_id
@@ -2539,8 +2563,9 @@ fn metadata_status_subscription_filter_and_ttl_expiry_are_observable() {
         .unwrap()
         .to_string();
 
-    let report_agent = send_request(
+    let report_agent = pane_request(
         &socket_path,
+        &pane_id,
         &format!(
             r#"{{"id":"req_meta_sub_2","method":"pane.report_agent","params":{{"pane_id":"{}","source":"zynk:pi","agent":"pi","state":"working"}}}}"#,
             pane_id

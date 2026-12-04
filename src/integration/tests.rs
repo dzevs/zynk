@@ -2880,8 +2880,8 @@ fn pi_asset_is_state_only_no_receiver() {
     assert!(PI_EXTENSION_ASSET.contains("pane.report_agent_session"));
     assert!(PI_EXTENSION_ASSET.contains("pane.release_agent"));
 
-    // the asset version marker is bumped to the tui-only session-gate revision.
-    assert_eq!(parse_integration_version(PI_EXTENSION_ASSET), Some(9));
+    // The state-only contract survives the Darwin helper migration.
+    assert_eq!(parse_integration_version(PI_EXTENSION_ASSET), Some(10));
 }
 
 #[test]

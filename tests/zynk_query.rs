@@ -305,8 +305,10 @@ fn create_root_pane(socket_path: &Path, label: &str) -> String {
 /// (sets the hook authority → `is_agent_terminal()` is true), which the send path
 /// needs to address the agent by label.
 fn report_agent(socket_path: &Path, pane_id: &str, label: &str) {
-    let response = send_json(
+    let response = support::pane_authority::request_from_pane(
         socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        pane_id,
         &format!(
             "{{\"id\":\"report\",\"method\":\"pane.report_agent\",\"params\":{{\"pane_id\":\"{pane_id}\",\"source\":\"hook\",\"agent\":\"{label}\",\"state\":\"idle\"}}}}"
         ),

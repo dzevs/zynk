@@ -582,6 +582,43 @@ mod tests {
     }
 
     #[test]
+    fn mach_reply_ool_preserves_exactly_eight_mib_and_refuses_one_more_byte() {
+        let _lock = test_lock();
+        let receiver = Port::receive().unwrap();
+        let sender = receiver.make_send().unwrap();
+        let limit = crate::api::authority::MAX_REPLY_BYTES;
+        let bytes = vec![0x5a; limit];
+        send(&sender, None, None, &bytes, Duration::from_secs(1)).unwrap();
+        let message = receive(&receiver, limit, Duration::from_secs(1)).unwrap();
+        assert_eq!(message.audit, AuditToken::current().unwrap());
+        assert_eq!(message.bytes, bytes);
+        drop(message);
+        send(
+            &sender,
+            None,
+            None,
+            &vec![0x5a; limit + 1],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(receive(&receiver, limit, Duration::from_secs(1)).is_err());
+        send(
+            &sender,
+            None,
+            None,
+            b"after-oversize",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(
+            receive(&receiver, limit, Duration::from_secs(1))
+                .unwrap()
+                .bytes,
+            b"after-oversize"
+        );
+    }
+
+    #[test]
     fn mach_receive_right_transfer_preserves_cached_senders_and_reply() {
         let _lock = test_lock();
         let service = Port::receive().unwrap();
