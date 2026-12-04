@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
@@ -33,9 +33,10 @@ pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100)
 pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_INITIAL_REQUEST_BYTES: usize = crate::api::authority::MAX_REQUEST_BYTES;
 
 pub struct ServerHandle {
+    pub(crate) authority: Arc<Mutex<crate::platform::AuthorityServer>>,
     _thread: std::thread::JoinHandle<()>,
     path: PathBuf,
     identity: SocketFileIdentity,
@@ -65,7 +66,28 @@ pub(crate) fn start_server_with_stop_control(
     event_hub: EventHub,
     server_stop: Arc<AtomicBool>,
 ) -> std::io::Result<ServerHandle> {
-    start_server_inner(api_tx, event_hub, default_capabilities(), Some(server_stop))
+    start_server_inner(
+        api_tx,
+        event_hub,
+        default_capabilities(),
+        Some(server_stop),
+        None,
+    )
+}
+
+pub(crate) fn start_server_with_authority(
+    api_tx: ApiRequestSender,
+    event_hub: EventHub,
+    server_stop: Arc<AtomicBool>,
+    authority: Option<Arc<Mutex<crate::platform::AuthorityServer>>>,
+) -> std::io::Result<ServerHandle> {
+    start_server_inner(
+        api_tx,
+        event_hub,
+        default_capabilities(),
+        Some(server_stop),
+        authority,
+    )
 }
 
 pub fn start_server_with_capabilities(
@@ -73,13 +95,14 @@ pub fn start_server_with_capabilities(
     event_hub: EventHub,
     capabilities: Option<ServerCapabilities>,
 ) -> std::io::Result<ServerHandle> {
-    start_server_inner(api_tx, event_hub, capabilities, None)
+    start_server_inner(api_tx, event_hub, capabilities, None, None)
 }
 
 fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
         live_handoff: crate::platform::capabilities().live_handoff,
         detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
+        pane_authority: None,
     })
 }
 
@@ -88,6 +111,7 @@ fn start_server_inner(
     event_hub: EventHub,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<Arc<AtomicBool>>,
+    existing_authority: Option<Arc<Mutex<crate::platform::AuthorityServer>>>,
 ) -> std::io::Result<ServerHandle> {
     let path = socket_path();
     prepare_socket_path(&path)?;
@@ -95,6 +119,61 @@ fn start_server_inner(
     let listener = bind_local_listener(&path)?;
     restrict_socket_permissions(&path)?;
     let identity = socket_file_identity(&path)?;
+    let mach_tx = api_tx.clone();
+    let mach_stop = server_stop.clone();
+    let dispatch = move |request: Request, proof: crate::platform::AuthorityProof| {
+        if let Some(response) = priority_stop_response(&request, mach_stop.as_ref()) {
+            return response;
+        }
+        let id = request.id.clone();
+        let caller = ApiCaller {
+            mach_authority: Some(proof),
+            peer: proof.validate(),
+            #[cfg(debug_assertions)]
+            trusted_as_pane_child: false,
+        };
+        crate::api::authority::limit_reply(
+            &id,
+            dispatch_to_app_with_timeout(request, &mach_tx, Some(APP_RESPONSE_TIMEOUT), caller),
+        )
+    };
+    let authority = if let Some(authority) = existing_authority {
+        authority
+            .lock()
+            .map_err(|_| io::Error::other("authority lock poisoned"))?
+            .install_dispatch(dispatch);
+        authority
+    } else {
+        Arc::new(Mutex::new(crate::platform::AuthorityServer::start(
+            &path, dispatch,
+        )))
+    };
+    let authority_status = authority
+        .lock()
+        .map_err(|_| io::Error::other("authority lock poisoned"))?
+        .status_source();
+    let capabilities = match (capabilities, authority_status.as_ref()) {
+        (Some(mut capabilities), status) => {
+            capabilities.pane_authority = status.map(|status| {
+                status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
+            Some(capabilities)
+        }
+        (None, Some(status)) => Some(ServerCapabilities {
+            live_handoff: false,
+            detached_server_daemon: false,
+            pane_authority: Some(
+                status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            ),
+        }),
+        (None, None) => None,
+    };
     info!(path = %path.display(), "api server listening");
 
     let running = Arc::new(AtomicBool::new(true));
@@ -105,7 +184,17 @@ fn start_server_inner(
                 Ok(stream) => {
                     let api_tx = api_tx.clone();
                     let event_hub = event_hub.clone();
-                    let capabilities = capabilities.clone();
+                    let mut capabilities = capabilities.clone();
+                    if let (Some(capabilities), Some(status)) =
+                        (&mut capabilities, &authority_status)
+                    {
+                        capabilities.pane_authority = Some(
+                            status
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone(),
+                        );
+                    }
                     let server_stop = server_stop.clone();
                     let connection_running = Arc::clone(&listener_running);
                     std::thread::spawn(move || {
@@ -131,6 +220,7 @@ fn start_server_inner(
     });
 
     Ok(ServerHandle {
+        authority,
         _thread: thread,
         path,
         identity,
@@ -2380,6 +2470,7 @@ mod tests {
             Some(ServerCapabilities {
                 live_handoff: true,
                 detached_server_daemon: true,
+                pane_authority: None,
             }),
             ApiCaller::default(),
             None,

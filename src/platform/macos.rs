@@ -10,6 +10,13 @@ use std::{
     ptr,
 };
 
+mod authority;
+mod mach;
+pub(crate) use authority::{
+    authority_handoff_version, request_authority, run_authority_mode, validate_authority_handoff,
+    AuthorityProof, AuthorityServer,
+};
+
 pub(crate) const fn native_plugin_platform() -> crate::api::schema::PluginPlatform {
     crate::api::schema::PluginPlatform::Macos
 }

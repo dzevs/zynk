@@ -391,23 +391,7 @@ fn place_caller_in_pane_tree(
 /// fail — and operator tooling releases panes from outside them by design;
 /// `pane.report_metadata` writes presentation only and never touches
 /// `hook_authority`, `hook_identity` or the persisted session.
-pub(crate) fn pane_bound_target(method: &Method) -> Option<(&'static str, &str)> {
-    match method {
-        Method::PaneReportAgent(params) => Some(("pane.report_agent", params.pane_id.as_str())),
-        Method::PaneReportAgentSession(params) => {
-            Some(("pane.report_agent_session", params.pane_id.as_str()))
-        }
-        Method::ZynkMessageReceived(params) => {
-            Some(("zynk.message_received", params.pane_id.as_str()))
-        }
-        Method::PaneCurrent(params) => params
-            .caller_pane_id
-            .as_deref()
-            .map(|pane_id| ("pane.current", pane_id)),
-        Method::PaneInputSet(params) => Some(("pane.input.set", params.pane_id.as_str())),
-        _ => None,
-    }
-}
+pub(crate) use crate::api::pane_bound_target;
 
 impl App {
     fn authoritative_codex_session_for_pane(&self, pane_id: &str) -> Option<String> {

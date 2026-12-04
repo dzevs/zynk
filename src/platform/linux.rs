@@ -37,6 +37,84 @@ use super::{
     ForegroundJob, ForegroundProcess, LimitedRead,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorityProof {}
+
+impl AuthorityProof {
+    pub(crate) fn validate(self) -> Option<super::PeerCredentials> {
+        match self {}
+    }
+}
+
+pub(crate) struct AuthorityServer;
+
+impl AuthorityServer {
+    pub(crate) fn start(
+        _: &Path,
+        _: impl Fn(crate::api::schema::Request, AuthorityProof) -> String + Send + Sync + 'static,
+    ) -> Self {
+        Self
+    }
+
+    pub(crate) fn install_dispatch(
+        &mut self,
+        _: impl Fn(crate::api::schema::Request, AuthorityProof) -> String + Send + Sync + 'static,
+    ) {
+    }
+    pub(crate) fn prepare_handoff(
+        &mut self,
+        _: Option<&Path>,
+    ) -> io::Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    pub(crate) fn transfer_handoff(
+        &mut self,
+        _: &std::os::unix::net::UnixStream,
+        _: &std::process::Child,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+    pub(crate) fn import_handoff(
+        _: Option<&serde_json::Value>,
+        _: &std::os::unix::net::UnixStream,
+    ) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+    pub(crate) fn rollback_handoff(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    pub(crate) fn commit_handoff_source(&mut self) {}
+    pub(crate) fn commit_handoff_import(&mut self) {}
+
+    pub(crate) fn status_source(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::api::schema::PaneAuthorityStatus>>> {
+        None
+    }
+}
+
+pub(crate) const fn authority_handoff_version() -> u32 {
+    2
+}
+pub(crate) fn validate_authority_handoff(value: Option<&serde_json::Value>) -> io::Result<()> {
+    if value.is_some() {
+        return Err(io::Error::other("Darwin authority extension on Linux"));
+    }
+    Ok(())
+}
+
+pub(crate) fn run_authority_mode(_: &[String]) -> Option<io::Result<()>> {
+    None
+}
+
+pub(crate) fn request_authority(
+    _: &Path,
+    _: &crate::api::schema::Request,
+    _: Duration,
+) -> Option<io::Result<serde_json::Value>> {
+    None
+}
+
 #[cfg(test)]
 use super::unix::read_clipboard_image_with_spawned_command_max;
 

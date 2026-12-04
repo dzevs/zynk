@@ -85,6 +85,31 @@ impl App {
             Err(err) => encode_error(id, err.code, err.message),
         }
     }
+
+    pub(super) fn preflight_mach_receipt(
+        &self,
+        id: &str,
+        params: &ZynkMessageReceivedParams,
+    ) -> Option<String> {
+        let receiver = self.authoritative_receiver_identity(&params.pane_id)?;
+        // The worker validates the quoted IDs and sequence before append. Both
+        // success outcomes echo these fields; already_received is the longer one.
+        crate::api::authority::preflight_reply(
+            id,
+            ResponseResult::ZynkMessageReceived {
+                message_id: params.message_id.clone(),
+                conversation_id: params.conversation_id.clone(),
+                conversation_seq: params.conversation_seq,
+                receipt_status: crate::zynk::receipt::ReceiptStatus::AlreadyReceived
+                    .as_str()
+                    .into(),
+                delivery_status: "received".into(),
+                receiver_pane_id: receiver.pane_id,
+                receiver_agent_label: receiver.agent_label,
+                next: "receipt recorded; processed is deferred".into(),
+            },
+        )
+    }
 }
 
 #[cfg(test)]

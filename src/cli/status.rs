@@ -145,13 +145,24 @@ fn print_client_status(json: bool) -> std::io::Result<()> {
 fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
     match server {
         ServerRuntimeStatus::Running {
-            version, protocol, ..
+            version,
+            protocol,
+            capabilities,
         } => {
             println!("{indent}status: running");
             println!("{indent}version: {}", option_label(version.as_deref()));
             println!("{indent}protocol: {}", protocol_label(*protocol));
             println!("{indent}compatible: {}", compatibility_label(*protocol));
             println!("{indent}socket: {}", api::socket_path().display());
+            if let Some(authority) = capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.pane_authority.as_ref())
+            {
+                println!("{indent}pane authority: {}", authority.state);
+                if let Some(cause) = &authority.cause {
+                    println!("{indent}authority cause: {cause}");
+                }
+            }
         }
         ServerRuntimeStatus::NotRunning => {
             println!("{indent}status: not running");
@@ -243,6 +254,8 @@ struct ServerStatusJson {
 struct ServerCapabilitiesJson {
     live_handoff: bool,
     detached_server_daemon: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane_authority: Option<crate::api::schema::PaneAuthorityStatus>,
 }
 
 #[derive(Serialize)]
@@ -276,6 +289,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                 .map(|capabilities| ServerCapabilitiesJson {
                     live_handoff: capabilities.live_handoff,
                     detached_server_daemon: capabilities.detached_server_daemon,
+                    pane_authority: capabilities.pane_authority.clone(),
                 }),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             socket: api::socket_path().display().to_string(),

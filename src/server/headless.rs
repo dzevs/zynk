@@ -1537,13 +1537,31 @@ impl HeadlessServer {
             .iter()
             .map(|(_, runtime)| runtime.clone())
             .collect();
-        let manifest = crate::server::handoff::manifest_for(
+        let mut manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
             params.expected_protocol,
             params.expected_version,
             self.api_window_title.clone(),
         );
+        let prepared = self
+            .api_server
+            .as_ref()
+            .map(|server| {
+                server
+                    .authority
+                    .lock()
+                    .map_err(|_| io::Error::other("authority lock poisoned"))?
+                    .prepare_handoff(import_exe.as_deref())
+            })
+            .transpose();
+        manifest.pane_authority = match prepared {
+            Ok(value) => value.flatten(),
+            Err(error) => {
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(error);
+            }
+        };
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,
@@ -1594,7 +1612,16 @@ impl HeadlessServer {
             }
         };
 
-        let send_result = crate::server::handoff::send_fds_and_wait_restored(&mut stream, &fds);
+        let send_result = (|| {
+            if let Some(server) = &self.api_server {
+                server
+                    .authority
+                    .lock()
+                    .map_err(|_| io::Error::other("authority lock poisoned"))?
+                    .transfer_handoff(&stream, &import_child)?;
+            }
+            crate::server::handoff::send_fds_and_wait_restored(&mut stream, &fds)
+        })();
         for fd in fds {
             let _ = unsafe { libc::close(fd) };
         }
@@ -1655,6 +1682,13 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        if let Some(server) = &self.api_server {
+            server
+                .authority
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .commit_handoff_source();
+        }
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;
@@ -1694,10 +1728,13 @@ impl HeadlessServer {
             .api_tx
             .clone()
             .ok_or_else(|| io::Error::other("cannot restore api socket without api sender"))?;
-        let api_server = api::start_server_with_stop_control(
+        let api_server = api::start_server_with_authority(
             api_tx,
             self.app.event_hub.clone(),
             self.should_quit.clone(),
+            self.api_server
+                .as_ref()
+                .map(|server| server.authority.clone()),
         )?;
 
         let client_path = client_socket_path();
@@ -1772,6 +1809,16 @@ impl HeadlessServer {
         socket_path: &Path,
         paused_terminal_ids: &[crate::terminal::TerminalId],
     ) {
+        if let Some(server) = &self.api_server {
+            let result = server
+                .authority
+                .lock()
+                .map_err(|_| io::Error::other("authority lock poisoned"))
+                .and_then(|mut authority| authority.rollback_handoff());
+            if let Err(error) = result {
+                error!(%error, "authority rollback refused; ordinary terminal remains available");
+            }
+        }
         for terminal_id in paused_terminal_ids {
             if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
                 runtime.set_handoff_reader_paused(false);
@@ -6249,10 +6296,14 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         }
         wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
 
-        let api_server = api::start_server_with_stop_control(
+        let api_server = api::start_server_with_authority(
             api_tx.clone(),
             event_hub.clone(),
             should_quit.clone(),
+            received
+                .authority
+                .take()
+                .map(|authority| Arc::new(std::sync::Mutex::new(authority))),
         )?;
         let mut server = HeadlessServer::new(
             app,
@@ -6264,6 +6315,13 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server.api_window_title = received.manifest.api_window_title.take();
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        if let Some(api_server) = &server.api_server {
+            api_server
+                .authority
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .commit_handoff_import();
+        }
         // Only now: the old server quiesced its workers before "committed" (see
         // `quiesce_db_workers_for_handoff`), so the replacement's startup recovery/polling cannot
         // overlap a job the old worker still owns.
@@ -6271,8 +6329,15 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.pending_handoff_repaint_nudge = true;
-        if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
-            warn!(err = %err, "failed to report handoff ownership; continuing as owner");
+        #[cfg(debug_assertions)]
+        let omit_owned_ack =
+            std::env::var("ZYNK_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("omit_owned_ack");
+        #[cfg(not(debug_assertions))]
+        let omit_owned_ack = false;
+        if !omit_owned_ack {
+            if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
+                warn!(err = %err, "failed to report handoff ownership; continuing as owner");
+            }
         }
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
@@ -10271,6 +10336,7 @@ next_tab = ""
                 respond_to,
                 response_write_complete: None,
                 caller: api::ApiCaller {
+                    mach_authority: None,
                     peer: None,
                     #[cfg(debug_assertions)]
                     trusted_as_pane_child: true,

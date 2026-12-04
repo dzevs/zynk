@@ -2046,6 +2046,7 @@ mod tests {
                 capabilities: Some(ServerCapabilities {
                     live_handoff: true,
                     detached_server_daemon: true,
+                    pane_authority: None,
                 }),
             },
         };

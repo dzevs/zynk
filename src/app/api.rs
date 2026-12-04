@@ -21,7 +21,16 @@ mod zynk;
 use super::{api_helpers::pane_agent_status, App, Mode, OverlayPaneState, ToastKind};
 use crate::events::AppEvent;
 
-fn unavailable_socket_pane_authority(request: &crate::api::schema::Request) -> Option<String> {
+fn unavailable_socket_pane_authority(
+    request: &crate::api::schema::Request,
+    caller: crate::api::ApiCaller,
+) -> Option<String> {
+    if caller
+        .mach_authority
+        .is_some_and(|proof| proof.validate().is_some())
+    {
+        return None;
+    }
     let reason = crate::platform::pane_authority_unavailable_reason()?;
     let (_, pane_id) = caller::pane_bound_target(&request.method)?;
     Some(responses::encode_error(
@@ -954,7 +963,7 @@ impl App {
         request: crate::api::schema::Request,
         caller: crate::api::ApiCaller,
     ) -> String {
-        if let Some(response) = unavailable_socket_pane_authority(&request) {
+        if let Some(response) = unavailable_socket_pane_authority(&request, caller) {
             return response;
         }
         let mut facts = caller::SystemCallerProcessFacts;
@@ -978,6 +987,17 @@ impl App {
         // socket-to-state boundary, so no bound handler can be reached without
         // it, and the bound set is one greppable list (`pane_bound_target`).
         if let Some((method, pane_id)) = caller::pane_bound_target(&request.method) {
+            if caller.mach_authority.is_some_and(|proof| {
+                proof
+                    .validate()
+                    .is_none_or(|peer| Some(peer) != caller.peer)
+            }) {
+                return responses::encode_error(
+                    request.id,
+                    caller::CALLER_OUTSIDE_PANE,
+                    "Mach sender generation changed or request expired",
+                );
+            }
             let placement = if caller::is_codex_session_report(&request.method) {
                 self.codex_session_report_has_per_pane_ancestry(pane_id, caller, facts)
             } else {
@@ -1015,6 +1035,29 @@ impl App {
             }
         }
 
+        if caller.mach_authority.is_some_and(|proof| {
+            proof
+                .validate()
+                .is_none_or(|peer| Some(peer) != caller.peer)
+        }) {
+            return responses::encode_error(
+                request.id,
+                caller::CALLER_OUTSIDE_PANE,
+                "Mach sender generation changed or request expired",
+            );
+        }
+        if caller.mach_authority.is_some() {
+            if let Method::ZynkMessageReceived(params) = &request.method {
+                if let Some(refusal) = self.preflight_mach_receipt(&request.id, params) {
+                    return refusal;
+                }
+            }
+            if let Some(response) =
+                crate::api::authority::preflight_reply(&request.id, ResponseResult::Ok {})
+            {
+                return response;
+            }
+        }
         self.sync_pending_terminal_titles();
 
         let response = match request.method {
@@ -1570,6 +1613,7 @@ mod tests {
 
     fn test_api_caller() -> crate::api::ApiCaller {
         crate::api::ApiCaller {
+            mach_authority: None,
             peer: Some(crate::platform::PeerCredentials {
                 pid: 400,
                 uid: 1000,

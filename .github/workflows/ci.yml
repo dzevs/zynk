@@ -208,6 +208,19 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo nextest run --locked -E 'test(=darwin_pane_authority_refuses_without_changing_delivery)'
 
+      - name: Verify Darwin authority across GUI and background domains
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          proof="$(mktemp -d /tmp/zynk-m0b-XXXXXX)"
+          proof="$(cd "$proof" && pwd -P)"
+          printf 'Cross-domain proof root: %s\n' "$proof"
+          cp "$CARGO_TARGET_DIR/debug/zynk" "$proof/zynk"
+          cp tests/support/darwin_authority_cross_domain.py "$proof/cross-domain-checkpoint.py"
+          python3 "$proof/cross-domain-checkpoint.py" "$proof"
+          cp "$proof/RESULT.json" "$RUNNER_TEMP/zynk-m0b-cross-domain.json"
+          rm -rf -- "$proof"
+
       - name: Run the required suite
         run: just check
 

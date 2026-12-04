@@ -8,6 +8,8 @@
   Oversized replies refuse with `response_too_large` and actual/limit byte counts, without truncation or
   Unix-authority fallback; mutating calls must establish the reply budget before applying changes.
   Linux, the Unix socket and other methods retain their current behavior and limits.
+- Darwin live handoff requires both peers to support ADR 0017; M0a/M0b development servers cannot
+  hand off across that boundary. Linux retains the version-2 handshake without the Darwin extension.
 
 **Fixed**
 

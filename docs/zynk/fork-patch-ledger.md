@@ -8596,3 +8596,21 @@ replies use one bounded OOL region up to 8 MiB, with typed oversize refusal
 and pre-side-effect budgeting for mutations. ADR 0017, SPEC and CHANGELOG
 record this Mach-only contract before implementation; Linux, Unix and
 other methods retain their limits.
+
+M0b initial lifecycle slice (implementation pending review): `src/platform/macos.rs`
+and new `src/platform/macos/{authority,mach}.rs` own the audit trailer, public
+generation witness, private namespace lock, transient registrar, bounded OOL
+transport, helper and sole-receiver handoff. `src/platform/linux.rs` supplies
+no-op authority hooks without changing Linux authorization or handshake bytes.
+`src/api/{authority,client,mod,server}.rs`, `src/api/schema{,/server}.rs`,
+`src/app/api{,/caller,/zynk}.rs`, `src/main.rs`, `src/cli/status.rs` and
+`src/server/{handoff,headless}.rs` connect the five-method roster, pre-mutation
+reply budget, typed caller proof, degraded status, readiness barrier and
+commit/rollback lifecycle. `src/update.rs` changes only a test capability
+constructor. `tests/zynk_receipt.rs`, handoff/platform unit tests and the named
+test exceptions in `scripts/test_linux_only_source.py` cover that slice;
+CHANGELOG names the Darwin mixed-version fence. The 103 M0a exclusions and
+bundled integration asset migration remain pending after the A9 checkpoint.
+The macOS CI lane also runs `tests/support/darwin_authority_cross_domain.py`
+against its built executable in isolated one-shot GUI/background jobs, recording
+audited same-label replies and registration latency without a quiet-host demand.

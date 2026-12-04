@@ -162,6 +162,44 @@ fn spawn_server_process(
     sqlite_home: &Path,
     trust: PeerTrust,
 ) -> SpawnedZynk {
+    spawn_server_process_with_env(
+        config_home,
+        runtime_dir,
+        socket_path,
+        sqlite_home,
+        trust,
+        &[],
+    )
+}
+
+fn spawn_server_process_with_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    sqlite_home: &Path,
+    trust: PeerTrust,
+    extra_env: &[(&str, &str)],
+) -> SpawnedZynk {
+    spawn_server_process_image(
+        config_home,
+        runtime_dir,
+        socket_path,
+        sqlite_home,
+        trust,
+        extra_env,
+        Path::new(env!("CARGO_BIN_EXE_zynk")),
+    )
+}
+
+fn spawn_server_process_image(
+    config_home: &Path,
+    runtime_dir: &Path,
+    socket_path: &Path,
+    sqlite_home: &Path,
+    trust: PeerTrust,
+    extra_env: &[(&str, &str)],
+    image: &Path,
+) -> SpawnedZynk {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -171,7 +209,7 @@ fn spawn_server_process(
         })
         .unwrap();
 
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    let mut cmd = CommandBuilder::new(image);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
@@ -188,6 +226,9 @@ fn spawn_server_process(
         PeerTrust::Real => cmd.env_remove("ZYNK_TEST_TRUST_PEER_PID"),
     }
 
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_zynk_pid(child.process_id());
     drop(pair.slave);
@@ -198,6 +239,13 @@ fn spawn_server_process(
     };
 
     wait_for_socket(socket_path, Duration::from_secs(10));
+    // Binding the Unix socket precedes bounded Mach setup. Ping observes the
+    // published API readiness (including an explicitly degraded authority).
+    let ping = send_json(
+        socket_path,
+        r#"{"id":"fixture-ready","method":"ping","params":{}}"#,
+    );
+    assert!(ping.get("error").is_none(), "{ping}");
     server
 }
 
@@ -420,6 +468,488 @@ fn run_cli(fixture: &Fixture, zynk_pane_id: Option<&str>, args: &[&str]) -> CliO
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stop_darwin_fixture_server(fixture: &mut Fixture) {
+    let output = run_cli(fixture, None, &["server", "stop"]);
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let server = fixture.server.as_mut().unwrap();
+    // Darwin can wait for pending outer-PTY output while exiting.
+    let fd = server._master.as_raw_fd().unwrap();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let mut reader = server._master.try_clone_reader().unwrap();
+    let mut drained = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.child.try_wait().unwrap().is_none() {
+        let mut bytes = [0; 4096];
+        loop {
+            match std::io::Read::read(&mut reader, &mut bytes) {
+                Ok(0) => break,
+                Ok(count) => drained += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fixture PTY drain failed: {error}"),
+            }
+        }
+        if Instant::now() >= deadline {
+            let pid = server.child.process_id().unwrap().to_string();
+            let stack = fixture.base.join("stop-stack.txt");
+            let sampled = Command::new("/usr/bin/sample")
+                .args([pid.as_str(), "1", "1", "-file"])
+                .arg(&stack)
+                .output()
+                .unwrap();
+            let state = Command::new("/bin/ps")
+                .args(["-p", &pid, "-o", "pid,ppid,stat,etime,command"])
+                .output()
+                .unwrap();
+            panic!(
+                "owned Darwin server did not stop; drained={drained} stack={} sample_status={} state={}\n{}",
+                stack.display(),
+                sampled.status,
+                String::from_utf8_lossy(&state.stdout),
+                fs::read_to_string(&stack).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fixture.server.take();
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_authority_directory(fixture: &Fixture) -> PathBuf {
+    let paths: Vec<_> = fs::read_dir(&fixture.base)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zynk-authority-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    paths[0].clone()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_registers_existing_owner_and_keeps_unix_refused() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"m0b-ping","method":"ping","params":{}}"#,
+    );
+    assert_eq!(
+        ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+        "{ping}"
+    );
+    let pane = create_root_pane(&fixture.socket_path, "m0b-authority");
+    let refusal = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"unix-refusal", "method":"pane.report_agent", "params":{
+                "pane_id":pane, "source":"zynk:custom", "agent":"custom-agent", "state":"working"
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(refusal["error"]["code"], "caller_outside_pane");
+    let binary = env!("CARGO_BIN_EXE_zynk").replace('\'', "'\\''");
+    let command = format!(
+        "'{binary}' pane report-agent '{pane}' --source zynk:custom --agent custom-agent --state working && printf 'M0B_MACH_%s\\n' READY"
+    );
+    run_in_pane_until_ready(&fixture, &pane, "Mach report", &command, "M0B_MACH_READY");
+    let info = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"m0b-info", "method":"pane.get", "params":{"pane_id":pane}
+        })
+        .to_string(),
+    );
+    assert_eq!(info["result"]["pane"]["agent"], "custom-agent", "{info}");
+    let directory = darwin_authority_directory(&fixture);
+    let record: Value =
+        serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["owner"][5].as_u64(),
+        fixture
+            .server
+            .as_ref()
+            .unwrap()
+            .child
+            .process_id()
+            .map(u64::from)
+    );
+    stop_darwin_fixture_server(&mut fixture);
+    assert!(
+        !directory.join("owner.json").exists(),
+        "normal stop left an ownership record"
+    );
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_helper_preserves_large_current_response() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "m0b-large");
+    let label = "l".repeat(600 * 1024);
+    let agent = "a".repeat(600 * 1024);
+    let renamed = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"rename", "method":"pane.rename", "params":{"pane_id":pane,"label":label}
+        })
+        .to_string(),
+    );
+    assert!(renamed.get("error").is_none());
+    let report = serde_json::json!({"id":"large-report","method":"pane.report_agent","params":{
+        "pane_id":pane,"source":"zynk:custom","agent":agent,"state":"working"
+    }})
+    .to_string();
+    assert!(report.len() < 1024 * 1024);
+    fs::write(fixture.base.join("report.json"), report).unwrap();
+    fs::write(
+        fixture.base.join("current.json"),
+        serde_json::json!({
+            "id":"large-current","method":"pane.current","params":{"caller_pane_id":pane}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_zynk").replace('\'', "'\\''");
+    let base = fixture.base.to_str().unwrap().replace('\'', "'\\''");
+    let command = format!(
+        "'{binary}' __authority-call < '{base}/report.json' > '{base}/report.out'; printf '%s\\n' $? > '{base}/report.exit'; '{binary}' __authority-call < '{base}/current.json' > '{base}/current.out'; printf '%s\\n' $? > '{base}/current.exit'; printf 'M0B_LARGE_%s\\n' READY"
+    );
+    run_in_pane_until_ready(
+        &fixture,
+        &pane,
+        "large Mach reply",
+        &command,
+        "M0B_LARGE_READY",
+    );
+    for name in ["report", "current"] {
+        assert_eq!(
+            fs::read_to_string(fixture.base.join(format!("{name}.exit")))
+                .unwrap()
+                .trim(),
+            "0",
+            "{name}"
+        );
+    }
+    let reported: Value =
+        serde_json::from_slice(&fs::read(fixture.base.join("report.out")).unwrap()).unwrap();
+    assert_eq!(reported["result"]["type"], "ok");
+    let bytes = fs::read(fixture.base.join("current.out")).unwrap();
+    assert!(bytes.len() > 1024 * 1024 && bytes.len() < 8 * 1024 * 1024);
+    let current: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        current["result"]["pane"]["label"].as_str(),
+        Some(label.as_str())
+    );
+    assert_eq!(
+        current["result"]["pane"]["agent"].as_str(),
+        Some(agent.as_str())
+    );
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_setup_failure_keeps_server_and_panes_usable() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let directory = darwin_authority_directory(&fixture);
+    stop_darwin_fixture_server(&mut fixture);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    fixture.server = Some(spawn_server_process(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+    ));
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"degrade","method":"ping","params":{}}"#,
+    );
+    assert_eq!(
+        ping["result"]["capabilities"]["pane_authority"]["state"], "unavailable",
+        "{ping}"
+    );
+    assert!(!ping["result"]["capabilities"]["pane_authority"]["cause"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let pane = create_root_pane(&fixture.socket_path, "ordinary-terminal");
+    run_in_pane_until_ready(
+        &fixture,
+        &pane,
+        "degraded terminal",
+        "printf 'M0B_DEGRADE_%s\\n' READY",
+        "M0B_DEGRADE_READY",
+    );
+    let status = run_cli(&fixture, None, &["status", "server", "--json"]);
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    assert!(status.stdout.contains("unavailable"));
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_recovers_only_a_dead_owned_generation_after_crash() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let directory = darwin_authority_directory(&fixture);
+    let original: Value =
+        serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+    fixture.server.take();
+    assert!(directory.join("owner.json").exists());
+    fixture.server = Some(spawn_server_process(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+    ));
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"recovery","method":"ping","params":{}}"#,
+    );
+    assert_eq!(
+        ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+        "{ping}"
+    );
+    let recovered: Value =
+        serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+    assert_ne!(recovered["generation"], original["generation"]);
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_handoff_keeps_one_receiver_and_rolls_back_before_commit() {
+    use std::os::unix::fs::MetadataExt;
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let directory = darwin_authority_directory(&fixture);
+    let lock_inode = fs::metadata(directory.join("lock")).unwrap().ino();
+    for (failure, rolls_back) in [
+        (None, false),
+        (
+            Some(("ZYNK_TEST_HANDOFF_IMPORT_FAIL", "after_restored")),
+            true,
+        ),
+        (Some(("ZYNK_TEST_HANDOFF_COMMIT_FAIL", "1")), true),
+        (
+            Some(("ZYNK_TEST_HANDOFF_IMPORT_FAIL", "omit_owned_ack")),
+            false,
+        ),
+    ] {
+        if let Some(failure) = failure {
+            stop_darwin_fixture_server(&mut fixture);
+            fixture.server = Some(spawn_server_process_with_env(
+                &fixture.config_home,
+                &fixture.runtime_dir,
+                &fixture.socket_path,
+                &fixture.sqlite_home,
+                PeerTrust::Real,
+                &[failure],
+            ));
+        }
+        let pane = create_root_pane(&fixture.socket_path, "authority-handoff");
+        let before: Value =
+            serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+        // Stop through this isolated namespace even if an assertion unwinds
+        // after the replacement has outlived the owned old Child handle.
+        struct Stop<'a> {
+            fixture: &'a Fixture,
+            armed: bool,
+        }
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = run_cli(self.fixture, None, &["server", "stop"]);
+                }
+            }
+        }
+        let mut cleanup = Stop {
+            fixture: &fixture,
+            armed: true,
+        };
+        let response = send_json(
+            &fixture.socket_path,
+            r#"{"id":"handoff","method":"server.live_handoff","params":{}}"#,
+        );
+        if rolls_back {
+            assert_eq!(response["error"]["code"], "handoff_failed", "{response}");
+        } else {
+            assert!(response.get("error").is_none(), "{response}");
+        }
+        let after: Value =
+            serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+        assert_eq!(
+            fs::metadata(directory.join("lock")).unwrap().ino(),
+            lock_inode
+        );
+        if rolls_back {
+            assert_eq!(before["owner"], after["owner"]);
+            assert_ne!(
+                before["label"], after["label"],
+                "rollback must invalidate the lost receiver"
+            );
+        } else {
+            assert_ne!(before["owner"], after["owner"]);
+            assert_eq!(
+                before["label"], after["label"],
+                "normal transfer must preserve cached send rights"
+            );
+        }
+        let binary = env!("CARGO_BIN_EXE_zynk").replace('\'', "'\\''");
+        run_in_pane_until_ready(&fixture, &pane, "post-handoff Mach authority", &format!("'{binary}' pane report-agent '{pane}' --source zynk:custom --agent handoff-agent --state working && printf 'M0B_HANDOFF_%s\\n' READY"), "M0B_HANDOFF_READY");
+        let ping = send_json(
+            &fixture.socket_path,
+            r#"{"id":"ping","method":"ping","params":{}}"#,
+        );
+        assert_eq!(
+            ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+            "{ping}"
+        );
+        cleanup.armed = false; // Keep the active fixture for the next iteration.
+    }
+    stop_darwin_fixture_server(&mut fixture);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while directory.join("owner.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!directory.join("owner.json").exists());
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_live_owner_survives_image_replacement_but_reregistration_keeps_original_pin() {
+    use std::os::unix::fs::MetadataExt;
+    let _lock = test_lock();
+    for fail_commit in [false, true] {
+        let mut fixture = spawn_untrusted_fixture();
+        let directory = darwin_authority_directory(&fixture);
+        stop_darwin_fixture_server(&mut fixture);
+        let image = fixture.base.join("owned-zynk");
+        fs::copy(env!("CARGO_BIN_EXE_zynk"), &image).unwrap();
+        let extra = if fail_commit {
+            vec![("ZYNK_TEST_HANDOFF_COMMIT_FAIL", "1")]
+        } else {
+            Vec::new()
+        };
+        fixture.server = Some(spawn_server_process_image(
+            &fixture.config_home,
+            &fixture.runtime_dir,
+            &fixture.socket_path,
+            &fixture.sqlite_home,
+            PeerTrust::Real,
+            &extra,
+            &image,
+        ));
+        let pane = create_root_pane(&fixture.socket_path, "image-lifecycle");
+        let quoted = image.to_str().unwrap().replace('\'', "'\\''");
+        let original_inode = fs::metadata(&image).unwrap().ino();
+        for phase in ["BEFORE", "AFTER"] {
+            if phase == "AFTER" {
+                let staged = image.with_extension("staged");
+                fs::copy(&image, &staged).unwrap();
+                fs::rename(staged, &image).unwrap();
+                assert_ne!(fs::metadata(&image).unwrap().ino(), original_inode);
+            }
+            let marker = format!("M0B_IMAGE_{phase}_READY");
+            run_in_pane_until_ready(&fixture, &pane, "image replacement", &format!("'{quoted}' pane report-agent '{pane}' --source zynk:custom --agent image-{phase} --state working && printf 'M0B_IMAGE_{phase}_%s\\n' READY"), &marker);
+        }
+        let agent_before_handoff =
+            pane_get(&fixture.socket_path, &pane)["result"]["pane"]["agent"].clone();
+        struct Stop<'a> {
+            fixture: &'a Fixture,
+            armed: bool,
+        }
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = run_cli(self.fixture, None, &["server", "stop"]);
+                }
+            }
+        }
+        let mut cleanup = Stop {
+            fixture: &fixture,
+            armed: true,
+        };
+        let response = send_json(
+            &fixture.socket_path,
+            r#"{"id":"image-handoff","method":"server.live_handoff","params":{}}"#,
+        );
+        let ping = send_json(
+            &fixture.socket_path,
+            r#"{"id":"image-status","method":"ping","params":{}}"#,
+        );
+        if fail_commit {
+            assert_eq!(response["error"]["code"], "handoff_failed", "{response}");
+            assert_eq!(
+                ping["result"]["capabilities"]["pane_authority"]["state"], "unavailable",
+                "{ping}"
+            );
+            assert!(
+                ping["result"]["capabilities"]["pane_authority"]["cause"]
+                    .as_str()
+                    .unwrap()
+                    .contains("executable changed"),
+                "{ping}"
+            );
+            let refusal = fixture.base.join("refusal.txt");
+            run_in_pane_until_ready(&fixture, &pane, "refused re-registration keeps terminal alive", &format!("'{quoted}' pane report-agent '{pane}' --source zynk:custom --agent forbidden-agent --state working > '{}' 2>&1; printf 'M0B_REFUSED_%s\\n' \"$?\"", refusal.display()), "M0B_REFUSED_1");
+            assert!(fs::read_to_string(refusal)
+                .unwrap()
+                .contains("Darwin Mach authority unavailable"));
+            assert_eq!(
+                pane_get(&fixture.socket_path, &pane)["result"]["pane"]["agent"],
+                agent_before_handoff
+            );
+        } else {
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(
+                ping["result"]["capabilities"]["pane_authority"]["state"], "ready",
+                "{ping}"
+            );
+            let owner: Value =
+                serde_json::from_slice(&fs::read(directory.join("owner.json")).unwrap()).unwrap();
+            assert_eq!(
+                owner["executable_inode"],
+                fs::metadata(&image).unwrap().ino()
+            );
+        }
+        cleanup.armed = false;
+        drop(cleanup);
+        stop_darwin_fixture_server(&mut fixture);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while directory.join("owner.json").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!directory.join("owner.json").exists());
+        fixture.cleanup();
     }
 }
 

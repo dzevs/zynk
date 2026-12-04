@@ -56,6 +56,13 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "read_process_environment", "darwin_process",
     },
     "tests/zynk_receipt.rs": {
+        "darwin_mach_authority_registers_existing_owner_and_keeps_unix_refused",
+        "darwin_mach_authority_helper_preserves_large_current_response",
+        "stop_darwin_fixture_server", "darwin_authority_directory",
+        "darwin_mach_authority_setup_failure_keeps_server_and_panes_usable",
+        "darwin_mach_authority_recovers_only_a_dead_owned_generation_after_crash",
+        "darwin_mach_authority_handoff_keeps_one_receiver_and_rolls_back_before_commit",
+        "darwin_mach_live_owner_survives_image_replacement_but_reregistration_keeps_original_pin",
         "darwin_pane_authority_refuses_without_changing_delivery",
         "an_identity_report_from_outside_the_pane_is_refused",
         "a_reparented_reporter_is_refused",

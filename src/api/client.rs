@@ -53,6 +53,11 @@ impl ApiClient {
     }
 
     pub fn request_value(&self, request: &Request) -> Result<serde_json::Value, ApiClientError> {
+        if let Some(response) =
+            crate::platform::request_authority(&self.socket_path(), request, Duration::from_secs(5))
+        {
+            return response.map_err(ApiClientError::Io);
+        }
         let mut stream = self.connect()?;
         write_request(&mut stream, request)?;
 
@@ -65,6 +70,11 @@ impl ApiClient {
         request: &Request,
         timeout: Duration,
     ) -> Result<serde_json::Value, ApiClientError> {
+        if let Some(response) =
+            crate::platform::request_authority(&self.socket_path(), request, timeout)
+        {
+            return response.map_err(ApiClientError::Io);
+        }
         let mut stream = self.connect()?;
         set_timeout_best_effort(&stream, TimeoutKind::Send, timeout)?;
         set_timeout_best_effort(&stream, TimeoutKind::Recv, timeout)?;

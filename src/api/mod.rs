@@ -1,5 +1,6 @@
 // Modified by the zynk project: this file differs from the upstream version it was derived from.
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+pub(crate) mod authority;
 pub mod client;
 mod event_hub;
 pub mod schema;
@@ -8,8 +9,9 @@ mod status;
 mod subscriptions;
 mod wait;
 
+pub(crate) use authority::pane_bound_target;
 pub use event_hub::EventHub;
-pub(crate) use server::start_server_with_stop_control;
+pub(crate) use server::{start_server_with_authority, start_server_with_stop_control};
 pub use server::{start_server_with_capabilities, ServerHandle};
 pub use status::{read_runtime_status_at, RuntimeStatus};
 
@@ -121,6 +123,7 @@ fn accept_trusts_pane_child() -> bool {
 /// did not arrive over the API socket is refused by the pane-bound methods.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ApiCaller {
+    pub(crate) mach_authority: Option<crate::platform::AuthorityProof>,
     /// Socket peer credentials read with `SO_PEERCRED` when the connection was
     /// accepted. `None` when the request did not arrive over the API socket, or
     /// when the kernel would not report them.
@@ -136,6 +139,7 @@ impl ApiCaller {
     /// resolved here, at accept, and never from anything in the request.
     pub(crate) fn from_socket(peer: Option<crate::platform::PeerCredentials>) -> Self {
         Self {
+            mach_authority: None,
             peer,
             #[cfg(debug_assertions)]
             trusted_as_pane_child: accept_trusts_pane_child(),

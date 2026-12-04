@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 /// after. A version-1 peer (zynk 3.0.x) sends "committed" with its workers still running, so mixing
 /// the two would run jobs twice — both directions are refused before "validated" (the sender rolls
 /// back and keeps serving; cross that line with a normal restart).
-const HANDOFF_VERSION: u32 = 2;
+const HANDOFF_VERSION: u32 = crate::platform::authority_handoff_version();
 
 /// Test hook: the version a SENDER puts in its manifest (models a legacy peer).
 fn sender_handoff_version() -> u32 {
@@ -44,12 +44,15 @@ pub(crate) struct HandoffManifest {
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
     #[serde(default)]
     pub api_window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_authority: Option<serde_json::Value>,
 }
 
 pub(crate) struct ReceivedHandoff {
     pub manifest: HandoffManifest,
     pub fds: Vec<RawFd>,
     pub stream: UnixStream,
+    pub authority: Option<crate::platform::AuthorityServer>,
 }
 
 pub(crate) fn handoff_socket_path() -> PathBuf {
@@ -281,11 +284,16 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     }
     stream.write_all(b"validated\n")?;
     stream.flush()?;
+    let authority = crate::platform::AuthorityServer::import_handoff(
+        manifest.pane_authority.as_ref(),
+        &stream,
+    )?;
     let fds = recv_fds(&stream, manifest.panes.len())?;
     Ok(ReceivedHandoff {
         manifest,
         fds,
         stream,
+        authority,
     })
 }
 
@@ -298,6 +306,8 @@ fn validate_manifest(manifest: &HandoffManifest) -> Result<(), String> {
             manifest.version
         ));
     }
+    crate::platform::validate_authority_handoff(manifest.pane_authority.as_ref())
+        .map_err(|error| error.to_string())?;
     if manifest
         .expected_protocol
         .is_some_and(|protocol| protocol != crate::protocol::PROTOCOL_VERSION)
@@ -362,6 +372,7 @@ pub(crate) fn manifest_for(
         snapshot,
         panes,
         api_window_title,
+        pane_authority: None,
     }
 }
 
@@ -419,7 +430,7 @@ fn read_line_unbuffered(stream: &mut UnixStream) -> io::Result<String> {
     }
 }
 
-fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
+pub(crate) fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
     if fds.is_empty() {
         return Ok(());
     }
@@ -452,7 +463,7 @@ fn send_fds(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
-fn recv_fds(stream: &UnixStream, expected: usize) -> io::Result<Vec<RawFd>> {
+pub(crate) fn recv_fds(stream: &UnixStream, expected: usize) -> io::Result<Vec<RawFd>> {
     if expected == 0 {
         return Ok(Vec::new());
     }
@@ -542,6 +553,40 @@ mod daemon_tests {
         );
 
         assert_eq!(manifest.api_window_title.as_deref(), Some("deploying"));
+    }
+
+    #[test]
+    fn absent_authority_extension_preserves_linux_handshake_bytes_and_darwin_fence() {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            version: u32,
+            source_version: &'a str,
+            source_protocol: u32,
+            expected_version: &'a Option<String>,
+            expected_protocol: Option<u32>,
+            snapshot: &'a crate::persist::SessionSnapshot,
+            panes: &'a Vec<crate::handoff_runtime::HandoffRuntimeState>,
+            api_window_title: &'a Option<String>,
+        }
+        let manifest = manifest_for(empty_snapshot(), Vec::new(), None, None, None);
+        let legacy = Legacy {
+            version: manifest.version,
+            source_version: &manifest.source_version,
+            source_protocol: manifest.source_protocol,
+            expected_version: &manifest.expected_version,
+            expected_protocol: manifest.expected_protocol,
+            snapshot: &manifest.snapshot,
+            panes: &manifest.panes,
+            api_window_title: &manifest.api_window_title,
+        };
+        assert_eq!(
+            serde_json::to_vec(&manifest).unwrap(),
+            serde_json::to_vec(&legacy).unwrap()
+        );
+        assert_eq!(validate_manifest(&manifest).is_ok(), HANDOFF_VERSION == 2);
+        let mut mixed = manifest;
+        mixed.version = if HANDOFF_VERSION == 2 { 3 } else { 2 };
+        assert!(validate_manifest(&mixed).is_err());
     }
 
     #[test]
