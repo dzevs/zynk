@@ -15,6 +15,8 @@
 
 - Fresh Darwin authority setup waits for orderly predecessor teardown within the existing five-second
   setup budget, so an immediate server stop/start does not permanently lose authority to that lease race.
+- Agent acquisition retries a first unidentified foreground child across exec within its existing window;
+  the initial pane-shell group and stable idle probe path remain unchanged.
 - A failed plugin startup signals its process group before reaping the command. Startup output capture
   ends by the deadline even if a descendant holds a pipe; a successful startup does not signal the group.
 

@@ -516,6 +516,18 @@ fn should_probe_foreground_job(input: ProcessProbeInput) -> bool {
     foreground_group_changed || input.elapsed_since_process_check >= PROCESS_RECHECK_IDENTIFIED
 }
 
+fn unknown_group_starts_acquisition(
+    had_process_probe: bool,
+    process_group_changed: bool,
+    pane_child_pid: u32,
+    foreground_pgid: Option<u32>,
+) -> bool {
+    // The first sample may catch a foreground child before exec. Preserve the
+    // idle-shell fast path even if its job snapshot was temporarily unreadable.
+    process_group_changed
+        && (had_process_probe || foreground_pgid.is_some_and(|group| group != pane_child_pid))
+}
+
 fn sync_content_change_acquisition(
     current_agent: Option<Agent>,
     suppressed_agent: Option<Agent>,
@@ -859,8 +871,12 @@ fn spawn_basic_detection_task(
                     acquisition_started_at = None;
                     last_content_change_at = None;
                 } else if agent_presence.current_agent().is_none()
-                    && had_process_probe
-                    && process_group_changed
+                    && unknown_group_starts_acquisition(
+                        had_process_probe,
+                        process_group_changed,
+                        pid,
+                        foreground_pgid,
+                    )
                 {
                     acquisition_started_at = Some(now);
                 }
@@ -2391,8 +2407,12 @@ impl PaneRuntime {
                                 acquisition_started_at = None;
                                 last_content_change_at = None;
                             } else if agent_presence.current_agent().is_none()
-                                && had_process_probe
-                                && process_group_changed
+                                && unknown_group_starts_acquisition(
+                                    had_process_probe,
+                                    process_group_changed,
+                                    pid,
+                                    foreground_pgid,
+                                )
                             {
                                 acquisition_started_at = Some(now);
                             }
@@ -4935,6 +4955,178 @@ mod tests {
     #[test]
     fn unchanged_unidentified_foreground_group_skips_full_process_probe() {
         assert!(!should_probe_foreground_job(process_probe_input()));
+    }
+
+    #[test]
+    fn process_acquisition_replays_first_fork_exec_observation() {
+        use std::time::Duration;
+
+        // Captured first tick: group 45826 is still bash before exec; both
+        // process reads succeed. The next tick sees the same kernel group.
+        let first = ProcessProbeInput {
+            foreground_pgid: Some(45826),
+            last_foreground_pgid: None,
+            has_process_probe: false,
+            acquisition_age: None,
+            elapsed_since_process_check: Duration::from_micros(555838),
+            ..process_probe_input()
+        };
+        assert!(should_probe_foreground_job(first));
+        let mut before_exec = foreground_process(45826, "bash");
+        before_exec.argv0 = Some("bash".into());
+        before_exec.argv = Some(vec!["bash".into()]);
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 45826,
+            processes: vec![before_exec],
+        };
+        let observed = probe_foreground_process_from_jobs(
+            45819,
+            first.foreground_pgid,
+            Some(job.clone()),
+            || Some(job),
+            |_| None,
+        );
+        assert_eq!(observed.agent, None);
+        assert!(!observed.foreground_is_pane_shell);
+        let arm = unknown_group_starts_acquisition(
+            first.has_process_probe,
+            foreground_group_changed(first.foreground_pgid, first.last_foreground_pgid),
+            45819,
+            first.foreground_pgid,
+        );
+        let elapsed = Duration::from_micros(504408);
+        let next = ProcessProbeInput {
+            last_foreground_pgid: first.foreground_pgid,
+            has_process_probe: true,
+            acquisition_age: arm.then_some(elapsed),
+            elapsed_since_process_check: elapsed,
+            ..first
+        };
+        assert!(
+            should_probe_foreground_job(next),
+            "the first unidentified non-shell group must retain the existing acquisition window"
+        );
+        assert!(!should_skip_process_probe_for_lifecycle_authority(
+            false, next
+        ));
+        let mut presence = AgentDetectionPresence::from_agent(None);
+        let mut after_exec = foreground_process(45826, "cat");
+        after_exec.argv0 = Some("hermes".into());
+        after_exec.argv = Some(vec!["hermes".into()]);
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 45826,
+            processes: vec![after_exec],
+        };
+        let observed = probe_foreground_process_from_jobs(
+            45819,
+            next.foreground_pgid,
+            Some(job.clone()),
+            || Some(job),
+            |_| None,
+        );
+        assert_eq!(observed.agent, Some(Agent::Hermes));
+        assert!(presence.observe_process_probe(observed.agent));
+        assert_eq!(presence.current_agent(), Some(Agent::Hermes));
+        assert!(!unknown_group_starts_acquisition(
+            true,
+            false,
+            45819,
+            Some(45826)
+        ));
+    }
+
+    #[test]
+    fn initial_shell_observation_keeps_the_stable_idle_probe_quiet() {
+        // A missing job snapshot must not make the initial kernel shell group
+        // look like a non-shell group, regardless of its read/classification.
+        let missing = probe_foreground_process_from_jobs(42, Some(42), None, || None, |_| None);
+        assert!(!missing.foreground_is_pane_shell);
+        assert!(!unknown_group_starts_acquisition(false, true, 42, Some(42)));
+        assert!(!unknown_group_starts_acquisition(false, false, 42, None));
+        assert!(!unknown_group_starts_acquisition(
+            false,
+            false,
+            42,
+            Some(43)
+        ));
+        assert!(!unknown_group_starts_acquisition(true, false, 42, Some(43)));
+        assert!(unknown_group_starts_acquisition(true, true, 42, Some(42)));
+        assert!(unknown_group_starts_acquisition(true, true, 42, Some(43)));
+        assert!(unknown_group_starts_acquisition(true, true, 42, None));
+        assert!(!should_probe_foreground_job(process_probe_input()));
+    }
+
+    #[test]
+    fn first_unknown_group_acquisition_preserves_its_window_and_intervals() {
+        use std::time::Duration;
+
+        assert!(unknown_group_starts_acquisition(false, true, 42, Some(43)));
+        let mut last_probe = Duration::ZERO;
+        let mut probes = 1;
+        for step in 1..=200 {
+            let age = Duration::from_millis(step * 50);
+            let input = ProcessProbeInput {
+                acquisition_age: Some(age),
+                elapsed_since_process_check: age - last_probe,
+                ..process_probe_input()
+            };
+            if should_probe_foreground_job(input) {
+                assert!(age <= PROCESS_ACQUISITION_WINDOW);
+                let interval = if age <= PROCESS_ACQUISITION_FAST_WINDOW {
+                    PROCESS_ACQUISITION_FAST_RECHECK
+                } else {
+                    PROCESS_ACQUISITION_SLOW_RECHECK
+                };
+                assert!(age - last_probe >= interval);
+                probes += 1;
+                last_probe = age;
+            }
+        }
+        assert_eq!(probes, 7, "no permanent polling for an unidentified group");
+        for (age, elapsed, expected) in [
+            (
+                PROCESS_ACQUISITION_FAST_WINDOW,
+                PROCESS_ACQUISITION_FAST_RECHECK,
+                true,
+            ),
+            (
+                PROCESS_ACQUISITION_FAST_WINDOW + Duration::from_millis(1),
+                PROCESS_ACQUISITION_FAST_RECHECK,
+                false,
+            ),
+            (
+                PROCESS_ACQUISITION_WINDOW,
+                PROCESS_ACQUISITION_SLOW_RECHECK,
+                true,
+            ),
+            (
+                PROCESS_ACQUISITION_WINDOW + Duration::from_millis(1),
+                PROCESS_ACQUISITION_SLOW_RECHECK,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                should_probe_foreground_job(ProcessProbeInput {
+                    acquisition_age: Some(age),
+                    elapsed_since_process_check: elapsed,
+                    ..process_probe_input()
+                }),
+                expected
+            );
+        }
+        let armed = ProcessProbeInput {
+            acquisition_age: Some(PROCESS_ACQUISITION_FAST_RECHECK),
+            elapsed_since_process_check: PROCESS_ACQUISITION_FAST_RECHECK,
+            ..process_probe_input()
+        };
+        assert!(should_probe_foreground_job(armed));
+        assert!(should_skip_process_probe_for_lifecycle_authority(
+            true, armed
+        ));
+        assert!(!should_probe_foreground_job(ProcessProbeInput {
+            suppressed_agent: Some(Agent::Hermes),
+            ..armed
+        }));
     }
 
     #[test]

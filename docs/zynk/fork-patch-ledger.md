@@ -8628,3 +8628,12 @@ no-fallback refusal; `tests/zynk_receipt.rs` adds native input isolation and
 immediate-restart coverage, observes current-owner teardown, and asserts actual
 reparenting refusal. `scripts/test_linux_only_source.py` names only the new
 test-only platform cases. SPEC and CHANGELOG record the bounded lease wait.
+
+M0b detection acquisition correction (IMPLEMENTED / PENDING REVIEW), under
+`msg_867a81ba48d62ebc`: `src/pane.rs` starts its existing bounded acquisition
+window after a first unidentified kernel foreground group distinct from the
+pane child's group. Both detection tasks share the decision. A deterministic
+fork/exec trace replay pins the first-sample race; controls retain the initial
+shell and missing-snapshot idle paths, lifecycle/release suppression, existing
+intervals and window expiry. CHANGELOG records the fix. The debug-only in-memory
+diagnostic ring remains in an isolated author copy and never enters this tree.
