@@ -177,6 +177,11 @@ impl NamespaceGuard {
             namespace,
         };
         guard.validate()?;
+        // Re-locking succeeds only for the inherited locked description.
+        // A fresh open of this same inode must still conflict with the owner.
+        if unsafe { libc::flock(guard.lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         // A separately opened descriptor must contend with the inherited OFD.
         let contender = OpenOptions::new()
             .read(true)
@@ -1433,6 +1438,44 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(fs::read_dir(foreign.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn handoff_guard_requires_the_locked_description_not_merely_the_same_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let guard = NamespaceGuard::acquire(&socket).unwrap();
+        let separate = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(guard.directory.join("lock"))
+            .unwrap();
+        let error = NamespaceGuard::from_handoff(&socket, separate)
+            .err()
+            .expect("an unlocked lookalike descriptor must not inherit ownership");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let inherited =
+            NamespaceGuard::from_handoff(&socket, guard.lock.try_clone().unwrap()).unwrap();
+        drop(guard);
+        assert_eq!(
+            NamespaceGuard::acquire(&socket).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        inherited.validate().unwrap();
+        drop(inherited);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match NamespaceGuard::acquire(&socket) {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(error) => panic!("inherited namespace lock did not release: {error}"),
+            }
+        }
     }
 
     #[test]

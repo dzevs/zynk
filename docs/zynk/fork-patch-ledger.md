@@ -8614,3 +8614,6 @@ bundled integration asset migration remain pending after the A9 checkpoint.
 The macOS CI lane also runs `tests/support/darwin_authority_cross_domain.py`
 against its built executable in isolated one-shot GUI/background jobs, recording
 audited same-label replies and registration latency without a quiet-host demand.
+The inherited-lock regression also rejects a separately opened descriptor for
+the same inode: the received open-file description itself must retain the
+exclusive lock, including after the old owner's descriptor closes.
