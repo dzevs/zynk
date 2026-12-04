@@ -7,11 +7,23 @@
 
 import net from "node:net";
 import { execFile } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+
+function authorityBinary() {
+  const candidate = process.env.ZYNK_BIN_PATH;
+  if (candidate) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return "zynk";
+}
 
 function authorityAttempt(request, timeoutMs) {
   return new Promise((resolve) => {
     const child = execFile(
-      process.env.ZYNK_BIN_PATH || "zynk",
+      authorityBinary(),
       ["__authority-call"],
       { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
       (error, stdout) => {

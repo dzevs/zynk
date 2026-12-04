@@ -4,9 +4,10 @@ import { mock, expect } from "bun:test";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 
-export function mockAuthorityHelperThroughSocketSink(acceptAttempt: (timeoutMs: number) => boolean = () => true) {
+export function mockAuthorityHelperThroughSocketSink(acceptAttempt: (timeoutMs: number) => boolean = () => true, observeBinary: (binary: string) => void = () => {}) {
   mock.module("node:child_process", () => ({
-    execFile(_binary, args, options, callback) {
+    execFile(binary, args, options, callback) {
+      observeBinary(binary);
       expect(args).toEqual(["__authority-call"]);
       expect(options.killSignal).toBe("SIGKILL");
       expect(options.shell ?? false).toBe(false);

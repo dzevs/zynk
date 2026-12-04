@@ -10,6 +10,7 @@ let autoAcknowledge = true;
 let importCounter = 0;
 const helperTimeouts: number[] = [];
 let dropFirstHelper = false;
+const helperBinaries: string[] = [];
 
 type FakeClient = {
   emit: (event: string) => void;
@@ -46,7 +47,7 @@ mock.module("node:net", () => ({
 mockAuthorityHelperThroughSocketSink((timeoutMs) => {
   helperTimeouts.push(timeoutMs);
   return !dropFirstHelper || helperTimeouts.length > 1;
-});
+}, (binary) => helperBinaries.push(binary));
 
 beforeEach(() => {
   requests.length = 0;
@@ -55,6 +56,8 @@ beforeEach(() => {
   autoAcknowledge = true;
   helperTimeouts.length = 0;
   dropFirstHelper = false;
+  helperBinaries.length = 0;
+  delete process.env.ZYNK_BIN_PATH;
   process.env.ZYNK_ENV = "1";
   process.env.ZYNK_SOCKET_PATH = "test.sock";
   process.env.ZYNK_PANE_ID = "test:p1";
@@ -71,6 +74,23 @@ function waitForNextRequest(): Promise<void> {
 }
 
 for (const integration of ["opencode", "kilo"]) {
+  test(`${integration} uses PATH when the inherited helper image is absent`, async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    process.env.ZYNK_BIN_PATH = "/nonexistent/zynk-removed-image";
+    try {
+      importCounter += 1;
+      const path = integration === "opencode" ? "./zynk-agent-state.js" : "../kilo/zynk-agent-state.js";
+      const { ZynkAgentStatePlugin } = await import(`${path}?fallback-test=${importCounter}`);
+      const plugin = await ZynkAgentStatePlugin();
+      await plugin["chat.message"]({ sessionID: "fallback-session" });
+      expect(helperBinaries).toEqual(["zynk"]);
+      expect(helperTimeouts).toEqual([500]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
   test(`${integration} retries a failed Darwin helper once without Unix fallback`, async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "darwin" });

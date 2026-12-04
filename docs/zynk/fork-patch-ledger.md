@@ -8731,3 +8731,15 @@ the request ID. It is not caller-authority evidence; the separate real-pane
 shell-asset cohort proves the native route and unchanged admission policy.
 `scripts/test_linux_only_source.py` names this test-only platform item. Linux's
 asset transport and every production byte are unchanged by this correction.
+
+M0b Gate-3 R4 helper resolution (IMPLEMENTED / PENDING VERIFICATION), under
+`msg_c43e8e69376350c0`: the ten shell hooks in
+`src/integration/assets/{claude,codex,kimi,mastracode,antigravity_cli,copilot,cursor,devin,droid,grok}/zynk-agent-state.sh`
+use the inherited image path only while it names an executable regular file;
+otherwise their Darwin branch resolves `zynk` on PATH. The same check applies to
+`{pi,omp}/zynk-agent-state.ts`, `{kilo,opencode}/zynk-agent-state.js` and
+`opencode/zynk-tui-session.js`. `authority.mock.ts` and
+`opencode/zynk-agent-state.test.ts` pin Node resolution. Bounds, retry policy,
+no-shell execution, Unix refusal and all Linux branches are unchanged. Existing
+unreleased markers/constants are not bumped again. Real-pane fallback coverage
+is included with the companion R4 native regression tests.

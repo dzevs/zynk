@@ -88,8 +88,10 @@ if sys.platform == "darwin":
     if authority_request["method"] in ("pane.report_agent", "pane.report_agent_session"):
         for timeout in (0.5, 1.5):
             try:
+                candidate = os.environ.get("ZYNK_BIN_PATH")
+                binary = candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else "zynk"
                 result = subprocess.run(
-                    [os.environ.get("ZYNK_BIN_PATH") or "zynk", "__authority-call"],
+                    [binary, "__authority-call"],
                     input=json.dumps(authority_request).encode(),
                     capture_output=True, timeout=timeout, check=False,
                 )
