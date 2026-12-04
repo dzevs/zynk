@@ -8723,3 +8723,11 @@ supplies the native queued sender. `tests/support/darwin_launchd_absence.py` and
 `.github/workflows/ci.yml` retain the exact native launchctl diagnostics;
 `scripts/test_linux_only_source.py` names only the new test-local platform items.
 No identity-policy change, Unix authority fallback, exclusion or timeout widening.
+
+M0b R3 hook payload-fixture correction (IMPLEMENTED / PENDING VERIFICATION):
+`tests/cli_wrapper.rs` keeps its shell-hook payload/filtering assertions but
+supplies a Darwin-only test-owned stdin helper to its mock socket sink, echoing
+the request ID. It is not caller-authority evidence; the separate real-pane
+shell-asset cohort proves the native route and unchanged admission policy.
+`scripts/test_linux_only_source.py` names this test-only platform item. Linux's
+asset transport and every production byte are unchanged by this correction.

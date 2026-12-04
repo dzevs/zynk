@@ -50,6 +50,7 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
     },
     "tests/auto_detect.rs": {"socket_peer_pid"},
     "tests/cli_wrapper.rs": {
+        "run_shell_hook_with_env",
         "run_caller_cli",
         "a_remote_bridge_bootstraps_its_running_image_after_path_replacement",
         "pane_input_current_authenticates_then_updates_the_canonical_pane",

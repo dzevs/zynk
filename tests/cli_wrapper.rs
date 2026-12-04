@@ -1319,6 +1319,37 @@ fn run_shell_hook_with_env(
     let socket_path = base.join("zynk.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
 
+    // This fixture tests hook payload/filtering, not kernel caller authority.
+    // Native Mach authority is exercised by the real-pane shell-asset cohort.
+    #[cfg(target_os = "macos")]
+    let helper = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = base.join("authority-payload-sink");
+        fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+assert sys.argv[1:] == ["__authority-call"]
+request = json.loads(sys.stdin.buffer.read(1024 * 1024 + 1))
+assert request["method"] in ("pane.report_agent", "pane.report_agent_session")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(0.5)
+    client.connect(os.environ["ZYNK_SOCKET_PATH"])
+    client.sendall(json.dumps(request).encode() + b"\n")
+    reply = b""
+    while b"\n" not in reply:
+        part = client.recv(4096)
+        if not part:
+            break
+        reply += part
+    sys.stdout.buffer.write(reply)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+
     let server = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_millis(700);
@@ -1335,7 +1366,9 @@ fn run_shell_hook_with_env(
                     let mut line = String::new();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     reader.read_line(&mut line).unwrap();
-                    let _ = stream.write_all(br#"{"id":"test","result":{"type":"ok"}}"#);
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let reply = serde_json::json!({"id":request["id"],"result":{"type":"ok"}});
+                    let _ = stream.write_all(reply.to_string().as_bytes());
                     let _ = stream.write_all(b"\n");
                     let _ = stream.flush();
                     return Some(line);
@@ -1350,7 +1383,10 @@ fn run_shell_hook_with_env(
     });
 
     let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(asset_path);
-    let mut child = Command::new("bash")
+    let mut command = Command::new("bash");
+    #[cfg(target_os = "macos")]
+    command.env("ZYNK_BIN_PATH", &helper);
+    command
         .arg(hook_path)
         .args(args)
         .env("ZYNK_ENV", "1")
@@ -1361,9 +1397,8 @@ fn run_shell_hook_with_env(
         .envs(extra_env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(hook_input.as_bytes()).unwrap();
     drop(stdin);
