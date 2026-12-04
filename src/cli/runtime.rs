@@ -117,7 +117,14 @@ pub(super) fn pane_rename(params: PaneRenameParams) -> std::io::Result<i32> {
 }
 
 pub(super) fn pane_input_set(params: PaneInputSetParams) -> std::io::Result<i32> {
-    print_method_response("cli:pane:input:set", Method::PaneInputSet(params))
+    super::print_response(&super::send_request(&pane_input_set_request(params))?)
+}
+
+pub(super) fn pane_input_set_request(params: PaneInputSetParams) -> Request {
+    Request {
+        id: "cli:pane:input:set".into(),
+        method: Method::PaneInputSet(params),
+    }
 }
 
 pub(super) fn pane_split(params: PaneSplitParams) -> std::io::Result<i32> {

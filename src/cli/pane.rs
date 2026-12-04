@@ -222,16 +222,20 @@ fn parse_optional_current_pane_args(
     Ok(pane_id)
 }
 
-fn authenticate_current_pane(pane_id: Option<String>) -> std::io::Result<Option<String>> {
-    let Some(caller_pane_id) = pane_id else {
-        return Ok(None);
-    };
-    let response = super::send_request(&Request {
+fn current_pane_request(caller_pane_id: String) -> Request {
+    Request {
         id: "cli:pane:current".into(),
         method: Method::PaneCurrent(PaneCurrentParams {
             caller_pane_id: Some(caller_pane_id),
         }),
-    })?;
+    }
+}
+
+fn authenticate_current_pane(pane_id: Option<String>) -> std::io::Result<Option<String>> {
+    let Some(caller_pane_id) = pane_id else {
+        return Ok(None);
+    };
+    let response = super::send_request(&current_pane_request(caller_pane_id))?;
     if let Some(error) = response.get("error") {
         eprintln!("{error}");
         return Ok(None);
@@ -2091,6 +2095,32 @@ fn print_pane_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_pane_input_requests_keep_claim_and_canonical_target_on_every_transport() {
+        let current = serde_json::to_value(current_pane_request("claimed-pane".into())).unwrap();
+        assert_eq!(current["id"], "cli:pane:current");
+        assert_eq!(current["method"], "pane.current");
+        assert_eq!(
+            current["params"],
+            serde_json::json!({"caller_pane_id": "claimed-pane"})
+        );
+        let input = serde_json::to_value(super::super::runtime::pane_input_set_request(
+            crate::api::schema::PaneInputSetParams {
+                pane_id: "canonical-pane".into(),
+                right_click: PaneRightClickTarget::Pane,
+            },
+        ))
+        .unwrap();
+        assert_eq!(input["id"], "cli:pane:input:set");
+        assert_eq!(input["method"], "pane.input.set");
+        assert_eq!(
+            input["params"],
+            serde_json::json!({
+                "pane_id": "canonical-pane", "right_click": "pane"
+            })
+        );
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()

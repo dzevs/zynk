@@ -47,7 +47,10 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "dirty_status_counts_rename_sides_and_non_utf8_names",
     },
     "tests/auto_detect.rs": {"socket_peer_pid"},
-    "tests/cli_wrapper.rs": {"a_remote_bridge_bootstraps_its_running_image_after_path_replacement"},
+    "tests/cli_wrapper.rs": {
+        "a_remote_bridge_bootstraps_its_running_image_after_path_replacement",
+        "pane_input_current_authenticates_then_updates_the_canonical_pane",
+    },
     "tests/client_image_drop.rs": {"await_terminal_setup"},
     "tests/linux_image_artifact.rs": {"<file>"},
     "tests/live_handoff.rs": {"server_ptmx_fd_count"},
@@ -56,16 +59,18 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "read_process_environment", "darwin_process",
     },
     "tests/zynk_receipt.rs": {
+        "darwin_mach_authority_is_ready_after_immediate_orderly_restart",
+        "darwin_pane_input_current_updates_only_its_canonical_pane",
         "darwin_mach_authority_registers_existing_owner_and_keeps_unix_refused",
         "darwin_mach_authority_helper_preserves_large_current_response",
         "stop_darwin_fixture_server", "darwin_authority_directory",
+        "darwin_namespace_is_released",
         "darwin_mach_authority_setup_failure_keeps_server_and_panes_usable",
         "darwin_mach_authority_recovers_only_a_dead_owned_generation_after_crash",
         "darwin_mach_authority_handoff_keeps_one_receiver_and_rolls_back_before_commit",
         "darwin_mach_live_owner_survives_image_replacement_but_reregistration_keeps_original_pin",
         "darwin_pane_authority_refuses_without_changing_delivery",
         "an_identity_report_from_outside_the_pane_is_refused",
-        "a_reparented_reporter_is_refused",
     },
 }
 

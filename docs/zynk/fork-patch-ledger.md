@@ -8617,3 +8617,14 @@ audited same-label replies and registration latency without a quiet-host demand.
 The inherited-lock regression also rejects a separately opened descriptor for
 the same inode: the received open-file description itself must retain the
 exclusive lock, including after the old owner's descriptor closes.
+
+M0b A9 successor (pending verification), under `msg_295158c508057eed` and
+`msg_533555e00972f959`: `src/platform/macos/authority.rs` retries only a fresh
+start's contended namespace lease within the existing setup deadline and logs
+the time waited; handoff and guarded recreation are unchanged. `src/cli/{pane,runtime}.rs`
+extract the unchanged current/input request construction for transport-independent
+coverage. `tests/cli_wrapper.rs` preserves the Linux transcript and pins Darwin's
+no-fallback refusal; `tests/zynk_receipt.rs` adds native input isolation and
+immediate-restart coverage, observes current-owner teardown, and asserts actual
+reparenting refusal. `scripts/test_linux_only_source.py` names only the new
+test-only platform cases. SPEC and CHANGELOG record the bounded lease wait.

@@ -8138,18 +8138,35 @@ fn pane_input_current_authenticates_then_updates_the_canonical_pane() {
             other => panic!("unexpected {other}"),
         },
     );
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| request["method"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["ping", "pane.current", "ping", "pane.input.set"]
-    );
-    assert_eq!(requests[1]["params"]["caller_pane_id"], "claimed-pane");
-    assert_eq!(requests[3]["params"]["pane_id"], "canonical-pane");
-    assert_eq!(requests[3]["params"]["right_click"], "pane");
+    if cfg!(target_os = "macos") {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("caller_outside_pane"),
+            "{output:?}"
+        );
+        assert!(
+            requests.iter().all(|request| {
+                !matches!(
+                    request["method"].as_str(),
+                    Some("pane.current" | "pane.input.set")
+                )
+            }),
+            "Unix must never grant Darwin pane authority: {requests:?}"
+        );
+    } else {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ping", "pane.current", "ping", "pane.input.set"]
+        );
+        assert_eq!(requests[1]["params"]["caller_pane_id"], "claimed-pane");
+        assert_eq!(requests[3]["params"]["pane_id"], "canonical-pane");
+        assert_eq!(requests[3]["params"]["right_click"], "pane");
+    }
     fixture.assert_no_runtime_created();
 }
 

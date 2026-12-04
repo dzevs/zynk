@@ -506,6 +506,8 @@ limit byte counts in context, without truncation or Unix-authority fallback. The
 (`pane.report_agent`, `pane.report_agent_session`, `zynk.message_received`, `pane.input.set`) must prove
 their success reply fits or check the reply size before any side effect; read-only `pane.current` may
 refuse after serialization. Linux, the Unix socket and every other method retain their current limits.
+Fresh Darwin authority setup waits for an orderly predecessor's namespace lease only within its existing
+five-second setup deadline; a lease still held at that deadline degrades authority without stopping panes.
 
 Remote attach uses one managed SSH connection when configured, includes user SSH configuration before zynk's
 keepalive fallback, preserves authentication causes, discovers package-managed and canonical mise installs,

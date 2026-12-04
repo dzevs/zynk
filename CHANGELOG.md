@@ -13,6 +13,8 @@
 
 **Fixed**
 
+- Fresh Darwin authority setup waits for orderly predecessor teardown within the existing five-second
+  setup budget, so an immediate server stop/start does not permanently lose authority to that lease race.
 - A failed plugin startup signals its process group before reaping the command. Startup output capture
   ends by the deadline even if a descendant holds a pipe; a successful startup does not signal the group.
 

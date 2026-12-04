@@ -473,6 +473,7 @@ fn run_cli(fixture: &Fixture, zynk_pane_id: Option<&str>, args: &[&str]) -> CliO
 
 #[cfg(target_os = "macos")]
 fn stop_darwin_fixture_server(fixture: &mut Fixture) {
+    let directory = darwin_authority_directory(fixture);
     let output = run_cli(fixture, None, &["server", "stop"]);
     assert_eq!(output.code, 0, "{}", output.stderr);
     let server = fixture.server.as_mut().unwrap();
@@ -487,7 +488,11 @@ fn stop_darwin_fixture_server(fixture: &mut Fixture) {
     let mut reader = server._master.try_clone_reader().unwrap();
     let mut drained = 0;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while server.child.try_wait().unwrap().is_none() {
+    loop {
+        let child_exited = server.child.try_wait().unwrap().is_some();
+        if child_exited && darwin_namespace_is_released(&directory) {
+            break;
+        }
         let mut bytes = [0; 4096];
         loop {
             match std::io::Read::read(&mut reader, &mut bytes) {
@@ -524,6 +529,31 @@ fn stop_darwin_fixture_server(fixture: &mut Fixture) {
 }
 
 #[cfg(target_os = "macos")]
+fn darwin_namespace_is_released(directory: &Path) -> bool {
+    use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
+    if directory.join("owner.json").try_exists().unwrap() {
+        return false;
+    }
+    // A new open description must acquire the lock, not inherit the old OFD.
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("lock"))
+        .unwrap();
+    if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) }, 0);
+        true
+    } else {
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn darwin_authority_directory(fixture: &Fixture) -> PathBuf {
     let paths: Vec<_> = fs::read_dir(&fixture.base)
         .unwrap()
@@ -538,6 +568,258 @@ fn darwin_authority_directory(fixture: &Fixture) -> PathBuf {
         .collect();
     assert_eq!(paths.len(), 1);
     paths[0].clone()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_pane_input_current_updates_only_its_canonical_pane() {
+    use std::io::Read as _;
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "current-input");
+    let split = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"input-other", "method":"pane.split", "params":{
+                "target_pane_id":pane, "direction":"right", "focus":false
+            }
+        })
+        .to_string(),
+    );
+    let other = split["result"]["pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (workspace, number) = pane.rsplit_once(":p").unwrap();
+    let alias = format!("{workspace}-{number}");
+    assert_ne!(alias, pane);
+    let binary = env!("CARGO_BIN_EXE_zynk").replace('\'', "'\\''");
+    let status = run_in_pane_for_status(
+        &fixture,
+        &pane,
+        "authenticated current input",
+        &format!("ZYNK_PANE_ID='{alias}' '{binary}' pane input --current --right-click pane"),
+    );
+    assert_eq!(status, 0);
+
+    // Observe the input policy through existing pane.read, not a new API field.
+    let release = fixture.base.join("release-mouse");
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"release");
+        }
+    }
+    let release_on_drop = Release(release.clone());
+    let capture = fixture.base.join("capture-mouse.py");
+    fs::write(
+        &capture,
+        r#"import os, select, sys, termios, tty
+from pathlib import Path
+release = Path(sys.argv[1])
+original = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    print('\x1b[?1002h\x1b[?1006hM0B_MOUSE_READY\r', flush=True)
+    while not release.exists() and release.parent.exists():
+        if select.select([0], [], [], 0.02)[0]:
+            data = os.read(0, 1024)
+            if not data: break
+            print('M0B_MOUSE_' + data.hex() + '\r', flush=True)
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, original)
+"#,
+    )
+    .unwrap();
+    for target in [&pane, &other] {
+        run_in_pane_until_ready(
+            &fixture,
+            target,
+            "mouse observer",
+            &format!("python3 '{}' '{}'", capture.display(), release.display()),
+            "M0B_MOUSE_READY",
+        );
+    }
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    command.arg("client");
+    command.env("TERM", "xterm-256color");
+    command.env("ZYNK_DISABLE_SOUND", "1");
+    command.env("XDG_CONFIG_HOME", &fixture.config_home);
+    command.env("XDG_RUNTIME_DIR", &fixture.runtime_dir);
+    command.env("ZYNK_SOCKET_PATH", &fixture.socket_path);
+    command.env("ZYNK_SQLITE_HOME", &fixture.sqlite_home);
+    command.env_remove("ZYNK_CLIENT_SOCKET_PATH");
+    command.env_remove("ZYNK_HOME");
+    command.env_remove("ZYNK_ENV");
+    command.env_remove("ZYNK_PANE_ID");
+    let child = pair.slave.spawn_command(command).unwrap();
+    register_spawned_zynk_pid(child.process_id());
+    drop(pair.slave);
+    let client = SpawnedZynk {
+        _master: pair.master,
+        child,
+    };
+    let fd = client._master.as_raw_fd().unwrap();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let mut reader = client._master.try_clone_reader().unwrap();
+    let mut writer = client._master.take_writer().unwrap();
+    let mut drain = || {
+        let mut bytes = [0; 8192];
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("client PTY drain: {error}"),
+            }
+        }
+    };
+    let log = fixture.config_home.join(app_dir()).join("zynk-server.log");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("client connected")
+    {
+        drain();
+        assert!(Instant::now() < deadline, "client did not attach");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let layout = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({
+            "id":"input-layout", "method":"pane.layout", "params":{"pane_id":pane}
+        })
+        .to_string(),
+    );
+    let position = |target: &str| {
+        let entry = layout["result"]["layout"]["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pane_id"] == target)
+            .unwrap();
+        (
+            entry["rect"]["x"].as_u64().unwrap() + 4,
+            entry["rect"]["y"].as_u64().unwrap() + 4,
+        )
+    };
+    let (x, y) = position(&pane);
+    write!(writer, "\x1b[<2;{x};{y}M\x1b[<2;{x};{y}m").unwrap();
+    writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        drain();
+        let text = pane_recent_text(&fixture.socket_path, &pane);
+        if text.contains("M0B_MOUSE_1b5b3c32") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "right-click did not reach canonical pane: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (x, y) = position(&other);
+    write!(writer, "\x1b[<2;{x};{y}M\x1b[<2;{x};{y}m").unwrap();
+    writer.flush().unwrap();
+    drain();
+    // Escape dismisses that pane's menu; a left-click provides a positive
+    // input-processing barrier before checking the right-click negative.
+    write!(writer, "\x1b\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").unwrap();
+    writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        drain();
+        let text = pane_recent_text(&fixture.socket_path, &other);
+        assert!(
+            !text.contains("M0B_MOUSE_1b5b3c32"),
+            "other pane was changed: {text}"
+        );
+        if text.contains("M0B_MOUSE_1b5b3c30") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "other pane input barrier not reached: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(release_on_drop);
+    drop(writer);
+    drop(reader);
+    drop(client);
+    stop_darwin_fixture_server(&mut fixture);
+    fixture.cleanup();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_mach_authority_is_ready_after_immediate_orderly_restart() {
+    let _lock = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "predecessor-teardown");
+    // Exercise the current owner after the original Child has handed off,
+    // matching the lease lifetime that caused the native stop.
+    let handoff = send_json(
+        &fixture.socket_path,
+        r#"{"id":"restart-handoff","method":"server.live_handoff","params":{}}"#,
+    );
+    assert!(handoff.get("error").is_none(), "{handoff}");
+    // Keep the real pane in orderly teardown after its server releases the sockets.
+    run_in_pane_until_ready(
+        &fixture,
+        &pane,
+        "predecessor ignores graceful signals",
+        "trap '' HUP TERM; printf 'M0B_RESTART_%s\\n' ARMED; /bin/sleep 30",
+        "M0B_RESTART_ARMED",
+    );
+    let stopped = run_cli(&fixture, None, &["server", "stop"]);
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    let predecessor = fixture.server.take().unwrap();
+    // Deliberately no descriptor/lease/process wait before this fresh start.
+    fixture.server = Some(spawn_server_process(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+    ));
+    let ping = send_json(
+        &fixture.socket_path,
+        r#"{"id":"immediate-restart","method":"ping","params":{}}"#,
+    );
+    let ready = ping["result"]["capabilities"]["pane_authority"]["state"] == "ready";
+    let pane = create_root_pane(&fixture.socket_path, "fresh-authority");
+    let status = run_in_pane_for_status(
+        &fixture,
+        &pane,
+        "fresh owner report-agent",
+        &in_pane_report_command(&pane, "zynk:custom", "restart-agent", None),
+    );
+    let info = pane_get(&fixture.socket_path, &pane);
+    stop_darwin_fixture_server(&mut fixture);
+    drop(predecessor);
+    fixture.cleanup();
+    assert!(
+        ready,
+        "fresh authority unavailable after orderly stop: {ping}"
+    );
+    assert_eq!(status, 0, "{info}");
+    assert_eq!(info["result"]["pane"]["agent"], "restart-agent", "{info}");
 }
 
 #[cfg(target_os = "macos")]
@@ -3072,11 +3354,7 @@ printf 'rc=%s\n' "$?"
         !outcome.contains("rc=0"),
         "a reparented reporter must not exit 0: {outcome:?}"
     );
-    if cfg!(target_os = "macos") {
-        assert!(outcome.contains("macOS cannot yet prove"), "{outcome:?}");
-    } else {
-        assert!(outcome.contains("is not inside pane"), "{outcome:?}");
-    }
+    assert!(outcome.contains("is not inside pane"), "{outcome:?}");
     assert_eq!(
         pane_session_value(&fixture.socket_path, &pane),
         None,

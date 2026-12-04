@@ -27,6 +27,7 @@ use crate::{
 const RECORD_LIMIT: u64 = 64 * 1024;
 use crate::api::authority::{MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +198,7 @@ impl NamespaceGuard {
         Ok(guard)
     }
 
-    fn acquire(socket: &Path) -> io::Result<Self> {
+    fn acquire(socket: &Path, deadline: Instant, waited: &mut Duration) -> io::Result<Self> {
         let (directory, namespace) = namespace_location(socket)?;
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -224,8 +225,26 @@ impl NamespaceGuard {
             .custom_flags(libc::O_NOFOLLOW)
             .open(directory.join("lock"))?;
         owned_regular(&lock)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            // The socket is already owned; an orderly predecessor may still
+            // hold its lease while tearing down. Never steal or unlink it.
+            let started = Instant::now();
+            std::thread::sleep(remaining.min(LEASE_RETRY_INTERVAL));
+            *waited += started.elapsed();
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
         }
         let guard = Self {
             directory,
@@ -500,8 +519,8 @@ fn recover_stale(guard: &NamespaceGuard, deadline: Instant) -> io::Result<()> {
 }
 
 impl Registration {
-    fn create(socket: &Path, deadline: Instant) -> io::Result<Self> {
-        let guard = Arc::new(NamespaceGuard::acquire(socket)?);
+    fn create(socket: &Path, deadline: Instant, waited: &mut Duration) -> io::Result<Self> {
+        let guard = Arc::new(NamespaceGuard::acquire(socket, deadline, waited)?);
         recover_stale(&guard, deadline)?;
         Self::create_under_guard(guard, deadline)
     }
@@ -1183,6 +1202,7 @@ impl AuthorityServer {
         dispatch: impl Fn(Request, AuthorityProof) -> String + Send + Sync + 'static,
     ) -> Self {
         let started = Instant::now();
+        let mut lease_wait = Duration::ZERO;
         let mut server = Self {
             registration: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1198,7 +1218,8 @@ impl AuthorityServer {
             import_image: None,
         };
         let result = (|| {
-            let mut registration = Registration::create(socket, started + SETUP_TIMEOUT)?;
+            let mut registration =
+                Registration::create(socket, started + SETUP_TIMEOUT, &mut lease_wait)?;
             let receiver = registration.register(started + SETUP_TIMEOUT)?;
             server.registration = Some(registration);
             server.parked = Some(receiver);
@@ -1211,6 +1232,7 @@ impl AuthorityServer {
         }
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
+            lease_wait_ms = lease_wait.as_millis() as u64,
             "Darwin authority setup completed"
         );
         server
@@ -1393,25 +1415,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_registration_waits_for_a_predecessor_namespace_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let predecessor =
+            NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(predecessor);
+        });
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let result = Registration::create(&socket, started + SETUP_TIMEOUT, &mut waited);
+        let elapsed = started.elapsed();
+        release.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "fresh registration refused after {elapsed:?}: {:?}",
+            result.err()
+        );
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(elapsed < SETUP_TIMEOUT, "{elapsed:?}");
+    }
+
+    #[test]
+    fn fresh_registration_refuses_a_predecessor_lease_at_the_setup_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("api.sock");
+        let predecessor =
+            NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()).unwrap();
+        let inode = predecessor.lock.metadata().unwrap().ino();
+        let budget = Duration::from_millis(150);
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let error = Registration::create(&socket, started + budget, &mut waited)
+            .err()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(elapsed >= budget, "lease refused prematurely: {elapsed:?}");
+        assert!(
+            elapsed < budget + LEASE_RETRY_INTERVAL + Duration::from_millis(100),
+            "{elapsed:?}"
+        );
+        assert!(waited >= budget - LEASE_RETRY_INTERVAL, "{waited:?}");
+        assert_eq!(predecessor.lock.metadata().unwrap().ino(), inode);
+        predecessor.validate().unwrap();
+        assert!(!predecessor.directory.join("owner.json").exists());
+    }
+
+    #[test]
     fn namespace_lock_is_exclusive_and_its_inode_survives_reopen() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
-        let guard = NamespaceGuard::acquire(&socket).unwrap();
+        let guard =
+            NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()).unwrap();
         let inode = guard.lock.metadata().unwrap().ino();
         assert_ne!(
             unsafe { libc::fcntl(guard.lock.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
         );
-        let competing = NamespaceGuard::acquire(&socket).err().unwrap();
+        let competing = NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default())
+            .err()
+            .unwrap();
         assert_eq!(competing.kind(), io::ErrorKind::WouldBlock);
-        let other = NamespaceGuard::acquire(&root.path().join("other.sock")).unwrap();
+        let other = NamespaceGuard::acquire(
+            &root.path().join("other.sock"),
+            Instant::now(),
+            &mut Duration::default(),
+        )
+        .unwrap();
         assert_ne!(guard.namespace, other.namespace);
         drop(guard);
         // An aggregate cargo-test process can fork concurrently. Its child
         // inherits the held OFD until exec closes this CLOEXEC descriptor.
         let started = Instant::now();
         let reopened = loop {
-            match NamespaceGuard::acquire(&socket) {
+            match NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()) {
                 Ok(guard) => break guard,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -1430,7 +1511,12 @@ mod tests {
     fn namespace_guard_refuses_a_replaced_directory_without_following_it() {
         let root = tempfile::tempdir().unwrap();
         let foreign = tempfile::tempdir().unwrap();
-        let guard = NamespaceGuard::acquire(&root.path().join("api.sock")).unwrap();
+        let guard = NamespaceGuard::acquire(
+            &root.path().join("api.sock"),
+            Instant::now(),
+            &mut Duration::default(),
+        )
+        .unwrap();
         fs::rename(&guard.directory, root.path().join("held")).unwrap();
         std::os::unix::fs::symlink(foreign.path(), &guard.directory).unwrap();
         assert_eq!(
@@ -1444,7 +1530,8 @@ mod tests {
     fn handoff_guard_requires_the_locked_description_not_merely_the_same_inode() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
-        let guard = NamespaceGuard::acquire(&socket).unwrap();
+        let guard =
+            NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()).unwrap();
         let separate = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1459,14 +1546,17 @@ mod tests {
             NamespaceGuard::from_handoff(&socket, guard.lock.try_clone().unwrap()).unwrap();
         drop(guard);
         assert_eq!(
-            NamespaceGuard::acquire(&socket).err().unwrap().kind(),
+            NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default())
+                .err()
+                .unwrap()
+                .kind(),
             io::ErrorKind::WouldBlock
         );
         inherited.validate().unwrap();
         drop(inherited);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match NamespaceGuard::acquire(&socket) {
+            match NamespaceGuard::acquire(&socket, Instant::now(), &mut Duration::default()) {
                 Ok(_) => break,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
@@ -1482,7 +1572,12 @@ mod tests {
     fn stale_recovery_refuses_live_or_foreign_records_without_touching_them() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
-        let registration = Registration::create(&socket, Instant::now() + SETUP_TIMEOUT).unwrap();
+        let registration = Registration::create(
+            &socket,
+            Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
+        )
+        .unwrap();
         let descriptor = registration.guard.directory.join("owner.json");
         let original = fs::read(&descriptor).unwrap();
         let error = recover_stale(&registration.guard, Instant::now() + SETUP_TIMEOUT).unwrap_err();
@@ -1504,6 +1599,7 @@ mod tests {
         let registration = Registration::create(
             &root.path().join("api.sock"),
             Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
         )
         .unwrap();
         let record = &registration.record;
@@ -1550,6 +1646,7 @@ mod tests {
         let registration = Registration::create(
             &root.path().join("api.sock"),
             Instant::now() + SETUP_TIMEOUT,
+            &mut Duration::default(),
         )
         .unwrap();
         for (prefix, description) in [("user", "uid"), ("gui", "user gui")] {
