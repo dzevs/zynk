@@ -9162,3 +9162,35 @@ ui.sound.agents.muse and ui.sound.agents.letta exactly as introduced in
 af7b4677, consistent with the existing per-agent sound settings. Unset keys
 remain AgentSoundSetting::Default; default behavior is unchanged. No corrective
 commit or history rewrite is required. The existing CHANGELOG/SPEC text matches.
+
+A2 baseline, Hermes YAML edits (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D5: adapt `981fe83c` and `a9711f65` in the existing
+targeted YAML sequence editor. Preserve quoted flow items, comments, actual
+mapping/list indentation, direct-item boundaries and anchor/tag properties.
+Do not treat disabled or nested collections as an enabled list, delete
+continuations belonging to another item, or turn the last removed item into
+a null node. Repeating installation/removal preserves the result. Retain the
+fork's generic plugin_name parameter and legacy-name cleanup instead of the
+upstream constant-only signature; a dedicated test preserves the current
+managed entry and disabled sibling while removing the named legacy member.
+Twenty-one added tests cover the pinned tables and generic-name adaptation;
+the focused red also runs three existing Hermes launcher controls. No managed
+asset is changed or bumped. Config publication/metadata is still owned by the
+separate approved D9 increment, not claimed by these pure edit tests. CHANGELOG
+and SPEC describe only the supported sequence forms, not a general YAML parser.
+The new test module carries its notice and NOTICE entry; existing modified paths
+retain theirs. No dependency, hook trust/class, process cadence, wire or schema
+change is introduced.
+
+A2 process-facts fixture hardening (IMPLEMENTED / PENDING VERIFICATION), under
+the approved bounded check-stop disposition: the Linux Codex facts test waits
+for a one-byte userspace marker from its own child before inspecting that
+child once. The captured red had an empty cmdline while the child was running
+and its argument/environment bounds were not initialized; a returned spawn
+was not a readiness proof. Preserve explicit argv[0], the principal/parent and
+stale-generation assertions, and the two-key environment-hint checks. A private
+duplex socket replaces timing assumptions, bounded by the previous child's
+30-second lifetime. Normal cleanup is cooperative; assertion failure uses an
+owned Child kill-and-wait guard. No process reader, authority rule, production
+retry, timeout, signal group, public behavior or dependency is changed. The
+diagnostic instrumentation and raw records remain outside the committed tree.

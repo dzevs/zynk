@@ -1040,6 +1040,11 @@ Claude installation matches only startup/resume/clear/compact/fork SessionStart 
 removes only its owned wildcard command and preserves unrelated handlers and formatting. Grok's
 `new` source may repoint an established same-owner session, not take over a different owner. Existing
 sequence fences and receipt classifications remain, including Grok's unverified receipt admission.
+Hermes config edits support flat `plugins` and mapped `plugins.enabled` block/flow sequences,
+including indentless forms. They retain raw quoted scalars, header/following comments, node properties
+and unrelated siblings. Membership is scoped to direct enabled items, not `disabled` or nested
+collections; removing the final managed entry leaves an empty sequence. Repeated operations are
+idempotent. The existing legacy-plugin-name cleanup remains scoped to its supplied name.
 
 ### Worktree removal retry
 

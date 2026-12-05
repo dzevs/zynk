@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Hermes configuration edits preserve supported inline and indentless plugin lists, quoting,
+  comments, node properties and unrelated siblings. Uninstall removes only direct matching
+  enabled entries and keeps empty sequences valid; repeated install/uninstall is idempotent.
 - The Claude session hook ignores Cursor payloads and non-SessionStart events. Grok reports the
   session-start source while retaining its environment-session precedence and identity-only payload.
 - Claude installation scopes SessionStart to native startup/resume/clear/compact/fork sources,

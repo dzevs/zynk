@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use portable_pty::CommandBuilder;
 use serde_json::{json, Map, Value};
 
+mod a2_hermes;
+
 #[test]
 fn apply_pane_base_env_exports_zynk_socket_path() {
     // The base env every spawned pane receives carries the Zynk-branded
