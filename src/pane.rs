@@ -77,6 +77,24 @@ fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
     // when the remote side lacks matching terminfo entries.
     cmd.env("TERM", PANE_TERM);
     cmd.env("COLORTERM", PANE_COLORTERM);
+    cmd.env("TERM_PROGRAM", "zynk");
+    cmd.env("TERM_PROGRAM_VERSION", crate::build_info::version());
+    for key in [
+        "ITERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "WEZTERM_PANE",
+        "KITTY_WINDOW_ID",
+        "WT_SESSION",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+    ] {
+        cmd.env_remove(key);
+    }
 }
 
 /// Codex exports its active thread id to child processes. A pane spawned from
@@ -139,16 +157,22 @@ impl PaneLaunchEnv {
 /// the host-protocol "running inside the multiplexer" flag (`ZYNK_ENV`, ADR
 /// 0010), the Zynk base env (`ZYNK_SOCKET_PATH`), and — when the launch env
 /// carries an identity — the `ZYNK_WORKSPACE_ID`/`ZYNK_TAB_ID`/`ZYNK_PANE_ID`
-/// triple so hooks know which pane they belong to. It also scrubs
-/// [`CODEX_THREAD_ID_ENV_VAR`] and [`CODEX_SESSION_ID_ENV_VAR`] so a nested
-/// codex session cannot inherit either outer-session hint.
+/// triple so hooks know which pane they belong to. Inherited agent nesting/session
+/// markers are removed before the already-supported explicit overrides.
 fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
-    // A codex session nested inside another codex session inherits the outer
-    // `CODEX_THREAD_ID`. The codex hook asset compares that env var against the
-    // session id in its own hook payload and stays silent when they differ, so a
-    // pane spawned from inside a codex session must not carry the outer id in.
-    cmd.env_remove(CODEX_THREAD_ID_ENV_VAR);
-    cmd.env_remove(CODEX_SESSION_ID_ENV_VAR);
+    // A fresh pane is not a child agent of the process that launched this server.
+    // Explicit launch env below can opt back into an intentional child session.
+    for key in [
+        CODEX_THREAD_ID_ENV_VAR,
+        CODEX_SESSION_ID_ENV_VAR,
+        "OMPCODE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
     for (key, value) in &launch_env.extra {
         cmd.env(key, value);
     }
@@ -4230,6 +4254,141 @@ mod tests {
         }
 
         assert_eq!(runtime.foreground_cwd(), Some(expected));
+    }
+
+    #[test]
+    fn a2_pane_environment_clears_outer_terminal_handles() {
+        use std::ffi::OsStr;
+        let keys = [
+            "ITERM_SESSION_ID",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "WEZTERM_PANE",
+            "KITTY_WINDOW_ID",
+            "WT_SESSION",
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "ZELLIJ_PANE_ID",
+        ];
+        let mut command = CommandBuilder::new("shell");
+        for key in keys {
+            command.env(key, "outer-terminal");
+        }
+        command.env("TERM_PROGRAM", "outer-program");
+        command.env("TERM_PROGRAM_VERSION", "outer-version");
+        apply_pane_terminal_env(&mut command);
+        let retained: Vec<_> = keys
+            .into_iter()
+            .filter(|key| command.get_env(key).is_some())
+            .collect();
+        assert!(
+            retained.is_empty(),
+            "outer terminal handles retained: {retained:?}"
+        );
+        assert_eq!(command.get_env("TERM"), Some(OsStr::new(PANE_TERM)));
+        assert_eq!(
+            command.get_env("COLORTERM"),
+            Some(OsStr::new(PANE_COLORTERM))
+        );
+        assert_eq!(command.get_env("TERM_PROGRAM"), Some(OsStr::new("zynk")));
+        assert_eq!(
+            command.get_env("TERM_PROGRAM_VERSION"),
+            Some(OsStr::new(&crate::build_info::version()))
+        );
+    }
+
+    #[test]
+    fn a2_pane_environment_clears_outer_agent_markers_but_not_credentials() {
+        use std::ffi::OsStr;
+        let keys = [
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "OMPCODE",
+            "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ];
+        let kept = [
+            ("ANTHROPIC_API_KEY", "not-a-real-api-key"),
+            ("LC_ALL", "C"),
+            ("DISPLAY", ":42"),
+            ("WAYLAND_DISPLAY", "wayland-fixture"),
+            ("SSH_CONNECTION", "fixture-connection"),
+        ];
+        let mut command = CommandBuilder::new("shell");
+        for key in keys {
+            command.env(key, "outer-session");
+        }
+        for (key, value) in kept {
+            command.env(key, value);
+        }
+        apply_pane_launch_env(&mut command, &PaneLaunchEnv::default());
+        let retained: Vec<_> = keys
+            .into_iter()
+            .filter(|key| command.get_env(key).is_some())
+            .collect();
+        assert!(
+            retained.is_empty(),
+            "outer agent markers retained: {retained:?}"
+        );
+        for (key, value) in kept {
+            assert_eq!(command.get_env(key), Some(OsStr::new(value)), "{key}");
+        }
+    }
+
+    #[test]
+    fn a2_pane_environment_keeps_explicit_overrides_before_reserved_identity() {
+        use std::ffi::OsStr;
+        let overridden = [
+            ("CLAUDE_CODE_CHILD_SESSION", "1"),
+            ("CLAUDE_CODE_SESSION_ID", "intentional-child"),
+            (
+                "CLAUDE_CODE_MESSAGING_TOKEN",
+                "intentional-child-capability",
+            ),
+            ("CODEX_THREAD_ID", "intentional-thread"),
+            ("CODEX_SESSION_ID", "intentional-thread"),
+            ("ITERM_SESSION_ID", "intentional-terminal"),
+            ("TERM_PROGRAM", "explicit-terminal"),
+        ];
+        let extra = overridden
+            .into_iter()
+            .chain([
+                ("ZYNK_ENV", "spoof"),
+                ("ZYNK_SOCKET_PATH", "/unrelated.sock"),
+                ("ZYNK_PANE_ID", "other-pane"),
+                ("ZYNK_TAB_ID", "other-tab"),
+                ("ZYNK_WORKSPACE_ID", "other-workspace"),
+            ])
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        let launch = PaneLaunchEnv::from_extra(extra).with_identity(
+            "w9".into(),
+            "w9:t7".into(),
+            "w9:p8".into(),
+        );
+        let mut command = CommandBuilder::new("shell");
+        apply_pane_terminal_env(&mut command);
+        apply_pane_launch_env(&mut command, &launch);
+        for (key, value) in overridden {
+            assert_eq!(command.get_env(key), Some(OsStr::new(value)), "{key}");
+        }
+        for (key, value) in [
+            ("ZYNK_ENV", "1"),
+            ("ZYNK_WORKSPACE_ID", "w9"),
+            ("ZYNK_TAB_ID", "w9:t7"),
+            ("ZYNK_PANE_ID", "w9:p8"),
+        ] {
+            assert_eq!(command.get_env(key), Some(OsStr::new(value)), "{key}");
+        }
+        assert_eq!(
+            command.get_env("ZYNK_SOCKET_PATH"),
+            Some(crate::api::socket_path().as_os_str())
+        );
     }
 
     #[test]

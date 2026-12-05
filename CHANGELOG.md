@@ -12,6 +12,10 @@
 - Agent information adds optional `completion_seq` independently of whether a pane was viewed.
   Initial idle, startup permission prompts and session changes no longer appear as finished work;
   genuine completion keeps the existing panel, green +N, attention and notification behavior.
+- New panes identify `TERM_PROGRAM` as zynk and clear inherited outer-terminal handles and agent
+  nesting/session markers, including `CLAUDE_CODE_MESSAGING_TOKEN`. API credentials, locale,
+  display and SSH policy remain intact; supported explicit launch overrides still precede the
+  protected Zynk pane-identity injection.
 - ADR 0017 specifies Darwin's caller-bound Mach transport with 1 MiB requests and 8 MiB replies.
   Oversized replies refuse with `response_too_large` and actual/limit byte counts, without truncation or
   Unix-authority fallback; mutating calls must establish the reply budget before applying changes.

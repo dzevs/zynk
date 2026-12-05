@@ -9646,3 +9646,20 @@ seeded Working directly. Observe Pi Working before its existing Idle, and pin
 the Finished-toast precondition before clicking. Its exact geometry, focus,
 Terminal-mode and last-pane assertions stay unchanged. Include input, UI and
 App view tests in both native parity sets. No production or timeout change.
+
+A2 Major M-E / D14 (IMPLEMENTED / PENDING VERIFICATION), adapting `8ac95427`:
+scrub exactly the twelve inherited outer-terminal handles and seven agent/session
+markers from the approved table at pane launch. Both Codex hint keys stay removed;
+CLAUDE_CODE_MESSAGING_TOKEN is deliberately not inherited as a parent-session
+capability. Set TERM_PROGRAM=zynk with the build version. Keep TERM/COLORTERM,
+unrelated credentials, locale/display/SSH behavior, explicit launch overrides,
+and the later protected Zynk identity injection unchanged. No periodic scan or
+new process-authority rule. Linux and Darwin share the same launch transformation.
+
+The environment table has independent literal tests, an explicit-override/reserved-
+identity control and a real owned Codex pane under a marker-bearing parent server.
+The latter calls the actual shipped SessionStart asset from a real pane descendant,
+without stripping hints in the test, and reads only the declared fixture keys.
+Retain the existing full shell-hook identity/receipt-class table and native Codex
+contradiction controls. Share its unchanged owned passive-agent C fixture with
+the new test; no hook asset, trust policy, timeout or arbitrary command is added.

@@ -125,6 +125,14 @@ fn spawn_fixture_with_peer_trust(trust: PeerTrust) -> Fixture {
 }
 
 fn spawn_fixture_with_session(trust: PeerTrust, session: Option<&Value>) -> Fixture {
+    spawn_fixture_with_session_and_env(trust, session, &[])
+}
+
+fn spawn_fixture_with_session_and_env(
+    trust: PeerTrust,
+    session: Option<&Value>,
+    extra_env: &[(&str, &str)],
+) -> Fixture {
     let base = unique_base();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -148,13 +156,24 @@ fn spawn_fixture_with_session(trust: PeerTrust, session: Option<&Value>) -> Fixt
         .unwrap();
     }
 
-    let server = spawn_server_process(
-        &config_home,
-        &runtime_dir,
-        &socket_path,
-        &sqlite_home,
-        trust,
-    );
+    let server = if extra_env.is_empty() {
+        spawn_server_process(
+            &config_home,
+            &runtime_dir,
+            &socket_path,
+            &sqlite_home,
+            trust,
+        )
+    } else {
+        spawn_server_process_with_env(
+            &config_home,
+            &runtime_dir,
+            &socket_path,
+            &sqlite_home,
+            trust,
+            extra_env,
+        )
+    };
 
     Fixture {
         base,
@@ -3776,12 +3795,9 @@ sys.stderr.buffer.write(result.stderr)
     );
 }
 
-#[test]
-fn shipped_shell_hooks_preserve_native_identity_and_receipt_admission() {
-    let _guard = test_lock();
-    let mut fixture = spawn_untrusted_fixture();
-    let source = fixture.base.join("passive-agent.c");
-    let executable = fixture.base.join("passive-agent");
+fn compile_owned_passive_agent(base: &Path, name: &str) -> PathBuf {
+    let source = base.join(format!("{name}.c"));
+    let executable = base.join(name);
     // An owned image exposes real argv (including Codex flags), without depending on
     // the process facts macOS exposes for a protected system executable.
     fs::write(
@@ -3810,6 +3826,146 @@ int main(void) {
         .output()
         .unwrap();
     assert!(compiled.status.success(), "{compiled:?}");
+    executable
+}
+
+#[test]
+fn a2_new_pane_environment_supports_a_fresh_real_codex_session_start() {
+    let _guard = test_lock();
+    let removed = [
+        "ITERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "WEZTERM_PANE",
+        "KITTY_WINDOW_ID",
+        "WT_SESSION",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_PANE_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "OMPCODE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+    ];
+    let kept = [
+        ("ANTHROPIC_API_KEY", "not-a-real-api-key"),
+        ("LC_ALL", "C"),
+        ("DISPLAY", ":42"),
+        ("WAYLAND_DISPLAY", "wayland-fixture"),
+        ("SSH_CONNECTION", "fixture-connection"),
+    ];
+    let mut environment: Vec<_> = removed
+        .into_iter()
+        .map(|key| (key, "outer-session"))
+        .collect();
+    environment.extend(kept);
+    environment.extend([
+        ("TERM_PROGRAM", "outer-program"),
+        ("TERM_PROGRAM_VERSION", "outer-version"),
+    ]);
+    let fixture = spawn_fixture_with_session_and_env(PeerTrust::Real, None, &environment);
+    let pane = create_root_pane(&fixture.socket_path, "fresh-codex");
+    support::pane_authority::prepare_integration_driver(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
+    );
+    let executable = compile_owned_passive_agent(&fixture.base, "codex");
+    run_in_pane_until_ready(
+        &fixture,
+        &pane,
+        "fresh Codex",
+        &format!(
+        "stty -echo 2>/dev/null; printf '__zynk''_fresh_codex_ready__\\n'; '{}' --no-daemon --yolo",
+        executable.display()
+    ),
+        "__zynk_fresh_codex_ready__",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = pane_get(&fixture.socket_path, &pane);
+        if got["result"]["pane"]["agent"] == "codex" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "owned Codex not detected: {got}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let keys: Vec<_> = removed
+        .into_iter()
+        .chain(kept.into_iter().map(|(key, _)| key))
+        .chain(["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"])
+        .collect();
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/integration/assets/codex/zynk-agent-state.sh");
+    let payload = serde_json::json!({
+        "hook_event_name":"SessionStart", "session_id":"fresh-inner-session", "source":"startup",
+        "transcript_path":fixture.base.join("inner-session.jsonl"),
+    });
+    let output = support::pane_authority::integration_from_pane(
+        &fixture.socket_path,
+        &pane,
+        "python3",
+        r#"import json, os, subprocess, sys
+selected = {key: os.environ.get(key) for key in json.loads(sys.argv[1])}
+hook = subprocess.run(['/bin/sh', sys.argv[2], 'session'], input=sys.argv[3].encode(),
+                      capture_output=True, env=dict(os.environ), timeout=4)
+print(json.dumps({'selected': selected, 'hook_rc': hook.returncode,
+                  'hook_stdout': hook.stdout.decode(), 'hook_stderr': hook.stderr.decode()}))
+"#,
+        &[
+            &serde_json::to_string(&keys).unwrap(),
+            asset.to_str().unwrap(),
+            &payload.to_string(),
+        ],
+    );
+    let identity = pane_get(&fixture.socket_path, &pane);
+    let whoami = run_cli(&fixture, Some(&pane), &["whoami", "--json"]);
+    let version = run_cli(&fixture, None, &["--version"]);
+    fixture.cleanup();
+    assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+    let result: Value = serde_json::from_str(&output.stdout).unwrap();
+    for key in removed {
+        assert!(
+            result["selected"][key].is_null(),
+            "outer {key} retained: {result}"
+        );
+    }
+    for (key, value) in kept {
+        assert_eq!(result["selected"][key], value, "{key}: {result}");
+    }
+    assert_eq!(result["selected"]["TERM"], "xterm-256color");
+    assert_eq!(result["selected"]["COLORTERM"], "truecolor");
+    assert_eq!(result["selected"]["TERM_PROGRAM"], "zynk");
+    assert_eq!(version.code, 0, "{}", version.stderr);
+    assert_eq!(
+        result["selected"]["TERM_PROGRAM_VERSION"].as_str(),
+        version.stdout.split_whitespace().nth(1)
+    );
+    assert_eq!(result["hook_rc"], 0, "{result}");
+    assert_eq!(result["hook_stdout"], "");
+    assert_eq!(result["hook_stderr"], "");
+    assert_eq!(
+        identity["result"]["pane"]["agent_session"]["value"], "fresh-inner-session",
+        "{identity}"
+    );
+    assert_eq!(whoami.code, 0, "{}", whoami.stderr);
+    assert_eq!(
+        parse_outcome(&whoami)["agent_session"]["value"],
+        "fresh-inner-session"
+    );
+}
+
+#[test]
+fn shipped_shell_hooks_preserve_native_identity_and_receipt_admission() {
+    let _guard = test_lock();
+    let mut fixture = spawn_untrusted_fixture();
+    let executable = compile_owned_passive_agent(&fixture.base, "passive-agent");
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/integration/assets");
     let mut failures = Vec::new();
     let mut codex_pane = None;

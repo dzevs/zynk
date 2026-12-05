@@ -219,6 +219,17 @@ presentation cannot arm it. Missing or null completion fields decode as absent, 
 ignore the additive field. The fork's green +N, panel style, attention policy and viewing rules remain;
 neither sequence supplies readiness, identity, receipt authority or a DB mutation.
 
+Fresh panes set `TERM_PROGRAM=zynk` and `TERM_PROGRAM_VERSION` to the build version, retaining
+`TERM=xterm-256color` and `COLORTERM=truecolor`. At launch, clear inherited outer-terminal handles
+`ITERM_SESSION_ID`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, `WEZTERM_PANE`, `KITTY_WINDOW_ID`,
+`WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`.
+Also clear inherited `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `OMPCODE`, `CLAUDECODE`,
+`CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_MESSAGING_TOKEN`.
+The last key is a parent child-session capability, not an API credential for a fresh pane.
+Preserve unrelated credentials, locale, display variables and existing SSH policy. Supported explicit
+launch environment is applied afterwards, then the existing protected Zynk identity/base variables.
+An explicit intentional child-session override remains possible; environment never grants authority.
+
 `zynk agent wait <name> [--until|--status <state>]... [--timeout <ms>]` resolves once, pins the terminal,
 and completes on observed Idle, Done, or Blocked. `--status` is an alias of `--until` on `agent wait` only;
 either spelling can repeat and the requested states use any-of semantics. `agent prompt` does not accept the
