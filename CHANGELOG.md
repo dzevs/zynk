@@ -19,6 +19,8 @@
 
 **Fixed**
 
+- Refused background-check worker launches leave the server running and keep the existing
+  check schedule, without a synchronous fallback or changes to update/manifest policy.
 - Git refresh recovers from a refused worker launch or an unwinding worker panic, clearing
   in-flight state without dropping pending discovery. Failed work retries at the existing interval,
   including headless startup; a full event queue cannot force synchronous Git work in the app loop.

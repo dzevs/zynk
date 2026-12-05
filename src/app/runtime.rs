@@ -617,7 +617,9 @@ impl App {
         }
 
         let update_tx = self.event_tx.clone();
-        std::thread::spawn(move || crate::update::auto_update(update_tx));
+        let _ = super::spawn_background_check("zynk-update-check", move || {
+            crate::update::auto_update(update_tx)
+        });
     }
 
     pub(crate) fn run_agent_manifest_update_check(&mut self) {
@@ -629,7 +631,9 @@ impl App {
         self.next_agent_manifest_update_check = Some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL);
 
         let manifest_update_tx = self.event_tx.clone();
-        std::thread::spawn(move || crate::detect::manifest_update::auto_update(manifest_update_tx));
+        let _ = super::spawn_background_check("zynk-manifest-check", move || {
+            crate::detect::manifest_update::auto_update(manifest_update_tx)
+        });
     }
 
     pub(crate) fn next_loop_deadline(&self, now: Instant, needs_render: bool) -> Option<Instant> {

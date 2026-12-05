@@ -251,6 +251,19 @@ fn background_update_check_enabled(no_session: bool, check_enabled: bool) -> boo
     auto_updates_enabled(no_session) && check_enabled
 }
 
+fn spawn_background_check<F>(name: &str, check: F) -> Option<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    match crate::thread_spawn::spawn_named(name, check) {
+        Ok(worker) => Some(worker),
+        Err(err) => {
+            tracing::warn!(name, %err, "failed to spawn background check; retaining the existing schedule");
+            None
+        }
+    }
+}
+
 fn load_plugin_registry(no_session: bool) -> crate::app::state::InstalledPluginRegistry {
     if no_session {
         return std::collections::HashMap::new();
@@ -770,11 +783,13 @@ impl App {
             background_update_check_enabled(no_session, config.update.manifest_check);
         if version_check_enabled {
             let update_tx = event_tx.clone();
-            std::thread::spawn(move || crate::update::auto_update(update_tx));
+            let _ = spawn_background_check("zynk-update-check", move || {
+                crate::update::auto_update(update_tx)
+            });
         }
         if manifest_check_enabled {
             let manifest_update_tx = event_tx.clone();
-            std::thread::spawn(move || {
+            let _ = spawn_background_check("zynk-manifest-check", move || {
                 crate::detect::manifest_update::auto_update(manifest_update_tx)
             });
         }
@@ -3382,6 +3397,78 @@ mod tests {
     fn unit_app_construction_does_not_reload_bundled_manifests() {
         let app = test_app();
         assert!(app.state.agent_manifest_summaries.is_empty());
+    }
+
+    fn a2_refused_background_check(name: &str) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let called = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct OwnedWork(Arc<AtomicUsize>);
+        impl Drop for OwnedWork {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let owned = OwnedWork(dropped.clone());
+        let worker_called = called.clone();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let worker = spawn_background_check(name, move || {
+            worker_called.fetch_add(1, Ordering::SeqCst);
+            drop(owned);
+        });
+        crate::thread_spawn::test_hook::fail_next_spawns(0);
+        let refused = worker.is_none();
+        if let Some(worker) = worker {
+            worker.join().unwrap();
+        }
+        assert!(refused, "refused worker was launched");
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a2_background_version_check_spawn_failure_drops_only_owned_work() {
+        a2_refused_background_check("zynk-update-check");
+    }
+
+    #[test]
+    fn a2_background_manifest_check_spawn_failure_drops_only_owned_work() {
+        a2_refused_background_check("zynk-manifest-check");
+    }
+
+    #[test]
+    fn a2_background_check_runs_once_off_the_app_thread() {
+        for name in ["zynk-update-check", "zynk-manifest-check"] {
+            let owner = std::thread::current().id();
+            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let worker_called = called.clone();
+            spawn_background_check(name, move || {
+                assert_ne!(std::thread::current().id(), owner);
+                worker_called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+            assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a2_background_checks_keep_debug_and_no_session_refusals() {
+        for no_session in [false, true] {
+            let mut app = test_app();
+            app.no_session = no_session;
+            app.update_version_check_enabled = true;
+            app.update_manifest_check_enabled = true;
+            app.next_auto_update_check = Some(Instant::now());
+            app.next_agent_manifest_update_check = Some(Instant::now());
+            crate::thread_spawn::test_hook::fail_next_spawns(1);
+            app.run_auto_update_check();
+            app.run_agent_manifest_update_check();
+            assert!(app.next_auto_update_check.is_none());
+            assert!(app.next_agent_manifest_update_check.is_none());
+            assert!(crate::thread_spawn::spawn_named("refusal-control", || {}).is_err());
+        }
     }
 
     fn unique_temp_path(name: &str) -> std::path::PathBuf {

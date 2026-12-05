@@ -9369,3 +9369,15 @@ The callback parameter only replaces owned Git work in tests; production passes
 the original refresh function. Aborting panics are not claimed recoverable.
 No platform, plugin, updater, identity, interval, dependency or lock change is
 included. Other D21 sites remain separate increments, not implicitly complete.
+
+A2 baseline, background-check launch reliability (IMPLEMENTED / PENDING
+VERIFICATION), under operator D21 and `3d9d2b18`: both initial and periodic
+version/agent-manifest check sites share the existing fallible named-worker
+launcher, warning and dropping only their owned work on refusal. Keep the
+pre-existing enable predicates, no-session/debug refusal, periodic deadlines,
+updater fail-closed behavior and explicit manifest opt-in policy. No check is
+run synchronously on failure. Tests inject a refused launch for each worker
+kind, pin exactly-once owned cleanup and no execution, and characterize an
+accepted off-app-thread launch plus unchanged disabled-path behavior. No
+network is used by the test callbacks; no release/update implementation,
+wire, environment contract, timeout, dependency or lock file is changed.
