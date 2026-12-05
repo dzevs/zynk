@@ -8839,3 +8839,18 @@ also moves the existing pinned tempfile dependency from Darwin-only to shared
 normal dependencies in `Cargo.toml`; `Cargo.lock` is unchanged. No clipboard or
 child-cleanup change is included; WARDEN-A1-002 remains a follow-up for their next
 change. `CHANGELOG.md` and `docs/zynk/SPEC.md` record the history behavior.
+
+A2 baseline, default inbox (IMPLEMENTED / PENDING VERIFICATION), 2026-12-05,
+under Gate-1 `msg_616c0c92893351b7` and operator D1: fork-owned read scoping in
+`src/cli/native.rs` and `src/zynk/inbox.rs`. The live lookup retains existing
+Codex-hint validation, then requires the pane's stable terminal anchor. The
+default query selects that terminal in the active namespace without a label
+fallback; explicit `--agent` keeps its label-wide database-only behavior.
+Unanchored legacy rows remain available through the explicit selector, not
+the default. `tests/zynk_native_cli.rs` uses three real pane descendants with
+distinct Pi sessions to pin verdict isolation, closed peers, legacy anchors,
+namespace scope, pure body and zero query delivery writes. `tests/cli_wrapper.rs`
+pins missing/malformed terminal refusal. No wire field, identity class, DB
+migration or receipt rule changes. ADR 0018 is the preceding first commit;
+README, CHANGELOG and SPEC document the approved difference. No upstream bytes
+are added by this fork-owned selector change.

@@ -984,6 +984,14 @@ recorded attempt reaches the existing Failed append and F4 error; healthy-databa
 no Submitted/Received. The attempt itself creates no Submitted event. Existing append failures are not made
 durably successful by this guard.
 
+Default `zynk inbox` selects messages by that live pane's stable `terminal_id` in the active socket namespace,
+not by its agent label or compact pane number. Missing or malformed terminal identity refuses without a
+label-wide fallback. Legacy participants without a terminal anchor do not enter the default result. Explicit
+`--agent NAME` keeps the label-wide, database-only view, including closed peers and unanchored legacy rows.
+Two Pi helpers in the same swarm therefore do not see each other's verdicts by default. This read selection
+does not change participant keys, identity checks, DB schema or explicit-query access, and writes no delivery
+events (ADR 0018).
+
 Direct status, explicit live handoff and direct server stop bypass the guard for
 recovery; they are not invoked automatically. Low-level API and direct binary
 clients remain separate. Ping and operation are not an atomic version lock:

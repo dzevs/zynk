@@ -777,6 +777,110 @@ fn native_inbox_lists_addressed_messages_read_only() {
     fixture.cleanup();
 }
 
+#[test]
+fn a2_inbox_default_keeps_same_label_helpers_result_blind() {
+    let _guard = test_lock();
+    let fixture = spawn_fixture();
+    let first = create_root_pane(&fixture.socket_path, "pi-swarm");
+    let second = split_pane(&fixture.socket_path, &first);
+    let legacy = split_pane(&fixture.socket_path, &first);
+    let mut messages = Vec::new();
+    for (pane, session, body) in [
+        (&first, "pi-helper-first", "first helper verdict"),
+        (&second, "pi-helper-second", "second helper verdict"),
+        (&legacy, "pi-helper-legacy", "legacy unanchored verdict"),
+    ] {
+        report_agent_session(&fixture.socket_path, pane, "pi", session);
+        let sent = native_send(&fixture, None, pane, body);
+        assert_eq!(sent["result"], "ok", "{sent}");
+        assert_eq!(sent["delivery_status"], "submitted", "{sent}");
+        messages.push(sent["message_id"].as_str().unwrap().to_string());
+    }
+    sqlite_runtime().block_on(async {
+        let mut conn = open_test_db(&fixture).await;
+        sqlx::query("UPDATE conversation_participants SET terminal_id = NULL WHERE id = (SELECT to_participant_id FROM messages WHERE id = ?)")
+            .bind(&messages[2])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    });
+    let before = delivery_events_count(&fixture);
+    for (pane, message) in [(&first, &messages[0]), (&second, &messages[1])] {
+        let output = run_cli(&fixture, Some(pane), &["inbox", "--json"]);
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        let inbox = parse_outcome(&output);
+        assert_eq!(inbox["agent"], "pi", "{inbox}");
+        let found = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["message_id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [message.as_str()],
+            "other Pi verdict exposed: {inbox}"
+        );
+    }
+    let closed = send_json(
+        &fixture.socket_path,
+        &serde_json::json!({"id":"close-peer", "method":"pane.close", "params":{"pane_id":second}})
+            .to_string(),
+    );
+    assert!(closed.get("error").is_none(), "{closed}");
+    let after_close = parse_outcome(&run_cli(&fixture, Some(&first), &["inbox", "--json"]));
+    assert_eq!(after_close["count"], 1, "{after_close}");
+    assert_eq!(after_close["messages"][0]["message_id"], messages[0]);
+
+    // Historical compact IDs can differ after a layout move/restore; the terminal is the key.
+    sqlite_runtime().block_on(async {
+        let mut conn = open_test_db(&fixture).await;
+        sqlx::query("UPDATE conversation_participants SET pane_id = 'w99:p99' WHERE id = (SELECT to_participant_id FROM messages WHERE id = ?)")
+            .bind(&messages[0])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    });
+    let remapped = parse_outcome(&run_cli(&fixture, Some(&first), &["inbox", "--json"]));
+    assert_eq!(remapped["messages"][0]["message_id"], messages[0]);
+    assert_eq!(remapped["count"], 1, "{remapped}");
+
+    let label_wide = parse_outcome(&run_cli(
+        &fixture,
+        None,
+        &["inbox", "--agent", "pi", "--json"],
+    ));
+    assert_eq!(label_wide["count"], 3, "{label_wide}");
+    for message in &messages {
+        assert!(label_wide["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message_id"] == *message));
+    }
+    let namespace = fixture.socket_path.to_string_lossy().into_owned();
+    for scope in ["other-socket-namespace", &namespace] {
+        sqlite_runtime().block_on(async {
+            let mut conn = open_test_db(&fixture).await;
+            sqlx::query("UPDATE messages SET socket_namespace = ? WHERE id = ?")
+                .bind(scope)
+                .bind(&messages[0])
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        });
+        let inbox = parse_outcome(&run_cli(&fixture, Some(&first), &["inbox", "--json"]));
+        assert_eq!(inbox["count"], usize::from(scope == namespace), "{inbox}");
+    }
+    assert_eq!(stored_body(&fixture, &messages[0]), "first helper verdict");
+    assert_eq!(
+        before,
+        delivery_events_count(&fixture),
+        "inbox wrote delivery events"
+    );
+    fixture.cleanup();
+}
+
 // ----------------------------------------------------------------------------
 // 7. `whoami` composes hook-authoritative identity from the caller's pane.
 // ----------------------------------------------------------------------------

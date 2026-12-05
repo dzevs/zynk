@@ -7057,6 +7057,39 @@ fn m835_explicit_inbox_agent_remains_database_only_on_a_mismatched_socket() {
 }
 
 #[test]
+fn a2_inbox_default_refuses_missing_or_malformed_terminal_without_label_fallback() {
+    for terminal in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!("")),
+        Some(serde_json::json!(" \n\t")),
+        Some(serde_json::json!(17)),
+        Some(serde_json::json!({"terminal_id":"term_other"})),
+    ] {
+        let mut pane = serde_json::json!({"pane_id":"w1:p1", "agent":"pi", "agent_session":{
+            "source":"zynk:pi", "agent":"pi", "kind":"id", "value":"pi-session"
+        }});
+        if let Some(terminal) = terminal {
+            pane["terminal_id"] = terminal;
+        }
+        let (requests, output) = m835_scripted_cli_with_env(
+            &["inbox", "--json"],
+            vec![
+                m839_pong(),
+                serde_json::json!({"result":{"type":"pane_info", "pane":pane}}),
+            ],
+            false,
+            &[("ZYNK_PANE_ID", "w1:p1")],
+        );
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[1]["method"], "pane.get");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let inbox: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(inbox["code"], "caller_unidentified", "{inbox}");
+    }
+}
+
+#[test]
 fn post_dogfood_codex_hint_conflict_stops_implicit_identity_paths_before_effects() {
     let ping = serde_json::json!({
         "result": {"type": "pong", "version": "fixture", "protocol": support::CURRENT_PROTOCOL}

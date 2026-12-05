@@ -579,19 +579,40 @@ pub fn run_thread(selector: &str) -> ThreadResponse {
 /// List messages addressed to `agent` (the caller), most recent first, runtime-scoped.
 /// READ-ONLY (`open_query_readonly`); writes nothing.
 pub fn run_inbox(agent: &str, limit: usize) -> InboxResponse {
+    run_selected_inbox(agent, InboxRecipient::Agent, limit)
+}
+
+/// Default inbox scope: the live terminal, never every participant sharing its label.
+pub fn run_terminal_inbox(agent: &str, terminal_id: &str, limit: usize) -> InboxResponse {
+    if terminal_id.trim().is_empty() {
+        return InboxResponse::unidentified_caller("the caller terminal identity is empty");
+    }
+    run_selected_inbox(agent, InboxRecipient::Terminal(terminal_id), limit)
+}
+
+enum InboxRecipient<'a> {
+    Agent,
+    Terminal(&'a str),
+}
+
+fn run_selected_inbox(agent: &str, recipient: InboxRecipient<'_>, limit: usize) -> InboxResponse {
     let agent = agent.trim();
     if agent.is_empty() {
         return InboxResponse::unidentified_caller("the caller agent label is empty");
     }
     let socket_namespace = crate::zynk::runtime::socket_namespace();
     let limit = limit.clamp(1, 500) as i64;
+    let (column, recipient) = match recipient {
+        InboxRecipient::Agent => ("tp.agent_label", agent),
+        InboxRecipient::Terminal(terminal) => ("tp.terminal_id", terminal),
+    };
     let result = db::block_on(async {
         let mut conn = db::open_query_readonly().await?;
         let rows = sqlx::query(&format!(
-            "{MESSAGE_SELECT} WHERE m.socket_namespace = ? AND tp.agent_label = ? ORDER BY m.created_at DESC, m.conversation_seq DESC LIMIT ?"
+            "{MESSAGE_SELECT} WHERE m.socket_namespace = ? AND {column} = ? ORDER BY m.created_at DESC, m.conversation_seq DESC LIMIT ?"
         ))
         .bind(&socket_namespace)
-        .bind(agent)
+        .bind(recipient)
         .bind(limit)
         .fetch_all(&mut conn)
         .await?;

@@ -597,10 +597,13 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
         }
     }
 
-    // Default the caller to the LIVE pane identity (hook-authoritative agent_session,
-    // falling back to the pane's authoritative agent label) when --agent is absent.
-    let (agent, identity_verification) = match agent {
-        Some(a) => (a, crate::zynk::identity::CodexHintVerification::NotPresent),
+    // Labels remain explicit selectors; the default must not combine same-label helpers.
+    let (agent, terminal_id, identity_verification) = match agent {
+        Some(a) => (
+            a,
+            None,
+            crate::zynk::identity::CodexHintVerification::NotPresent,
+        ),
         None => {
             let hints = match crate::zynk::identity::CodexSessionHints::from_process_env() {
                 Ok(hints) => hints,
@@ -611,8 +614,12 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
                     );
                 }
             };
-            match caller_agent_label(&hints) {
-                Ok(Some(identity)) => identity,
+            match caller_inbox(&hints) {
+                Ok(Some(caller)) => (
+                    caller.agent,
+                    Some(caller.terminal_id),
+                    caller.identity_verification,
+                ),
                 Ok(None) => {
                     let resp = crate::zynk::inbox::InboxResponse::unidentified_caller(
                         "no --agent given and the caller's pane identity could not be resolved",
@@ -645,8 +652,11 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
         }
     };
 
-    let resp = crate::zynk::inbox::run_inbox(&agent, limit)
-        .with_identity_verification(identity_verification);
+    let resp = match terminal_id {
+        Some(terminal) => crate::zynk::inbox::run_terminal_inbox(&agent, &terminal, limit),
+        None => crate::zynk::inbox::run_inbox(&agent, limit),
+    }
+    .with_identity_verification(identity_verification);
     emit_inbox(&resp, json)
 }
 
@@ -659,18 +669,21 @@ fn emit_inbox(resp: &crate::zynk::inbox::InboxResponse, json: bool) -> std::io::
     Ok(if resp.is_failed() { 1 } else { 0 })
 }
 
-/// Resolve the caller's agent label from the live pane (`ZYNK_PANE_ID` → `pane.get`),
-/// preferring the HOOK-AUTHORITATIVE `agent_session.agent`, then the pane's
-/// authoritative `agent` label. Returns `None` when no pane/identity resolves.
 enum CallerAgentLookupError {
     Transport(std::io::Error),
     Identity(crate::zynk::identity::CallerIdentityConflict),
 }
 
-fn caller_agent_label(
+struct InboxCaller {
+    agent: String,
+    terminal_id: String,
+    identity_verification: crate::zynk::identity::CodexHintVerification,
+}
+
+/// Resolve the live terminal anchor; the label describes the result, not its default scope.
+fn caller_inbox(
     hints: &crate::zynk::identity::CodexSessionHints,
-) -> Result<Option<(String, crate::zynk::identity::CodexHintVerification)>, CallerAgentLookupError>
-{
+) -> Result<Option<InboxCaller>, CallerAgentLookupError> {
     let Some(pane_id) = caller_pane_id_env() else {
         return Ok(None);
     };
@@ -688,12 +701,23 @@ fn caller_agent_label(
     let verification = hints
         .validate_pane_info(pane)
         .map_err(CallerAgentLookupError::Identity)?;
+    let Some(terminal_id) = pane
+        .get("terminal_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|terminal| !terminal.trim().is_empty())
+    else {
+        return Ok(None);
+    };
     Ok(pane
         .get("agent_session")
         .and_then(|s| s.get("agent"))
         .and_then(|a| a.as_str())
         .or_else(|| pane.get("agent").and_then(|a| a.as_str()))
-        .map(|agent| (agent.to_string(), verification)))
+        .map(|agent| InboxCaller {
+            agent: agent.to_string(),
+            terminal_id: terminal_id.to_string(),
+            identity_verification: verification,
+        }))
 }
 
 /// `zynk whoami [--json]` — the caller's live identity, hook-authoritative.

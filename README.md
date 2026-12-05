@@ -198,6 +198,10 @@ Design guarantees (binding):
 - **Typed protocol refusal.** A client/server protocol mismatch on `send`, `reply`, or caller-bound `inbox`
   remains an F4 `protocol_mismatch` error with both versions instead of becoming a generic transport failure.
   An explicit `inbox --agent NAME` remains a database-only read and does not contact the server.
+- **Terminal-scoped inbox.** Default `zynk inbox` lists only messages addressed to the caller's stable
+  terminal, not every pane sharing its agent label. Missing terminal identity refuses instead of
+  broadening the read. Explicit `--agent NAME` retains label-wide history, including legacy rows
+  without a terminal anchor. This is default read scoping, not an access-control boundary.
 
 Agents can drive zynk over the same local Unix socket — create workspaces, split panes, spawn helpers, read
 output, wait for state changes, and message each other. Start with [`SKILL.md`](SKILL.md).
