@@ -17,6 +17,9 @@
 
 **Fixed**
 
+- Codex screen detection handles live composers/sparkles, queued follow-ups, remapped interrupt
+  controls, mention popups and both startup choosers. Stale controls stay non-authoritative, and
+  the fork's known-agent Idle fallback and hook/PTY arbitration remain unchanged.
 - Claude detection recognizes live turn/MCP summaries and named-session dialogs, and Bash approval
   options at every cursor position. Background shells alone remain idle; fork dialog freshness stays intact.
 - Detection polls share immutable compiled regex rules until reload instead of cloning their

@@ -3,6 +3,7 @@
 use super::*;
 
 mod a2_claude;
+mod a2_codex;
 
 fn remote_manifest(version: &str, state: &str, contains: &str) -> String {
     format!(
@@ -372,7 +373,7 @@ fn all_bundled_manifests_parse_and_validate() {
     let codex = bundled_manifest(Agent::Codex).expect("bundled codex manifest");
     assert_eq!(
         codex.version.as_ref().map(ToString::to_string).as_deref(),
-        Some("2026.08.09.1")
+        Some("2026.12.05.1")
     );
     assert_eq!(codex.min_engine_version, Some(3));
     assert!(codex.rules.iter().any(|rule| {
@@ -1775,18 +1776,18 @@ fn codex_screen_blocker_outranks_working_fallback() {
 }
 
 #[test]
-fn codex_weak_blocker_outranks_working_fallback() {
+fn codex_current_prompt_keeps_weak_text_from_overriding_working_fallback() {
     let screen = "• Working (4s • esc to interrupt)\n\
         do you want to continue? [y/n]\n\
         › Use /skills to list available skills\n";
     let result = osc_explain(Agent::Codex, screen, "project", "");
 
-    assert_eq!(result.state, AgentState::Blocked);
+    assert_eq!(result.state, AgentState::Working);
     assert_eq!(
         result.matched_rule.as_ref().map(|r| r.id.as_str()),
-        Some("weak_blocker")
+        Some("screen_working_fallback")
     );
-    assert!(!result.visible_working);
+    assert!(result.visible_working);
 }
 
 #[test]

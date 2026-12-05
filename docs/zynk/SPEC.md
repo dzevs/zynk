@@ -996,6 +996,13 @@ named divider and structured task rows. The fork's current unboxed/boxed dialog 
 versus busy-title priority remain; the existing current-footer rule also covers MCP elicitation. These
 are screen observations only, not identity or receipt authority.
 
+Codex weak blockers exclude the current composer, including recognized sparkle markers, while newer
+response markers remain observable. Live timers support dynamic labels, queued follow-ups and remapped
+or hidden interrupt hints; completion/interruption output supersedes old timers. Mention popups require
+all three tab labels after the prompt. Startup update choosers require paired live heading/footer gates;
+trust dialogs remain inside the top-20-line region. The known-agent Idle fallback, PTY/hook arbitration,
+transcript-viewer skip, probe cadence, exact-process argv and receipt classes remain unchanged.
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the

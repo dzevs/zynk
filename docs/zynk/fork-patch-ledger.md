@@ -9031,3 +9031,25 @@ that it defeats the fork's fresher winning rule. CHANGELOG and SPEC describe the
 approved effects. The new test module carries its notice and NOTICE entry;
 existing modified paths retain theirs. No probe interval, hook classification,
 authority, transport, dependency or automatic manifest-fetch change.
+
+A2 baseline, Codex screen rules (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D4: adapt `f457cff4`, `987651a7`, `e3a46f4f`,
+the remaining screen hunk of `7e51b283`, `29f9f405`, `7237703d`, the Codex
+manifest hunk of `07e3840b`, and `6d697e1e`. Current composers and sparkles
+exclude weak stale blockers, but later response markers remain visible. Live
+timer/interrupt grammar allows reduced motion, dynamic labels and queued input,
+with later completed/interrupted/reconnect output suppressing old activity.
+Mention popups need their complete tab set. Legacy/new startup choosers require
+paired heading and final-footer gates; modern folder-trust controls retain the
+top-20 bound. The manifest's parsed rule/engine objects equal the cumulative
+approved endpoint 6d697e1e; only fork version/date and provenance differ.
+The partial `9c96f7dd` adaptation keeps the fork's known-agent Idle fallback,
+PTY/hook arbitration and transcript skip instead of importing upstream's
+Codex-specific Unknown/polling policy. Its dedicated test is an existing-contract
+control. Nine shared cases give eight causal reds and this control on both OSes;
+the older weak-blocker test is updated to the explicitly approved f457cff4
+composer semantics, and the bundled-version assertion follows the fork bump.
+The `07e3840b` Pi hunk stays owned by the remaining A2 manifest increment.
+CHANGELOG and SPEC describe the effect. The new Codex test module and newly
+modified manifest carry notices and NOTICE entries. No process reader, identity,
+resume allowlist, hook asset, method, wire budget, timing or dependency changes.
