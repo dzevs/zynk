@@ -136,6 +136,7 @@ fn spawn_server(config_home: &Path, runtime_dir: &Path, api_socket_path: &Path) 
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     // #117 DB isolation: pin the global DB to a per-test sqlite home + scrub ZYNK_HOME.
@@ -173,6 +174,7 @@ fn spawn_client_process(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("client");
     cmd.env("ZYNK_DISABLE_SOUND", "1");
     cmd.env("XDG_CONFIG_HOME", config_home);

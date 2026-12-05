@@ -175,6 +175,7 @@ fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("--no-session");
     for (key, value) in [
         ("XDG_CONFIG_HOME", config_home.clone()),
@@ -495,6 +496,7 @@ fn spawn_server(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
@@ -542,6 +544,7 @@ fn spawn_zynk_auto(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     // No subcommand, no --no-session → auto-detect launch
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
@@ -588,6 +591,7 @@ fn spawn_zynk_no_session(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("--no-session");
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
@@ -1056,6 +1060,7 @@ fn auto_detect_default_socket_path_from_config_dir() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", &config_home);
     cmd.env("XDG_RUNTIME_DIR", &runtime_dir);

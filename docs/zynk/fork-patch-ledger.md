@@ -9501,3 +9501,14 @@ remove the unrelated 700 ms silence window and keep a 700 ms per-stream I/O
 cap. No product timeout, hook deadline, retry, authority, detection rule, test
 selection or process census changes. These are fixture/coverage adaptations,
 not product fixes or proof of native Mach authority.
+
+A2 test-only `bce28752` environment isolation (IMPLEMENTED / PENDING
+VERIFICATION): clear ambient ZYNK_STARTUP_CWD and ZYNK_SESSION immediately
+after constructing each of the 23 applicable PTY commands in the fork's API,
+autodetect, CLI, client, cross-area, detach, handoff, multi-client and headless
+fixtures. Explicit per-fixture session/CWD values are applied afterward and
+remain authoritative. Pin both removals, preserved shell/locale and explicit
+overrides through the actual CommandBuilder API. Keep the existing std-Command
+pane-context scrub, runtime/DB isolation and process census unchanged. The
+upstream host_shutdown test file and named-server helper do not exist in this
+fork; no absent fixture or production lifecycle is introduced for those hunks.

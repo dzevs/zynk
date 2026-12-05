@@ -41,6 +41,12 @@ pub fn scrub_pane_injected_env(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Clear ambient pane launch context before applying a fixture's explicit session.
+pub fn isolate_zynk_test_process(command: &mut portable_pty::CommandBuilder) {
+    command.env_remove("ZYNK_STARTUP_CWD");
+    command.env_remove("ZYNK_SESSION");
+}
+
 pub fn register_spawned_zynk_pid(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
@@ -952,6 +958,33 @@ mod tests {
                 "{name} leaked into child environment: {child_env}"
             );
         }
+    }
+
+    #[test]
+    fn pty_fixture_scrubs_ambient_session_but_keeps_its_explicit_overrides() {
+        let mut command = portable_pty::CommandBuilder::new("/usr/bin/env");
+        command.env("ZYNK_STARTUP_CWD", "/not-the-fixture");
+        command.env("ZYNK_SESSION", "ambient-session");
+        command.env("SHELL", "/bin/sh");
+        command.env("LANG", "C");
+        isolate_zynk_test_process(&mut command);
+        assert_eq!(command.get_env("ZYNK_STARTUP_CWD"), None);
+        assert_eq!(command.get_env("ZYNK_SESSION"), None);
+        assert_eq!(
+            command.get_env("SHELL"),
+            Some(std::ffi::OsStr::new("/bin/sh"))
+        );
+        assert_eq!(command.get_env("LANG"), Some(std::ffi::OsStr::new("C")));
+        command.env("ZYNK_SESSION", "fixture-session");
+        command.env("ZYNK_STARTUP_CWD", "/fixture");
+        assert_eq!(
+            command.get_env("ZYNK_SESSION"),
+            Some(std::ffi::OsStr::new("fixture-session"))
+        );
+        assert_eq!(
+            command.get_env("ZYNK_STARTUP_CWD"),
+            Some(std::ffi::OsStr::new("/fixture"))
+        );
     }
 
     fn unique_missing_runtime_dir(label: &str) -> PathBuf {

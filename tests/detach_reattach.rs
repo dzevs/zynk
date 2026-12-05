@@ -131,6 +131,7 @@ fn spawn_server_with_config(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     // #117 DB isolation: pin the global DB to a per-test sqlite home + scrub ZYNK_HOME.

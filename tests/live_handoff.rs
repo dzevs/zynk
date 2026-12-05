@@ -93,6 +93,7 @@ fn spawn_server_with_env(
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
@@ -146,6 +147,7 @@ fn spawn_named_session_server(
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
@@ -190,6 +192,7 @@ fn spawn_default_session_server(config_home: &Path, runtime_dir: &Path) -> Spawn
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     cmd.env("XDG_CONFIG_HOME", config_home);
     // #117 DB isolation: pin the global DB to a per-test sqlite home + scrub ZYNK_HOME.
@@ -234,6 +237,7 @@ fn spawn_server_with_args_and_socket_env(
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     if let Some(session_name) = session_name {
         cmd.arg("--session");
         cmd.arg(session_name);

@@ -91,6 +91,7 @@ fn spawn_client_process(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("client");
     cmd.env("ZYNK_DISABLE_SOUND", "1");
     cmd.env("XDG_CONFIG_HOME", config_home);
@@ -138,6 +139,7 @@ fn spawn_server(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
@@ -373,6 +375,7 @@ fn client_sees_headless_startup_config_diagnostic() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
@@ -1262,6 +1265,7 @@ fn client_receives_notify_on_agent_state_change() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The

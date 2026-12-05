@@ -58,6 +58,7 @@ fn m828d2_headless_frame_observes_title_rows_without_intervening_requests() {
             })
             .unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+        support::isolate_zynk_test_process(&mut cmd);
         cmd.arg("server");
         for (key, value) in [
             ("XDG_CONFIG_HOME", config_home.clone()),
@@ -249,6 +250,7 @@ fn spawn_server_with_path(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
@@ -296,6 +298,7 @@ fn spawn_client_process(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("client");
     cmd.env("ZYNK_DISABLE_SOUND", "1");
     cmd.env("XDG_CONFIG_HOME", config_home);

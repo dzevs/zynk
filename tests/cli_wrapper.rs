@@ -780,6 +780,7 @@ fn spawn_zynk_with_config_and_env(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_zynk"));
+    support::isolate_zynk_test_process(&mut cmd);
     cmd.arg("server");
     // ADR 0014 debug seam: identity reports and receipts are accepted only from the
     // TARGET pane's process tree, and this harness process is outside every pane. The
