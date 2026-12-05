@@ -522,6 +522,12 @@ without claiming rollback. Absolute, relative and dangling session symlinks keep
 If the session was replaced before its durability error, history save/clear is still attempted before
 returning that original session error. A pre-replacement session error leaves history untouched.
 Session and history remain separate files, not an atomic multi-file transaction.
+Before removing a signal-interrupted pane, save its preceding session layout after joining any
+older writer. Imported PTYs have no child wait status, so their exit conservatively receives the
+same checkpoint treatment. Normal known exit statuses retain ordinary close behavior. An automatic
+replacement and subsequent saves or shutdown cannot overwrite the checkpoint without a newer user
+mutation; a later explicit close still wins. Background writers remain serialized, and a synchronous
+save joins the older writer before writing the current snapshot. No global signal handler is added.
 New history captures add an optional `layout_fingerprint`, SHA-256 of deterministic structural
 session JSON with sorted object keys and set entries, computed from the same captured snapshot
 paired with that history. Restore ignores a newly tagged mismatch with a diagnostic, without

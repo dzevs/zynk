@@ -15,6 +15,7 @@ enum SessionSaveJob {
 impl App {
     pub(super) fn schedule_session_save(&mut self) {
         if !self.no_session {
+            self.pane_exit_checkpoint_pending = false;
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
@@ -70,12 +71,17 @@ impl App {
         }
 
         self.reap_finished_session_save();
+        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+            self.session_save_deadline = None;
+            return;
+        }
         if self.session_save_thread.is_some() {
             self.session_save_deadline = Some(Instant::now() + Duration::from_millis(250));
             return;
         }
 
         let job = self.capture_session_save_job();
+        self.pane_exit_checkpoint_pending = false;
         self.session_save_deadline = None;
         match std::thread::Builder::new()
             .name("zynk-session-save".into())
@@ -99,8 +105,29 @@ impl App {
             return;
         }
 
+        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+            self.session_save_deadline = None;
+            return;
+        }
         run_session_save_job(self.capture_session_save_job());
+        self.pane_exit_checkpoint_pending = false;
         self.session_save_deadline = None;
+    }
+
+    pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
+        if self.no_session || (self.pane_exit_checkpoint_pending && !self.state.session_dirty) {
+            return;
+        }
+        self.save_session_now();
+        self.pane_exit_checkpoint_pending = true;
+        self.state.session_dirty = false;
+    }
+
+    pub(crate) fn finish_checkpointed_pane_exit(&mut self) {
+        if self.pane_exit_checkpoint_pending {
+            self.state.session_dirty = false;
+            self.session_save_deadline = None;
+        }
     }
 }
 
@@ -110,5 +137,194 @@ fn run_session_save_job(job: SessionSaveJob) {
         SessionSaveJob::Save { snapshot, history } => {
             crate::persist::save(&snapshot, history.as_ref());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SaveEnvironment {
+        root: tempfile::TempDir,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _registry: crate::persist::plugin_registry::TestRegistryDirGuard,
+    }
+
+    impl SaveEnvironment {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let previous = ["XDG_CONFIG_HOME", "ZYNK_CONFIG_PATH", "ZYNK_SESSION"]
+                .map(|key| (key, std::env::var_os(key)))
+                .into();
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", root.path());
+                std::env::remove_var("ZYNK_CONFIG_PATH");
+                std::env::remove_var("ZYNK_SESSION");
+            }
+            let registry = crate::persist::plugin_registry::set_test_registry_dir(
+                root.path().join("registry"),
+            );
+            Self {
+                root,
+                previous,
+                _registry: registry,
+            }
+        }
+
+        fn app(&self, name: &str) -> App {
+            let mut app = App::new(
+                &crate::config::Config::default(),
+                true,
+                None,
+                tokio::sync::mpsc::unbounded_channel().1,
+                crate::api::EventHub::default(),
+            );
+            app.no_session = false;
+            let mut workspace = crate::workspace::Workspace::test_new(name);
+            workspace.identity_cwd = self.root.path().canonicalize().unwrap();
+            app.state.workspaces = vec![workspace];
+            app.state.active = Some(0);
+            app.state.mode = crate::app::Mode::Navigate;
+            app.state.default_shell = "/bin/sh".into();
+            app.state.ensure_test_terminals();
+            app
+        }
+    }
+
+    impl Drop for SaveEnvironment {
+        fn drop(&mut self) {
+            for (key, value) in &self.previous {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_session_checkpoint_survives_burst_and_automatic_replacement() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("confirmed");
+        let first = app.state.workspaces[0].tabs[0].root_pane;
+        let second = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        for pane_id in [first, second] {
+            app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                pane_id,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+        }
+        assert!(app.state.workspaces.is_empty());
+        assert!(app.ensure_default_workspace());
+        app.sync_session_save_schedule();
+        app.start_background_session_save();
+        app.save_session_now();
+        let snapshot = crate::persist::load();
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        let snapshot = snapshot.expect("checkpoint must survive automatic replacement and save");
+        assert_eq!(
+            snapshot.workspaces[0].custom_name.as_deref(),
+            Some("confirmed")
+        );
+        assert_eq!(snapshot.workspaces[0].tabs[0].panes.len(), 2);
+        assert!(app.pane_exit_checkpoint_pending);
+        assert!(!app.state.session_dirty);
+        assert!(app.session_save_deadline.is_none());
+        assert!(app.session_save_thread.is_none());
+    }
+
+    #[test]
+    fn interrupted_session_checkpoint_yields_to_a_newer_explicit_mutation() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        for another_interruption in [false, true] {
+            let mut app = env.app("older");
+            let pane = app.state.workspaces[0].tabs[0].root_pane;
+            app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                pane_id: pane,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+            let mut newer = crate::workspace::Workspace::test_new("newer");
+            newer.identity_cwd = env.root.path().canonicalize().unwrap();
+            let pane = newer.tabs[0].root_pane;
+            app.state.workspaces = vec![newer];
+            app.state.active = Some(0);
+            app.state.ensure_test_terminals();
+            app.state.mark_session_dirty();
+            if another_interruption {
+                app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                    pane_id: pane,
+                    exit_reason: crate::platform::ChildExitReason::Interrupted,
+                });
+            }
+            app.save_session_now();
+            let snapshot = crate::persist::load().unwrap();
+            assert_eq!(snapshot.workspaces[0].custom_name.as_deref(), Some("newer"));
+        }
+    }
+
+    #[test]
+    fn newer_session_save_finishes_after_the_held_older_writer() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("older");
+        let older = app.capture_session_save_job();
+        app.state.workspaces[0].custom_name = Some("newer".into());
+        app.state.mark_session_dirty();
+        let (release, held) = std::sync::mpsc::channel();
+        let (finished, complete) = std::sync::mpsc::channel();
+        app.session_save_thread = Some(std::thread::spawn(move || {
+            held.recv().unwrap();
+            run_session_save_job(older);
+            finished.send(()).unwrap();
+        }));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            release.send(()).unwrap();
+        });
+        app.save_session_now();
+        releaser.join().unwrap();
+        complete.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(app.session_save_thread.is_none());
+        let snapshot = crate::persist::load().unwrap();
+        assert_eq!(snapshot.workspaces[0].custom_name.as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_session_checkpoint_yields_to_an_explicit_close() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("confirmed");
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id: pane,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        assert!(app.ensure_default_workspace());
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let public = app.public_pane_id(0, pane).unwrap();
+        let response = app.handle_api_request(crate::api::schema::Request {
+            id: "explicit-close".into(),
+            method: crate::api::schema::Method::PaneClose(crate::api::schema::PaneTarget {
+                pane_id: public,
+            }),
+        });
+        app.save_session_now();
+        let snapshot = crate::persist::load();
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        assert!(
+            snapshot.is_none(),
+            "an explicit close must not resurrect the interrupted pane"
+        );
     }
 }

@@ -254,7 +254,7 @@ impl App {
             return;
         }
 
-        if let AppEvent::PaneDied { pane_id } = &ev {
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if self
                 .state
                 .popup_pane
@@ -281,7 +281,18 @@ impl App {
             }
         }
 
-        let overlay_state = if let AppEvent::PaneDied { pane_id } = &ev {
+        let checkpointed_pane_exit = matches!(
+            &ev,
+            AppEvent::PaneDied { pane_id, exit_reason }
+                if exit_reason.requires_session_checkpoint()
+                    && self.find_pane(*pane_id).is_some()
+                    && !self.overlay_panes.contains_key(pane_id)
+        );
+        if checkpointed_pane_exit {
+            self.checkpoint_session_before_pane_exit();
+        }
+
+        let overlay_state = if let AppEvent::PaneDied { pane_id, .. } = &ev {
             self.overlay_panes.remove(pane_id).map(|overlay| {
                 let was_overlay_active =
                     self.state
@@ -305,7 +316,7 @@ impl App {
             None
         };
 
-        if let AppEvent::PaneDied { pane_id } = &ev {
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
                 if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
                     self.emit_event(crate::api::schema::EventEnvelope {
@@ -319,7 +330,7 @@ impl App {
             }
         }
 
-        let pane_exit_layout_target = if let AppEvent::PaneDied { pane_id } = &ev {
+        let pane_exit_layout_target = if let AppEvent::PaneDied { pane_id, .. } = &ev {
             self.find_pane(*pane_id).and_then(|(ws_idx, _)| {
                 self.layout_update_target_after_pane_removal(ws_idx, *pane_id)
             })
@@ -379,6 +390,9 @@ impl App {
         } else {
             self.state.handle_app_event(ev)
         };
+        if checkpointed_pane_exit {
+            self.finish_checkpointed_pane_exit();
+        }
         if let Some((pane_id, agent, observed_at)) = applied_exit {
             if let Some((ws_idx, _)) = self.find_pane(pane_id) {
                 if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) {
@@ -2681,7 +2695,10 @@ mod tests {
         crate::ui::compute_view(&mut app.state, ratatui::layout::Rect::new(0, 0, 100, 20));
         let before = app.event_hub.current_sequence();
 
-        app.handle_internal_event(AppEvent::PaneDied { pane_id: dead });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id: dead,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
 
         assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_count(), 1);
         assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(survivor));
@@ -2811,6 +2828,7 @@ mod tests {
 
         app.handle_internal_event(AppEvent::PaneDied {
             pane_id: overlay_pane,
+            exit_reason: crate::platform::ChildExitReason::Exited,
         });
 
         let overlay_tab = &app.state.workspaces[0].tabs[0];
@@ -2832,6 +2850,7 @@ mod tests {
 
         app.handle_internal_event(AppEvent::PaneDied {
             pane_id: overlay_pane,
+            exit_reason: crate::platform::ChildExitReason::Exited,
         });
 
         let tab = &app.state.workspaces[0].tabs[0];
@@ -2852,6 +2871,7 @@ mod tests {
 
         app.handle_internal_event(AppEvent::PaneDied {
             pane_id: overlay_pane,
+            exit_reason: crate::platform::ChildExitReason::Exited,
         });
 
         let tab = &app.state.workspaces[0].tabs[0];
@@ -2897,7 +2917,10 @@ mod tests {
         workspace.tabs[0].zoomed = true;
         let mut app = app_with_overlay(workspace, overlay, previous_focus, true);
         crate::ui::compute_view(&mut app.state, ratatui::layout::Rect::new(0, 0, 103, 27));
-        app.handle_internal_event(AppEvent::PaneDied { pane_id: overlay });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id: overlay,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
         let tab = &app.state.workspaces[0].tabs[0];
         assert_eq!(tab.layout.pane_count(), 2);
         assert_eq!(tab.layout.focused(), previous_focus);
@@ -2914,7 +2937,10 @@ mod tests {
         let survivor = workspace.tabs[1].root_pane;
         let mut app = app_with_overlay(workspace, dead, survivor, false);
         app.overlay_panes.clear();
-        app.handle_internal_event(AppEvent::PaneDied { pane_id: dead });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id: dead,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
         assert_eq!(app.state.workspaces[0].tabs.len(), 1);
         assert_eq!(app.state.workspaces[0].tabs[0].root_pane, survivor);
         assert!(app
@@ -2953,7 +2979,10 @@ mod tests {
                 .expect("test session id should be valid"),
         });
 
-        app.handle_internal_event(AppEvent::PaneDied { pane_id });
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
 
         assert!(
             app.find_pane(pane_id).is_some(),

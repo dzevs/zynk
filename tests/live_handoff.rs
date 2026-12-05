@@ -709,6 +709,74 @@ fn live_handoff_preserves_named_session_socket_paths() {
 }
 
 #[test]
+fn a2_live_handoff_unknown_pane_exit_keeps_the_confirmed_layout() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket = runtime_dir.join("zynk.sock");
+    let spawned = spawn_server(&config_home, &runtime_dir, &socket);
+    register_runtime_dir(&runtime_dir);
+    wait_for_socket(&socket, Duration::from_secs(10));
+    let created = request(
+        &socket,
+        serde_json::json!({"id":"create", "method":"workspace.create", "params":{"cwd":base,"focus":true}}),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(request(
+        &socket,
+        serde_json::json!({"id":"handoff", "method":"server.live_handoff", "params":{}}),
+    ));
+    register_replacement(&runtime_dir, spawned.child.process_id());
+    drop(spawned);
+    wait_for_api(&socket, Duration::from_secs(10));
+    assert_ok(request(
+        &socket,
+        serde_json::json!({"id":"owned-exit", "method":"pane.send_input", "params":{
+            "pane_id":pane_id, "text":"trap - HUP; kill -HUP \"$$\"", "keys":["Enter"]
+        }}),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let panes = request(
+            &socket,
+            serde_json::json!({"id":"panes", "method":"pane.list", "params":{}}),
+        );
+        if panes["result"]["panes"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "imported pane did not exit: {panes}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let bytes = fs::read(config_home.join("zynk-dev/session.json"));
+    assert_ok(request(
+        &socket,
+        serde_json::json!({"id":"stop", "method":"server.stop", "params":{}}),
+    ));
+    cleanup_test_base(&base);
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &bytes.expect("an imported PTY exit must preserve the preceding layout"),
+    )
+    .unwrap();
+    assert_eq!(snapshot["workspaces"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        snapshot["workspaces"][0]["tabs"][0]["panes"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(1)
+    );
+}
+
+#[test]
 fn live_handoff_ignores_leaked_default_socket_env_for_named_session() {
     let _lock = test_lock();
     let base = unique_test_dir();

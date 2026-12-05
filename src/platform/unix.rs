@@ -14,6 +14,14 @@ use super::{
     RemoteSshConfigPaths, Signal,
 };
 
+pub(crate) fn classify_child_exit(status: &portable_pty::ExitStatus) -> super::ChildExitReason {
+    if status.signal().is_some() {
+        super::ChildExitReason::Interrupted
+    } else {
+        super::ChildExitReason::Exited
+    }
+}
+
 pub(crate) fn set_default_plugin_pane_pwd(env: &mut Vec<(String, String)>, cwd: &std::path::Path) {
     if !env.iter().any(|(key, _)| key == "PWD") {
         env.push(("PWD".to_string(), cwd.display().to_string()));
@@ -1266,6 +1274,24 @@ fn run_clipboard_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_exit_reason_distinguishes_signals_from_exit_codes() {
+        for code in [0, 1, 128, 137] {
+            assert_eq!(
+                classify_child_exit(&portable_pty::ExitStatus::with_exit_code(code)),
+                super::super::ChildExitReason::Exited
+            );
+        }
+        assert_eq!(
+            classify_child_exit(&portable_pty::ExitStatus::with_signal("SIGHUP")),
+            super::super::ChildExitReason::Interrupted
+        );
+        assert!(super::super::ChildExitReason::Interrupted.requires_session_checkpoint());
+        assert!(super::super::ChildExitReason::Handoff.requires_session_checkpoint());
+        assert!(!super::super::ChildExitReason::Exited.requires_session_checkpoint());
+        assert!(!super::super::ChildExitReason::WaitFailed.requires_session_checkpoint());
+    }
 
     #[test]
     fn terminal_grid_errors_distinguish_zero_samples_from_io_failure() {

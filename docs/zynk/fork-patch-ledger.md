@@ -9597,3 +9597,22 @@ at the existing 750 ms theme deadline, keeps its saved session intent, and has
 no runtime, readiness, hook owner or automatic resume retry. The original
 exact-grid/no-client assertions and both no-launch controls are unchanged.
 No production change accompanies this post-stop correction.
+
+A2 Major M-S / D11 interrupted checkpoint (IMPLEMENTED / PENDING VERIFICATION),
+adapting `e7d82207`: carry a typed platform exit reason on PaneDied. Signals and
+imported PTY EOF without a wait handle checkpoint the preceding layout before
+removal; known ordinary exits keep existing close behavior. Preserve a burst's
+first checkpoint until a newer dirty mutation. An automatic default workspace
+cannot clear that protection, and background/synchronous/shutdown saves do not
+publish it over the checkpoint. Explicit close and later user changes still win.
+Reuse the fork's single background-writer handle and synchronous join before
+capture/write, rather than introducing another writer or retention policy.
+The existing A1 per-save exclusive temporary and file/history rules are unchanged.
+
+Real owned shells interrupt themselves, without a stored numeric-PID signal.
+The direct interrupted/normal pair and an imported-PTY handoff case supplement
+pure app burst/replacement/explicit-mutation/explicit-close cases and a held
+older-writer ordering control. Two new native fixture mistakes are retained as
+author hygiene: close the retained PTY master before waiting for the server;
+hold the test's plugin-registry scope for the whole app fixture. No production
+timeout, process census, selection, identity authority or signal policy is changed.

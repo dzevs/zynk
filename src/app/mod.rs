@@ -160,6 +160,7 @@ pub struct App {
     pub(crate) selection_highlight_clear_deadline: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    pane_exit_checkpoint_pending: bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
     tab_bar_status_generation: u64,
     tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
@@ -847,6 +848,7 @@ impl App {
             rendered_animation_demand: state::WorkingAnimationDemand::NONE,
             session_save_deadline: None,
             session_save_thread: None,
+            pane_exit_checkpoint_pending: false,
             detached_process_children: Vec::new(),
             tab_bar_status_generation: 0,
             tab_bar_datetimes: Vec::new(),
@@ -1271,9 +1273,13 @@ impl App {
             Mode::ReleaseNotes | Mode::ProductAnnouncement | Mode::Settings
         );
         let cwd = self.resolve_new_terminal_cwd(None);
-
+        let preserve_checkpoint = self.pane_exit_checkpoint_pending && !self.state.session_dirty;
         match self.create_workspace_with_options(cwd, true) {
             Ok(_) => {
+                if preserve_checkpoint {
+                    self.pane_exit_checkpoint_pending = true;
+                    self.finish_checkpointed_pane_exit();
+                }
                 if preserve_mode {
                     self.state.mode = previous_mode;
                 }
@@ -2471,13 +2477,17 @@ mod tests {
         let (pane, terminal) = app.install_test_popup_runtime(runtime);
         app.handle_internal_event(crate::events::AppEvent::PaneDied {
             pane_id: crate::layout::PaneId::alloc(),
+            exit_reason: crate::platform::ChildExitReason::Exited,
         });
         assert_eq!(app.state.popup_pane.as_ref().unwrap().terminal_id, terminal);
         app.state.workspaces.clear();
         app.state.active = None;
         app.state.assert_invariants_for_test();
         assert!(app.terminal_runtimes.get(&terminal).is_some());
-        app.handle_internal_event(crate::events::AppEvent::PaneDied { pane_id: pane });
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id: pane,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
         assert!(app.state.popup_pane.is_none());
         assert!(app.terminal_runtimes.get(&terminal).is_none());
         assert!(!app.state.terminals.contains_key(&terminal));

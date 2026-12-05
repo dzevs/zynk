@@ -69,6 +69,7 @@ pub enum AppEvent {
     /// A pane's child process exited.
     PaneDied {
         pane_id: PaneId,
+        exit_reason: crate::platform::ChildExitReason,
     },
     /// Fallback detector state changed in a pane.
     StateChanged {

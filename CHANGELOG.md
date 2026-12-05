@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Interrupted pane exits preserve the preceding session layout, including an imported PTY
+  whose child exit status is unavailable. Automatic replacement cannot overwrite that checkpoint;
+  a newer user mutation or explicit close still wins. Session writers remain serialized.
 - Failed session restores keep non-running panes with their saved directory, label and session
   intent instead of substituting HOME or deleting the layout. The pane and `pane.get` expose the
   restore cause; deferred failures stop automatic retries and grant no readiness or receipt authority.

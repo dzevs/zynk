@@ -24,8 +24,14 @@ fn unique_test_dir() -> PathBuf {
 }
 
 struct SpawnedZynk {
-    _master: Box<dyn MasterPty + Send>,
+    _master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+impl SpawnedZynk {
+    fn close_master(&mut self) {
+        drop(self._master.take());
+    }
 }
 
 impl Drop for SpawnedZynk {
@@ -112,6 +118,80 @@ fn spawn_zynk_with_shell(
     spawn_zynk_with_options(config_home, runtime_dir, socket_path, None, shell)
 }
 
+fn a2_session_after_owned_pane_exit(interrupted: bool) -> Option<serde_json::Value> {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket = runtime_dir.join("zynk.sock");
+    let mut server = spawn_zynk_with_shell(&config_home, &runtime_dir, &socket, "/bin/sh");
+    wait_for_socket(&socket, Duration::from_secs(5));
+    let created = send_request(
+        &socket,
+        &serde_json::json!({"id":"create", "method":"workspace.create", "params":{"cwd":base,"focus":true}}).to_string(),
+    );
+    let pane = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let submitted = send_request(
+        &socket,
+        &serde_json::json!({"id":"owned-exit", "method":"pane.send_input", "params":{
+            "pane_id":pane,
+            "text":if interrupted { "trap - HUP; kill -HUP \"$$\"" } else { "exit 0" },
+            "keys":["Enter"],
+        }})
+        .to_string(),
+    );
+    assert_eq!(submitted["result"]["type"], "ok", "{submitted}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let panes = send_request(
+            &socket,
+            r#"{"id":"panes","method":"pane.list","params":{}}"#,
+        );
+        if panes["result"]["panes"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owned pane was not removed: {panes}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = send_request(
+        &socket,
+        r#"{"id":"stop","method":"server.stop","params":{}}"#,
+    );
+    assert_eq!(stopped["result"]["type"], "ok");
+    server.close_master();
+    server.child.wait().unwrap();
+    let bytes = fs::read(config_home.join("zynk-dev/session.json"));
+    cleanup_spawned_zynk(server, base);
+    match bytes {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read the owned session snapshot: {error}"),
+    }
+}
+
+#[test]
+fn a2_interrupted_pane_exit_keeps_the_confirmed_layout_on_shutdown() {
+    let snapshot = a2_session_after_owned_pane_exit(true).expect("interrupted layout was erased");
+    assert_eq!(snapshot["workspaces"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        snapshot["workspaces"][0]["tabs"][0]["panes"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn a2_normal_pane_exit_does_not_restore_the_closed_layout() {
+    assert!(a2_session_after_owned_pane_exit(false).is_none());
+}
+
 fn spawn_zynk_with_options(
     config_home: &Path,
     runtime_dir: &Path,
@@ -167,7 +247,7 @@ fn spawn_zynk_with_options(
     register_spawned_zynk_pid(child.process_id());
 
     SpawnedZynk {
-        _master: pair.master,
+        _master: Some(pair.master),
         child,
     }
 }
@@ -901,14 +981,14 @@ impl Drop for FollowCwdServer {
                     "follow fixture server status: {:?}",
                     server.child.try_wait()
                 );
-                if let Some(fd) = server._master.as_raw_fd() {
+                if let Some(fd) = server._master.as_ref().unwrap().as_raw_fd() {
                     // SAFETY: only the fixture-owned PTY master is made nonblocking.
                     let nonblocking = unsafe {
                         let flags = libc::fcntl(fd, libc::F_GETFL);
                         flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
                     };
                     if nonblocking {
-                        if let Ok(reader) = server._master.try_clone_reader() {
+                        if let Ok(reader) = server._master.as_ref().unwrap().try_clone_reader() {
                             let mut bytes = Vec::new();
                             let result = reader.take(64 * 1024).read_to_end(&mut bytes);
                             eprintln!(
