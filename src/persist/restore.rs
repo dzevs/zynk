@@ -371,6 +371,18 @@ fn restore_with_imports_and_failures(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> RestoreFailures<RestoredSession> {
+    let history = history.filter(|history| {
+        let matches = history
+            .layout_fingerprint
+            .as_ref()
+            .is_none_or(|fingerprint| {
+                super::snapshot::layout_fingerprint(snapshot).as_ref() == Some(fingerprint)
+            });
+        if !matches {
+            warn!("ignoring pane history with a different session layout fingerprint");
+        }
+        matches
+    });
     let mut workspaces = Vec::new();
     let mut terminals = HashMap::new();
     let mut terminal_runtimes = HashMap::new();
@@ -3031,6 +3043,100 @@ mod tests {
         let _ = runtime.try_send_bytes(bytes::Bytes::from_static(b"exit\n"));
     }
 
+    fn a2_history_reference_fingerprint(snapshot: &SessionSnapshot) -> String {
+        use sha2::{Digest, Sha256};
+        let mut value = serde_json::to_value(snapshot).unwrap();
+        let mut collapsed: Vec<_> = snapshot.collapsed_space_keys.iter().collect();
+        collapsed.sort_unstable();
+        value["collapsed_space_keys"] = serde_json::to_value(collapsed).unwrap();
+        value.sort_all_objects();
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()))
+    }
+
+    fn a2_restore_history_contains_marker(
+        snapshot: &SessionSnapshot,
+        history: &SessionHistorySnapshot,
+    ) -> bool {
+        let (events, _rx) = mpsc::channel(8);
+        let (_, _, runtimes) = restore(
+            snapshot,
+            Some(history),
+            5,
+            80,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let contains = runtimes
+            .values()
+            .next()
+            .expect("owned restored pane")
+            .recent_unwrapped_text(10)
+            .contains("RESTORED_HISTORY");
+        for (_, runtime) in runtimes {
+            runtime.shutdown();
+        }
+        contains
+    }
+
+    #[tokio::test]
+    async fn a2_restore_history_rejects_another_tagged_layout() {
+        let (mut snapshot, history) = snapshot_with_saved_pane_history();
+        let mut value = serde_json::to_value(history).unwrap();
+        value["layout_fingerprint"] =
+            serde_json::json!(a2_history_reference_fingerprint(&snapshot));
+        snapshot.workspaces[0].tabs[0].custom_name = Some("different confirmed layout".into());
+        let history = serde_json::from_value(value).unwrap();
+        assert!(
+            !a2_restore_history_contains_marker(&snapshot, &history),
+            "newly tagged history from a different layout must not be replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a2_restore_history_accepts_legacy_null_and_matching_tags() {
+        let (snapshot, history) = snapshot_with_saved_pane_history();
+        let original = serde_json::to_value(history).unwrap();
+        for fingerprint in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!(a2_history_reference_fingerprint(
+                &snapshot
+            ))),
+        ] {
+            let mut value = original.clone();
+            value.as_object_mut().unwrap().remove("layout_fingerprint");
+            if let Some(fingerprint) = fingerprint {
+                value["layout_fingerprint"] = fingerprint;
+            }
+            let history = serde_json::from_value(value).unwrap();
+            assert!(a2_restore_history_contains_marker(&snapshot, &history));
+        }
+    }
+
+    #[test]
+    fn a2_history_fingerprint_rejects_wrong_field_types() {
+        let (_, history) = snapshot_with_saved_pane_history();
+        let original = serde_json::to_value(history).unwrap();
+        for fingerprint in [
+            serde_json::json!(12),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let mut value = original.clone();
+            value["layout_fingerprint"] = fingerprint;
+            assert!(
+                super::super::snapshot::parse_history_snapshot(&value.to_string()).is_err(),
+                "malformed history provenance was accepted: {value}"
+            );
+        }
+    }
+
     fn snapshot_with_saved_pane_history() -> (SessionSnapshot, SessionHistorySnapshot) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let mut panes = HashMap::new();
@@ -3048,6 +3154,7 @@ mod tests {
         );
         let history = SessionHistorySnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
+            layout_fingerprint: None,
             workspaces: vec![WorkspaceHistorySnapshot {
                 tabs: vec![super::super::snapshot::TabHistorySnapshot {
                     panes: HashMap::from([(

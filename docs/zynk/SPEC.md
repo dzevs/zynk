@@ -511,7 +511,7 @@ Native clipboard reads and writes share one five-second deadline across backends
 plus at most 250 ms of cleanup. Reads retain the 1 MiB text and 16 MiB image caps; failure keeps
 the existing bool/Option and OSC52 fallback behavior, without truncation or new feedback. Successful
 daemonizing Wayland selection owners survive; failed helpers are signalled before their leader is reaped.
-Session and history saves keep their existing schemas and separate-file behavior. Each save writes
+Session and history saves keep their required fields and separate-file behavior. Each save writes
 the exact temporary bytes, syncs the held file, atomically replaces the target in the same directory,
 then syncs the parent directory. Failure before replacement keeps the last-good target and removes
 only that save's temporary data. Each save exclusively creates its own hidden `.zynk-save-*.tmp` file
@@ -522,6 +522,11 @@ without claiming rollback. Absolute, relative and dangling session symlinks keep
 If the session was replaced before its durability error, history save/clear is still attempted before
 returning that original session error. A pre-replacement session error leaves history untouched.
 Session and history remain separate files, not an atomic multi-file transaction.
+New history captures add an optional `layout_fingerprint`, SHA-256 of deterministic structural
+session JSON with sorted object keys and set entries, computed from the same captured snapshot
+paired with that history. Restore ignores a newly tagged mismatch with a diagnostic, without
+deleting it. Missing or null legacy tags keep their old loading behavior; malformed field types
+are rejected as invalid history. This is correlation, not authentication, and changes no DB schema.
 An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
 server startup remains valid without one. A real terminal geometry failure detaches only that client,
 without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending

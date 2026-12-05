@@ -35,6 +35,8 @@ pub struct SessionHistorySnapshot {
     /// Format version follows the matching session snapshot version.
     #[serde(default)]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_fingerprint: Option<String>,
     pub workspaces: Vec<WorkspaceHistorySnapshot>,
 }
 
@@ -498,13 +500,29 @@ fn capture_tab(
     }
 }
 
-/// Capture pane screen history separately from the structural session snapshot.
+pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut value = serde_json::to_value(snapshot).ok()?;
+    let mut collapsed: Vec<_> = snapshot.collapsed_space_keys.iter().collect();
+    collapsed.sort_unstable();
+    value["collapsed_space_keys"] = serde_json::to_value(collapsed).ok()?;
+    value.sort_all_objects();
+    Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&value).ok()?)
+    ))
+}
+
+/// Capture pane screen history separately, tagged with its paired structural snapshot.
 pub fn capture_history(
+    snapshot: &SessionSnapshot,
     workspaces: &[Workspace],
     terminal_runtimes: &TerminalRuntimeRegistry,
 ) -> SessionHistorySnapshot {
     SessionHistorySnapshot {
         version: SNAPSHOT_VERSION,
+        layout_fingerprint: layout_fingerprint(snapshot),
         workspaces: workspaces
             .iter()
             .map(|workspace| WorkspaceHistorySnapshot {
@@ -951,7 +969,75 @@ mod tests {
         state: &AppState,
         terminal_runtimes: &TerminalRuntimeRegistry,
     ) -> SessionHistorySnapshot {
-        capture_history(&state.workspaces, terminal_runtimes)
+        let snapshot = capture_from_state_with_runtimes(state, terminal_runtimes);
+        capture_history(&snapshot, &state.workspaces, terminal_runtimes)
+    }
+
+    #[test]
+    fn a2_history_capture_tags_the_paired_structural_snapshot() {
+        use sha2::{Digest, Sha256};
+        let mut state = state_with_workspaces(&["paired-history"]);
+        state.collapsed_space_keys = ["z", "a", "m"].map(String::from).into();
+        let runtimes = TerminalRuntimeRegistry::new();
+        let history = capture_history_from_state_with_runtimes(&state, &runtimes);
+        let mut value = serde_json::to_value(capture_from_state(&state)).unwrap();
+        value["collapsed_space_keys"] = serde_json::json!(["a", "m", "z"]);
+        value.sort_all_objects();
+        let expected = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
+        assert_eq!(
+            serde_json::to_value(history).unwrap()["layout_fingerprint"],
+            expected
+        );
+    }
+
+    #[test]
+    fn a2_history_fingerprint_normalizes_objects_and_sets_not_layout_order() {
+        let mut state = state_with_workspaces(&["one", "two"]);
+        state.collapsed_space_keys = ["z", "a", "m"].map(String::from).into();
+        let mut snapshot = capture_from_state(&state);
+        let expected = layout_fingerprint(&snapshot).unwrap();
+        assert_eq!(expected.len(), 64);
+        for _ in 0..16 {
+            let value = serde_json::to_value(&snapshot).unwrap();
+            snapshot = parse_snapshot(&value.to_string()).unwrap();
+            snapshot.collapsed_space_keys = ["m", "z", "a"].map(String::from).into();
+            assert_eq!(layout_fingerprint(&snapshot).as_ref(), Some(&expected));
+        }
+        snapshot.workspaces.swap(0, 1);
+        assert_ne!(layout_fingerprint(&snapshot).as_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn a2_history_fingerprint_is_optional_and_old_readers_ignore_it() {
+        #[derive(Deserialize)]
+        struct OldHistory {
+            version: u32,
+            workspaces: Vec<WorkspaceHistorySnapshot>,
+        }
+        let state = state_with_workspaces(&["compatibility"]);
+        let history =
+            capture_history_from_state_with_runtimes(&state, &TerminalRuntimeRegistry::new());
+        let encoded = serde_json::to_string(&history).unwrap();
+        let old: OldHistory = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(old.version, SNAPSHOT_VERSION);
+        assert_eq!(old.workspaces.len(), history.workspaces.len());
+        let parsed = parse_history_snapshot(&encoded).unwrap();
+        assert_eq!(parsed.layout_fingerprint, history.layout_fingerprint);
+        let mut value = serde_json::to_value(history).unwrap();
+        value.as_object_mut().unwrap().remove("layout_fingerprint");
+        let legacy = parse_history_snapshot(&value.to_string()).unwrap();
+        assert_eq!(legacy.layout_fingerprint, None);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("layout_fingerprint")
+            .is_none());
+        value["layout_fingerprint"] = serde_json::Value::Null;
+        assert_eq!(
+            parse_history_snapshot(&value.to_string())
+                .unwrap()
+                .layout_fingerprint,
+            None
+        );
     }
 
     fn root_split_ratio(tab: &TabSnapshot) -> Option<f32> {

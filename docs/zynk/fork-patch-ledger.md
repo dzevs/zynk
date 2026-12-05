@@ -9545,3 +9545,18 @@ the preceding production bytes on both targets. Fast-transition and unchanged
 activity controls supplement the retained real-PTY readiness, queue, pending
 exit and F4/body/receipt tests. No identity classification, argv, receipt or DB
 contract changes in this slice.
+
+A2 Major M-S / D11 optional history/layout correlation (IMPLEMENTED / PENDING
+VERIFICATION), adapting the selected `0ff0f27e` hunk: history captures take the
+already captured structural snapshot and tag it with SHA-256 of normalized
+JSON. Sort object keys recursively and collapsed-space set entries; preserve
+meaningful workspace/tab/layout order. Restore ignores tagged mismatches with
+a diagnostic and no deletion. Unlike upstream's blanket rejection, absent or
+null legacy tags retain the fork's loading behavior. Malformed field types
+fail the normal history parser. Required fields and version stay unchanged,
+and an old reader ignores the additive field. No DB, file-pair transaction,
+CWD-selection change, retention or global shutdown policy is imported. The
+A1 exclusive-temporary, sync/replace/parent-sync and history-after-durability-
+error paths are unchanged and remain in the full persistence cohort. The
+interrupted checkpoint, serialized save and unavailable-pane parts of M-S
+remain separately owned increments, not claimed here.

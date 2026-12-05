@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- New pane-history snapshots carry an optional layout fingerprint. A tagged mismatch is ignored
+  with a diagnostic instead of replaying history into another layout; legacy untagged history
+  keeps its loading behavior. Session and history still use separate files, not a transaction.
 - Prompt waits count dispatch time against the same observation budget and do not accept a
   status received after it expires. A proven submission remains submitted on wait failure;
   zero-budget waits still submit once, and no input is retried or receipt fabricated.

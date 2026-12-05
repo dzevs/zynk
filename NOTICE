@@ -215,6 +215,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/pane/xtgettcap.rs
 - src/pane_graphics_files.rs
 - src/persist/restore.rs
+- src/app/session.rs
 - src/persist/snapshot.rs
 - src/persist/io.rs
 - src/platform/config_file.rs
