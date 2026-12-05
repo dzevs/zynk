@@ -8980,3 +8980,19 @@ or upstream identity retirement is imported: managed exit reconciliation and
 the fork's hook-owner ordering remain unchanged. This is existing-contract
 coverage, not a claim that observation itself proves a live or receipt-capable
 agent. Both native targets run the same control.
+
+A2 baseline, Hermes installer recognition (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D4: adapt `e35f3937` and `43b36b68` in
+`src/detect/mod.rs`. Recognize the captured `python -I -c` short bootstrap and
+the expanded recovery bootstrap with their required interactive entry, while
+refusing helper modes, incidental/commented source, unsafe root literals and
+unsupported invocation shapes. Existing script recognition stays the fallback.
+The unchanged leader-first/priority selector and exact selected-process argv
+reader are tested with a conflicting same-agent sibling. Captures 4910/5068
+are JSONC data fixtures, parsed after their two provenance lines and never
+executed; the captured process facts are unchanged. Native shared
+tests include alternate roots, expanded import changes and the existing process
+selection/allowlist controls. CHANGELOG and SPEC record the approved observational
+change. The modified detection path already carries its notice; both new fixtures
+carry the literal notice and are indexed in NOTICE. No agent classification,
+identity/receipt rule, process probe cadence, resume policy or dependency change.

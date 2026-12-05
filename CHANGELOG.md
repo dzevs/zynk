@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Hermes detection recognizes both captured Python installer launcher forms, without treating helper
+  modes or incidental Python source as an interactive agent or substituting a sibling's argv.
 - The first agent acquisition retains OSC title/progress evidence already emitted by that process;
   replacing or clearing an identified agent still drops its old evidence.
 - On macOS, complete input submissions that exceed the live canonical terminal's line capacity

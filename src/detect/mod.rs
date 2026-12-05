@@ -465,7 +465,8 @@ fn wrapped_agent_name_from_runtime_argv(runtime: &str, argv: Option<&[String]>) 
 
     match runtime_name.as_str() {
         "node" | "bun" => script_arg_agent_name(argv, &["-e", "--eval", "-p", "--print"], &[]),
-        name if is_python_runtime(name) => script_arg_agent_name(argv, &["-c"], &["-m"]),
+        name if is_python_runtime(name) => hermes_installer_agent_name(argv)
+            .or_else(|| script_arg_agent_name(argv, &["-c"], &["-m"])),
         "sh" | "bash" | "zsh" | "fish" => script_arg_agent_name(argv, &["-c"], &[]),
         "cmd" => windows_cmd_arg_agent_name(argv),
         "powershell" | "pwsh" => powershell_arg_agent_name(argv),
@@ -473,6 +474,78 @@ fn wrapped_agent_name_from_runtime_argv(runtime: &str, argv: Option<&[String]>) 
         _ => None,
     }
 }
+
+fn hermes_installer_agent_name(argv: &[String]) -> Option<String> {
+    let [_, isolation, command, code, args @ ..] = argv else {
+        return None;
+    };
+    if isolation != "-I"
+        || command != "-c"
+        || args
+            .first()
+            .is_some_and(|arg| matches!(arg.as_str(), "--run-module" | "--print-runtime-command"))
+    {
+        return None;
+    }
+    let code = code.strip_prefix("import os, re, sys\n")?;
+    let (expanded, code) = if code.starts_with("import ") {
+        (true, code.split_once('\n')?.1)
+    } else {
+        (false, code)
+    };
+    let rest = code.strip_prefix(HERMES_INSTALLER_PREFIX)?;
+    let (root, rest) = rest.split_once("')\n")?;
+    if root.is_empty() || root.contains(['\'', '\\', '\n', '\r']) {
+        return None;
+    }
+    if expanded {
+        // Recovery code varies; the captured bootstrap and interactive entry remain required.
+        return (rest.ends_with(HERMES_INSTALLER_ENTRY)
+            && rest.lines().any(|line| {
+                matches!(
+                    line,
+                    "import hermes_bootstrap" | "    import hermes_bootstrap"
+                )
+            }))
+        .then(|| agent_label(Agent::Hermes).to_string());
+    }
+    let rest = rest
+        .strip_prefix(HERMES_INSTALLER_MIDDLE)?
+        .strip_prefix(root)?;
+    (rest == HERMES_INSTALLER_SUFFIX).then(|| agent_label(Agent::Hermes).to_string())
+}
+
+const HERMES_INSTALLER_ENTRY: &str = r"from hermes_cli.main import main
+sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
+sys.exit(main())
+";
+
+// Short installer source captured upstream in #4910; only the root literal varies.
+const HERMES_INSTALLER_PREFIX: &str = "os.environ.pop('PYTHONHOME', None)
+os.environ.pop('PYTHONPATH', None)
+sys.path.insert(0, '";
+const HERMES_INSTALLER_MIDDLE: &str =
+    "if sys.argv[1:2] == ['--print-runtime-command']: sys.dont_write_bytecode = True
+from hermes_constants import get_default_hermes_root
+os.environ['HERMES_HOME'] = os.environ.get('HERMES_HOME') or str(get_default_hermes_root())
+if sys.argv[1:2] == ['--print-runtime-command']:
+    from pathlib import Path
+    from hermes_cli._launchers import print_runtime_command
+    print_runtime_command(Path('";
+const HERMES_INSTALLER_SUFFIX: &str = r"'), sys.argv[2:])
+    sys.exit(0)
+import hermes_bootstrap
+if sys.argv[1:2] == ['--run-module']:
+    import runpy
+    if len(sys.argv) < 3: sys.exit('hermes: --run-module needs a module')
+    module = sys.argv.pop(2)
+    del sys.argv[1]
+    runpy.run_module(module, run_name='__main__', alter_sys=True)
+    sys.exit(0)
+from hermes_cli.main import main
+sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
+sys.exit(main())
+";
 
 fn windows_cmd_arg_agent_name(argv: &[String]) -> Option<String> {
     let mut args = argv.iter().skip(1);
@@ -1148,6 +1221,156 @@ mod tests {
             identify_agent_in_job(&job),
             Some((Agent::Hermes, "hermes".to_string()))
         );
+    }
+
+    fn a2_hermes_installer_job(expanded: bool) -> crate::platform::ForegroundJob {
+        let document = if expanded {
+            include_str!("../../tests/fixtures/hermes-installer-process-info-5068.jsonc")
+        } else {
+            include_str!("../../tests/fixtures/hermes-installer-process-info-4910.jsonc")
+        };
+        // Only the two fixed provenance comment lines precede the JSON capture.
+        let capture: serde_json::Value =
+            serde_json::from_str(document.splitn(3, '\n').nth(2).unwrap()).unwrap();
+        let info = &capture["result"]["process_info"];
+        crate::platform::ForegroundJob {
+            process_group_id: info["foreground_process_group_id"].as_u64().unwrap() as u32,
+            processes: info["foreground_processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|process| crate::platform::ForegroundProcess {
+                    pid: process["pid"].as_u64().unwrap() as u32,
+                    name: process["name"].as_str().unwrap().into(),
+                    argv0: Some(process["argv0"].as_str().unwrap().into()),
+                    argv: Some(serde_json::from_value(process["argv"].clone()).unwrap()),
+                    cmdline: Some(process["cmdline"].as_str().unwrap().into()),
+                })
+                .collect(),
+        }
+    }
+
+    fn a2_assert_hermes_installer_selection(expanded: bool) {
+        let mut job = a2_hermes_installer_job(expanded);
+        let selected = job
+            .processes
+            .iter()
+            .find(|process| process.pid == job.process_group_id)
+            .unwrap()
+            .clone();
+        let expected_argv = selected.argv.clone().unwrap();
+        let mut sibling = selected.clone();
+        sibling.pid = job.process_group_id + 1;
+        sibling
+            .argv
+            .as_mut()
+            .unwrap()
+            .extend(["--resume".into(), "other-session".into()]);
+        job.processes.insert(0, sibling);
+        let selection = select_agent_in_job(&job).expect("captured Hermes installer leader");
+        assert_eq!(selection.agent, Agent::Hermes);
+        assert_eq!(
+            job.processes[selection.process_index].pid,
+            job.process_group_id
+        );
+        assert_eq!(
+            foreground_agent_argv_from_job(&job, "hermes"),
+            Some(expected_argv)
+        );
+        job.processes
+            .retain(|process| process.pid == job.process_group_id);
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Hermes, "hermes".into()))
+        );
+        let argv = job.processes[0].argv.as_mut().unwrap();
+        let original_root = if expanded {
+            "/Users/username/.hermes/hermes-agent"
+        } else {
+            "/Users/REDACTED/.hermes/hermes-agent"
+        };
+        argv[3] = argv[3].replace(original_root, "/opt/another install/hermes-agent");
+        if expanded {
+            argv[3] = argv[3].replace(
+                "import contextlib, hashlib, io, pathlib, shutil, subprocess\n",
+                "import contextlib, hashlib, io, pathlib, shutil, subprocess, warnings\n",
+            );
+        }
+        argv.extend(["--resume".into(), "own-session".into()]);
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Hermes, "hermes".into()))
+        );
+    }
+
+    #[test]
+    fn a2_hermes_short_installer_selects_the_exact_leader_argv() {
+        a2_assert_hermes_installer_selection(false);
+    }
+
+    #[test]
+    fn a2_hermes_expanded_installer_selects_the_exact_leader_argv() {
+        a2_assert_hermes_installer_selection(true);
+    }
+
+    #[test]
+    fn a2_hermes_installer_rejects_non_entry_source_and_helper_modes() {
+        for expanded in [false, true] {
+            let mut original = a2_hermes_installer_job(expanded);
+            original
+                .processes
+                .retain(|process| process.pid == original.process_group_id);
+            let source = original.processes[0].argv.as_ref().unwrap()[3].clone();
+            if !expanded {
+                let mut mismatched = original.clone();
+                mismatched.processes[0].argv.as_mut().unwrap()[3] =
+                    source.replacen("/Users/REDACTED", "/different/root", 1);
+                assert_eq!(identify_agent_in_job(&mismatched), None);
+            }
+            for code in [
+                "print('hermes_cli.main')".into(),
+                format!("'''{source}'''"),
+                source.lines().map(|line| format!("# {line}\n")).collect(),
+                source.replace(
+                    "from hermes_cli.main import main",
+                    "from unrelated.main import main",
+                ),
+                source.replace("sys.exit(main())", "sys.exit(0)"),
+                source.replace("import hermes_bootstrap", "import unrelated_bootstrap"),
+                source.replace("/Users/", "/has'quote/"),
+                source.replace("/Users/", "/has\\escape/"),
+            ] {
+                let mut job = original.clone();
+                job.processes[0].argv.as_mut().unwrap()[3] = code;
+                assert_eq!(identify_agent_in_job(&job), None);
+            }
+            for mode in ["--run-module", "--print-runtime-command"] {
+                let mut job = original.clone();
+                let argv = job.processes[0].argv.as_mut().unwrap();
+                argv.truncate(4);
+                argv.extend([mode.into(), "tui_gateway.entry".into()]);
+                assert_eq!(identify_agent_in_job(&job), None, "{mode}");
+            }
+            for prefix in [
+                vec!["python3", "-m", "module"],
+                vec!["python3", "--", "script.py"],
+                vec!["python3", "script.py"],
+                vec!["bash", "-I"],
+            ] {
+                let mut job = original.clone();
+                let process = &mut job.processes[0];
+                let argv = prefix
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .chain(["-c".into(), source.clone()])
+                    .collect::<Vec<_>>();
+                process.argv = Some(argv.clone());
+                process.name = prefix[0].into();
+                process.argv0 = Some(prefix[0].into());
+                process.cmdline = Some(argv.join(" "));
+                assert_eq!(identify_agent_in_job(&job), None, "{prefix:?}");
+            }
+        }
     }
 
     #[test]

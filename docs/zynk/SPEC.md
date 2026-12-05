@@ -985,6 +985,10 @@ First process acquisition retains its already-parsed OSC title/progress evidence
 an identified agent still clears that evidence in both detection paths, so a replacement cannot inherit
 it. This changes observation only, not hook identity, probe/acquisition timing or the known-agent fallback.
 
+Hermes process detection recognizes its short and expanded isolated Python installer bootstraps. Helper
+modes and unrelated source do not match; the selected leader/priority process still supplies its own argv.
+This recognition alone grants no session identity or receipt authority.
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the

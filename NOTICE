@@ -269,6 +269,8 @@ directions — every listed file carries the notice, and no unlisted file does.
 - tests/cross_area.rs
 - tests/detach_reattach.rs
 - tests/fixtures/keyboard_protocol_corpus.tsv
+- tests/fixtures/hermes-installer-process-info-4910.jsonc
+- tests/fixtures/hermes-installer-process-info-5068.jsonc
 - tests/live_handoff.rs
 - tests/multi_client.rs
 - tests/support/mod.rs
