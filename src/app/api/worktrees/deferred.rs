@@ -520,7 +520,12 @@ impl App {
             if let Some(remove) = &mut self.state.worktree_remove {
                 if remove.workspace_id == result.workspace_id && remove.path == result.path {
                     remove.removing = false;
-                    if code == "dirty_worktree_requires_force" && !remove.force_confirmation {
+                    if !remove.force_confirmation
+                        && (code == "dirty_worktree_requires_force"
+                            || (!result.forced
+                                && code == "worktree_remove_failed"
+                                && crate::worktree::is_not_working_tree_remove_error(&message)))
+                    {
                         remove.force_confirmation = true;
                         remove.error = None;
                     } else {

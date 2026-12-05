@@ -972,11 +972,20 @@ image support, or aggregate resource bound is added. Direct-terminal clients
 retain their separate text/frame behavior. The resource and handoff limitations
 in the graphics section remain in force.
 
+### Agent detection refresh
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the
 existing update notice; there is no new periodic fetch, automatic endpoint enablement or detection
 cadence change. Explicit full reload, engine/min-engine validation and local-override precedence remain.
+
+### Worktree removal retry
+
+An unforced worktree removal that reports a partially removed checkout offers the existing explicit
+force-confirmation retry, not an automatic retry. The user may cancel. A forced cleanup retains the
+backend's registration and checkout-provenance checks and cannot remove an unrelated replacement.
+API error codes, trust/force policy and workspace focus/close behavior are otherwise unchanged.
 
 ### CLI protocol compatibility
 

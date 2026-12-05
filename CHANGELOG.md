@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- A failed partial worktree removal offers the existing explicit force-confirmation retry.
+  Cancelling remains available; retries still refuse unrelated replacement directories.
 - Manifest refresh activates checked, already-current on-disk rules when the in-memory cache is
   older, without reloading agents whose check failed or was not performed. Automatic catalog
   fetching remains disabled unless explicitly configured.

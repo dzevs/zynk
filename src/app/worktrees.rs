@@ -845,7 +845,9 @@ impl App {
                 tracing::warn!(workspace_id = %result.workspace_id, path = %result.path.display(), error = %message, "git worktree remove failed");
                 remove.removing = false;
                 if !remove.force_confirmation
-                    && crate::worktree::is_dirty_worktree_remove_error(&message)
+                    && (crate::worktree::is_dirty_worktree_remove_error(&message)
+                        || (!result.forced
+                            && crate::worktree::is_not_working_tree_remove_error(&message)))
                 {
                     remove.force_confirmation = true;
                     remove.error = None;
@@ -1813,7 +1815,7 @@ mod tests {
             workspace: None,
             forced: false,
             api_request: None,
-            result: Err("fatal: '/w/zynk/missing' is not a working tree".into()),
+            result: Err("fatal: permission denied for '/w/zynk/missing'".into()),
         });
 
         let remove = app.state.worktree_remove.unwrap();
@@ -1821,12 +1823,11 @@ mod tests {
         assert!(!remove.force_confirmation);
         assert_eq!(
             remove.error,
-            Some("fatal: '/w/zynk/missing' is not a working tree".into())
+            Some("fatal: permission denied for '/w/zynk/missing'".into())
         );
     }
 
-    #[test]
-    fn dirty_worktree_remove_retries_with_force_and_closes_workspace() {
+    fn assert_worktree_remove_retry_closes_workspace(partial: bool) {
         let repo = create_committed_repo("app-worktree-dirty-remove-repo");
         let checkout = unique_temp_path("app-worktree-dirty-remove-checkout");
         run_git(
@@ -1842,6 +1843,16 @@ mod tests {
             ],
         );
         std::fs::write(checkout.join("README.md"), "dirty\n").unwrap();
+        if partial {
+            let registration = std::fs::read(checkout.join(".git")).unwrap();
+            run_git(
+                &repo,
+                &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+            );
+            std::fs::create_dir_all(&checkout).unwrap();
+            std::fs::write(checkout.join(".git"), registration).unwrap();
+            std::fs::write(checkout.join("leftover"), "owned checkout\n").unwrap();
+        }
 
         let mut app = app_for_worktree_tests();
         app.state.workspaces = vec![crate::workspace::Workspace::test_new("issue")];
@@ -1894,6 +1905,16 @@ mod tests {
         assert!(app.state.workspaces.is_empty());
 
         let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn dirty_worktree_remove_retries_with_force_and_closes_workspace() {
+        assert_worktree_remove_retry_closes_workspace(false);
+    }
+
+    #[test]
+    fn a2_partial_worktree_retry_requires_confirm_then_finishes_verified_cleanup() {
+        assert_worktree_remove_retry_closes_workspace(true);
     }
 
     #[test]

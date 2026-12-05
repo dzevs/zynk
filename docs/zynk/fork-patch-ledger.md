@@ -8922,3 +8922,21 @@ probe cadence, wire schema and authority do not change. CHANGELOG and SPEC
 describe the fix. `manifest_update.rs` gains its modification notice and NOTICE
 entry; all other upstream paths already carry them. No release/update installer
 path or Cargo.lock is changed.
+
+A2 baseline, partial worktree retry (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D12: adapt `96f23244` to the retained server-owned
+dialog in `src/app/worktrees.rs` and its API completion in
+`src/app/api/worktrees/deferred.rs`, not the excluded upstream client-shell
+architecture. A matched, unforced removal error naming a partial checkout now
+opens the existing force-confirmation state. It never retries or closes a
+workspace by itself; cancel and later explicit failure remain visible. API
+error codes are unchanged. The existing backend registration and checkout
+provenance restrictions in `src/worktree.rs` are untouched, including refusal
+of unrelated replacement directories. Shared completion tests cover both
+dialog/API paths, explicit cancellation, failed force, unchanged pending slots,
+focus and absence of events. Existing real-Git recovery and unrelated-directory
+negatives remain required controls; a real-Git dialog/API-worker regression also
+drives the safe failure, user-confirmed retry and completed owned cleanup end to
+end. CHANGELOG and SPEC record the approved
+effect. All touched upstream paths already have modification notices and NOTICE
+entries. No trust policy, schema, timing, socket or helper-lifecycle change.

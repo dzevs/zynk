@@ -2294,6 +2294,89 @@ mod tests {
         }
     }
 
+    fn assert_partial_worktree_offers_explicit_retry(api: bool) {
+        for message in [
+            "fatal: '/repo/child' is not a working tree",
+            "fatal: '/repo/child' is not a worktree",
+        ] {
+            let (mut app, hub) = remove_focus_app();
+            let (mut result, response_rx) = prepare_focus_remove(&mut app, 1, api);
+            result.forced = false;
+            result.result = Err(message.into());
+            app.handle_worktree_remove_finished(result);
+            let remove = app.state.worktree_remove.as_ref().unwrap();
+            assert!(!remove.removing);
+            assert!(remove.force_confirmation, "api={api}: {message}");
+            assert!(remove.error.is_none());
+            assert_eq!(app.state.workspaces.len(), 4, "no automatic retry or close");
+            assert_eq!(app.state.active, Some(0));
+            assert_eq!(app.state.mode, crate::app::Mode::ConfirmRemoveWorktree);
+            assert!(hub.events_after(0).is_empty());
+            assert!(app.pending_api_worktree_removes.is_empty());
+            assert!(app.pending_api_worktree_remove_paths.is_empty());
+            if api {
+                let response = response_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, "worktree_remove_failed");
+                assert_eq!(error.error.message, message);
+            }
+            app.handle_worktree_remove_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::empty(),
+            ));
+            assert!(
+                app.state.worktree_remove.is_none(),
+                "cancel remains available"
+            );
+            assert_eq!(app.state.workspaces.len(), 4);
+            assert!(hub.events_after(0).is_empty());
+        }
+    }
+
+    #[test]
+    fn a2_partial_worktree_dialog_completion_offers_explicit_retry() {
+        assert_partial_worktree_offers_explicit_retry(false);
+    }
+
+    #[test]
+    fn a2_partial_worktree_api_completion_offers_explicit_retry() {
+        assert_partial_worktree_offers_explicit_retry(true);
+    }
+
+    #[test]
+    fn a2_partial_worktree_failed_force_keeps_its_error_without_resubmission() {
+        for api in [false, true] {
+            let (mut app, hub) = remove_focus_app();
+            let (mut result, response_rx) = prepare_focus_remove(&mut app, 1, api);
+            app.state
+                .worktree_remove
+                .as_mut()
+                .unwrap()
+                .force_confirmation = true;
+            let message = "fatal: '/repo/child' is not a working tree";
+            result.forced = true;
+            result.result = Err(message.into());
+            app.handle_worktree_remove_finished(result);
+            let remove = app.state.worktree_remove.as_ref().unwrap();
+            assert!(!remove.removing);
+            assert_eq!(remove.error.as_deref(), Some(message));
+            assert_eq!(app.state.workspaces.len(), 4);
+            assert!(hub.events_after(0).is_empty());
+            assert!(app.pending_api_worktree_removes.is_empty());
+            assert!(app.pending_api_worktree_remove_paths.is_empty());
+            if api {
+                let response = response_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, "worktree_remove_failed");
+                assert_eq!(error.error.message, message);
+            }
+        }
+    }
+
     #[test]
     fn worktree_remove_stale_completion_keeps_pending_modal_and_focus() {
         for superseded_key in ["workspace", "checkout"] {
