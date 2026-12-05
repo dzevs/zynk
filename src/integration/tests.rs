@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 mod a2_config_publication;
 mod a2_config_roots;
 mod a2_hermes;
+mod a2_letta_asset;
 mod a2_opencode_v2;
 
 #[test]

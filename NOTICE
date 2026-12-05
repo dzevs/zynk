@@ -178,6 +178,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/assets/grok/zynk-agent-state.sh
 - src/integration/assets/hermes/__init__.py
 - src/integration/assets/kimi/zynk-agent-state.sh
+- src/integration/assets/letta/zynk-agent-session.sh
 - src/integration/assets/omp/zynk-agent-state.ts
 - src/integration/assets/opencode/zynk-agent-state.js
 - src/integration/assets/opencode/zynk-agent-state.test.ts
@@ -202,6 +203,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/tests/a2_config_publication.rs
 - src/integration/tests/a2_opencode_v2.rs
 - src/integration/tests/a2_hermes.rs
+- src/integration/tests/a2_letta_asset.rs
 - src/layout.rs
 - src/kitty_graphics.rs
 - src/integration/types.rs

@@ -9697,3 +9697,21 @@ it uses the existing Darwin-only direct-import hold and the unchanged Linux
 wrapper fixture. The production platform allowlist and all guard assertions stay
 unchanged. The omitted declaration was an author tooling error, not a new OS branch
 in production; the guard correctly refused it before commit.
+
+A2 Major M-L / D18 asset increment (IMPLEMENTED / PENDING VERIFICATION), adapting
+`fc1cb77f`: add the new Letta SessionStart asset at version 1, with no automatic
+installation. Its compiled registry/constant is introduced in the separate M-L
+core increment; no existing integration marker or constant is bumped here.
+Accept only a conversation selector or default-agent selector, never a reported
+command or arbitrary flags. Keep all stdout/stderr silent, including errors and
+helper output. The new hook bounds its input at 1 MiB and each selector at 512
+bytes; it rejects malformed JSON/events/IDs before invoking a helper.
+
+On Darwin use the established executable-file/PATH selection and the same
+500/1500 ms no-shell, kill-on-timeout helper attempts, with no Unix fallback.
+Linux retains the upstream known-CLI Unix route and 1 s parent helper bound.
+The asset reports session identity only, never message_received or lifecycle
+authority. Mock executable tests cover payload, silence, missing-image PATH
+resolution, invalid input, failure/timeout and reply-ID retry. These are asset
+behavior tests, not authority proof; real-pane installation/resume parity is
+owned by the following M-L core increment.
