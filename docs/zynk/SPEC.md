@@ -972,6 +972,12 @@ image support, or aggregate resource bound is added. Direct-terminal clients
 retain their separate text/frame behavior. The resource and handoff limitations
 in the graphics section remain in force.
 
+Manifest refresh distinguishes committed downloads from rule activation: a successful current check
+also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
+including retained status entries, keep their loaded rules. Only committed downloads produce the
+existing update notice; there is no new periodic fetch, automatic endpoint enablement or detection
+cadence change. Explicit full reload, engine/min-engine validation and local-override precedence remain.
+
 ### CLI protocol compatibility
 
 Operational CLI `send_request` and agent subscription paths obtain server status

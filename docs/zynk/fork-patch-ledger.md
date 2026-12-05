@@ -8905,3 +8905,20 @@ The native case-insensitive deletion test retains a live dummy socket and proves
 that a mismatched spelling is not even probed. CHANGELOG and SPEC record the
 effect. Modified upstream paths retain notices and NOTICE entries; no assets,
 DB identity, schema, receipt class, transport limit or dependency changes here.
+
+A2 baseline, shared manifest activation (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D4: adapt `cafd9e5d` in
+`src/detect/{manifest,manifest_update}.rs`, `src/events.rs`, `src/app/api.rs` and
+`src/app/actions.rs`. Compare successfully checked remote versions with the
+loaded cache, activate only that set, and reset the matching detection runtimes
+even if this check committed no file. The internal event carries activation
+separately from downloaded commits, so update notices keep their existing meaning.
+Failed checks and unchecked agents, including retained current status, cannot
+activate unrelated on-disk changes. Tests drive file-backed catalogs and both
+shared caches, with successful-current, failed and unchecked cases plus the app
+reset notification. Automatic manifest infrastructure stays disabled, explicit
+full reload and local overrides remain, and the engine/min-engine versions,
+probe cadence, wire schema and authority do not change. CHANGELOG and SPEC
+describe the fix. `manifest_update.rs` gains its modification notice and NOTICE
+entry; all other upstream paths already carry them. No release/update installer
+path or Cargo.lock is changed.

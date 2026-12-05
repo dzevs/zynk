@@ -17,6 +17,9 @@
 
 **Fixed**
 
+- Manifest refresh activates checked, already-current on-disk rules when the in-memory cache is
+  older, without reloading agents whose check failed or was not performed. Automatic catalog
+  fetching remains disabled unless explicitly configured.
 - Agent explain-file read errors use structured JSON; reporter options may precede the pane and
   use supported equals forms. Plugin-install options may precede the repository, session names
   after `--` remain literal, and numeric workspace aliases cannot exceed the workspace count.
