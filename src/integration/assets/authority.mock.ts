@@ -23,9 +23,11 @@ export function mockAuthorityHelperThroughSocketSink(acceptAttempt: (timeoutMs: 
         }
         let done = false;
         const socket = net.createConnection(process.env.ZYNK_SOCKET_PATH!, () => socket.write(`${bytes}\n`));
+        const abort = () => finish(new Error("helper aborted"));
         const finish = (error = null) => {
           if (done) return;
           done = true;
+          options.signal?.removeEventListener("abort", abort);
           socket.destroy();
           callback(error, error ? "" : JSON.stringify({ id: request.id, result: {} }));
         };
@@ -33,6 +35,8 @@ export function mockAuthorityHelperThroughSocketSink(acceptAttempt: (timeoutMs: 
         socket.on("error", (error) => finish(error));
         socket.on("end", () => finish(new Error("no reply")));
         socket.setTimeout(options.timeout, () => finish(new Error("helper timeout")));
+        options.signal?.addEventListener("abort", abort, { once: true });
+        if (options.signal?.aborted) abort();
       };
       return { stdin };
     },

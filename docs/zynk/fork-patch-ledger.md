@@ -9248,3 +9248,24 @@ owned environment via the shared test-only guard. No asset/marker, hook trust,
 dependency, snapshot, DB or identity change. Atomic config publication remains
 the separate approved D9 increment, not a claim of these parser tests. Modified
 paths retain notices and NOTICE entries.
+
+A2 baseline, OpenCode pane-local lifecycle (IMPLEMENTED / PENDING VERIFICATION),
+under operator D5: adapt the remaining asset hunks of `fb5525fc` and `f6390752`.
+The existing dependency-free object exposes V1 tui and V2 setup; local run/Mini
+retain the named/server hooks, while shared servers and remote attachments do
+not infer a selected pane from their environment. Retain the fork's M0b helper,
+PATH resolution and transport budgets, root/nested/cycle routing and receipt
+classes. V1 uses SDK hydration plus event deltas, cancelled-tool validation and
+route-generation checks. V2 uses its pane-local data cache/listener and aggregates
+only the selected root's family. Disposal removes owned subscriptions/timers;
+route changes discard queued reports. Darwin cancels obsolete owned helpers via
+execFile AbortSignal on an observed context change, without a new timeout,
+retry policy, shell or authority fallback. This cannot retract a request already
+submitted to the server, just as closing Unix after a write cannot undo it.
+The transport adapter models cancellation, not kernel authority; real-pane
+V1/V2 positives observe working/blocked/idle through read-only pane.get on both
+OSes. Native helper and raw-Unix negatives, own/nested/foreign-child receipt
+controls and the existing role/payload tests remain. The paired version 14
+markers/constants already bumped in this unreleased milestone stay in parity.
+No config registration, dependency, process/identity classification, wire,
+snapshot or database change is included. Modified paths retain their notices.

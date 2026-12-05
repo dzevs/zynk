@@ -1048,6 +1048,12 @@ idempotent. The existing legacy-plugin-name cleanup remains scoped to its suppli
 OpenCode's server asset supports the V1 default `server` entrypoint and retains its legacy
 named export. The V2 shared server's `setup` does not report pane identity or lifecycle from
 its inherited environment; pane attribution belongs to the pane-local TUI integration.
+Full V1/V2 TUIs aggregate lifecycle and pending permission/question/form state only within the
+pane's selected subtree. Late hydration, cancelled tools and another client's root cannot replace
+that selection. Local `run` and Mini retain server hooks; shared servers and remote attachments do
+not. Selection changes and disposal cancel obsolete queued work and abort an outstanding Darwin
+helper when observed; a request already submitted to the server is not retractable. Existing
+helper bounds, no-Unix-authority-fallback and receipt classifications remain unchanged.
 OpenCode's integration root is nonempty `OPENCODE_CONFIG_DIR`, otherwise `opencode` under
 nonempty `XDG_CONFIG_HOME` or `$HOME/.config`. Kilo uses `kilo` under that same config-home
 selection, not OpenCode's override. Supplied paths are literal, including an unexpanded tilde;

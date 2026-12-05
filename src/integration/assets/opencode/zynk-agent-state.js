@@ -179,8 +179,21 @@ function reportState(state, sessionID) {
   return request("pane.report_agent", params);
 }
 
+function ownsLocalLifecycle() {
+  const args = process.argv.slice(2);
+  const separator = args.indexOf("--");
+  if (separator !== -1) args.splice(separator);
+  if (args.some((arg) => arg === "--attach" || arg.startsWith("--attach="))) return false;
+  while (args[0] === "--print-logs" || args[0] === "--log-level" || args[0]?.startsWith("--log-level=")) {
+    args.splice(0, args[0] === "--log-level" ? 2 : 1);
+  }
+  return args[0] === "run" ||
+    (!["serve", "web", "attach"].includes(args[0]) && args.includes("--mini"));
+}
+
 export const ZynkAgentStatePlugin = async () => {
   if (
+    !ownsLocalLifecycle() ||
     (process.env.ZYNK_ENV ?? process.env.ZYNK_ENV) !== "1" ||
     !(process.env.ZYNK_SOCKET_PATH ?? process.env.ZYNK_SOCKET_PATH) ||
     !(process.env.ZYNK_PANE_ID ?? process.env.ZYNK_PANE_ID)
@@ -260,7 +273,7 @@ export const ZynkAgentStatePlugin = async () => {
   };
 };
 
-// V1 uses server(); V2's shared server must leave pane attribution to its TUI.
+// Local run/Mini keep server hooks; full TUIs own their pane-local lifecycle.
 export default {
   id: "zynk.opencode",
   server: ZynkAgentStatePlugin,

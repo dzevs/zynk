@@ -1,7 +1,10 @@
 // Modified by the zynk project: this file differs from the upstream version it was derived from.
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
-import { beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { mockAuthorityHelperThroughSocketSink } from "../authority.mock";
+
+const originalArgv = process.argv;
+afterEach(() => { process.argv = originalArgv; });
 
 const requests: unknown[] = [];
 const clients: FakeClient[] = [];
@@ -50,6 +53,7 @@ mockAuthorityHelperThroughSocketSink((timeoutMs) => {
 }, (binary) => helperBinaries.push(binary));
 
 beforeEach(() => {
+  process.argv = ["bun", "/$bunfs/root/src/index.js", "run"];
   requests.length = 0;
   clients.length = 0;
   requestWaiters.length = 0;
@@ -90,6 +94,27 @@ test("dual server entrypoint preserves V1 hooks without attributing V2 shared-se
 test("ignores payload-less OpenCode events without an identity or lifecycle report", async () => {
   const plugin = await loadPlugin();
   await plugin.event({});
+  expect(requests).toHaveLength(0);
+});
+
+test("only local run and Mini own server lifecycle, never a shared server or a TUI worker", async () => {
+  for (const args of [
+    ["run"], ["run", "--session", "existing"], ["--mini"], ["--mini", "--session", "existing"],
+    ["--print-logs", "--log-level", "DEBUG", "run"], ["run", "--", "--attach"],
+  ]) {
+    process.argv = ["bun", "/$bunfs/root/src/index.js", ...args];
+    expect((await loadPlugin()).event).toBeFunction();
+  }
+  for (const args of [
+    [], ["--session", "existing"], ["serve"], ["web"], ["attach", "http://localhost:4096"],
+    ["run", "--attach", "http://localhost:4096"], ["--mini", "--attach=http://localhost:4096"],
+    ["serve", "--", "--mini"],
+  ]) {
+    process.argv = ["bun", "/$bunfs/root/src/index.js", ...args];
+    expect(await loadPlugin()).toEqual({});
+  }
+  process.argv = ["bun", "/$bunfs/root/src/cli/tui/worker.js"];
+  expect(await loadPlugin()).toEqual({});
   expect(requests).toHaveLength(0);
 });
 

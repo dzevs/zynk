@@ -1170,6 +1170,7 @@ fn darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback() {
     let _lock = test_lock();
     let fixture = spawn_untrusted_fixture();
     let script = r#"
+import net from 'node:net';
 const [asset, kind, session, spy] = process.argv.slice(2);
 if (spy) {
   process.env.ZYNK_SOCKET_PATH = spy;
@@ -1188,10 +1189,35 @@ if (kind === 'pi' || kind === 'omp') {
   await mod.default.tui({
     route:{current:{name:'session', params:{sessionID:session}}},
     state:{session:{get:(id)=>id === session ? {id} : undefined}},
+    client:{session:{status:async()=>({data:{}})},
+      permission:{list:async()=>({data:[]})}, question:{list:async()=>({data:[]})}},
+    event:{on(){return ()=>{};}},
     lifecycle:{onDispose(fn) { dispose = fn; }}
   });
+  if (spy) {
+    // Let the initial bounded helper attempt run before testing the Unix sink.
+    await new Promise((resolve)=>setTimeout(resolve,500));
+  } else {
+    const deadline = Date.now() + 2_000;
+    let reported = false;
+    while (!reported && Date.now() < deadline) {
+      const state = await new Promise((resolve,reject)=>{
+        let bytes='';
+        const socket=net.createConnection(process.env.ZYNK_SOCKET_PATH,()=>socket.write(JSON.stringify({
+          id:'observe',method:'pane.get',params:{pane_id:process.env.ZYNK_PANE_ID}
+        })+'\n'));
+        socket.setTimeout(500,()=>{socket.destroy();reject(new Error('observation timed out'));});
+        socket.on('error',reject);
+        socket.on('data',(chunk)=>{bytes+=chunk;if(bytes.includes('\n')){socket.destroy();resolve(JSON.parse(bytes));}});
+      });
+      reported = state.result.pane.agent_session?.value === session;
+      if (!reported) await new Promise((resolve)=>setTimeout(resolve,10));
+    }
+    if (!reported) throw new Error('TUI session was not reported');
+  }
   dispose();
 } else {
+  if (kind === 'opencode') process.argv = ['bun','opencode','run'];
   const plugin = kind === 'opencode'
     ? await mod.default.server()
     : await mod.ZynkAgentStatePlugin();
@@ -2545,6 +2571,7 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
     };
     let mut script = format!(
         "const mod = await import({});\n\
+         process.argv = ['bun', 'opencode', 'run'];\n\
          const plugin = await mod.default.server();\n\
          await plugin.event({{event: {{type: 'session.created', properties: {{\
             sessionID: 'child-session', info: {{id: 'child-session', parentID: {}}}\
@@ -2596,6 +2623,119 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
     let receipt = receipt_from_pane(&fixture, &sent, &target);
     fixture.cleanup();
     (pane, receipt)
+}
+
+#[test]
+fn opencode_v1_and_v2_tui_lifecycle_reports_from_a_real_pane() {
+    let _guard = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/integration/assets/opencode/zynk-tui-session.js");
+    let script = r#"
+import net from 'node:net';
+const [asset, version, session] = process.argv.slice(2);
+const mod = await import(asset);
+const child = session + '-child';
+const foreign = session + '-foreign';
+const sessions = new Map([[session, {id:session}], [child, {id:child, parentID:session}],
+  [foreign, {id:foreign}]]);
+const trace = [];
+function pane() {
+  return new Promise((resolve, reject) => {
+    let bytes = '';
+    const socket = net.createConnection(process.env.ZYNK_SOCKET_PATH, () => socket.write(JSON.stringify({
+      id:'observe', method:'pane.get', params:{pane_id:process.env.ZYNK_PANE_ID}
+    }) + '\n'));
+    socket.setTimeout(500, () => { socket.destroy(); reject(new Error('observation timed out')); });
+    socket.on('error', reject);
+    socket.on('data', (chunk) => {
+      bytes += chunk;
+      if (!bytes.includes('\n')) return;
+      socket.destroy();
+      try { resolve(JSON.parse(bytes).result.pane); } catch (error) { reject(error); }
+    });
+  });
+}
+async function observed(state) {
+  const deadline = Date.now() + 2_000;
+  let last;
+  do {
+    last = await pane();
+    if (last.agent_session?.value === session && last.agent_session.agent === 'opencode' &&
+        last.agent_status === state) { trace.push({session, state}); return; }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+  throw new Error(`expected ${state}: ${JSON.stringify(last)}`);
+}
+let dispose;
+let emit;
+if (version === 'v1') {
+  const handlers = new Map();
+  await mod.default.tui({
+    route:{current:{name:'session', params:{sessionID:session}}},
+    state:{session:{get:(id)=>sessions.get(id)}},
+    client:{
+      session:{get:async({sessionID})=>({data:sessions.get(sessionID)}),
+        status:async()=>({data:{[child]:{type:'busy'}, [foreign]:{type:'busy'}}})},
+      permission:{list:async()=>({data:[]})}, question:{list:async()=>({data:[]})}
+    },
+    event:{on(type, handler){handlers.set(type,handler); return ()=>handlers.delete(type);}},
+    lifecycle:{onDispose(fn){dispose=fn;}}
+  });
+  emit = (type, data) => handlers.get(type)?.({type, properties:data});
+} else {
+  let receive;
+  dispose = mod.default.setup({
+    ui:{router:{current:()=>({type:'session',sessionID:session})}},
+    data:{session:{get:(id)=>sessions.get(id), family:()=>[session,child,foreign],
+      status:()=> 'running', permission:{list:()=>[]}, form:{list:()=>[]}},
+      listen(handler){receive=handler; return ()=>{receive=undefined;};}}
+  });
+  emit = (type, data) => receive?.({details:{type,data}});
+}
+try {
+  await observed('working');
+  emit('permission.asked', {id:'permission', sessionID:child});
+  await observed('blocked');
+  emit('permission.replied', {requestID:'permission', sessionID:child});
+  await observed('working');
+  if (version === 'v1') emit('session.idle', {sessionID:child});
+  else emit('session.execution.succeeded', {sessionID:session});
+  await observed('idle');
+  emit('permission.asked', {id:'foreign-permission', sessionID:foreign});
+  await new Promise(setImmediate);
+  await observed('idle');
+} finally { dispose?.(); }
+console.log(JSON.stringify(trace));
+"#;
+    for version in ["v1", "v2"] {
+        let pane = create_root_pane(&fixture.socket_path, &format!("opencode-{version}"));
+        support::pane_authority::prepare_integration_driver(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+        );
+        let session = format!("opencode-{version}-root");
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "bun",
+            script,
+            &[asset.to_str().unwrap(), version, &session],
+        );
+        assert_eq!(output.code, 0, "{version}: {}", output.stderr);
+        let trace: Vec<Value> = serde_json::from_str(&output.stdout).unwrap();
+        let states: Vec<_> = trace
+            .iter()
+            .map(|row| row["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["working", "blocked", "working", "idle", "idle"]);
+        assert_eq!(
+            pane_session_value(&fixture.socket_path, &pane),
+            Some(session)
+        );
+    }
+    fixture.cleanup();
 }
 
 #[test]

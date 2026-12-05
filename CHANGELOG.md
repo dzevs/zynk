@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- OpenCode V1/V2 full TUIs report their pane-local root and lifecycle, including child blockers,
+  completion/interruption, late hydration and route changes. Shared servers and remote attachments
+  do not claim the inherited pane; local `run` and Mini retain server hooks.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving
   their options without a shadow registration. Install validates both files before writing assets;
   uninstall cleans both, keeps unrelated preferences and reports errors from either file.
