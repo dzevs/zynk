@@ -733,6 +733,8 @@ enum ClientLoopEvent {
     DirectGraphicsResponse(direct_graphics::Response),
     /// Terminal resize detected.
     Resize(u16, u16, u32, u32),
+    /// This client's terminal can no longer provide geometry.
+    TerminalUnavailable(io::Error),
     /// Server message received.
     ServerMessage(ServerMessage),
     /// Server reader thread exited (connection lost).
@@ -1077,7 +1079,7 @@ fn run_client_with_mode(
 
     // Get the terminal geometry before handshake (before raw mode).
     let (cols, rows, cell_width_px, cell_height_px, exact_cell_size) =
-        initial_terminal_geometry(kitty_graphics_enabled);
+        initial_terminal_geometry(kitty_graphics_enabled)?;
 
     // Perform handshake while the stream is still in blocking mode.
     let negotiated_encoding = match do_handshake(
@@ -1442,6 +1444,11 @@ async fn run_client_loop(
                 if let Err(err) = write_to_server(&mut write_stream, &message) {
                     return Err(ClientError::ConnectionLost(err));
                 }
+            }
+            ClientLoopEvent::TerminalUnavailable(err) => {
+                info!(err = %err, "client terminal unavailable; detaching");
+                let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
+                return Ok(());
             }
             ClientLoopEvent::Resize(new_cols, new_rows, cell_width_px, cell_height_px) => {
                 state.reported_size = (new_cols, new_rows);
@@ -2097,22 +2104,24 @@ fn unpack_cell_size(packed: u64) -> Option<(u32, u32)> {
 fn current_terminal_geometry(
     kitty_graphics_enabled: bool,
     reported_cell_size: &AtomicU64,
-) -> (u16, u16, u32, u32) {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+) -> io::Result<(u16, u16, u32, u32)> {
+    let (cols, rows) = crate::platform::terminal_grid_size()?;
     if !kitty_graphics_enabled {
-        return (cols, rows, 0, 0);
+        return Ok((cols, rows, 0, 0));
     }
     let (cell_width_px, cell_height_px) = ioctl_cell_size()
         .unwrap_or_else(|| cell_size_fallback(reported_cell_size.load(Ordering::Acquire)));
-    (cols, rows, cell_width_px, cell_height_px)
+    Ok((cols, rows, cell_width_px, cell_height_px))
 }
 
-fn initial_terminal_geometry(kitty_graphics_enabled: bool) -> (u16, u16, u32, u32, bool) {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+fn initial_terminal_geometry(
+    kitty_graphics_enabled: bool,
+) -> io::Result<(u16, u16, u32, u32, bool)> {
+    let (cols, rows) = crate::platform::terminal_grid_size()?;
     if !kitty_graphics_enabled {
-        return (cols, rows, 0, 0, false);
+        return Ok((cols, rows, 0, 0, false));
     }
-    match ioctl_cell_size() {
+    Ok(match ioctl_cell_size() {
         Some((width, height)) => (cols, rows, width, height, true),
         None => (
             cols,
@@ -2121,7 +2130,7 @@ fn initial_terminal_geometry(kitty_graphics_enabled: bool) -> (u16, u16, u32, u3
             DEFAULT_CELL_HEIGHT_PX,
             false,
         ),
-    }
+    })
 }
 
 /// Reports polled changes and signalled resizes that return to the same size.
@@ -2130,7 +2139,7 @@ fn resize_report_required(
     new_size: (u16, u16, u32, u32),
     last_size: (u16, u16, u32, u32),
 ) -> bool {
-    signalled || new_size != last_size
+    new_size.0 > 0 && new_size.1 > 0 && (signalled || new_size != last_size)
 }
 
 /// Watches the terminal size and sends resize events when it changes.
@@ -2144,11 +2153,35 @@ fn resize_poll_loop(
     should_quit: &Arc<AtomicBool>,
 ) {
     crate::platform::watch_terminal_resize_signal();
+    resize_poll_loop_with(
+        resize_tx,
+        initial_geometry,
+        || current_terminal_geometry(kitty_graphics_enabled, reported_cell_size),
+        crate::platform::take_terminal_resize_signal,
+        should_quit,
+    );
+}
+
+fn resize_poll_loop_with(
+    resize_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
+    initial_geometry: (u16, u16, u32, u32),
+    mut read_geometry: impl FnMut() -> io::Result<(u16, u16, u32, u32)>,
+    mut take_signal: impl FnMut() -> bool,
+    should_quit: &Arc<AtomicBool>,
+) {
     let mut last_size = initial_geometry;
+    let mut signalled = false;
     while !should_quit.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(100));
-        let signalled = crate::platform::take_terminal_resize_signal();
-        let new_size = current_terminal_geometry(kitty_graphics_enabled, reported_cell_size);
+        signalled |= take_signal();
+        let new_size = match read_geometry() {
+            Ok(size) => size,
+            Err(err) if crate::platform::is_transient_terminal_grid_error(&err) => continue,
+            Err(err) => {
+                let _ = resize_tx.blocking_send(ClientLoopEvent::TerminalUnavailable(err));
+                break;
+            }
+        };
         if resize_report_required(signalled, new_size, last_size) {
             last_size = new_size;
             if resize_tx
@@ -2160,6 +2193,7 @@ fn resize_poll_loop(
                 break; // Main loop gone.
             }
         }
+        signalled = false;
     }
 }
 
@@ -2425,6 +2459,46 @@ mod tests {
         assert!(!resize_report_required(false, size, size));
         assert!(resize_report_required(false, (120, 41, 8, 16), size));
         assert!(resize_report_required(false, (120, 40, 9, 18), size));
+    }
+
+    #[test]
+    fn transient_zero_grid_never_reports_a_resize() {
+        let last = (120, 40, 8, 16);
+        for size in [(0, 40, 8, 16), (120, 0, 8, 16), (0, 0, 8, 16)] {
+            for signalled in [false, true] {
+                assert!(!resize_report_required(signalled, size, last));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_poll_keeps_signal_through_zero_and_detaches_on_real_error() {
+        let initial = (120, 40, 8, 16);
+        let zero = crate::platform::checked_terminal_grid_size((0, 0))
+            .map(|(cols, rows)| (cols, rows, 8, 16));
+        let mut samples = std::collections::VecDeque::from([
+            zero,
+            Ok(initial),
+            Err(io::ErrorKind::NotConnected.into()),
+        ]);
+        let mut signal = true;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        resize_poll_loop_with(
+            tx,
+            initial,
+            || samples.pop_front().expect("unexpected extra sample"),
+            || std::mem::take(&mut signal),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientLoopEvent::Resize(120, 40, 8, 16)
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientLoopEvent::TerminalUnavailable(err) if err.kind() == io::ErrorKind::NotConnected)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(samples.is_empty());
     }
 
     #[test]

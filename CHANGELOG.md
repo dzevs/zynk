@@ -14,6 +14,8 @@
 
 **Fixed**
 
+- Attaching without a usable terminal refuses before autostart. Terminal loss detaches only that
+  client instead of fabricating an 80x24 grid; transient zero-size samples retain the last grid and pending resize.
 - Session saves sync temporary file contents before atomic replacement, then sync the parent
   directory. Failures before replacement keep the last-good file; a later directory-sync failure
   reports a durability error without claiming rollback. Existing session/history schemas and symlinks remain.

@@ -505,6 +505,10 @@ the exact temporary bytes, syncs the held file, atomically replaces the target i
 then syncs the parent directory. Failure before replacement keeps the last-good target and removes
 temporary data. A directory-sync failure after replacement reports that the new file is already visible,
 without claiming rollback. Absolute, relative and dangling session symlinks keep their existing behavior.
+An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
+server startup remains valid without one. A real terminal geometry failure detaches only that client,
+without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending
+resize signal through the existing polling interval; ordinary pixel-size fallback is unchanged.
 The source maintenance gate confines target declarations to the two supported backends and named test
 fixtures. On macOS, Unix requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`;
 the five caller-bound methods use the Mach path defined below, with no Unix-authority fallback.

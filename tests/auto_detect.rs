@@ -1,3 +1,5 @@
+// Modified by the zynk project: this file differs from the upstream version it was derived from.
+// See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 //! Integration tests for auto-detect launch behavior.
 
 mod support;
@@ -23,6 +25,103 @@ use serde_json::Value;
 use support::{
     cleanup_test_base, register_runtime_dir, register_spawned_zynk_pid, unregister_spawned_zynk_pid,
 };
+
+#[test]
+fn unusable_terminal_refuses_before_socket_setup_or_autostart() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    struct Fixture {
+        child: Option<std::process::Child>,
+        base: PathBuf,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            cleanup_test_base(&self.base);
+        }
+    }
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let runtime = base.join("runtime");
+    register_runtime_dir(&runtime);
+    // Registration plants an owned cleanup marker. The launch may add nothing to it.
+    let mut before: Vec<_> = fs::read_dir(&runtime)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    before.sort();
+    let config = base.join("config.toml");
+    fs::write(&config, "onboarding = false\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
+    command
+        .env_clear()
+        .env("HOME", base.join("home"))
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .env("ZYNK_CONFIG_PATH", config)
+        .env("XDG_CONFIG_HOME", base.join("config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("ZYNK_HOME", base.join("data"))
+        .env("ZYNK_SQLITE_HOME", base.join("sqlite"))
+        .env("ZYNK_SOCKET_PATH", runtime.join("zynk.sock"))
+        .env("ZYNK_CLIENT_SOCKET_PATH", runtime.join("zynk-client.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A new session has no controlling tty; all three stdio descriptors are non-ttys.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut fixture = Fixture {
+        child: Some(command.spawn().unwrap()),
+        base,
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fixture
+        .child
+        .as_mut()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "terminal-less launch did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = fixture.child.take().unwrap().wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "unexpected launch success");
+    assert!(
+        stderr.contains("cannot attach without a usable terminal"),
+        "{stderr}"
+    );
+    let mut after: Vec<_> = fs::read_dir(&runtime)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    after.sort();
+    assert_eq!(
+        after, before,
+        "an unusable terminal changed the socket directory"
+    );
+    assert!(support::zynk_server_pids_for_runtime_dir(&runtime)
+        .unwrap()
+        .is_empty());
+}
 
 #[test]
 fn m828d2_monolithic_title_rows_reach_owned_pty_paint_output() {

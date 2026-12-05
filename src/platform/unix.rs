@@ -23,6 +23,35 @@ pub(crate) fn sync_parent_directory(directory: &std::path::Path) -> io::Result<(
     std::fs::File::open(directory)?.sync_all()
 }
 
+#[derive(Debug)]
+struct ZeroTerminalGrid;
+
+impl std::fmt::Display for ZeroTerminalGrid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("terminal reported a zero-sized grid")
+    }
+}
+impl std::error::Error for ZeroTerminalGrid {}
+
+pub(crate) fn checked_terminal_grid_size(size: (u16, u16)) -> io::Result<(u16, u16)> {
+    if size.0 == 0 || size.1 == 0 {
+        Err(io::Error::new(io::ErrorKind::InvalidData, ZeroTerminalGrid))
+    } else {
+        Ok(size)
+    }
+}
+
+pub(crate) fn terminal_grid_size() -> io::Result<(u16, u16)> {
+    let size = crossterm::terminal::window_size()?;
+    checked_terminal_grid_size((size.columns, size.rows))
+}
+
+pub(crate) fn is_transient_terminal_grid_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<ZeroTerminalGrid>())
+}
+
 pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
     RemoteSshConfigPaths {
         user_config: std::env::var_os("HOME")
@@ -1231,6 +1260,23 @@ fn run_clipboard_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_grid_errors_distinguish_zero_samples_from_io_failure() {
+        assert_eq!(checked_terminal_grid_size((80, 24)).unwrap(), (80, 24));
+        for size in [(0, 24), (80, 0), (0, 0)] {
+            assert!(is_transient_terminal_grid_error(
+                &checked_terminal_grid_size(size).unwrap_err()
+            ));
+        }
+        assert!(!is_transient_terminal_grid_error(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "other error"
+        )));
+        assert!(!is_transient_terminal_grid_error(
+            &io::Error::from_raw_os_error(libc::ENOTTY)
+        ));
+    }
 
     #[test]
     fn clipboard_read_stops_at_the_operation_deadline() {

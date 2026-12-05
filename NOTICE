@@ -213,6 +213,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/selection.rs
 - src/session.rs
 - src/server/client_accept.rs
+- src/server/autodetect.rs
 - src/server/client_transport.rs
 - src/server/clients.rs
 - src/server/handoff.rs
@@ -223,6 +224,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/server/notifications.rs
 - src/server/render_stream.rs
 - src/server/socket_paths.rs
+- tests/auto_detect.rs
 - src/server/terminal_attach.rs
 - src/sound.rs
 - src/terminal/id.rs

@@ -8788,3 +8788,15 @@ error, not rollback. The private save-operations boundary provides deterministic
 write/sync/replace failure tests using real files. Existing symlink fixtures and
 session/history schemas remain unchanged, with no new multi-file transaction.
 `NOTICE`, `CHANGELOG.md` and `docs/zynk/SPEC.md` record provenance and behavior.
+
+A1 reliability, terminal slice (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D3: adapt `d08e4468`, `f10df75c` and `143bf5fd` in
+`src/client/mod.rs`, `src/server/autodetect.rs` and `src/platform/unix.rs`.
+The typed platform query distinguishes transient zero grids from real IO errors.
+Auto-attach preflights before socket lookup/autostart; initial client geometry no
+longer fabricates 80x24. Real terminal loss detaches only that client, and a zero
+sample retains the last grid and pending signal at the same polling interval.
+`tests/auto_detect.rs` proves the native no-TTY refusal without autostart; shared
+unit tests pin zero/recovery/error routing, and existing owned-PTY hangup tests
+retain server-survival coverage. Ordinary layout and pixel fallback are unchanged.
+`NOTICE`, `CHANGELOG.md` and `docs/zynk/SPEC.md` record these paths and behavior.
