@@ -31,7 +31,7 @@ lint:
 
 # Run PR CI checks
 ci filter='all()': lint test-ts
-    cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level slow --failure-output final --success-output never
+    cargo nextest run --locked -E "{{filter}}" --status-level leak --final-status-level slow --failure-output final --success-output never
     just ui-hot-path-architecture-test
 
 # Check formatting + run unit tests + maintenance script tests
