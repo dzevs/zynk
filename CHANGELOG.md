@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Workspace Git status limits HEAD and loose-ref reads to 64 KiB. Empty, unreadable, oversized or
+  broken loose refs are unavailable instead of falling back to an older same-name packed OID.
 - API listeners retry accept errors with stop-aware 50 ms backoff. Failed transport-worker spawns
   clean only their owned startup or connection resources without a synchronous fallback, and a
   Unix connect timeout preserves the existing socket instead of treating it as stale.

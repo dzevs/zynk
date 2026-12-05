@@ -606,6 +606,12 @@ before first success) and delays the next attempt for 30,000 ms. The query sets
 honored; repository `.gitignore` and repository-local excludes still apply. No Git or filesystem work occurs on
 the render path; non-Git and pure `jj` spaces remain unaffected.
 
+HEAD and loose-ref file reads are limited to 64 KiB without truncation. A genuinely absent loose
+ref may resolve through packed-refs; an empty, unreadable, oversized, invalid-UTF-8 or broken-symlink
+loose ref is unavailable and must not resurrect an older same-name packed OID. The size cap is for
+these small files, not the whole packed-refs table. Normal packed and reftable handling and refresh
+cadence remain unchanged; this is not a new filesystem I/O deadline.
+
 `ui.tab_bar_right` is an ordered list of at most 16 typed `zoom`, `hostname`, `datetime`, `text`, and `command`
 entries. Commands execute outside render through `/bin/sh -lc`, with bounded output, interval, timeout, and
 process-group cancellation; invalid entries are diagnosed and hidden. The shared scheduler advances or clears

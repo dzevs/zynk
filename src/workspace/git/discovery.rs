@@ -1,6 +1,9 @@
 // Modified by the zynk project: this file differs from the upstream version it was derived from.
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const MAX_GIT_REF_FILE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSpaceMetadata {
@@ -123,6 +126,56 @@ fn git_common_dir_for_git_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
+enum RefFileRead {
+    Content(String),
+    Absent,
+    Unavailable,
+}
+
+fn read_git_ref_file_state(path: &Path) -> RefFileRead {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            // A broken final symlink is present, not an absent loose ref.
+            return match std::fs::symlink_metadata(path) {
+                Ok(_) => RefFileRead::Unavailable,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    RefFileRead::Absent
+                }
+                Err(_) => RefFileRead::Unavailable,
+            };
+        }
+        Err(_) => return RefFileRead::Unavailable,
+    };
+    let mut contents = String::new();
+    if file
+        .take((MAX_GIT_REF_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut contents)
+        .is_err()
+        || contents.len() > MAX_GIT_REF_FILE_BYTES
+    {
+        return RefFileRead::Unavailable;
+    }
+    RefFileRead::Content(contents)
+}
+
+pub(super) fn read_git_ref_file(path: &Path) -> Option<String> {
+    match read_git_ref_file_state(path) {
+        RefFileRead::Content(contents) => Some(contents),
+        RefFileRead::Absent | RefFileRead::Unavailable => None,
+    }
+}
+
 pub fn git_branch(cwd: &Path) -> Option<String> {
     let repo_root = git_repo_root(cwd)?;
     let git_dir = git_dir_for_repo_root(&repo_root)?;
@@ -131,7 +184,7 @@ pub fn git_branch(cwd: &Path) -> Option<String> {
         return git_symbolic_head_short(&repo_root);
     }
 
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = read_git_ref_file(&git_dir.join("HEAD"))?;
     parse_git_head_branch(&head)
 }
 
@@ -270,11 +323,13 @@ pub(super) fn git_repo_root(start: &Path) -> Option<PathBuf> {
 
 pub(super) fn read_ref_oid(common_dir: &Path, full_ref: &str) -> Option<String> {
     let loose_ref = common_dir.join(full_ref);
-    if let Ok(contents) = std::fs::read_to_string(loose_ref) {
-        let oid = contents.trim();
-        if !oid.is_empty() {
-            return Some(oid.to_string());
+    match read_git_ref_file_state(&loose_ref) {
+        RefFileRead::Content(contents) => {
+            let oid = contents.trim();
+            return (!oid.is_empty()).then(|| oid.to_string());
         }
+        RefFileRead::Unavailable => return None,
+        RefFileRead::Absent => {}
     }
 
     let packed_refs = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
@@ -325,6 +380,116 @@ mod tests {
         assert_eq!(git_branch(&root).as_deref(), Some("main"));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a2_git_ref_head_read_has_an_exact_64k_boundary() {
+        let root = temp_test_dir("bounded-head");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let observed = [64 * 1024, 64 * 1024 + 1].map(|size| {
+            let mut bytes = b"ref: refs/heads/main\n".to_vec();
+            bytes.resize(size, b' ');
+            std::fs::write(root.join(".git/HEAD"), bytes).unwrap();
+            git_branch(&root)
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [Some("main".into()), None]);
+    }
+
+    #[test]
+    fn a2_git_ref_loose_read_has_an_exact_64k_boundary() {
+        let root = temp_test_dir("bounded-loose-ref");
+        std::fs::create_dir_all(root.join("refs/heads")).unwrap();
+        let oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let observed = [64 * 1024, 64 * 1024 + 1].map(|size| {
+            let mut bytes = format!("{oid}\n").into_bytes();
+            bytes.resize(size, b' ');
+            std::fs::write(root.join("refs/heads/main"), bytes).unwrap();
+            read_ref_oid(&root, "refs/heads/main")
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [Some(oid.into()), None]);
+    }
+
+    #[test]
+    fn a2_git_ref_empty_or_invalid_loose_ref_never_resurrects_packed_oid() {
+        let root = temp_test_dir("broken-loose-ref");
+        std::fs::create_dir_all(root.join("refs/heads")).unwrap();
+        std::fs::write(
+            root.join("packed-refs"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+        )
+        .unwrap();
+        let observed = [b"".as_slice(), b" \n\t".as_slice(), &[0xff]].map(|bytes| {
+            std::fs::write(root.join("refs/heads/main"), bytes).unwrap();
+            read_ref_oid(&root, "refs/heads/main")
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [None, None, None]);
+    }
+
+    #[test]
+    fn a2_git_ref_broken_symlinks_never_resurrect_packed_oid() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_test_dir("broken-ref-links");
+        let refs = root.join("refs/heads");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("file"), "not a directory").unwrap();
+        std::fs::write(
+            root.join("packed-refs"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+        )
+        .unwrap();
+        let observed = ["missing", "file/child", "main"].map(|target| {
+            symlink(target, refs.join("main")).unwrap();
+            let oid = read_ref_oid(&root, "refs/heads/main");
+            std::fs::remove_file(refs.join("main")).unwrap();
+            oid
+        });
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [None, None, None]);
+    }
+
+    #[test]
+    fn a2_git_ref_permission_failure_never_resurrects_packed_oid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_test_dir("unreadable-ref");
+        let refs = root.join("refs/heads");
+        let loose = refs.join("main");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(&loose, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n").unwrap();
+        std::fs::write(
+            root.join("packed-refs"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::File::open(&loose).err().map(|error| error.kind());
+        let observed = read_ref_oid(&root, "refs/heads/main");
+        std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(denied, Some(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(observed, None);
+    }
+
+    #[test]
+    fn a2_git_ref_genuine_absence_still_uses_packed_refs() {
+        let root = temp_test_dir("absent-loose-ref");
+        let refs = root.join("refs/heads");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("file"), "not a directory").unwrap();
+        let packed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut contents = "# large valid packed-refs header\n".repeat(3000);
+        contents.push_str(&format!(
+            "{packed} refs/heads/main\n{packed} refs/heads/file/child\n"
+        ));
+        std::fs::write(root.join("packed-refs"), contents).unwrap();
+        let observed =
+            ["refs/heads/main", "refs/heads/file/child"].map(|name| read_ref_oid(&root, name));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, [Some(packed.into()), Some(packed.into())]);
     }
 
     #[test]

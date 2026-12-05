@@ -8854,3 +8854,19 @@ pins missing/malformed terminal refusal. No wire field, identity class, DB
 migration or receipt rule changes. ADR 0018 is the preceding first commit;
 README, CHANGELOG and SPEC document the approved difference. No upstream bytes
 are added by this fork-owned selector change.
+
+A2 baseline, bounded Git refs (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D19: adapt upstream `03ce02e1` in
+`src/workspace/git/discovery.rs` and `src/workspace/git/status.rs`. Both HEAD
+consumers and loose refs use a 64 KiB size bound with no truncated result.
+Only proven absent loose refs fall back to packed-refs; empty, invalid UTF-8,
+unreadable, oversized and broken symlinks are unavailable, preserving missing
+path versus metadata-error distinctions. The packed table has no new whole-file
+cap, and reftable/config/refresh/CWD behavior is unchanged. Seven native shared
+tests pin exact boundaries, stale packed OIDs, permissions, symlink failures,
+genuine absence, a large packed table and the status fingerprint consumer.
+CHANGELOG and SPEC document the effect and absence of a new I/O deadline.
+The two modified upstream files already carry notices and are listed in NOTICE.
+This A2 row owns and replaces the earlier A1 next-touch deferral; no remainder
+of `03ce02e1` is left without a milestone. No Cargo.lock change or Git-refresh
+worker change is made by this increment.
