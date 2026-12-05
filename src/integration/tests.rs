@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 mod a2_config_roots;
 mod a2_hermes;
+mod a2_opencode_v2;
 
 #[test]
 fn apply_pane_base_env_exports_zynk_socket_path() {
@@ -167,6 +168,7 @@ fn clear_integration_path_env() {
     std::env::remove_var(KIMI_CODE_HOME_ENV_VAR);
     std::env::remove_var(OPENCODE_CONFIG_DIR_ENV_VAR);
     std::env::remove_var("XDG_CONFIG_HOME");
+    std::env::remove_var("XDG_STATE_HOME");
     std::env::remove_var(QODERCLI_CONFIG_DIR_ENV_VAR);
     std::env::remove_var(QWEN_HOME_ENV_VAR);
     std::env::remove_var(CURSOR_CONFIG_DIR_ENV_VAR);
@@ -2940,7 +2942,7 @@ fn bundled_integration_asset_versions_match_expected_versions() {
         ),
         (
             "opencode_tui_v2",
-            include_str!("assets/opencode/tui.js"),
+            OPENCODE_V2_TUI_PLUGIN_ASSET,
             OPENCODE_INTEGRATION_VERSION,
         ),
         ("kilo", KILO_PLUGIN_ASSET, KILO_INTEGRATION_VERSION),

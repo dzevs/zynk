@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
+  options and comments. Pending V1 preferences are left for OpenCode's own migration; installation
+  reports when a V2 start and reinstall are needed. Status and uninstall cover all managed entries.
 - OpenCode V1/V2 full TUIs report their pane-local root and lifecycle, including child blockers,
   completion/interruption, late hydration and route changes. Shared servers and remote attachments
   do not claim the inherited pane; local `run` and Mini retain server hooks.

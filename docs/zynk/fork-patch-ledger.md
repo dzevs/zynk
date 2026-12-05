@@ -9282,3 +9282,30 @@ increment owns CLI registration, publication and status/uninstall wiring;
 this asset-only increment does not yet install or register the wrapper.
 The new inherited file carries its modified notice and NOTICE entry. No
 dependency, hook trust, receipt class, timeout or public schema change.
+
+A2 baseline, OpenCode V2 registration (IMPLEMENTED / PENDING VERIFICATION),
+under operator D5 and the remaining `fb5525fc` config hunks: wire the separately
+bundled version-14 wrapper into install/status/uninstall. Reuse the targeted
+CST editor for cli.json's plugins key, retaining exact existing string, tuple
+or package/options registrations and unrelated formatting/preferences. V1's
+existing string/tuple matching remains unchanged. Preflight both TUI files
+and CLI before asset writes. Leave missing cli.json absent when tui.json or
+the selected OpenCode state's kv.json needs application migration; otherwise
+create its managed entry. State resolves nonempty XDG_STATE_HOME with the
+existing tilde expander, then HOME/.local/state/opencode. Unlike this state
+path, the earlier config-root override retains its accepted literal semantics.
+The action reports either the updated CLI path or the explicit app-start and
+reinstall step. Private, non-serialized Rust result fields carry those paths;
+there is no socket schema/DB/handoff field. Status requires the current V2
+wrapper and CLI registration when that config exists. Removal attempts valid
+siblings after parse failures, deletes only the managed wrapper and removes
+its directory only if empty, rather than recursively removing user files.
+Seven red-first tests cover fresh install, all registration forms, migration
+and state-root choices, preflight, status, partial-error cleanup and owned-file
+removal, with RAII environment and temp-directory cleanup on both targets.
+The parity table now uses the included wrapper constant; markers stay 14,
+already bumped and unreleased. The new test module carries its notice and
+NOTICE entry. No dependency or lock change, automatic installation/trust,
+authority/receipt-class, wire, or timeout change. Atomic/metadata-safe config
+publication is still owned by the following approved D9 increment, not
+claimed by these config-registration tests.

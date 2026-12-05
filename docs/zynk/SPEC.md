@@ -1064,6 +1064,16 @@ an existing managed registration in either file without rewriting its options. A
 registration uses `tui.jsonc`, leaving the app's `tui.json` migration target absent. Status accepts
 either supported registration. Uninstall attempts both files, preserves unrelated entries and
 preferences, and reports parse/write errors without claiming a multi-file rollback.
+V2 loads the bundled `zynk-opencode/tui.js` directory entry through `cli.json`'s `plugins` list.
+Existing string, tuple and package/options entries retain their exact registration and preferences.
+Installation validates all three configs before writing assets. If cli.json is absent while
+`tui.json` or OpenCode's state `kv.json` remains, it leaves cli.json absent for the application's
+migration and reports that a V2 start and explicit reinstall are needed. The state directory is
+`opencode` under nonempty XDG_STATE_HOME (with the existing tilde expansion), otherwise
+`$HOME/.local/state/opencode`; config-root overrides retain their separate literal semantics.
+When cli.json exists, current status also requires its registration and current bundled wrapper.
+Uninstall attempts valid siblings even if another config is invalid, removes only the managed
+wrapper and entries, and removes the wrapper directory only if empty. Unrelated files remain.
 
 ### Worktree removal retry
 

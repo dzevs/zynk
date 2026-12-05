@@ -46,6 +46,7 @@ pub(crate) struct OpenCodeInstallPaths {
     pub plugin_path: PathBuf,
     pub tui_plugin_path: PathBuf,
     pub tui_config_path: PathBuf,
+    pub cli_config_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -247,6 +248,9 @@ pub(crate) struct OpenCodeUninstallResult {
     pub removed_plugin: bool,
     pub removed_tui_plugin: bool,
     pub updated_tui_configs: Vec<PathBuf>,
+    pub updated_cli_config: Option<PathBuf>,
+    pub v2_tui_plugin_path: PathBuf,
+    pub removed_v2_tui_plugin: bool,
 }
 
 #[derive(Debug)]

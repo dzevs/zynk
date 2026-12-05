@@ -20,12 +20,12 @@ fn tui_config_paths(config_dir: &Path) -> [PathBuf; 2] {
 
 pub(crate) fn validate_tui_plugin_config(config_dir: &Path) -> io::Result<()> {
     for path in tui_config_paths(config_dir) {
-        validate_tui_plugin_config_at(&path)?;
+        validate_plugin_config_at(&path, "plugin")?;
     }
-    Ok(())
+    validate_plugin_config_at(&config_dir.join("cli.json"), "plugins")
 }
 
-fn validate_tui_plugin_config_at(config_path: &Path) -> io::Result<()> {
+fn validate_plugin_config_at(config_path: &Path, key: &str) -> io::Result<()> {
     if !config_path.is_file() {
         return Ok(());
     }
@@ -34,7 +34,7 @@ fn validate_tui_plugin_config_at(config_path: &Path) -> io::Result<()> {
     let root = parse_root(&content, config_path)?;
     let object = root_object(&root, config_path)?;
     if object
-        .get("plugin")
+        .get(key)
         .is_some_and(|property| property.array_value().is_none())
     {
         return Err(invalid_plugin_list(config_path));
@@ -50,6 +50,25 @@ pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
         return Ok(path);
     }
     let config_path = tui_config_path(config_dir);
+    add_plugin(config_path, "plugin", plugin_spec)
+}
+
+pub(crate) fn add_cli_plugin(
+    config_dir: &Path,
+    state_dir: &Path,
+    plugin_spec: &str,
+) -> io::Result<Option<PathBuf>> {
+    let path = config_dir.join("cli.json");
+    // OpenCode imports these V1 preferences only while cli.json is absent.
+    if !path.is_file()
+        && (config_dir.join("tui.json").is_file() || state_dir.join("kv.json").is_file())
+    {
+        return Ok(None);
+    }
+    add_plugin(path, "plugins", plugin_spec).map(Some)
+}
+
+fn add_plugin(config_path: PathBuf, key: &str, plugin_spec: &str) -> io::Result<PathBuf> {
     let content = if config_path.is_file() {
         fs::read_to_string(&config_path)?
     } else {
@@ -58,7 +77,7 @@ pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
     let root = parse_root(&content, &config_path)?;
     let object = root_object(&root, &config_path)?;
 
-    match object.get("plugin") {
+    match object.get(key) {
         Some(property) => {
             let plugins = property
                 .array_value()
@@ -66,7 +85,7 @@ pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
             if plugins.elements().iter().any(|entry| {
                 entry
                     .to_serde_value()
-                    .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec))
+                    .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec, key))
             }) {
                 return Ok(config_path);
             }
@@ -74,7 +93,7 @@ pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
         }
         None => {
             object.append(
-                "plugin",
+                key,
                 CstInputValue::Array(vec![CstInputValue::String(plugin_spec.to_string())]),
             );
         }
@@ -88,7 +107,7 @@ pub(crate) fn remove_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Res
     let mut updated = Vec::new();
     let mut errors = Vec::new();
     for path in tui_config_paths(config_dir) {
-        match remove_tui_plugin_at(&path, plugin_spec) {
+        match remove_plugin_at(&path, "plugin", plugin_spec) {
             Ok(true) => updated.push(path),
             Ok(false) => {}
             Err(error) => errors.push(error.to_string()),
@@ -101,7 +120,11 @@ pub(crate) fn remove_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Res
     }
 }
 
-fn remove_tui_plugin_at(config_path: &Path, plugin_spec: &str) -> io::Result<bool> {
+pub(crate) fn remove_cli_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result<bool> {
+    remove_plugin_at(&config_dir.join("cli.json"), "plugins", plugin_spec)
+}
+
+fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Result<bool> {
     if !config_path.is_file() {
         return Ok(false);
     }
@@ -109,7 +132,7 @@ fn remove_tui_plugin_at(config_path: &Path, plugin_spec: &str) -> io::Result<boo
     let content = fs::read_to_string(config_path)?;
     let root = parse_root(&content, config_path)?;
     let object = root_object(&root, config_path)?;
-    let Some(property) = object.get("plugin") else {
+    let Some(property) = object.get(key) else {
         return Ok(false);
     };
     let plugins = property
@@ -119,7 +142,7 @@ fn remove_tui_plugin_at(config_path: &Path, plugin_spec: &str) -> io::Result<boo
     for entry in plugins.elements() {
         if entry
             .to_serde_value()
-            .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec))
+            .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec, key))
         {
             entry.remove();
             removed = true;
@@ -143,6 +166,14 @@ pub(crate) fn tui_plugin_is_configured(config_dir: &Path, plugin_spec: &str) -> 
 }
 
 fn tui_plugin_is_configured_at(config_path: &Path, plugin_spec: &str) -> bool {
+    plugin_is_configured_at(config_path, "plugin", plugin_spec)
+}
+
+pub(crate) fn cli_plugin_is_configured(config_dir: &Path, plugin_spec: &str) -> bool {
+    plugin_is_configured_at(&config_dir.join("cli.json"), "plugins", plugin_spec)
+}
+
+fn plugin_is_configured_at(config_path: &Path, key: &str, plugin_spec: &str) -> bool {
     let Ok(content) = fs::read_to_string(config_path) else {
         return false;
     };
@@ -153,13 +184,13 @@ fn tui_plugin_is_configured_at(config_path: &Path, plugin_spec: &str) -> bool {
         return false;
     };
     object
-        .get("plugin")
+        .get(key)
         .and_then(|property| property.array_value())
         .is_some_and(|plugins| {
             plugins.elements().iter().any(|entry| {
                 entry
                     .to_serde_value()
-                    .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec))
+                    .is_some_and(|entry| plugin_entry_matches(&entry, plugin_spec, key))
             })
         })
 }
@@ -191,8 +222,9 @@ fn jsonc_parse_options() -> ParseOptions {
     }
 }
 
-fn plugin_entry_matches(entry: &Value, plugin_spec: &str) -> bool {
+fn plugin_entry_matches(entry: &Value, plugin_spec: &str, key: &str) -> bool {
     entry.as_str() == Some(plugin_spec)
+        || (key == "plugins" && entry.get("package").and_then(Value::as_str) == Some(plugin_spec))
         || entry
             .as_array()
             .and_then(|parts| parts.first())

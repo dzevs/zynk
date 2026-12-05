@@ -126,6 +126,13 @@ pub(crate) fn opencode_dir() -> io::Result<PathBuf> {
     Ok(opencode_kilo_config_home()?.join("opencode"))
 }
 
+pub(crate) fn opencode_state_dir() -> io::Result<PathBuf> {
+    if let Some(value) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        return expand_tilde_path(PathBuf::from(value)).map(|path| path.join("opencode"));
+    }
+    Ok(home_dir()?.join(".local/state/opencode"))
+}
+
 pub(crate) fn kilo_dir() -> io::Result<PathBuf> {
     Ok(opencode_kilo_config_home()?.join("kilo"))
 }

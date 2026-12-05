@@ -320,9 +320,9 @@ fn grok_hook_config_is_valid(hook_path: &Path) -> bool {
         .is_some_and(|config| config == super::targets::grok_hook_config(hook_path))
 }
 
-/// Whether opencode's SECOND installed artifact is present, current and registered.
+/// Whether OpenCode's pane-local artifacts are current and registered for each active config.
 ///
-/// opencode loads the TUI selection plugin only when `tui.jsonc` lists it, so a
+/// OpenCode V1 loads the TUI plugin from tui.json(c), while V2 uses cli.json, so a
 /// current server plugin beside a missing, stale or unregistered TUI plugin is a
 /// half-install that silently stops reporting the locally selected session.
 /// `integration_specs()` keys one path per target, so this reaches the sibling
@@ -341,6 +341,18 @@ fn opencode_tui_integration_is_valid(plugin_path: &Path, expected_version: u32) 
             config_dir,
             super::OPENCODE_TUI_PLUGIN_SPEC,
         )
+        && (!config_dir.join("cli.json").exists()
+            || (super::opencode_config::cli_plugin_is_configured(
+                config_dir,
+                super::OPENCODE_V2_TUI_PLUGIN_SPEC,
+            ) && fs::read_to_string(
+                config_dir
+                    .join(super::OPENCODE_V2_TUI_PLUGIN_DIR)
+                    .join("tui.js"),
+            )
+            .ok()
+            .and_then(|content| parse_integration_version(&content))
+            .is_some_and(|version| version >= expected_version)))
 }
 
 pub(crate) fn integration_status_at(

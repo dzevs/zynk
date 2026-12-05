@@ -129,6 +129,9 @@ pub(crate) const OPENCODE_TUI_PLUGIN_SPEC: &str = "./zynk-tui-session.js";
 pub(crate) const OPENCODE_TUI_PLUGIN_ASSET: &str =
     include_str!("assets/opencode/zynk-tui-session.js");
 pub(crate) const OPENCODE_INTEGRATION_VERSION: u32 = 14;
+pub(crate) const OPENCODE_V2_TUI_PLUGIN_DIR: &str = "zynk-opencode";
+pub(crate) const OPENCODE_V2_TUI_PLUGIN_SPEC: &str = "./zynk-opencode";
+pub(crate) const OPENCODE_V2_TUI_PLUGIN_ASSET: &str = include_str!("assets/opencode/tui.js");
 pub(crate) const KILO_PLUGIN_INSTALL_NAME: &str = "zynk-agent-state.js";
 pub(crate) const KILO_PLUGIN_ASSET: &str = include_str!("assets/kilo/zynk-agent-state.js");
 pub(crate) const KILO_INTEGRATION_VERSION: u32 = 5;
