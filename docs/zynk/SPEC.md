@@ -1053,6 +1053,11 @@ nonempty `XDG_CONFIG_HOME` or `$HOME/.config`. Kilo uses `kilo` under that same 
 selection, not OpenCode's override. Supplied paths are literal, including an unexpanded tilde;
 empty overrides are absent. Install, status and uninstall agree on the selected root. No files
 are automatically moved between old and new roots, and a missing config directory still refuses.
+OpenCode installation validates both `tui.jsonc` and `tui.json` before writing assets and reuses
+an existing managed registration in either file without rewriting its options. A fresh managed
+registration uses `tui.jsonc`, leaving the app's `tui.json` migration target absent. Status accepts
+either supported registration. Uninstall attempts both files, preserves unrelated entries and
+preferences, and reports parse/write errors without claiming a multi-file rollback.
 
 ### Worktree removal retry
 

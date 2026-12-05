@@ -9229,3 +9229,22 @@ notice and NOTICE entry. No managed asset changes or version bump, wire,
 identity, publication algorithm or dependency change is included. TUI/CLI
 registration remains in the following A2 config increment; protected config
 publication remains owned by D9.
+
+A2 baseline, OpenCode TUI config registrations (IMPLEMENTED / PENDING
+VERIFICATION), under operator D5: adapt `266d6f6d` against the existing targeted
+JSONC editor. Preflight both tui.jsonc and tui.json, recognize existing string
+or option-tuple registrations in either, and reuse their exact bytes rather
+than add a shadow. Fresh registration still uses tui.jsonc, retaining the
+application's absent-tui.json migration behavior. Removal attempts both files
+and aggregates errors, preserving unrelated settings and still cleaning a valid
+sibling when another cannot parse. The private Rust uninstall result now names
+the actual changed paths so the existing CLI messages report them; these types
+have no serde/wire representation and the socket API is unchanged. Five causal
+red-first cases cover membership, idempotent reuse, two-file cleanup, validation
+and partial-error cleanup. Existing single-file order/options/empty-config
+coverage is retained with exact changed-path assertions. The installer-level
+invalid-list case now covers each file before any asset write and restores its
+owned environment via the shared test-only guard. No asset/marker, hook trust,
+dependency, snapshot, DB or identity change. Atomic config publication remains
+the separate approved D9 increment, not a claim of these parser tests. Modified
+paths retain notices and NOTICE entries.

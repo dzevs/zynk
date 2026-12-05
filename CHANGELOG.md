@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving
+  their options without a shadow registration. Install validates both files before writing assets;
+  uninstall cleans both, keeps unrelated preferences and reports errors from either file.
 - OpenCode integration paths honor a nonempty `OPENCODE_CONFIG_DIR`, then `XDG_CONFIG_HOME`;
   Kilo honors `XDG_CONFIG_HOME`. Empty values are ignored; the default stays `~/.config`, and
   supplied paths remain literal. Install, status and uninstall share the root without moving old files.

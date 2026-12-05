@@ -2,10 +2,10 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use super::*;
 
-struct ConfigRootEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+pub(super) struct ConfigRootEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl ConfigRootEnv {
-    fn save() -> Self {
+    pub(super) fn save() -> Self {
         Self(
             [
                 "HOME",

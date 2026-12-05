@@ -2445,12 +2445,16 @@ fn uninstall_opencode_removes_plugins_and_managed_tui_config_entry() {
 
     assert!(result.removed_plugin);
     assert!(result.removed_tui_plugin);
-    assert!(result.updated_tui_config);
+    assert_eq!(
+        result.updated_tui_configs,
+        vec![opencode_dir.join("tui.jsonc")]
+    );
     assert!(!result.plugin_path.exists());
     assert!(!result.tui_plugin_path.exists());
-    assert!(result.tui_config_path.exists());
+    let tui_config_path = &result.updated_tui_configs[0];
+    assert!(tui_config_path.exists());
     let tui_config: Value =
-        serde_json::from_str(&fs::read_to_string(&result.tui_config_path).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(tui_config_path).unwrap()).unwrap();
     assert_eq!(tui_config, json!({}));
     assert_eq!(installed.plugin_path, result.plugin_path);
 
@@ -2461,24 +2465,27 @@ fn uninstall_opencode_removes_plugins_and_managed_tui_config_entry() {
 #[test]
 fn install_opencode_invalid_tui_config_does_not_write_plugins() {
     let _lock = integration_env_lock();
-    let base = unique_base();
-    let home = base.join("home");
-    let opencode_dir = home.join(".config/opencode");
-    fs::create_dir_all(&opencode_dir).unwrap();
-    fs::write(opencode_dir.join("tui.jsonc"), r#"{"plugin":{}}"#).unwrap();
-    std::env::set_var("HOME", &home);
+    let _env = a2_config_roots::ConfigRootEnv::save();
+    for name in ["tui.jsonc", "tui.json"] {
+        let base = tempfile::tempdir().unwrap();
+        clear_integration_path_env();
+        let home = base.path().join("home");
+        let opencode_dir = home.join(".config/opencode");
+        fs::create_dir_all(&opencode_dir).unwrap();
+        let config = opencode_dir.join(name);
+        fs::write(&config, r#"{"plugin":{}}"#).unwrap();
+        std::env::set_var("HOME", &home);
 
-    let err = install_opencode().unwrap_err().to_string();
-
-    assert!(err.contains("plugin list"));
-    assert!(!opencode_dir
-        .join("plugins")
-        .join(OPENCODE_PLUGIN_INSTALL_NAME)
-        .exists());
-    assert!(!opencode_dir.join(OPENCODE_TUI_PLUGIN_INSTALL_NAME).exists());
-
-    std::env::remove_var("HOME");
-    let _ = fs::remove_dir_all(base);
+        let err = install_opencode().unwrap_err().to_string();
+        assert!(err.contains("plugin list"), "{err}");
+        assert!(err.contains(name), "{err}");
+        assert_eq!(fs::read_to_string(config).unwrap(), r#"{"plugin":{}}"#);
+        assert!(!opencode_dir
+            .join("plugins")
+            .join(OPENCODE_PLUGIN_INSTALL_NAME)
+            .exists());
+        assert!(!opencode_dir.join(OPENCODE_TUI_PLUGIN_INSTALL_NAME).exists());
+    }
 }
 
 #[test]
