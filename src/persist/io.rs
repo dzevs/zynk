@@ -46,12 +46,34 @@ fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
     Ok(current)
 }
 
+#[cfg(test)]
 pub(super) fn save_to_path(path: &Path, snapshot: &SessionSnapshot) -> std::io::Result<()> {
     save_json_to_path(path, snapshot)
 }
 
+#[cfg(test)]
 fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io::Result<()> {
-    save_json_with_ops(path, snapshot, &NativeSaveOps)
+    save_json_with_ops(path, snapshot, &NativeSaveOps).map_err(SaveFailure::into_io)
+}
+
+#[derive(Debug)]
+enum SaveFailure {
+    BeforeReplace(std::io::Error),
+    AfterReplace(std::io::Error),
+}
+
+impl SaveFailure {
+    fn into_io(self) -> std::io::Error {
+        match self {
+            Self::BeforeReplace(err) | Self::AfterReplace(err) => err,
+        }
+    }
+}
+
+impl From<std::io::Error> for SaveFailure {
+    fn from(err: std::io::Error) -> Self {
+        Self::BeforeReplace(err)
+    }
 }
 
 trait SaveOps {
@@ -96,14 +118,14 @@ fn save_json_with_ops<T: serde::Serialize>(
     path: &Path,
     snapshot: &T,
     ops: &impl SaveOps,
-) -> std::io::Result<()> {
+) -> Result<(), SaveFailure> {
     let target = resolve_write_target(path)?;
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let json = serde_json::to_string_pretty(snapshot)?;
+    let json = serde_json::to_string_pretty(snapshot).map_err(std::io::Error::from)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".zynk-save-")
         .suffix(".tmp")
@@ -119,10 +141,10 @@ fn save_json_with_ops<T: serde::Serialize>(
     ops.replace(temporary, &target)?;
     // Replacement is already visible; a durability error must not claim rollback.
     ops.sync_parent(parent).map_err(|err| {
-        std::io::Error::new(
+        SaveFailure::AfterReplace(std::io::Error::new(
             err.kind(),
             format!("session file replaced, but parent directory sync failed: {err}"),
-        )
+        ))
     })
 }
 
@@ -132,13 +154,36 @@ pub(super) fn save_to_paths(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
 ) -> std::io::Result<()> {
-    save_to_path(session_path, snapshot)?;
-    if let Some(history) = history {
-        save_json_to_path(history_path, history)?;
+    save_to_paths_with_ops(
+        session_path,
+        history_path,
+        snapshot,
+        history,
+        &NativeSaveOps,
+    )
+}
+
+fn save_to_paths_with_ops(
+    session_path: &Path,
+    history_path: &Path,
+    snapshot: &SessionSnapshot,
+    history: Option<&SessionHistorySnapshot>,
+    ops: &impl SaveOps,
+) -> std::io::Result<()> {
+    let session_error = match save_json_with_ops(session_path, snapshot, ops) {
+        Ok(()) => None,
+        Err(SaveFailure::BeforeReplace(err)) => return Err(err),
+        Err(SaveFailure::AfterReplace(err)) => Some(err),
+    };
+    let history_result = if let Some(history) = history {
+        save_json_with_ops(history_path, history, ops).map_err(SaveFailure::into_io)
     } else {
-        clear_path(history_path)?;
+        clear_path(history_path)
+    };
+    match session_error {
+        Some(err) => Err(err),
+        None => history_result,
     }
-    Ok(())
 }
 
 pub(super) fn clear_path(path: &Path) -> std::io::Result<()> {
@@ -334,11 +379,11 @@ mod tests {
         };
         let result = save_json_with_ops(&target, &next, &ops);
         if let Some(stage) = failure {
-            assert!(result.is_err(), "missing injected {stage:?} failure");
+            let err = result
+                .expect_err(&format!("missing injected {stage:?} failure"))
+                .into_io();
             if stage == SaveStage::ParentSync {
-                assert!(result
-                    .as_ref()
-                    .unwrap_err()
+                assert!(err
                     .to_string()
                     .contains("file replaced, but parent directory sync failed"));
             }
@@ -401,6 +446,125 @@ mod tests {
             std::fs::metadata(target).unwrap().permissions(),
             control.metadata().unwrap().permissions()
         );
+    }
+
+    struct HistorySaveOps {
+        session: PathBuf,
+        failure: SaveStage,
+        promoted: std::cell::RefCell<Option<PathBuf>>,
+    }
+
+    impl SaveOps for HistorySaveOps {
+        fn write_temporary(
+            &self,
+            temporary: &mut tempfile::NamedTempFile,
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            NativeSaveOps.write_temporary(temporary, bytes)
+        }
+
+        fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
+            NativeSaveOps.sync_temporary(file)
+        }
+
+        fn replace(
+            &self,
+            temporary: tempfile::NamedTempFile,
+            target: &Path,
+        ) -> std::io::Result<()> {
+            if target == self.session && self.failure == SaveStage::Replace {
+                return Err(std::io::Error::other(
+                    "injected session replacement failure",
+                ));
+            }
+            NativeSaveOps.replace(temporary, target)?;
+            self.promoted.replace(Some(target.to_owned()));
+            Ok(())
+        }
+
+        fn sync_parent(&self, directory: &Path) -> std::io::Result<()> {
+            if self.promoted.borrow().as_ref() == Some(&self.session)
+                && self.failure == SaveStage::ParentSync
+            {
+                return Err(std::io::Error::other(
+                    "injected session directory-sync failure",
+                ));
+            }
+            NativeSaveOps.sync_parent(directory)
+        }
+    }
+
+    fn history_after_session_failure(failure: SaveStage, keep_history: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let session = directory.path().join("session.json");
+        let history = directory.path().join("session-history.json");
+        save_to_paths(
+            &session,
+            &history,
+            &empty_snapshot(),
+            Some(&history_snapshot("last-good-history")),
+        )
+        .unwrap();
+        let previous_session = std::fs::read(&session).unwrap();
+        let previous_history = std::fs::read(&history).unwrap();
+        let mut next = empty_snapshot();
+        next.selected = 7;
+        let next_history = history_snapshot("updated-history");
+        let ops = HistorySaveOps {
+            session: session.clone(),
+            failure,
+            promoted: Default::default(),
+        };
+        let err = save_to_paths_with_ops(
+            &session,
+            &history,
+            &next,
+            keep_history.then_some(&next_history),
+            &ops,
+        )
+        .unwrap_err();
+        if failure == SaveStage::ParentSync {
+            assert_eq!(
+                std::fs::read(&session).unwrap(),
+                serde_json::to_vec_pretty(&next).unwrap()
+            );
+            if keep_history {
+                assert_eq!(
+                    std::fs::read(&history).unwrap(),
+                    serde_json::to_vec_pretty(&next_history).unwrap(),
+                    "visible replacement must still update history after a durability error"
+                );
+            } else {
+                assert!(
+                    !history.exists(),
+                    "visible replacement must still clear disabled history after a durability error"
+                );
+            }
+            assert!(err.to_string().contains(
+                "session file replaced, but parent directory sync failed: injected session directory-sync failure"
+            ));
+        } else {
+            assert_eq!(std::fs::read(session).unwrap(), previous_session);
+            assert_eq!(std::fs::read(history).unwrap(), previous_history);
+            assert_eq!(err.to_string(), "injected session replacement failure");
+        }
+    }
+
+    #[test]
+    fn durable_save_post_replace_error_still_saves_history() {
+        history_after_session_failure(SaveStage::ParentSync, true);
+    }
+
+    #[test]
+    fn durable_save_post_replace_error_still_clears_history() {
+        history_after_session_failure(SaveStage::ParentSync, false);
+    }
+
+    #[test]
+    fn durable_save_pre_replace_error_leaves_history_unchanged() {
+        for keep_history in [false, true] {
+            history_after_session_failure(SaveStage::Replace, keep_history);
+        }
     }
 
     struct ConcurrentSaveOps {

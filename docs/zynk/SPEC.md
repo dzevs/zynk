@@ -508,6 +508,9 @@ beside the resolved target, retaining the existing creation permissions. A crash
 can leave an orphan temporary; no sweeping or retention scheme is applied.
 A directory-sync failure after replacement reports that the new file is already visible,
 without claiming rollback. Absolute, relative and dangling session symlinks keep their existing behavior.
+If the session was replaced before its durability error, history save/clear is still attempted before
+returning that original session error. A pre-replacement session error leaves history untouched.
+Session and history remain separate files, not an atomic multi-file transaction.
 An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
 server startup remains valid without one. A real terminal geometry failure detaches only that client,
 without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending

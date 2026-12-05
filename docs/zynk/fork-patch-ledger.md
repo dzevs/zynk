@@ -8827,3 +8827,15 @@ ownership on a direct or symlinked target, alongside the single-writer fault cas
 Crashes can leave orphan temporaries; no sweeping or retention scheme is added.
 Symlink resolution, schemas, separate session/history files and D2 error wording
 are unchanged. `CHANGELOG.md` and `docs/zynk/SPEC.md` disclose the temporary pattern.
+
+A1 Gate-3 successor, N1 (IMPLEMENTED / PENDING VERIFICATION), under the same
+`msg_520941f00cc86d31`: distinguish pre-replacement failure from post-replacement
+durability error with a private typed result in `src/persist/io.rs`. Only the latter
+continues history save/clear before returning the original session error. Retain
+the early return before replacement, D2 error wording and separate-file schemas;
+no atomic multi-file transaction is claimed. Real-file fault tests cover both
+history actions and the unchanged pre-replacement cases. The temporary-file commit
+also moves the existing pinned tempfile dependency from Darwin-only to shared
+normal dependencies in `Cargo.toml`; `Cargo.lock` is unchanged. No clipboard or
+child-cleanup change is included; WARDEN-A1-002 remains a follow-up for their next
+change. `CHANGELOG.md` and `docs/zynk/SPEC.md` record the history behavior.
