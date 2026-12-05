@@ -153,9 +153,12 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/detect/manifests/grok.toml
 - src/detect/manifests/hermes.toml
 - src/detect/manifests/kiro.toml
+- src/detect/manifests/letta.toml
+- src/detect/manifests/muse.toml
 - src/detect/manifests/pi.toml
 - src/detect/manifests/qwen.toml
 - src/detect/mod.rs
+- src/detect/tests/a2_roster.rs
 - src/ghostty/mod.rs
 - src/events.rs
 - src/input/encode.rs

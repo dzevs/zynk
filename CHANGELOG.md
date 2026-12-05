@@ -17,6 +17,9 @@
 
 **Fixed**
 
+- Muse and interactive Letta Code processes have bounded screen/process detection and per-agent
+  sound settings. Batch Letta commands and incidental launcher names are not interactive agents;
+  detection alone grants neither hook identity nor receipt authority.
 - Pi detects bordered and plain working spinners; Copilot recognizes its live waiting-agent row.
   Cline and Kiro use current prompt/dialog controls, and Grok handles custom or absent OSC signals.
   Antigravity recognizes live dialogs and turn controls; background task counts alone are idle

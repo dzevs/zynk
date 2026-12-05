@@ -9088,3 +9088,21 @@ CHANGELOG and SPEC describe the effects. The new test module and newly modified
 manifests carry notices and NOTICE entries. No identity/receipt classification,
 hook asset, observation interval, automatic fetch, public limit or dependency
 change is introduced.
+
+A2 baseline, Muse and Letta detection (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D7: adapt the detection portion of `7b675f42`
+and `fc1cb77f` in the bounded screen/process path, including sound overrides.
+Muse exact aliases and versioned launch binaries do not match museum/helper
+names. Letta Node/Bun launchers exclude batch/noninteractive forms; the selected
+process still supplies its exact argv, never a sibling's. Muse approval and
+question grammar requires paired controls, and its user-opened menus preserve
+state. Letta uses live OSC/status controls instead of retained transcript
+spinners. Manifests retain the pinned upstream rule data with fork version/date
+2026.12.05.1 and adapted provenance comments. No upstream identity-only class
+addition is imported: both roster additions grant no hook/receipt authority.
+The complete Letta SessionStart/restore half remains owned by A2 M-L/D18.
+Six red-first shared tests cover aliases, selected argv, noninteractive and
+incidental negatives, screen/OSC freshness, sound and unchanged authority.
+Existing Agent roster and manifest validation tests remain controls. CHANGELOG
+and SPEC record these additions. The new manifests and test module carry
+notices and NOTICE entries; no dependency, probe interval, DB or wire change.

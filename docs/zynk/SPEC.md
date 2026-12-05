@@ -988,6 +988,11 @@ it. This changes observation only, not hook identity, probe/acquisition timing o
 Hermes process detection recognizes its short and expanded isolated Python installer bootstraps. Helper
 modes and unrelated source do not match; the selected leader/priority process still supplies its own argv.
 This recognition alone grants no session identity or receipt authority.
+Muse recognizes its exact launch aliases and versioned binaries; its paired live controls distinguish
+approval/questions from transcript text and retain state through user-opened menus. Interactive Letta
+entrypoints exclude batch commands and use live OSC/status controls rather than retained spinners.
+Both have optional per-agent sound overrides. These additions do not change hook authority classes;
+Letta integration and known-binary resume are a separate approved slice, not detection-derived identity.
 Cline also recognizes the `.cline` native alias and a Cline Node script behind a runtime comm such
 as `MainThread`. Incidental arguments, eval text and unrelated script names remain unrecognized;
 leader-first selection still supplies that exact process's argv.

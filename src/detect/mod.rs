@@ -64,6 +64,8 @@ pub enum Agent {
     Qodercli,
     Qwen,
     Maki,
+    Muse,
+    Letta,
 }
 
 impl Agent {
@@ -83,7 +85,7 @@ impl Agent {
     // `metadata_report_agent`) have no counterpart in this fork, so the allow
     // stays until a fork surface needs the roster.
     #[allow(dead_code)]
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -105,6 +107,8 @@ impl Agent {
         Self::Qodercli,
         Self::Qwen,
         Self::Maki,
+        Self::Muse,
+        Self::Letta,
     ];
 
     /// The agents that ship a bundled screen manifest -- exactly the agents the
@@ -116,7 +120,7 @@ impl Agent {
     /// A strict subset of [`Agent::ALL`]: every identity-only agent -- one
     /// whose state arrives from a hook rather than from the screen -- is in
     /// `ALL` and absent here.
-    pub const SCREEN_MANIFEST_AGENTS: [Self; 20] = [
+    pub const SCREEN_MANIFEST_AGENTS: [Self; 22] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -137,6 +141,8 @@ impl Agent {
         Self::Qodercli,
         Self::Qwen,
         Self::Maki,
+        Self::Muse,
+        Self::Letta,
     ];
 }
 
@@ -163,6 +169,8 @@ pub fn agent_label(agent: Agent) -> &'static str {
         Agent::Qodercli => "qodercli",
         Agent::Qwen => "qwen",
         Agent::Maki => "maki",
+        Agent::Muse => "muse",
+        Agent::Letta => "letta",
     }
 }
 
@@ -194,6 +202,8 @@ pub(crate) fn interactive_agent_executable(agent: Agent) -> &'static str {
         Agent::Qodercli => "qodercli",
         Agent::Qwen => "qwen",
         Agent::Maki => "maki",
+        Agent::Muse => "muse",
+        Agent::Letta => "letta",
     }
 }
 
@@ -230,8 +240,17 @@ fn lookup_agent(name: &str) -> Option<Agent> {
         "qodercli" | "qoderclicn" | "qoder" | "qodercn" => Some(Agent::Qodercli),
         "qwen" | "qwen-code" | "qwen code" => Some(Agent::Qwen),
         "maki" => Some(Agent::Maki),
+        "muse" | "muse-code" | "muse-cli" => Some(Agent::Muse),
+        "letta" | "letta-code" | "letta code" => Some(Agent::Letta),
+        _ if is_muse_versioned_binary(name) => Some(Agent::Muse),
         _ => None,
     }
+}
+
+fn is_muse_versioned_binary(name: &str) -> bool {
+    path_basename(name)
+        .strip_prefix("muse-bin-")
+        .is_some_and(|version| version.starts_with(|ch: char| ch.is_ascii_digit()))
 }
 
 /// Identify which agent is running from the process name.
@@ -256,11 +275,13 @@ fn select_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<AgentSele
     {
         let candidate = normalized_process_name(process);
         if let Some(agent) = identify_agent(&candidate) {
-            return Some(AgentSelection {
-                agent,
-                name: candidate,
-                process_index,
-            });
+            if agent != Agent::Letta || is_interactive_letta_process(process) {
+                return Some(AgentSelection {
+                    agent,
+                    name: candidate,
+                    process_index,
+                });
+            }
         }
     }
 
@@ -271,6 +292,9 @@ fn select_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<AgentSele
         let Some(agent) = identify_agent(&candidate) else {
             continue;
         };
+        if agent == Agent::Letta && !is_interactive_letta_process(process) {
+            continue;
+        }
         let score = process_priority(process, &candidate);
 
         match &best {
@@ -431,10 +455,10 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
         return effective.to_string();
     }
 
-    // Qwen Code renames its main thread, so `argv0`/`name` is neither the
+    // These Node agents rename their main thread, so `argv0`/`name` is neither the
     // agent nor a recognizable runtime and the generic-runtime branch above
     // never fires. Its `argv[0]` still names the runtime, so re-read the
-    // wrapped script from there. Narrowed to Qwen because trusting `argv[0]`
+    // wrapped script from there. Narrowed to known launchers because trusting `argv[0]`
     // over the effective name for every agent would let a renamed process
     // claim an identity the earlier branches deliberately refused.
     if let Some(runtime) = process.argv.as_deref().and_then(|argv| argv.first()) {
@@ -445,7 +469,7 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
             {
                 if matches!(
                     identify_agent(&wrapped_agent),
-                    Some(Agent::Qwen | Agent::Cline)
+                    Some(Agent::Qwen | Agent::Cline | Agent::Letta)
                 ) {
                     return wrapped_agent;
                 }
@@ -739,8 +763,104 @@ fn agent_name_from_known_package_path(path: &str) -> Option<String> {
         if window == ["node_modules", "mastracode", "dist", "cli"] {
             return Some(agent_label(Agent::Mastracode).to_string());
         }
+        if window == ["node_modules", "@letta-ai", "letta-code", "letta"] {
+            return Some(agent_label(Agent::Letta).to_string());
+        }
     }
     None
+}
+
+fn letta_entrypoint_index(argv: &[String]) -> Option<usize> {
+    let is_letta =
+        |arg: &str| agent_name_from_path_token(arg).as_deref() == Some(agent_label(Agent::Letta));
+    if argv.first().is_some_and(|arg| is_letta(arg)) {
+        return Some(0);
+    }
+    let runtime = normalized_agent_lookup_name(path_basename(argv.first()?));
+    if !matches!(runtime.as_str(), "node" | "bun") {
+        return None;
+    }
+    let mut index = 1;
+    while let Some(arg) = argv.get(index) {
+        if arg == "--" {
+            return argv
+                .get(index + 1)
+                .is_some_and(|arg| is_letta(arg))
+                .then_some(index + 1);
+        }
+        if flag_matches(arg, &["-e", "--eval", "-p", "--print"]) {
+            return None;
+        }
+        if arg.starts_with('-') {
+            index += if option_takes_value(arg) { 2 } else { 1 };
+            continue;
+        }
+        return is_letta(arg).then_some(index);
+    }
+    None
+}
+
+fn is_interactive_letta_process(process: &crate::platform::ForegroundProcess) -> bool {
+    let parsed_cmdline;
+    let argv = if let Some(argv) = process.argv.as_deref() {
+        argv
+    } else {
+        parsed_cmdline = process
+            .cmdline
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|arg| arg.trim_matches(['\'', '"']).to_string())
+            .collect::<Vec<_>>();
+        if parsed_cmdline.is_empty() {
+            return true;
+        }
+        &parsed_cmdline
+    };
+    let args = letta_entrypoint_index(argv)
+        .map(|index| &argv[index + 1..])
+        .unwrap_or(argv);
+    if args.iter().any(|arg| {
+        matches!(
+            arg.split_once('=').map_or(arg.as_str(), |(name, _)| name),
+            "-p" | "--print"
+                | "--prompt"
+                | "--json"
+                | "--stream-json"
+                | "--run"
+                | "--disable-memory-guard"
+                | "--output-format"
+                | "--input-format"
+                | "--include-partial-messages"
+                | "--from-agent"
+                | "--environment"
+                | "--env"
+                | "--pre-load-skills"
+                | "--tags"
+                | "--ephemeral"
+                | "--stateless"
+                | "--max-turns"
+                | "--memfs-startup"
+                | "-h"
+                | "--help"
+                | "-v"
+                | "--version"
+                | "--info"
+                | "--update"
+                | "--upgrade"
+        )
+    }) {
+        return false;
+    }
+    let mut remaining = args.iter();
+    while let Some(arg) = remaining.next() {
+        if arg == "--backend" {
+            let _ = remaining.next();
+        } else if !arg.starts_with("--backend=") {
+            return arg.starts_with('-');
+        }
+    }
+    true
 }
 
 fn resolved_agent_name_from_path_token(token: &str) -> Option<String> {
@@ -820,6 +940,8 @@ fn is_python_runtime(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod a2_roster;
+
     #[test]
     fn m839a_interactive_executables_cover_the_fork_roster() {
         for agent in Agent::ALL {
@@ -845,6 +967,8 @@ mod tests {
                 Agent::Qodercli => "qodercli",
                 Agent::Qwen => "qwen",
                 Agent::Maki => "maki",
+                Agent::Muse => "muse",
+                Agent::Letta => "letta",
             };
             assert_eq!(interactive_agent_executable(agent), expected, "{agent:?}");
         }
