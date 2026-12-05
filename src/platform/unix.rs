@@ -14,6 +14,12 @@ use super::{
     RemoteSshConfigPaths, Signal,
 };
 
+pub(crate) fn set_default_plugin_pane_pwd(env: &mut Vec<(String, String)>, cwd: &std::path::Path) {
+    if !env.iter().any(|(key, _)| key == "PWD") {
+        env.push(("PWD".to_string(), cwd.display().to_string()));
+    }
+}
+
 pub(crate) fn sync_parent_directory(directory: &std::path::Path) -> io::Result<()> {
     let directory = if directory.as_os_str().is_empty() {
         std::path::Path::new(".")

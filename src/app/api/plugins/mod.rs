@@ -1900,6 +1900,101 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \"$PWD\" \"$ZYNK_P
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn assert_a2_plugin_pane_pwd(explicit: Option<&str>) {
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for placement in [
+            PluginPanePlacement::Overlay,
+            PluginPanePlacement::Popup,
+            PluginPanePlacement::Split,
+            PluginPanePlacement::Zoomed,
+            PluginPanePlacement::Tab,
+        ] {
+            for override_cwd in [false, true] {
+                let root = LayoutPluginRoot(unique_temp_path("a2-plugin-pwd"));
+                let capture = root.0.join("capture.json");
+                let command = serde_json::json!([
+                    "python3",
+                    "-c",
+                    "import json,os,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(json.dumps([os.getcwd(),os.environ.get('PWD')]))",
+                    capture
+                ]);
+                write_manifest_content(
+                    &root.0,
+                    &format!(
+                        "id = \"example.pwd\"\nname = \"PWD\"\nversion = \"0.1.0\"\nmin_zynk_version = \"0.6.10\"\nplatforms = [\"linux\", \"macos\"]\n[[panes]]\nid = \"view\"\ntitle = \"PWD\"\ncommand = {command}\n"
+                    ),
+                );
+                let cwd = if override_cwd {
+                    let cwd = root.0.join("chosen");
+                    std::fs::create_dir(&cwd).unwrap();
+                    cwd
+                } else {
+                    root.0.clone()
+                };
+                let cwd = std::fs::canonicalize(cwd).unwrap();
+                let mut app = test_app();
+                app.state.workspaces = vec![crate::workspace::Workspace::test_new("plugin-pwd")];
+                app.state.ensure_test_terminals();
+                app.state.active = Some(0);
+                app.state.mode = crate::app::Mode::Terminal;
+                crate::ui::compute_view(&mut app.state, ratatui::layout::Rect::new(0, 0, 101, 23));
+                link_manifest(&mut app, &root.0);
+                let response = app.handle_api_request(Request {
+                    id: "plugin-pwd".into(),
+                    method: Method::PluginPaneOpen(PluginPaneOpenParams {
+                        plugin_id: "example.pwd".into(),
+                        entrypoint: "view".into(),
+                        placement: Some(placement),
+                        width: None,
+                        height: None,
+                        workspace_id: None,
+                        target_pane_id: None,
+                        direction: None,
+                        cwd: override_cwd.then(|| cwd.display().to_string()),
+                        focus: false,
+                        env: if let Some(explicit) = explicit {
+                            std::collections::HashMap::from([("PWD".into(), explicit.into())])
+                        } else {
+                            std::collections::HashMap::new()
+                        },
+                    }),
+                });
+                let _: SuccessResponse = serde_json::from_str(&response).unwrap();
+                let capture = read_capture_when_ready(&capture, || {});
+                let value: serde_json::Value = serde_json::from_str(&capture).unwrap();
+                observed.push((placement, override_cwd, value));
+                expected.push((
+                    placement,
+                    override_cwd,
+                    serde_json::json!([
+                        cwd,
+                        if let Some(explicit) = explicit {
+                            explicit.to_string()
+                        } else {
+                            cwd.display().to_string()
+                        }
+                    ]),
+                ));
+                for (_, runtime) in app.terminal_runtimes.drain() {
+                    runtime.shutdown();
+                }
+            }
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[tokio::test]
+    async fn a2_plugin_pane_pwd_defaults_to_selected_cwd_in_every_placement() {
+        assert_a2_plugin_pane_pwd(None);
+    }
+
+    #[tokio::test]
+    async fn a2_plugin_pane_pwd_preserves_explicit_env_in_every_placement() {
+        assert_a2_plugin_pane_pwd(Some("/caller-pwd"));
+        assert_a2_plugin_pane_pwd(Some(""));
+    }
+
     #[tokio::test]
     async fn plugin_pane_open_injects_plugin_paths_and_protects_overrides() {
         let mut app = test_app();

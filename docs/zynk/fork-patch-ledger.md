@@ -8870,3 +8870,16 @@ The two modified upstream files already carry notices and are listed in NOTICE.
 This A2 row owns and replaces the earlier A1 next-touch deferral; no remainder
 of `03ce02e1` is left without a milestone. No Cargo.lock change or Git-refresh
 worker change is made by this increment.
+
+A2 baseline, plugin-pane PWD (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D6: adapt upstream `7d35ebe7` in
+`src/app/api/plugins/panes.rs` and the typed shared Unix platform boundary
+`src/platform/unix.rs`. Choose the existing cwd first, then default PWD only
+when the plugin did not supply it. Every overlay, popup, split/zoomed and tab
+path uses the same helper; explicit nonempty and empty PWD values still win.
+No cwd, target, context or protected-environment policy changes. Native direct
+Python argv fixtures in `src/app/api/plugins/mod.rs` compare actual cwd and
+inherited PWD for all placements and explicit/default cwd, without a shell
+which would repair the inherited value before it is observed. CHANGELOG and
+SPEC record the approved effect. Modified upstream paths already carry their
+notices and appear in NOTICE; no new dependency or Windows code is introduced.

@@ -876,6 +876,10 @@ approval. Per-request tests do not establish aggregate memory safety.
 
 ### Global plugins, startup hooks, and agent views
 
+Plugin-pane PWD defaults to the chosen launch cwd for overlay, popup, split, zoomed and tab panes.
+An explicitly supplied PWD, including an empty value, is preserved. This does not change cwd
+selection, target/context resolution or the protected plugin/pane environment fields.
+
 The installed-plugin registry is global across named sessions under zynk's private config directory. Registry
 and lock files are same-user regular files, capped and opened without following symlinks; updates serialize
 through the lock, write a private temporary file, sync it, rename atomically, and sync the directory. A corrupt

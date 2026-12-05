@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Plugin panes default PWD to their chosen working directory in every placement. Explicit plugin
+  PWD values, including an empty value, keep their existing precedence.
 - Workspace Git status limits HEAD and loose-ref reads to 64 KiB. Empty, unreadable, oversized or
   broken loose refs are unavailable instead of falling back to an older same-name packed OID.
 - API listeners retry accept errors with stop-aware 50 ms backoff. Failed transport-worker spawns
