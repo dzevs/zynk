@@ -981,6 +981,10 @@ in the graphics section remain in force.
 
 ### Agent detection refresh
 
+First process acquisition retains its already-parsed OSC title/progress evidence. Changing away from
+an identified agent still clears that evidence in both detection paths, so a replacement cannot inherit
+it. This changes observation only, not hook identity, probe/acquisition timing or the known-agent fallback.
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the

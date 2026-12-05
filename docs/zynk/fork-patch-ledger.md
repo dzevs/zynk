@@ -8959,3 +8959,24 @@ identity fingerprints and one delayed queue item. CHANGELOG and SPEC document
 the approved refusal. New platform input/test files carry modification notices
 and NOTICE entries; the named platform-conditional test helper is not a test
 exclusion. No identity class, wire field, timeout or dependency changes.
+
+A2 baseline, first-acquisition OSC (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D4: adapt `82e6a80e` in `src/pane.rs`. Both detection
+paths keep already-parsed title/progress at the first process acquisition and
+still clear it when changing away from an identified agent. The shared helper
+replaces the two identical unconditional clears; the retained red uses that
+same unconditional behavior before its one-condition fix. Real terminal-parser
+tests distinguish first acquisition from replacement/exit cleanup. The M0b
+acquisition-window fix, probe intervals, startup grace, known-agent Idle fallback
+and hook-authority gates remain unchanged. CHANGELOG and SPEC describe the
+observational change. The modified upstream path already has its notice and
+NOTICE entry; there are no schema, dependency, asset or public API changes.
+
+The D4 pending-exit portion of `f0cb0e06` is already supplied by the fork's
+queued-exit observation contract. Its real-process `m839b_pending_exit` test
+now explicitly checks the returned agent name as well as its retained session,
+zero prompt admissions and refused receiver authority. No new recent-exit field
+or upstream identity retirement is imported: managed exit reconciliation and
+the fork's hook-owner ordering remain unchanged. This is existing-contract
+coverage, not a claim that observation itself proves a live or receipt-capable
+agent. Both native targets run the same control.

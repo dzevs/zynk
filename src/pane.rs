@@ -438,6 +438,12 @@ fn foreground_shell_agent_action(
     ForegroundShellAgentAction::ObserveProbe
 }
 
+fn clear_osc_evidence_for_agent_transition(terminal: &PaneTerminal, previous_agent: Option<Agent>) {
+    if previous_agent.is_some() {
+        terminal.clear_agent_osc_state();
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ProcessProbeInput {
     current_agent: Option<Agent>,
@@ -886,9 +892,9 @@ fn spawn_basic_detection_task(
                     if agent_changed {
                         pending_idle.clear();
                         last_screen_scan_detection_content_seq = None;
-                        // A new foreground agent must not inherit OSC
-                        // title/progress evidence from the previous process.
-                        terminal.clear_agent_osc_state();
+                        // First acquisition keeps the new process's own early OSC;
+                        // replacements cannot inherit the previous agent's evidence.
+                        clear_osc_evidence_for_agent_transition(&terminal, previous_agent);
                         if agent.is_some() {
                             agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
                             state = AgentState::Idle;
@@ -2430,9 +2436,12 @@ impl PaneRuntime {
                                 if agent != previous_agent {
                                     pending_idle.clear();
                                     last_screen_scan_detection_content_seq = None;
-                                    // A new foreground agent must not inherit OSC
-                                    // title/progress evidence from the previous process.
-                                    terminal.clear_agent_osc_state();
+                                    // First acquisition keeps the new process's own early OSC;
+                                    // replacements cannot inherit the previous agent's evidence.
+                                    clear_osc_evidence_for_agent_transition(
+                                        &terminal,
+                                        previous_agent,
+                                    );
                                     if agent.is_some() {
                                         agent_startup_grace_until =
                                             Some(now + AGENT_STARTUP_GRACE_WINDOW);
@@ -4825,6 +4834,26 @@ mod tests {
             foreground_shell_agent_action(Some(Agent::Claude), None, false, true),
             ForegroundShellAgentAction::ClearAgent
         );
+    }
+
+    #[tokio::test]
+    async fn a2_first_agent_acquisition_keeps_its_own_osc_evidence() {
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(b"\x1b]2;startup title\x1b\\\x1b]9;4;1;\x1b\\");
+        clear_osc_evidence_for_agent_transition(&runtime.terminal, None);
+        assert_eq!(runtime.agent_osc_title(), "startup title");
+        assert_eq!(runtime.agent_osc_progress(), "4;1;");
+    }
+
+    #[tokio::test]
+    async fn a2_replacement_agent_cannot_inherit_previous_osc_evidence() {
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        for previous in [Agent::Claude, Agent::Codex] {
+            runtime.test_process_pty_bytes(b"\x1b]2;old title\x1b\\\x1b]9;4;1;\x1b\\");
+            clear_osc_evidence_for_agent_transition(&runtime.terminal, Some(previous));
+            assert_eq!(runtime.agent_osc_title(), "");
+            assert_eq!(runtime.agent_osc_progress(), "");
+        }
     }
 
     #[test]

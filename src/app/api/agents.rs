@@ -928,6 +928,7 @@ mod tests {
                 target: "worker".into(),
             }),
         );
+        assert_eq!(observed["result"]["agent"]["name"], "worker");
         assert_eq!(
             observed["result"]["agent"]["agent_session"]["value"],
             "old-session"

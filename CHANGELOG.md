@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- The first agent acquisition retains OSC title/progress evidence already emitted by that process;
+  replacing or clearing an identified agent still drops its old evidence.
 - On macOS, complete input submissions that exceed the live canonical terminal's line capacity
   refuse before queueing, including delayed Enter. No partial text is written or truncated;
   Linux, raw-mode input and existing failed-attempt audit behavior remain unchanged.
