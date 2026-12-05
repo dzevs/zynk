@@ -496,6 +496,10 @@ Linux keeps foreground-process-group caching, WSL detection and its host-cursor 
 WSL. WSL skips host palette queries without disabling ordinary theme synchronization.
 ADR 0016 adds an arm64 macOS backend for native process facts, PTY and clipboard support and atomic
 no-replace DB moves. Shared Unix child cleanup still signals the original group before reaping.
+Native clipboard reads and writes share one five-second deadline across backends and MIME probes,
+plus at most 250 ms of cleanup. Reads retain the 1 MiB text and 16 MiB image caps; failure keeps
+the existing bool/Option and OSC52 fallback behavior, without truncation or new feedback. Successful
+daemonizing Wayland selection owners survive; failed helpers are signalled before their leader is reaped.
 The source maintenance gate confines target declarations to the two supported backends and named test
 fixtures. On macOS, Unix requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`;
 the five caller-bound methods use the Mach path defined below, with no Unix-authority fallback.

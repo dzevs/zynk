@@ -53,7 +53,8 @@ pub(crate) fn query_local_linux_custody(
 
 use super::unix::{
     bytes_match_image_signature, read_clipboard_image_with_command,
-    read_clipboard_text_with_command, run_clipboard_command, run_notification_command,
+    read_clipboard_text_with_command_until, run_clipboard_command_until, run_notification_command,
+    CLIPBOARD_TIMEOUT,
 };
 use super::{
     available_pane_shell_from_job, c_path, read_limited_reader, ClipboardCommand, ClipboardImage,
@@ -467,20 +468,24 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 }
 
 pub fn write_clipboard(bytes: &[u8]) -> bool {
-    run_clipboard_command(
+    run_clipboard_command_until(
         &ClipboardCommand {
             program: "/usr/bin/pbcopy",
             args: &[],
         },
         bytes,
+        std::time::Instant::now() + CLIPBOARD_TIMEOUT,
     )
 }
 
 pub fn read_clipboard_text() -> Option<String> {
-    read_clipboard_text_with_command(&ClipboardCommand {
-        program: "/usr/bin/pbpaste",
-        args: &[],
-    })
+    read_clipboard_text_with_command_until(
+        &ClipboardCommand {
+            program: "/usr/bin/pbpaste",
+            args: &[],
+        },
+        std::time::Instant::now() + CLIPBOARD_TIMEOUT,
+    )
 }
 
 pub fn open_url(url: &str) -> io::Result<Option<Child>> {
@@ -503,6 +508,7 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
     let bytes = read_clipboard_image_with_command(
         "/usr/bin/osascript",
         &["-l", "JavaScript", "-e", SCRIPT],
+        std::time::Instant::now() + CLIPBOARD_TIMEOUT,
     )?;
     bytes_match_image_signature("png", &bytes).then_some(ClipboardImage {
         bytes,

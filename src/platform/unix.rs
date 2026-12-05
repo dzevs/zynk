@@ -9,9 +9,9 @@ use std::{
 };
 
 use super::{
-    read_limited_reader, reap_child_until, terminate_and_reap_child_until, BoundedChildOutput,
-    BoundedChildOutputError, BoundedChildOutputOptions, ChildCleanupFailure, ClipboardCommand,
-    LimitedRead, RemoteSshConfigPaths, Signal,
+    reap_child_until, terminate_and_reap_child_until, BoundedChildOutput, BoundedChildOutputError,
+    BoundedChildOutputOptions, ChildCleanupFailure, ClipboardCommand, LimitedRead,
+    RemoteSshConfigPaths, Signal,
 };
 
 pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
@@ -1020,126 +1020,361 @@ pub(super) fn run_notification_command(mut command: Command) -> std::io::Result<
     Ok(status.success())
 }
 
-pub(super) fn read_clipboard_image_with_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+pub(super) const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn read_clipboard_image_with_command(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     let mut command = Command::new(program);
     command.args(args);
-    read_clipboard_image_with_spawned_command(command)
-}
-
-fn read_clipboard_image_with_spawned_command(command: Command) -> Option<Vec<u8>> {
-    read_clipboard_image_with_spawned_command_max(
+    read_clipboard_image_until(
         command,
         crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD,
+        deadline,
     )
 }
 
+#[cfg(test)]
 pub(super) fn read_clipboard_image_with_spawned_command_max(
-    mut command: Command,
+    command: Command,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-
-    let read = match read_limited_reader(stdout, max_bytes) {
-        Ok(read) => read,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-
-    if read == LimitedRead::Oversized {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-
-    match read {
-        LimitedRead::Complete(bytes) => Some(bytes),
-        LimitedRead::Empty | LimitedRead::Oversized => None,
-    }
+    read_clipboard_image_until(command, max_bytes, Instant::now() + CLIPBOARD_TIMEOUT)
 }
 
-pub(super) fn read_clipboard_text_with_command(command: &ClipboardCommand) -> Option<String> {
-    const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
-
-    let mut child = Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let stdout = child.stdout.take()?;
-    let read = match read_limited_reader(stdout, MAX_CLIPBOARD_TEXT_BYTES) {
-        Ok(LimitedRead::Oversized) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        Ok(read) => read,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    };
-
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-
-    match read {
-        LimitedRead::Complete(bytes) => String::from_utf8(bytes).ok(),
-        LimitedRead::Empty => None,
-        LimitedRead::Oversized => unreachable!("oversized clipboard text is handled before wait"),
-    }
+fn read_clipboard_image_until(
+    command: Command,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let bytes = run_clipboard_until(command, None, max_bytes, deadline).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
 }
 
+#[cfg(test)]
 pub(super) fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
-    let mut child = match Command::new(command.program)
-        .args(command.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
+    run_clipboard_command_until(command, bytes, Instant::now() + CLIPBOARD_TIMEOUT)
+}
 
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    };
+pub(super) fn run_clipboard_command_until(
+    command: &ClipboardCommand,
+    bytes: &[u8],
+    deadline: Instant,
+) -> bool {
+    let mut process = Command::new(command.program);
+    process.args(command.args);
+    run_clipboard_until(process, Some(bytes), 0, deadline).is_ok()
+}
 
-    if stdin.write_all(bytes).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
+#[cfg(test)]
+pub(super) fn read_clipboard_text_with_command(command: &ClipboardCommand) -> Option<String> {
+    read_clipboard_text_with_command_until(command, Instant::now() + CLIPBOARD_TIMEOUT)
+}
+
+pub(super) fn read_clipboard_text_with_command_until(
+    command: &ClipboardCommand,
+    deadline: Instant,
+) -> Option<String> {
+    let mut process = Command::new(command.program);
+    process.args(command.args);
+    let bytes = run_clipboard_until(process, None, 1024 * 1024, deadline).ok()?;
+    if bytes.is_empty() {
+        None
+    } else {
+        String::from_utf8(bytes).ok()
     }
-    drop(stdin);
+}
 
-    child.wait().map(|status| status.success()).unwrap_or(false)
+fn run_clipboard_until(
+    mut command: Command,
+    input: Option<&[u8]>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    use std::os::unix::process::CommandExt as _;
+
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if max_bytes > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| {
+        let mut stdin = child.stdin.take();
+        if let Some(pipe) = &stdin {
+            let fd = pipe.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .map(|pipe| NonblockingPipe::new(pipe, max_bytes))
+            .transpose()?;
+        let input = input.unwrap_or_default();
+        let mut written = 0;
+        loop {
+            // WNOWAIT retains the group leader until success or group cleanup.
+            let exit = match observe_child_exit_without_reaping(&child) {
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted && Instant::now() < deadline =>
+                {
+                    continue
+                }
+                result => result?,
+            };
+            if exit == Some(ChildExitObservation::Failure) {
+                return Err(io::Error::other("clipboard helper failed"));
+            }
+            if exit == Some(ChildExitObservation::Success)
+                && written == input.len()
+                && stdout.as_ref().is_none_or(|pipe| pipe.eof)
+            {
+                return Ok(stdout.map_or_else(Vec::new, |pipe| pipe.bytes));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut progress = false;
+            if written == input.len() {
+                stdin = None;
+            }
+            if let Some(pipe) = &mut stdin {
+                match pipe.write(&input[written..]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(count) => {
+                        written += count;
+                        progress = true;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(pipe) = &mut stdout {
+                let before = (pipe.bytes.len(), pipe.eof);
+                pipe.drain(deadline)
+                    .map_err(|err| io::Error::other(format!("clipboard output: {err:?}")))?;
+                progress |= before != (pipe.bytes.len(), pipe.eof);
+            }
+            if !progress {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                        events: libc::POLLOUT | libc::POLLERR,
+                        revents: 0,
+                    },
+                    stdout.as_ref().map_or(
+                        libc::pollfd {
+                            fd: -1,
+                            events: 0,
+                            revents: 0,
+                        },
+                        NonblockingPipe::poll_fd,
+                    ),
+                ];
+                let timeout = poll_timeout(deadline.saturating_duration_since(Instant::now()));
+                if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                } else if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+                    return Err(io::Error::other("invalid clipboard pipe descriptor"));
+                }
+            }
+        }
+    })();
+    // Pipe I/O has ended. Failed leaders are never reaped
+    // before signalling; successful daemonizing clipboard owners survive.
+    let cleanup_deadline =
+        (Instant::now() + Duration::from_millis(250)).min(deadline + Duration::from_millis(250));
+    match result {
+        Ok(bytes) => reap_child_until(&mut child, Some(cleanup_deadline)).map(|_| bytes),
+        Err(err) => {
+            if err.raw_os_error() != Some(libc::ECHILD) {
+                let _ = terminate_and_reap_child_until(&mut child, true, Some(cleanup_deadline));
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_read_stops_at_the_operation_deadline() {
+        let command = ClipboardCommand {
+            program: "/bin/sh",
+            args: &["-c", "sleep 6; printf late"],
+        };
+        let started = Instant::now();
+        assert_eq!(read_clipboard_text_with_command(&command), None);
+        assert!(started.elapsed() < Duration::from_millis(5750));
+    }
+
+    #[test]
+    fn clipboard_exit_wait_stops_at_the_operation_deadline() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf image; exec 1>&-; sleep 6"]);
+        let started = Instant::now();
+        assert_eq!(
+            read_clipboard_image_with_spawned_command_max(command, 16),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_millis(5750));
+    }
+
+    #[test]
+    fn clipboard_write_stops_when_the_helper_never_reads() {
+        let command = ClipboardCommand {
+            program: "/bin/sh",
+            args: &["-c", "sleep 6"],
+        };
+        let started = Instant::now();
+        assert!(!run_clipboard_command(&command, &vec![b'x'; 1024 * 1024]));
+        assert!(started.elapsed() < Duration::from_millis(5750));
+    }
+
+    #[test]
+    fn clipboard_caps_are_exact_and_do_not_truncate() {
+        for cap in [1024 * 1024, crate::protocol::MAX_CLIPBOARD_IMAGE_PAYLOAD] {
+            for extra in [0, 1] {
+                let mut command = Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    "head -c \"$1\" /dev/zero",
+                    "clipboard",
+                    &(cap + extra).to_string(),
+                ]);
+                let result =
+                    run_clipboard_until(command, None, cap, Instant::now() + CLIPBOARD_TIMEOUT);
+                if extra == 0 {
+                    assert_eq!(result.unwrap(), vec![0; cap]);
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "oversize must not return a truncated success"
+                    );
+                }
+            }
+        }
+        let command = ClipboardCommand {
+            program: "/bin/sh",
+            args: &["-c", "printf '\\377'"],
+        };
+        assert_eq!(read_clipboard_text_with_command(&command), None);
+    }
+
+    #[test]
+    fn clipboard_expired_budget_does_not_start_another_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "touch started"])
+            .current_dir(dir.path());
+        assert!(run_clipboard_until(command, None, 16, Instant::now()).is_err());
+        assert!(!dir.path().join("started").exists());
+    }
+
+    fn clipboard_owner_fixture(dir: &std::path::Path, success: bool) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"
+cat >/dev/null
+(
+    : > holding
+    remaining=400
+    while [ -d "$PWD" ] && [ ! -e release ] && [ "$remaining" -gt 0 ]; do
+        sleep 0.01
+        remaining=$((remaining - 1))
+    done
+    [ ! -e release ] || : > survived
+) &
+printf '%s' "$!" > owner.pid
+while [ ! -e holding ]; do sleep 0.01; done
+exit "$EXIT_STATUS"
+"#,
+            ])
+            .current_dir(dir)
+            .env("EXIT_STATUS", if success { "0" } else { "1" });
+        command
+    }
+
+    #[test]
+    fn clipboard_success_preserves_the_wayland_selection_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_clipboard_until(
+            clipboard_owner_fixture(dir.path(), true),
+            Some(b"selection"),
+            0,
+            Instant::now() + CLIPBOARD_TIMEOUT,
+        );
+        assert_eq!(result.unwrap(), b"");
+        assert!(dir.path().join("holding").exists());
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dir.path().join("survived").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            dir.path().join("survived").exists(),
+            "selection owner must survive successful parent exit"
+        );
+    }
+
+    #[test]
+    fn clipboard_failed_leader_cleans_its_owned_group() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(run_clipboard_until(
+            clipboard_owner_fixture(dir.path(), false),
+            Some(b"selection"),
+            0,
+            Instant::now() + CLIPBOARD_TIMEOUT
+        )
+        .is_err());
+        let pid = std::fs::read_to_string(dir.path().join("owner.pid")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            // Native ps is the independent oracle; a zombie no longer owns a selection.
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8(output.stdout).unwrap();
+            if state.trim().is_empty() || state.trim().starts_with('Z') {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "failed helper left a live owner: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn plugin_startup_preserves_success_at_capture_deadline() {

@@ -14,6 +14,9 @@
 
 **Fixed**
 
+- Native clipboard helpers share a five-second read/write deadline across backends and image probes,
+  with at most 250 ms for cleanup. Existing payload caps and OSC52 fallback remain; successful
+  daemonizing Wayland selection owners stay alive.
 - Darwin caller-bound requests validate Codex session hints from the pinned process, matching Linux.
 - Darwin live handoff verifies the importer and descriptor channel before loaning authority custody,
   refuses readiness after a lost lease, and quiesces pending Mach requests without waiting on app dispatch.

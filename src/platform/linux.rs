@@ -28,9 +28,12 @@ pub(crate) fn query_local_linux_custody(
     super::unix::query_held_executable_version(path, &executable)
 }
 
+#[cfg(test)]
+use super::unix::read_clipboard_text_with_command;
 use super::unix::{
     bytes_match_image_signature, read_clipboard_image_with_command,
-    read_clipboard_text_with_command, run_clipboard_command, run_notification_command,
+    read_clipboard_text_with_command_until, run_clipboard_command_until, run_notification_command,
+    CLIPBOARD_TIMEOUT,
 };
 use super::{
     available_pane_shell_from_job, c_path, read_limited_reader, ClipboardCommand, ClipboardImage,
@@ -750,8 +753,9 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 }
 
 pub fn write_clipboard(bytes: &[u8]) -> bool {
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
     for command in clipboard_commands() {
-        if run_clipboard_command(&command, bytes) {
+        if run_clipboard_command_until(&command, bytes, deadline) {
             return true;
         }
     }
@@ -759,8 +763,9 @@ pub fn write_clipboard(bytes: &[u8]) -> bool {
 }
 
 pub fn read_clipboard_text() -> Option<String> {
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
     for command in read_clipboard_text_commands() {
-        if let Some(text) = read_clipboard_text_with_command(&command) {
+        if let Some(text) = read_clipboard_text_with_command_until(&command, deadline) {
             return Some(text);
         }
     }
@@ -778,6 +783,7 @@ pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
 }
 
 pub fn read_clipboard_image() -> Option<ClipboardImage> {
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
     for (mime, extension) in [
         ("image/png", "png"),
         ("image/jpeg", "jpg"),
@@ -787,18 +793,22 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
         ("image/bmp", "bmp"),
     ] {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Some(image) =
-                read_validated_clipboard_image("wl-paste", &["--type", mime], extension)
-            {
+            if let Some(image) = read_validated_clipboard_image_until(
+                "wl-paste",
+                &["--type", mime],
+                extension,
+                deadline,
+            ) {
                 return Some(image);
             }
         }
 
         if std::env::var_os("DISPLAY").is_some() {
-            if let Some(image) = read_validated_clipboard_image(
+            if let Some(image) = read_validated_clipboard_image_until(
                 "xclip",
                 &["-selection", "clipboard", "-t", mime, "-o"],
                 extension,
+                deadline,
             ) {
                 return Some(image);
             }
@@ -808,16 +818,31 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
     None
 }
 
+fn read_validated_clipboard_image_until(
+    program: &str,
+    args: &[&str],
+    extension: &'static str,
+    deadline: Instant,
+) -> Option<ClipboardImage> {
+    let bytes = read_clipboard_image_with_command(program, args, deadline)?;
+    if !bytes_match_image_signature(extension, &bytes) {
+        return None;
+    }
+    Some(ClipboardImage { bytes, extension })
+}
+
+#[cfg(test)]
 fn read_validated_clipboard_image(
     program: &str,
     args: &[&str],
     extension: &'static str,
 ) -> Option<ClipboardImage> {
-    let bytes = read_clipboard_image_with_command(program, args)?;
-    if !bytes_match_image_signature(extension, &bytes) {
-        return None;
-    }
-    Some(ClipboardImage { bytes, extension })
+    read_validated_clipboard_image_until(
+        program,
+        args,
+        extension,
+        Instant::now() + CLIPBOARD_TIMEOUT,
+    )
 }
 
 /// Read a signature-checked image from one pinned regular file, up to the wire limit.
@@ -2058,6 +2083,71 @@ mod tests {
         };
 
         assert_eq!(read_clipboard_text_with_command(&command), None);
+    }
+
+    fn assert_clipboard_fallback_deadline(operation: impl FnOnce() -> bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = env_lock().lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = ["wl-paste", "wl-copy", "xclip", "xsel"];
+        for program in programs {
+            let path = dir.path().join(program);
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nprintf 'call\\n' >> \"$0.calls\"\n/bin/sleep 6\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let before = ["PATH", "WAYLAND_DISPLAY", "DISPLAY"].map(|key| (key, std::env::var_os(key)));
+        unsafe {
+            std::env::set_var("PATH", dir.path());
+            std::env::set_var("WAYLAND_DISPLAY", "fake-wayland");
+            std::env::set_var("DISPLAY", ":fake");
+        }
+        let started = Instant::now();
+        let failed = operation();
+        let elapsed = started.elapsed();
+        unsafe {
+            for (key, value) in before {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        assert!(failed);
+        assert!(
+            elapsed < Duration::from_millis(5750),
+            "fallbacks reset the deadline: {elapsed:?}"
+        );
+        let calls: usize = programs
+            .into_iter()
+            .map(|program| {
+                std::fs::read_to_string(dir.path().join(format!("{program}.calls")))
+                    .map_or(0, |text| text.lines().count())
+            })
+            .sum();
+        assert_eq!(
+            calls, 1,
+            "no later backend or MIME probe may start after the budget"
+        );
+    }
+
+    #[test]
+    fn clipboard_text_fallbacks_share_one_deadline() {
+        assert_clipboard_fallback_deadline(|| read_clipboard_text().is_none());
+    }
+
+    #[test]
+    fn clipboard_image_probes_share_one_deadline() {
+        assert_clipboard_fallback_deadline(|| read_clipboard_image().is_none());
+    }
+
+    #[test]
+    fn clipboard_write_fallbacks_share_one_deadline() {
+        assert_clipboard_fallback_deadline(|| !write_clipboard(b"selection"));
     }
 
     #[test]

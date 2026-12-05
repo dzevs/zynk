@@ -8763,3 +8763,17 @@ The debug-only handoff barrier is forbidden by `scripts/release_binary_audit.py`
 `scripts/test_linux_only_source.py` names only the two new native test items.
 `CHANGELOG.md` and `docs/zynk/SPEC.md` describe the restored contracts. No receipt
 classification, timeout, retry, Linux authority, or Unix fallback change.
+
+A1 reliability, clipboard slice (IMPLEMENTED / PENDING VERIFICATION), 2026-12-05,
+under Gate-1 `msg_a8d6a54dff8e4f34` and operator D1: adapt upstream `de8503c1`
+in `src/platform/{unix,linux,macos}.rs`. Native clipboard I/O uses one five-second
+deadline across fallback/MIME probes and at most 250 ms cleanup, retaining output
+caps, OSC52 fallback and successful Wayland owner lifetime. Shared nonblocking
+pipes and WNOWAIT preserve signal-before-reap on failed helpers. Native shared
+tests cover read/write/exit hangs, cap boundaries, owner survival and group cleanup;
+Linux tests pin the whole fallback budget. `CHANGELOG.md` and `docs/zynk/SPEC.md`
+record the approved behavior. The earlier `6e8b138d` owner-detach shortcut is
+superseded by this bounded path, not applied separately. First tooling commit
+changes only `justfile` ci's status-level from fail to leak, retaining slow final
+status and test selection. Upstream `03ce02e1` is deferred to the first milestone
+touching `src/workspace/git`, otherwise a follow-up, not assigned to federation A5.
