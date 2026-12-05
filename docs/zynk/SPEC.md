@@ -988,6 +988,9 @@ it. This changes observation only, not hook identity, probe/acquisition timing o
 Hermes process detection recognizes its short and expanded isolated Python installer bootstraps. Helper
 modes and unrelated source do not match; the selected leader/priority process still supplies its own argv.
 This recognition alone grants no session identity or receipt authority.
+Cline also recognizes the `.cline` native alias and a Cline Node script behind a runtime comm such
+as `MainThread`. Incidental arguments, eval text and unrelated script names remain unrecognized;
+leader-first selection still supplies that exact process's argv.
 
 Claude's bounded live turn, waiting-agent and MCP-task summaries can supply working evidence without a
 busy title; background shells alone remain idle. Bash approval grammar accepts the selected marker on

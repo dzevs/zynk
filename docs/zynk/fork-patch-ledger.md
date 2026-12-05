@@ -9053,3 +9053,18 @@ The `07e3840b` Pi hunk stays owned by the remaining A2 manifest increment.
 CHANGELOG and SPEC describe the effect. The new Codex test module and newly
 modified manifest carry notices and NOTICE entries. No process reader, identity,
 resume allowlist, hook asset, method, wire budget, timing or dependency changes.
+
+A2 baseline, Cline launchers (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D4: adapt the process-recognition hunk of `f3cbe03f`
+in `src/detect/mod.rs`, keeping its screen-manifest hunk owned by the next A2
+manifest increment. Accept the `.cline` native alias, and add Cline to the
+existing narrow Node/runtime-comm wrapper path beside Qwen. No generic source
+or argument search is introduced. Tests select the typed fixture's leader over
+a conflicting same-name sibling and compare the exact captured argv; unrelated
+scripts, eval, helper names and a bare runtime comm remain unknown. The red
+shows both missing `.cline` recognition and selecting the sibling instead of
+the MainThread leader. Shared native parity covers the same typed process
+fixtures; no real installed Cline session is claimed. CHANGELOG and SPEC record
+the approved recognition. Modified upstream paths already carry notices and
+NOTICE entries; hook classes, receipt authority, process observation bounds,
+resume allowlists and dependencies are unchanged.

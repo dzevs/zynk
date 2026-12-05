@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Cline detection accepts its `.cline` native launcher and Node wrapper when the runtime comm
+  is `MainThread`; unrelated arguments/eval text still cannot identify an agent.
 - Codex screen detection handles live composers/sparkles, queued follow-ups, remapped interrupt
   controls, mention popups and both startup choosers. Stale controls stay non-authoritative, and
   the fork's known-agent Idle fallback and hook/PTY arbitration remain unchanged.

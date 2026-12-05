@@ -216,7 +216,7 @@ fn lookup_agent(name: &str) -> Option<Agent> {
         "cursor" | "cursor-agent" => Some(Agent::Cursor),
         "devin" | "devin-cli" | "devin cli" => Some(Agent::Devin),
         "agy" | "antigravity" | "antigravity-cli" => Some(Agent::Antigravity),
-        "cline" => Some(Agent::Cline),
+        "cline" | ".cline" => Some(Agent::Cline),
         "mastracode" | "mastra-code" | "mastra code" => Some(Agent::Mastracode),
         "opencode" | "opencode2" | "open-code" => Some(Agent::OpenCode),
         "copilot" | "github-copilot" | "ghcs" => Some(Agent::GithubCopilot),
@@ -443,7 +443,10 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
             if let Some(wrapped_agent) =
                 wrapped_agent_name_from_runtime_argv(runtime, process.argv.as_deref())
             {
-                if identify_agent(&wrapped_agent) == Some(Agent::Qwen) {
+                if matches!(
+                    identify_agent(&wrapped_agent),
+                    Some(Agent::Qwen | Agent::Cline)
+                ) {
                     return wrapped_agent;
                 }
             }
@@ -1221,6 +1224,72 @@ mod tests {
             identify_agent_in_job(&job),
             Some((Agent::Hermes, "hermes".to_string()))
         );
+    }
+
+    #[test]
+    fn a2_cline_native_launcher_keeps_the_selected_leaders_exact_argv() {
+        for (name, executable) in [
+            (".cline", "/opt/npm/lib/node_modules/cline/bin/.cline"),
+            (
+                "cline",
+                "/opt/npm/lib/node_modules/@cline/cli-darwin-arm64/bin/cline",
+            ),
+        ] {
+            let leader = foreground_process(42, name, &[executable, "--tui"]);
+            let expected = leader.argv.clone();
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 42,
+                processes: vec![
+                    foreground_process(43, name, &[executable, "--unrelated"]),
+                    leader,
+                ],
+            };
+            let selection = select_agent_in_job(&job).expect("captured Cline launcher");
+            assert_eq!(selection.agent, Agent::Cline);
+            assert_eq!(job.processes[selection.process_index].pid, 42);
+            assert_eq!(foreground_agent_argv_from_job(&job, "cline"), expected);
+        }
+    }
+
+    #[test]
+    fn a2_cline_node_launcher_handles_runtime_comm_without_using_a_sibling() {
+        for (name, script) in [
+            ("MainThread", "/opt/fnm/bin/cline"),
+            ("node", "/opt/npm/lib/node_modules/cline/bin/cline"),
+        ] {
+            let leader = foreground_process(42, name, &["node", script, "--tui"]);
+            let expected = leader.argv.clone();
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 42,
+                processes: vec![
+                    foreground_process(43, "node", &["node", script, "--other"]),
+                    leader,
+                ],
+            };
+            let selection = select_agent_in_job(&job).unwrap();
+            assert_eq!(selection.agent, Agent::Cline);
+            assert_eq!(job.processes[selection.process_index].pid, 42);
+            assert_eq!(foreground_agent_argv_from_job(&job, "cline"), expected);
+        }
+    }
+
+    #[test]
+    fn a2_cline_incidental_mentions_and_unrelated_runtime_argv_stay_unknown() {
+        for argv in [
+            vec!["node"],
+            vec!["node", "/opt/other.js", "cline"],
+            vec!["node", "-e", "cline"],
+            vec!["node", "/opt/cline-helper"],
+            vec!["/opt/.cline-helper"],
+            vec!["/opt/other", "/opt/cline"],
+        ] {
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 42,
+                processes: vec![foreground_process(42, "MainThread", &argv)],
+            };
+            assert_eq!(identify_agent_in_job(&job), None, "{argv:?}");
+        }
+        assert_eq!(identify_agent("MainThread"), None);
     }
 
     fn a2_hermes_installer_job(expanded: bool) -> crate::platform::ForegroundJob {
