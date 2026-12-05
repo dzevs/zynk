@@ -981,6 +981,18 @@ assumed compatibility. Ordinary mismatch output is one JSON `protocol_mismatch`
 error with the request ID and restart/upgrade guidance. The transport returns a
 typed error and prints nothing itself, including during plugin rollback.
 
+Offline `agent explain --file` read failures return `agent_explain_file_read_failed` JSON on stderr,
+exit 1 and empty stdout, without creating a runtime. Both reporter CLI commands accept their supported
+value options before the pane and as `--flag=value`, with unchanged caller binding. Plugin-install
+options may surround the repository; ref values are not consent and the last explicit ref wins.
+Session stop/delete parse a name after `--` literally; numeric workspace aliases are bounded by the
+current workspace count. Session deletion requires an exact directory-entry name before socket lookup
+or deletion, with true absence still idempotent and running/default session refusals unchanged.
+Invalid socket requests preserve only an unambiguous top-level string ID; absent, duplicate, non-string
+IDs and invalid JSON stay uncorrelated. Typed request validation is not relaxed, invalid requests never
+dispatch, and subscription setup errors keep the outer request ID without starting a partial stream.
+These corrections do not change wire IDs, credentials, transport limits, F4 or delivery proof.
+
 Fork-native `zynk send` and `zynk reply` preserve a checked protocol refusal as an F4 `protocol_mismatch` with
 structured context containing the request ID plus client and server protocol versions. They do not collapse it
 into `transport_failed` or create a message, attempt, event, receipt, or input side effect. The separate

@@ -70,6 +70,7 @@ impl App {
             .position(|workspace| workspace.id == id)
             .or_else(|| id.strip_prefix("w_")?.parse::<usize>().ok()?.checked_sub(1))
             .or_else(|| id.parse::<usize>().ok()?.checked_sub(1))
+            .filter(|&index| index < self.state.workspaces.len())
     }
 
     pub(super) fn parse_tab_id(&self, id: &str) -> Option<(usize, usize)> {
@@ -146,5 +147,36 @@ impl App {
             .iter()
             .find_map(|(pane_id, number)| (*number == pane_number).then_some(*pane_id))?;
         Some((ws_idx, pane_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+    use crate::workspace::Workspace;
+
+    #[test]
+    fn a2_cli_numeric_workspace_ids_are_bounded_by_current_workspaces() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("only")];
+        app.state.workspaces[0].id = "w7".to_string();
+        for id in ["w7", "1", "w_1"] {
+            assert_eq!(app.parse_workspace_id(id), Some(0), "{id}");
+        }
+        for id in ["2", "999", "w_2", "w_999", "0", "w_0", "-1", "w_", ""] {
+            assert_eq!(app.parse_workspace_id(id), None, "{id}");
+        }
+        assert_eq!(app.parse_tab_id("2:1"), None);
+        app.state.workspaces.clear();
+        for id in ["w7", "1", "w_1"] {
+            assert_eq!(app.parse_workspace_id(id), None, "empty: {id}");
+        }
     }
 }

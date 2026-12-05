@@ -16,6 +16,8 @@ use crate::api::schema::{
 };
 
 const PLUGIN_BUILD_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+const PLUGIN_INSTALL_USAGE: &str =
+    "usage: zynk plugin install [--ref REF] [--yes|-y] <owner>/<repo>[/subdir...]";
 
 pub(super) fn run_plugin_command(args: &[String]) -> std::io::Result<i32> {
     let Some(subcommand) = args.first().map(|arg| arg.as_str()) else {
@@ -159,39 +161,60 @@ fn plugin_unlink(args: &[String]) -> std::io::Result<i32> {
     }))
 }
 
-fn plugin_install(args: &[String]) -> std::io::Result<i32> {
-    let Some(source_arg) = args.first() else {
-        eprintln!("usage: zynk plugin install <owner>/<repo>[/subdir...] [--ref REF] [--yes]");
-        return Ok(2);
-    };
-    let source = match GithubPluginSource::parse(source_arg) {
-        Ok(source) => source,
-        Err(err) => {
-            eprintln!("{err}");
-            return Ok(2);
-        }
-    };
+#[derive(Debug)]
+struct PluginInstallArgs {
+    source: GithubPluginSource,
+    requested_ref: Option<String>,
+    yes: bool,
+}
+
+fn parse_plugin_install_args(args: &[String]) -> Result<PluginInstallArgs, String> {
+    let mut source_arg = None;
     let mut requested_ref = None;
     let mut yes = false;
-    let mut index = 1;
+    let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--ref" => {
-                let Some(value) = required_value(args, &mut index, "--ref") else {
-                    return Ok(2);
-                };
-                requested_ref = Some(value);
+                requested_ref = Some(
+                    args.get(index + 1)
+                        .ok_or("missing value for --ref")?
+                        .clone(),
+                );
+                index += 2;
             }
             "--yes" | "-y" => {
                 yes = true;
                 index += 1;
             }
+            other if other.starts_with('-') || source_arg.is_some() => {
+                return Err(format!("unknown option: {other}"));
+            }
             other => {
-                eprintln!("unknown option: {other}");
-                return Ok(2);
+                source_arg = Some(other);
+                index += 1;
             }
         }
     }
+    Ok(PluginInstallArgs {
+        source: GithubPluginSource::parse(source_arg.ok_or(PLUGIN_INSTALL_USAGE)?)?,
+        requested_ref,
+        yes,
+    })
+}
+
+fn plugin_install(args: &[String]) -> std::io::Result<i32> {
+    let PluginInstallArgs {
+        source,
+        requested_ref,
+        yes,
+    } = match parse_plugin_install_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
+            return Ok(2);
+        }
+    };
 
     if !yes && !io::stdin().is_terminal() {
         eprintln!("remote plugin install requires --yes when stdin is not interactive");
@@ -748,7 +771,7 @@ impl GithubPluginSource {
         }
         let parts = value.split('/').collect::<Vec<_>>();
         if parts.len() < 2 {
-            return Err("usage: zynk plugin install <owner>/<repo>[/subdir...]".into());
+            return Err(PLUGIN_INSTALL_USAGE.into());
         }
         let owner = parts[0];
         let repo = parts[1];
@@ -1661,6 +1684,48 @@ fn print_plugin_pane_help() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a2_cli_plugin_install_parser_keeps_ref_consumption_and_consent() {
+        for (args, reference, yes) in [
+            (vec!["owner/repo"], None, false),
+            (vec!["--yes", "owner/repo"], None, true),
+            (vec!["-y", "owner/repo"], None, true),
+            (
+                vec!["owner/repo", "--ref", "main", "-y"],
+                Some("main"),
+                true,
+            ),
+            (
+                vec!["--ref", "main", "owner/repo", "--yes"],
+                Some("main"),
+                true,
+            ),
+            (
+                vec!["--yes", "--ref", "old", "owner/repo", "--ref", "new"],
+                Some("new"),
+                true,
+            ),
+            (vec!["--ref", "--yes", "owner/repo"], Some("--yes"), false),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let parsed = super::parse_plugin_install_args(&args).unwrap();
+            assert_eq!(parsed.source.display(), "owner/repo", "{args:?}");
+            assert_eq!(parsed.requested_ref.as_deref(), reference, "{args:?}");
+            assert_eq!(parsed.yes, yes, "{args:?}");
+        }
+        for args in [
+            vec![],
+            vec!["--yes"],
+            vec!["owner/repo", "--ref"],
+            vec!["--unknown", "owner/repo"],
+            vec!["owner/repo", "extra/repo"],
+            vec!["owner/repo", "--ref=main"],
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(super::parse_plugin_install_args(&args).is_err(), "{args:?}");
+        }
+    }
+
     use super::*;
 
     fn unique_plugin_id(label: &str) -> String {

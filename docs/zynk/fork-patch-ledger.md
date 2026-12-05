@@ -8883,3 +8883,25 @@ inherited PWD for all placements and explicit/default cwd, without a shell
 which would repair the inherited value before it is observed. CHANGELOG and
 SPEC record the approved effect. Modified upstream paths already carry their
 notices and appear in NOTICE; no new dependency or Windows code is introduced.
+
+A2 baseline, CLI and error correlation (IMPLEMENTED / PENDING VERIFICATION),
+under Gate-1 `msg_616c0c92893351b7` and operator D8: adapt `0e548bcf`, `da5357d2`,
+`6a93b756`, `81ddfc65`, `dc220d52`, `241063f7` and `ab15da28`. The CLI returns
+structured offline explain-file failures; reporter options can precede the pane
+and use supported equals forms, without changing their typed request or authority.
+Plugin-install options can surround its repository, while ref consumption,
+explicit consent and last-ref precedence remain. A session name after `--` stays
+literal. Numeric workspace aliases are checked against the current workspace
+count. Deletion resolves exact directory-entry spelling before probing the socket
+or removing the directory, retaining true absence and running/default refusals.
+Socket decoding recovers only an unambiguous top-level string request ID, never
+relaxes typed validation or dispatches a malformed request, and subscription
+setup errors use the outer ID without a partial stream. Existing socket tests
+now expect that approved ID correlation for retired/internal method refusals.
+Shared unit and offline tests pin syntax, consent, no runtime side effects,
+bounds and real sockets. A real-pane CLI table covers both report methods,
+identity persistence and refusal to report for another pane on both native OSes.
+The native case-insensitive deletion test retains a live dummy socket and proves
+that a mismatched spelling is not even probed. CHANGELOG and SPEC record the
+effect. Modified upstream paths retain notices and NOTICE entries; no assets,
+DB identity, schema, receipt class, transport limit or dependency changes here.

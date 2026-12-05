@@ -17,6 +17,12 @@
 
 **Fixed**
 
+- Agent explain-file read errors use structured JSON; reporter options may precede the pane and
+  use supported equals forms. Plugin-install options may precede the repository, session names
+  after `--` remain literal, and numeric workspace aliases cannot exceed the workspace count.
+  Invalid socket requests retain an unambiguous string request ID, as do subscription setup errors.
+- Session deletion requires the exact directory-entry spelling before probing its socket or deleting;
+  case-sensitive true absence remains idempotent, and running/default session refusals remain.
 - Plugin panes default PWD to their chosen working directory in every placement. Explicit plugin
   PWD values, including an empty value, keep their existing precedence.
 - Workspace Git status limits HEAD and loose-ref reads to 64 KiB. Empty, unreadable, oversized or

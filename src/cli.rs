@@ -1254,8 +1254,11 @@ fn parse_session_json_only(args: &[String], usage: &str) -> Result<bool, i32> {
 fn parse_session_name_and_json(args: &[String], usage: &str) -> Result<(String, bool), i32> {
     let mut name = None;
     let mut json = false;
+    let mut options_ended = false;
     for arg in args {
-        if arg == "--json" {
+        if !options_ended && arg == "--" {
+            options_ended = true;
+        } else if !options_ended && arg == "--json" {
             json = true;
         } else if name.is_none() {
             name = Some(arg.clone());
@@ -1339,6 +1342,35 @@ fn _print_json<T: Serialize>(value: &T) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a2_cli_session_option_terminator_keeps_literal_names() {
+        for (args, expected_name, expected_json) in [
+            (vec!["--", "-h"], "-h", false),
+            (vec!["--", "--json"], "--json", false),
+            (vec!["--json", "--", "--json"], "--json", true),
+            (vec!["--", "--"], "--", false),
+            (vec!["demo", "--json"], "demo", true),
+            (vec!["--json", "demo"], "demo", true),
+            (vec!["demo", "--"], "demo", false),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(
+                super::parse_session_name_and_json(&args, "usage"),
+                Ok((expected_name.to_string(), expected_json)),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec![],
+            vec!["--"],
+            vec!["--json", "--"],
+            vec!["--", "a", "b"],
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(super::parse_session_name_and_json(&args, "usage"), Err(2));
+        }
+    }
+
     #[test]
     fn m835_mismatch_response_pins_protocol_not_package_and_keeps_typed_error() {
         use super::protocol_guard::{

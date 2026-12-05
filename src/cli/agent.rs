@@ -124,7 +124,23 @@ fn agent_explain(args: &[String]) -> std::io::Result<i32> {
             eprintln!("zynk agent explain --file requires --agent LABEL");
             return Ok(2);
         };
-        let content = std::fs::read_to_string(path)?;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                let response = ErrorResponse {
+                    id: "cli:agent:explain".into(),
+                    error: ErrorBody {
+                        code: "agent_explain_file_read_failed".into(),
+                        message: format!("failed to read agent explain file {path}: {error}"),
+                    },
+                };
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&response).map_err(std::io::Error::other)?
+                );
+                return Ok(1);
+            }
+        };
         crate::detect::manifest::explain_to_json_value(&crate::detect::manifest::explain_for_label(
             &agent_label,
             &content,

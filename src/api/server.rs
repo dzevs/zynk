@@ -325,10 +325,22 @@ fn handle_connection_with_stop(
     let request = match serde_json::from_str::<Request>(line) {
         Ok(request) => request,
         Err(err) => {
+            // Recover correlation only: duplicate, absent or non-string IDs stay uncorrelated.
+            #[derive(serde::Deserialize)]
+            struct RequestId {
+                id: String,
+            }
+            let id = if line.starts_with('{') {
+                serde_json::from_str::<RequestId>(line)
+                    .map(|request| request.id)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             write_json_line_allow_disconnect(
                 &mut stream,
                 &ErrorResponse {
-                    id: String::new(),
+                    id,
                     error: ErrorBody {
                         code: "invalid_request".into(),
                         message: format!("invalid request: {err}"),
@@ -817,7 +829,8 @@ fn stream_subscriptions(
         let active =
             match ActiveSubscription::new(subscription, &request_id, index, api_tx, event_hub) {
                 Ok(active) => active,
-                Err(response) => {
+                Err(mut response) => {
+                    response.id = request_id;
                     if let Err(err) = write_json_line(&mut stream, &response) {
                         if is_connection_closed_error(&err) {
                             return Ok(());
@@ -1061,6 +1074,87 @@ fn error_response_json(id: String, code: &str, message: String) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a2_cli_invalid_socket_requests_keep_only_unambiguous_string_ids() {
+        for (request, id) in [
+            (r#"{"id":"mine","method":"unknown","params":{}}"#, "mine"),
+            (
+                r#"{"id":"escaped\"id","method":"pane.report_agent","params":{"pane_id":"w1:p1"}}"#,
+                "escaped\"id",
+            ),
+            (r#"{"method":"unknown","params":{"id":"nested"}}"#, ""),
+            (r#"{"id":123,"method":"unknown"}"#, ""),
+            (r#"{"id":"a","id":"b","method":"ping","params":{}}"#, ""),
+            (r#"{"id":"truncated","method":"ping""#, ""),
+            (r#"["not-an-object"]"#, ""),
+        ] {
+            let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+            let (mut client, server) = m827_socket_pair();
+            writeln!(client, "{request}").unwrap();
+            handle_connection(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                None,
+            )
+            .unwrap();
+            let response: ErrorResponse = serde_json::from_str(&read_line(&mut client)).unwrap();
+            assert_eq!(response.id, id, "{request}");
+            assert_eq!(response.error.code, "invalid_request");
+            assert!(
+                api_rx.try_recv().is_err(),
+                "invalid request dispatched: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a2_cli_subscription_setup_errors_keep_the_outer_id() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            let message = api_rx.blocking_recv().unwrap();
+            let Method::PaneGet(params) = message.request.method else {
+                panic!("unexpected request: {:?}", message.request.method);
+            };
+            assert_eq!(params.pane_id, "w999:p9");
+            message
+                .respond_to
+                .send(error_response_json(
+                    message.request.id,
+                    "pane_not_found",
+                    "missing pane".into(),
+                ))
+                .unwrap();
+            assert!(
+                api_rx.blocking_recv().is_none(),
+                "rejection must not start polling"
+            );
+        });
+        let (mut client, server) = m827_socket_pair();
+        let request = r#"{"id":"outer","method":"events.subscribe","params":{"subscriptions":[{"type":"workspace.created"},{"type":"pane.agent_status_changed","pane_id":"w999:p9"}]}}"#;
+        writeln!(client, "{request}").unwrap();
+        handle_connection(
+            server,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .unwrap();
+        drop(api_tx);
+        responder.join().unwrap();
+        let response: ErrorResponse = serde_json::from_str(&read_line(&mut client)).unwrap();
+        assert_eq!(response.id, "outer");
+        assert_eq!(response.error.code, "pane_not_found");
+        assert_eq!(response.error.message, "missing pane");
+        assert_eq!(
+            read_line(&mut client),
+            "",
+            "an error must not start a stream"
+        );
+    }
+
+    #[test]
     fn mach_handoff_cancels_queued_work_before_the_app_can_claim_it() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1127,7 +1221,7 @@ mod tests {
         let response: crate::api::schema::ErrorResponse =
             serde_json::from_str(&read_line(&mut client)).unwrap();
         assert_eq!(response.error.code, "invalid_request");
-        assert_eq!(response.id, "");
+        assert_eq!(response.id, "legacy-start");
         assert!(api_rx.try_recv().is_err());
     }
 
@@ -1418,7 +1512,7 @@ mod tests {
                 response["error"]["code"], "invalid_request",
                 "method={method}"
             );
-            assert_eq!(response["id"], "", "method={method}");
+            assert_eq!(response["id"], "external-internal", "method={method}");
             assert!(api_rx.try_recv().is_err());
         }
     }

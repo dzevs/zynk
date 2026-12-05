@@ -3148,6 +3148,105 @@ fn both_report_shapes_bind_the_addressed_session_only() {
 }
 
 #[test]
+fn a2_cli_reordered_report_options_keep_the_real_pane_binding() {
+    let _guard = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let pane = create_root_pane(&fixture.socket_path, "reordered-report");
+    let other = create_root_pane(&fixture.socket_path, "not-the-reporter");
+    support::pane_authority::prepare_integration_driver(
+        &fixture.socket_path,
+        env!("CARGO_BIN_EXE_zynk"),
+        &pane,
+    );
+    let run = |args: &[&str]| {
+        let mut program = vec![env!("CARGO_BIN_EXE_zynk")];
+        program.extend_from_slice(args);
+        support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "python3",
+            "import os, subprocess, sys\nenv = dict(os.environ)\nenv.pop('ZYNK_ENV', None)\nr = subprocess.run(sys.argv[1:], env=env, capture_output=True, timeout=5)\nsys.stdout.buffer.write(r.stdout)\nsys.stderr.buffer.write(r.stderr)\nsys.exit(r.returncode)\n",
+            &program,
+        )
+    };
+    for (index, args) in [
+        vec![
+            "pane",
+            "report-agent",
+            "--source",
+            "zynk:pi",
+            "--agent",
+            "pi",
+            "--state",
+            "idle",
+            &pane,
+            "--agent-session-id",
+            "report-options",
+        ],
+        vec![
+            "pane",
+            "report-agent",
+            "--source=zynk:pi",
+            "--agent=pi",
+            "--state=idle",
+            "--agent-session-id=report-options",
+            &pane,
+        ],
+        vec![
+            "pane",
+            "report-agent-session",
+            "--source",
+            "zynk:pi",
+            "--agent",
+            "pi",
+            "--agent-session-id",
+            "report-options",
+            &pane,
+        ],
+        vec![
+            "pane",
+            "report-agent-session",
+            "--source=zynk:pi",
+            "--agent=pi",
+            "--agent-session-id=report-options",
+            &pane,
+        ],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let output = run(args);
+        assert_eq!(output.code, 0, "case {index}: {}", output.stderr);
+        assert!(output.stdout.is_empty(), "case {index}: {}", output.stdout);
+        assert!(output.stderr.is_empty(), "case {index}: {}", output.stderr);
+        let got = pane_get(&fixture.socket_path, &pane);
+        assert_eq!(
+            got["result"]["pane"]["agent_session"]["value"], "report-options",
+            "{got}"
+        );
+        assert!(
+            pane_get(&fixture.socket_path, &other)["result"]["pane"]["agent_session"].is_null()
+        );
+    }
+    let wrong = run(&[
+        "pane",
+        "report-agent-session",
+        "--source=zynk:pi",
+        "--agent=pi",
+        "--agent-session-id=not-authorized",
+        &other,
+    ]);
+    assert_eq!(wrong.code, 1, "{}", wrong.stderr);
+    let response: Value = serde_json::from_str(&wrong.stderr).unwrap();
+    assert_eq!(
+        response["error"]["code"], "caller_outside_pane",
+        "{response}"
+    );
+    assert!(pane_get(&fixture.socket_path, &other)["result"]["pane"]["agent_session"].is_null());
+    fixture.cleanup();
+}
+
+#[test]
 fn identity_only_hook_report_keeps_its_session_identity() {
     // Codex Gate-2 M3 finding (msg_34f2e9b655927aaf): a session-identity-only
     // integration reports lifecycle state AND `agent_session_id` through the one
