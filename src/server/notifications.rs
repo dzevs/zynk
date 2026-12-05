@@ -36,16 +36,15 @@ pub(crate) fn toast_message_from_state_change(
         .find_map(|(ws_idx, ws)| {
             ws.tabs.iter().find_map(|tab| {
                 let pane = tab.panes.get(&pane_id)?;
-                let agent_label = state
-                    .terminals
-                    .get(&pane.attached_terminal_id)
-                    .and_then(|terminal| terminal.effective_agent_label())?;
+                let terminal = state.terminals.get(&pane.attached_terminal_id)?;
+                let agent_label = terminal.effective_agent_label()?;
                 let kind = app::actions::notification_toast_for_state_change_with_agent_labels(
                     suppress_active_tab_notifications,
                     prev_state,
                     new_state,
                     previous_agent_label,
                     Some(agent_label),
+                    terminal.current_completion_seq().is_some(),
                 )?;
                 let workspace_label = ws.display_name_from(&state.terminals, terminal_runtimes);
                 Some(format!(
@@ -116,6 +115,17 @@ mod tests {
         let mut terminal = TerminalState::new(terminal_id.clone(), stale_cwd);
         terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
         state.terminals.insert(terminal_id.clone(), terminal);
+        for agent_state in [AgentState::Working, AgentState::Idle] {
+            state.handle_app_event(crate::events::AppEvent::StateChanged {
+                pane_id: root,
+                agent: Some(Agent::Codex),
+                state: agent_state,
+                visible_blocker: false,
+                visible_working: agent_state == AgentState::Working,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
+        }
         let (events, _) = tokio::sync::mpsc::channel(4);
         let runtime = crate::terminal::TerminalRuntime::spawn(
             root,

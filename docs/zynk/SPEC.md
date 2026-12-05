@@ -210,6 +210,15 @@ Neither read method creates conversation DB rows or delivery events. Both intera
 schedulers reconcile due managed transitions; the headless call is a fork-owned correction absent
 from upstream `e0758c32` and upstream `v0.8.2`.
 
+Optional `AgentInfo.completion_seq` identifies the current idle transition that completed observed
+work, independently of whether that pane was viewed. The ordinary state-change sequence is kept.
+Initial idle, startup blockers and session/agent replacement are not completed work. A replacement
+clears the previous completion and pending completion notification; a fresh working observation can
+arm a subsequent completion, including work interrupted by a permission prompt. Cached restored
+presentation cannot arm it. Missing or null completion fields decode as absent, and older readers
+ignore the additive field. The fork's green +N, panel style, attention policy and viewing rules remain;
+neither sequence supplies readiness, identity, receipt authority or a DB mutation.
+
 `zynk agent wait <name> [--until|--status <state>]... [--timeout <ms>]` resolves once, pins the terminal,
 and completes on observed Idle, Done, or Blocked. `--status` is an alias of `--until` on `agent wait` only;
 either spelling can repeat and the requested states use any-of semantics. `agent prompt` does not accept the

@@ -1619,6 +1619,194 @@ mod tests {
         app
     }
 
+    fn a2_completion_observe(app: &mut App, pane: crate::layout::PaneId, state: AgentState) {
+        app.state
+            .handle_app_event(crate::events::AppEvent::StateChanged {
+                pane_id: pane,
+                agent: Some(Agent::Pi),
+                state,
+                visible_blocker: state == AgentState::Blocked,
+                visible_working: state == AgentState::Working,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
+    }
+
+    #[test]
+    fn a2_completion_sequence_is_independent_of_viewing_and_repeated_idle() {
+        let mut app = m823_app_with_agent();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let initial = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert!(initial.get("completion_seq").is_none());
+        a2_completion_observe(&mut app, pane, AgentState::Working);
+        a2_completion_observe(&mut app, pane, AgentState::Idle);
+        let completed = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert!(completed["completion_seq"].is_u64(), "{completed}");
+        assert_eq!(completed["completion_seq"], completed["state_change_seq"]);
+        app.state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&pane)
+            .unwrap()
+            .seen = true;
+        a2_completion_observe(&mut app, pane, AgentState::Idle);
+        let viewed = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert_eq!(viewed["completion_seq"], completed["completion_seq"]);
+        a2_completion_observe(&mut app, pane, AgentState::Working);
+        let next = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert!(next.get("completion_seq").is_none());
+    }
+
+    #[test]
+    fn a2_completion_session_rollover_does_not_finish_cached_work() {
+        for fresh_work in [false, true] {
+            let mut app = m823_app_with_agent();
+            let pane = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal = app.state.workspaces[0]
+                .pane_state(pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            app.state
+                .terminals
+                .get_mut(&terminal)
+                .unwrap()
+                .clear_agent_runtime_identity_after_respawn();
+            app.state.outer_terminal_focus = Some(false);
+            app.state.toast_config.delay_seconds = 0;
+            app.state.toast_config.delivery = crate::config::ToastDelivery::Zynk;
+            app.state.workspaces.push(Workspace::test_new("foreground"));
+            app.state.ensure_test_terminals();
+            app.state.active = Some(1);
+            app.state.selected = 1;
+            for (sequence, session, source) in [
+                (1, "completion-old", "startup"),
+                (2, "completion-new", "clear"),
+            ] {
+                app.state
+                    .handle_app_event(crate::events::AppEvent::AgentSessionReported {
+                        pane_id: pane,
+                        source: "zynk:claude".into(),
+                        agent_label: "claude".into(),
+                        seq: Some(sequence),
+                        session_ref: crate::agent_resume::AgentSessionRef::id(session),
+                        session_start_source: Some(source.into()),
+                    });
+                if sequence == 1 || fresh_work {
+                    app.state
+                        .handle_app_event(crate::events::AppEvent::StateChanged {
+                            pane_id: pane,
+                            agent: Some(Agent::Claude),
+                            state: AgentState::Working,
+                            visible_blocker: false,
+                            visible_working: true,
+                            process_exited: false,
+                            observed_at: std::time::Instant::now(),
+                        });
+                }
+            }
+            app.state.toast = None;
+            app.state
+                .handle_app_event(crate::events::AppEvent::StateChanged {
+                    pane_id: pane,
+                    agent: Some(Agent::Claude),
+                    state: AgentState::Idle,
+                    visible_blocker: false,
+                    visible_working: false,
+                    process_exited: false,
+                    observed_at: std::time::Instant::now(),
+                });
+            let info = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+            assert_eq!(
+                info["completion_seq"].is_u64(),
+                fresh_work,
+                "fresh={fresh_work}: {info}"
+            );
+            assert_eq!(
+                !app.state.workspaces[0].pane_state(pane).unwrap().seen,
+                fresh_work
+            );
+            assert_eq!(
+                app.state
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.kind == crate::app::state::ToastKind::Finished),
+                fresh_work
+            );
+        }
+    }
+
+    #[test]
+    fn a2_completion_old_json_defaults_and_new_fields_remain_optional() {
+        #[derive(serde::Deserialize)]
+        struct OldSequence {
+            state_change_seq: u64,
+            terminal_id: String,
+        }
+        let app = m823_app_with_agent();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let legacy = serde_json::to_value(app.agent_info(0, pane).unwrap()).unwrap();
+        assert!(legacy.get("completion_seq").is_none());
+        let old: crate::api::schema::AgentInfo = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(old.completion_seq, None);
+        for field in [serde_json::Value::Null, serde_json::json!(u64::MAX)] {
+            let mut wire = legacy.clone();
+            wire["completion_seq"] = field.clone();
+            let decoded: crate::api::schema::AgentInfo =
+                serde_json::from_value(wire.clone()).unwrap();
+            let previous: OldSequence = serde_json::from_value(wire).unwrap();
+            assert_eq!(previous.state_change_seq, old.state_change_seq);
+            assert_eq!(previous.terminal_id, old.terminal_id);
+            assert_eq!(decoded.completion_seq, field.as_u64());
+            let mut encoded = serde_json::to_value(decoded).unwrap();
+            encoded.as_object_mut().unwrap().remove("completion_seq");
+            assert_eq!(encoded, legacy);
+        }
+        let mut malformed = legacy;
+        malformed["completion_seq"] = serde_json::json!("not-a-sequence");
+        assert!(serde_json::from_value::<crate::api::schema::AgentInfo>(malformed).is_err());
+    }
+
+    #[test]
+    fn a2_completion_restored_presentation_does_not_supply_completed_work() {
+        let mut app = m823_app_with_agent();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal = app.state.workspaces[0]
+            .pane_state(pane)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let state = app.state.terminals.get_mut(&terminal).unwrap();
+        state.clear_agent_runtime_identity_after_respawn();
+        state.seed_restored_agent_presentation(Agent::Pi);
+        app.state.workspaces[0].pane_state_mut(pane).unwrap().seen = true;
+        a2_completion_observe(&mut app, pane, AgentState::Idle);
+        let state = &app.state.terminals[&terminal];
+        assert_eq!(state.confirmed_hook_owner(), None);
+        assert!(state.current_completion_seq().is_none());
+        assert!(app.state.workspaces[0].pane_state(pane).unwrap().seen);
+    }
+
+    #[test]
+    fn a2_completion_full_hook_reports_can_complete_genuine_work() {
+        let mut app = m823_app_with_agent();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        for (sequence, state) in [(1, AgentState::Working), (2, AgentState::Idle)] {
+            app.state
+                .handle_app_event(crate::events::AppEvent::HookStateReported {
+                    pane_id: pane,
+                    source: "custom:completion".into(),
+                    agent_label: "pi".into(),
+                    state,
+                    message: None,
+                    seq: Some(sequence),
+                    session_ref: None,
+                });
+        }
+        let info = app.agent_info(0, pane).unwrap();
+        assert_eq!(info.completion_seq, Some(info.state_change_seq));
+        assert_eq!(info.agent_status, AgentStatus::Done);
+    }
+
     #[test]
     fn agent_list_remains_global_when_the_sidebar_scope_is_current() {
         let mut app = m823_app_with_agent();

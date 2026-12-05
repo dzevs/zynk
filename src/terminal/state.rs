@@ -514,6 +514,8 @@ pub struct TerminalState {
     metadata_token_sequence_sources: HashSet<String>,
     pub state: AgentState,
     pub last_agent_state_change_seq: Option<u64>,
+    pub last_agent_completion_seq: Option<u64>,
+    pub(crate) completion_work_started: bool,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
     pub respawn_shell_on_exit: bool,
@@ -570,12 +572,19 @@ impl TerminalState {
             metadata_token_sequence_sources: HashSet::new(),
             state: AgentState::Unknown,
             last_agent_state_change_seq: None,
+            last_agent_completion_seq: None,
+            completion_work_started: false,
             revision: 0,
             launch_argv: None,
             respawn_shell_on_exit: false,
             pending_agent_resume_plan: None,
             restore_error: None,
         }
+    }
+
+    pub(crate) fn current_completion_seq(&self) -> Option<u64> {
+        self.last_agent_completion_seq
+            .filter(|_| self.state == AgentState::Idle)
     }
 
     pub(crate) fn terminal_title(&self) -> Option<&str> {
@@ -3169,6 +3178,8 @@ impl TerminalState {
         self.stale_hook_sessions.clear();
         self.state = AgentState::Unknown;
         self.last_agent_state_change_seq = None;
+        self.last_agent_completion_seq = None;
+        self.completion_work_started = false;
         self.launch_argv = None;
         self.respawn_shell_on_exit = false;
         self.pending_agent_resume_plan = None;

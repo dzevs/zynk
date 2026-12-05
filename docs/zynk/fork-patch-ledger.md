@@ -9616,3 +9616,33 @@ older-writer ordering control. Two new native fixture mistakes are retained as
 author hygiene: close the retained PTY master before waiting for the server;
 hold the test's plugin-registry scope for the whole app fixture. No production
 timeout, process census, selection, identity authority or signal policy is changed.
+
+A2 Major M-C / D13 (IMPLEMENTED / PENDING VERIFICATION), adapting `28360107`:
+add optional AgentInfo.completion_seq and keep state_change_seq unchanged. Track
+observed work separately from effective state. Startup Unknown/Blocked to Idle
+does not finish work. Session/agent replacement clears the completion and queued
+notification even if its effective state is unchanged; fresh Working may re-arm
+it. Real work can complete through an intervening permission blocker or a known
+process exit. Viewing and repeated Idle do not change that completion sequence.
+Cold restored presentation supplies no work observation or identity authority.
+
+Use the same completion decision for seen/green +N, local toasts/sound and client
+notification forwarding. Keep existing attention policy, panel layout and glyphs.
+The headless reader obtains its scalar completion fact during the existing
+terminal lookup, without another pane scan, process inspection or filesystem I/O.
+No protocol IDs, required response fields, prompt baseline/queue proof, receipt
+classes, argv, database or ordinary public size limits change. Missing/null fields
+are absent, malformed values refuse, and old readers ignore the optional field.
+
+Retain the old unknown-to-idle test under the explicit D13 successor name
+idle_after_known_unknown_agent_in_background_stays_seen, asserting no Finished
+toast. Four completion-positive fixtures that directly seeded Working now pass
+through the same observed Working event as production; their original seen,
+context, terminal-cwd and process-exit assertions remain. Startup, restored and
+rollover negatives are separate. No test is removed or excluded.
+
+Reviewed M-C fixture alignment: clicking_agent_toast_focuses_target_pane also
+seeded Working directly. Observe Pi Working before its existing Idle, and pin
+the Finished-toast precondition before clicking. Its exact geometry, focus,
+Terminal-mode and last-pane assertions stay unchanged. Include input, UI and
+App view tests in both native parity sets. No production or timeout change.

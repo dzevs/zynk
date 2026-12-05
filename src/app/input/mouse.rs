@@ -4756,17 +4756,16 @@ mod tests {
         app.state.selected = 0;
         app.state.toast_config.delivery = crate::config::ToastDelivery::Zynk;
         app.state.toast_config.delay_seconds = 0;
-        let target_terminal_id = app.state.workspaces[1]
-            .panes
-            .get(&target_pane)
-            .unwrap()
-            .attached_terminal_id
-            .clone();
         app.state
-            .terminals
-            .get_mut(&target_terminal_id)
-            .unwrap()
-            .state = AgentState::Working;
+            .handle_app_event(crate::events::AppEvent::StateChanged {
+                pane_id: target_pane,
+                agent: Some(Agent::Pi),
+                state: AgentState::Working,
+                visible_blocker: false,
+                visible_working: true,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+            });
 
         app.state
             .handle_app_event(crate::events::AppEvent::StateChanged {
@@ -4778,6 +4777,10 @@ mod tests {
                 process_exited: false,
                 observed_at: std::time::Instant::now(),
             });
+        assert!(matches!(
+            app.state.toast.as_ref().map(|toast| toast.kind),
+            Some(crate::app::state::ToastKind::Finished)
+        ));
         crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
 
         let hit = app.state.view.toast_hit_area;

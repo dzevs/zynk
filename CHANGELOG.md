@@ -9,6 +9,9 @@
 - Default `zynk inbox` reads only the caller's stable terminal in its namespace, excluding
   unanchored legacy participants. Same-label helpers no longer see each other's messages by
   default; explicit `--agent NAME` retains the label-wide, database-only view.
+- Agent information adds optional `completion_seq` independently of whether a pane was viewed.
+  Initial idle, startup permission prompts and session changes no longer appear as finished work;
+  genuine completion keeps the existing panel, green +N, attention and notification behavior.
 - ADR 0017 specifies Darwin's caller-bound Mach transport with 1 MiB requests and 8 MiB replies.
   Oversized replies refuse with `response_too_large` and actual/limit byte counts, without truncation or
   Unix-authority fallback; mutating calls must establish the reply budget before applying changes.

@@ -2279,7 +2279,10 @@ impl HeadlessServer {
         true
     }
 
-    fn pane_effective_state(&self, pane_id: crate::layout::PaneId) -> crate::detect::AgentState {
+    fn pane_effective_completion_state(
+        &self,
+        pane_id: crate::layout::PaneId,
+    ) -> (crate::detect::AgentState, bool) {
         self.app
             .state
             .workspaces
@@ -2291,10 +2294,12 @@ impl HeadlessServer {
                         .state
                         .terminals
                         .get(&pane.attached_terminal_id)
-                        .map(|terminal| terminal.state)
+                        .map(|terminal| {
+                            (terminal.state, terminal.current_completion_seq().is_some())
+                        })
                 })
             })
-            .unwrap_or(crate::detect::AgentState::Unknown)
+            .unwrap_or((crate::detect::AgentState::Unknown, false))
     }
 
     fn pane_effective_agent_label(&self, pane_id: crate::layout::PaneId) -> Option<String> {
@@ -2334,6 +2339,7 @@ impl HeadlessServer {
                     update.state,
                     update.previous_agent_label.as_deref(),
                     update.agent_label.as_deref(),
+                    update.completed_work,
                 )
             {
                 self.send_notify_to_foreground_client(
@@ -2656,7 +2662,7 @@ impl HeadlessServer {
                 // Find the previous effective state of this pane before the event
                 // is processed. Notifications must follow effective state changes,
                 // not raw fallback reports that may be masked by hook authority.
-                let prev_state = self.pane_effective_state(pane_id_val);
+                let prev_state = self.pane_effective_completion_state(pane_id_val).0;
                 let prev_agent_label = self.pane_effective_agent_label(pane_id_val);
 
                 // Handle the state change (updates pane state, sets toast on AppState).
@@ -2679,7 +2685,8 @@ impl HeadlessServer {
                 let suppress_active_tab_notifications =
                     self.active_tab_suppresses_notifications(is_active_tab);
 
-                let next_state = self.pane_effective_state(pane_id_val);
+                let (next_state, completed_work) =
+                    self.pane_effective_completion_state(pane_id_val);
                 let next_agent_label = self.pane_effective_agent_label(pane_id_val);
 
                 if self.app.state.toast_config.delay_seconds == 0
@@ -2692,6 +2699,7 @@ impl HeadlessServer {
                             next_state,
                             prev_agent_label.as_deref(),
                             next_agent_label.as_deref(),
+                            completed_work,
                         )
                     {
                         self.send_notify_to_foreground_client(
@@ -2750,7 +2758,7 @@ impl HeadlessServer {
                 // Capture the previous effective state for this pane. Hook reports
                 // are already folded into pane.state; raw hook transitions must not
                 // produce a second notification path.
-                let prev_state = self.pane_effective_state(pane_id_val);
+                let prev_state = self.pane_effective_completion_state(pane_id_val).0;
                 let prev_agent_label = self.pane_effective_agent_label(pane_id_val);
 
                 self.sync_foreground_client_state();
@@ -2771,7 +2779,8 @@ impl HeadlessServer {
                 let suppress_active_tab_notifications =
                     self.active_tab_suppresses_notifications(is_active_tab);
 
-                let next_state = self.pane_effective_state(pane_id_val);
+                let (next_state, completed_work) =
+                    self.pane_effective_completion_state(pane_id_val);
                 let next_agent_label = self.pane_effective_agent_label(pane_id_val);
 
                 if self.app.state.toast_config.delay_seconds == 0
@@ -2784,6 +2793,7 @@ impl HeadlessServer {
                             next_state,
                             prev_agent_label.as_deref(),
                             next_agent_label.as_deref(),
+                            completed_work,
                         )
                     {
                         self.send_notify_to_foreground_client(
@@ -4553,6 +4563,7 @@ impl HeadlessServer {
 
             let agent = terminal_after.effective_known_agent();
             let agent_label = terminal_after.effective_agent_label().map(str::to_string);
+            let completed_work = terminal_after.current_completion_seq().is_some();
 
             debug!(
                 ws_idx,
@@ -4574,6 +4585,7 @@ impl HeadlessServer {
                         new_state,
                         prev_agent_label.as_deref(),
                         agent_label.as_deref(),
+                        completed_work,
                     )
                 {
                     if let Some(agent_label) = self
@@ -4619,6 +4631,7 @@ impl HeadlessServer {
                         new_state,
                         prev_agent_label.as_deref(),
                         agent_label.as_deref(),
+                        completed_work,
                     )
                 {
                     debug!(sound = ?sound, "forwarding sound notification from API request");
@@ -18399,6 +18412,82 @@ next_tab = ""
                 assert_eq!(body.as_deref(), Some("active · 1"));
             }
             other => panic!("expected delayed system toast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a2_completion_forwarding_ignores_startup_but_keeps_real_completion() {
+        let mut server = test_headless_server();
+        server.app.state.workspaces = vec![
+            crate::workspace::Workspace::test_new("foreground"),
+            crate::workspace::Workspace::test_new("background"),
+        ];
+        server.app.state.ensure_test_terminals();
+        server.app.state.active = Some(0);
+        server.app.state.selected = 0;
+        server.app.state.mode = crate::app::Mode::Terminal;
+        server.app.state.sound.enabled = true;
+        server.app.state.toast_config.delivery = crate::config::ToastDelivery::Terminal;
+        server.app.state.toast_config.delay_seconds = 0;
+        let pane = server.app.state.workspaces[1].tabs[0].root_pane;
+        let (writer, receiver, _frames) = test_client_writer();
+        server.clients.insert(
+            1,
+            ClientConnection::new(
+                (80, 24),
+                crate::kitty_graphics::HostCellSize::default(),
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                1,
+                RenderEncoding::SemanticFrame,
+                Some(writer),
+            ),
+        );
+        server.foreground_client_id = Some(1);
+        for (states, completed) in [
+            (
+                vec![
+                    crate::detect::AgentState::Unknown,
+                    crate::detect::AgentState::Idle,
+                ],
+                false,
+            ),
+            (
+                vec![
+                    crate::detect::AgentState::Blocked,
+                    crate::detect::AgentState::Idle,
+                ],
+                false,
+            ),
+            (
+                vec![
+                    crate::detect::AgentState::Working,
+                    crate::detect::AgentState::Idle,
+                ],
+                true,
+            ),
+        ] {
+            let mut forwarded = Vec::new();
+            for state in states {
+                server.handle_internal_event_with_forwarding(AppEvent::StateChanged {
+                    pane_id: pane,
+                    agent: Some(crate::detect::Agent::Pi),
+                    state,
+                    visible_blocker: state == crate::detect::AgentState::Blocked,
+                    visible_working: state == crate::detect::AgentState::Working,
+                    process_exited: false,
+                    observed_at: Instant::now(),
+                });
+                forwarded.extend(receiver.try_iter().map(read_server_message));
+            }
+            let done = forwarded.iter().filter(|message| matches!(message,
+                ServerMessage::Notify { kind: protocol::NotifyKind::Sound, message, .. } if message == "agent done"
+            )).count();
+            let finished = forwarded.iter().filter(|message| matches!(message,
+                ServerMessage::Notify { kind: protocol::NotifyKind::Toast, message, .. } if message.starts_with("pi finished")
+            )).count();
+            assert_eq!(done, usize::from(completed), "{forwarded:?}");
+            assert_eq!(finished, usize::from(completed), "{forwarded:?}");
         }
     }
 
