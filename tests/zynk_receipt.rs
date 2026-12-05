@@ -3841,6 +3841,44 @@ raise SystemExit(result.returncode)
                 receipt.stdout, receipt.stderr
             ));
         }
+        if agent == "grok" {
+            let new_session = format!("{session}-new");
+            let new_payload = serde_json::json!({
+                "hook_event_name":"session_start", "source":"new", "session_id":new_session
+            });
+            let replaced = support::pane_authority::integration_from_pane(
+                &fixture.socket_path,
+                &pane,
+                "python3",
+                r#"import os, subprocess, sys
+env = dict(os.environ)
+for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "GROK_SESSION_ID"):
+    env.pop(key, None)
+result = subprocess.run(["/bin/sh", sys.argv[1], "session"],
+    input=sys.argv[2].encode(), capture_output=True, env=env, timeout=4)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+raise SystemExit(result.returncode)
+"#,
+                &[asset.to_str().unwrap(), &new_payload.to_string()],
+            );
+            assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+            let got = pane_get(&fixture.socket_path, &pane);
+            assert_eq!(
+                got["result"]["pane"]["agent_session"]["value"], new_session,
+                "{got}"
+            );
+            let identity = parse_outcome(&run_cli(&fixture, Some(&pane), &["whoami", "--json"]));
+            assert_eq!(
+                identity["agent_session"]["value"], new_session,
+                "{identity}"
+            );
+            assert_no_receipt_or_delivery_transition(
+                &fixture,
+                sent["message_id"].as_str().unwrap(),
+                "Grok new remains unverified",
+            );
+        }
         if agent == "codex" {
             codex_pane = Some(pane);
         }

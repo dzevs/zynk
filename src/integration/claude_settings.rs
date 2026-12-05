@@ -16,6 +16,8 @@ use super::config_edit::{
     is_matching_command_hook,
 };
 
+const SESSION_START_MATCHER: &str = "^(startup|resume|clear|compact|fork)$";
+
 struct HookRemoval {
     event: &'static str,
     actions: &'static [&'static str],
@@ -76,7 +78,7 @@ pub(crate) fn install(content: &str, settings_path: &Path, hook_path: &Path) -> 
         "SessionStart",
         hook_command(hook_path, Some("session")),
         10,
-        Some("*"),
+        Some(SESSION_START_MATCHER),
     )?;
 
     if desired == original {
@@ -347,7 +349,7 @@ fn removal_commands(policy: &HookRemoval, hook_path: &Path) -> Vec<String> {
 
 fn canonical_hook_value(hook_path: &Path) -> Value {
     serde_json_value!({
-        "matcher": "*",
+        "matcher": SESSION_START_MATCHER,
         "hooks": [{
             "type": "command",
             "command": hook_command(hook_path, Some("session")),
@@ -359,7 +361,7 @@ fn canonical_hook_value(hook_path: &Path) -> Value {
 fn canonical_hook_input(hook_path: &Path) -> CstInputValue {
     let command = hook_command(hook_path, Some("session"));
     json!({
-        matcher: "*",
+        matcher: SESSION_START_MATCHER,
         hooks: [{
             "type": "command",
             command: command,
@@ -517,7 +519,7 @@ fn append_to_container(
 fn canonical_hook_json(hook_path: &Path) -> io::Result<String> {
     let command = serde_json::to_string(&hook_command(hook_path, Some("session")))?;
     Ok(format!(
-        "{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":10}}]}}"
+        "{{\"matcher\":\"{SESSION_START_MATCHER}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":10}}]}}"
     ))
 }
 
@@ -678,11 +680,59 @@ mod tests {
     }
 
     #[test]
+    fn a2_session_claude_sources_are_native_and_exact() {
+        let (settings_path, hook_path) = paths();
+        let installed = install("{}", settings_path, hook_path).unwrap();
+        let value: Value = serde_json::from_str(&installed).unwrap();
+        let entry = &value["hooks"]["SessionStart"][0];
+        let matcher = entry["matcher"].as_str().unwrap();
+        assert_eq!(matcher, "^(startup|resume|clear|compact|fork)$");
+        assert_eq!(entry["hooks"][0]["timeout"], 10);
+        let pattern = regex::Regex::new(matcher).unwrap();
+        for source in ["startup", "resume", "clear", "compact", "fork"] {
+            assert!(pattern.is_match(source), "{source}");
+        }
+        for source in ["new", "load", "", "future-source", "startup-extra"] {
+            assert!(!pattern.is_match(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn a2_session_claude_migrates_only_the_owned_wildcard_entry() {
+        let (settings_path, hook_path) = paths();
+        let command = serde_json::to_string(&hook_command(hook_path, Some("session"))).unwrap();
+        let user = r#"{ "type" : "command", "command" : "echo keep", "timeout" : 3 }"#;
+        let original = format!(
+            "{{\n  \"hooks\": {{\"SessionStart\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":10}},{user}]}}]}}\n}}\n\n"
+        );
+        let installed = install(&original, settings_path, hook_path).unwrap();
+        assert!(installed.contains(user));
+        assert!(installed.ends_with("}\n\n"));
+        let value: Value = serde_json::from_str(&installed).unwrap();
+        let groups = value["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], "*");
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "echo keep");
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(startup|resume|clear|compact|fork)$"
+        );
+        assert_eq!(
+            install(&installed, settings_path, hook_path).unwrap(),
+            installed
+        );
+        let removed = uninstall(&installed, settings_path, hook_path).unwrap();
+        assert!(removed.contains(user));
+        assert!(!removed.contains(&command));
+    }
+
+    #[test]
     fn install_is_a_byte_exact_noop_for_a_canonical_hook() {
         let (settings_path, hook_path) = paths();
         let command = serde_json::to_string(&hook_command(hook_path, Some("session"))).unwrap();
         let input = format!(
-            "{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"timeout\":10,\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"*\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
+            "{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"timeout\":10,\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"{SESSION_START_MATCHER}\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
         );
 
         let updated = install(&input, settings_path, hook_path).unwrap();

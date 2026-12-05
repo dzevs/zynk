@@ -9138,3 +9138,27 @@ not a claim of caller authority. The existing real-pane shell-asset cohort
 remains the authority oracle in final runs. CHANGELOG/SPEC record the effects.
 Modified paths already carry notices and NOTICE entries. No wire, receipt class,
 trust workflow, resume rule or dependency change.
+
+A2 baseline, native session-source core (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D5: adapt `a5e1c941` and the server hunk of
+`aa6b531a`. Claude installation matches exactly startup/resume/clear/compact/fork
+SessionStart sources. Owned wildcard commands migrate without touching a shared
+user command, raw formatting, canonical no-op or uninstall preservation. Grok's
+new reason enters only same-owner session replacement; the fork's separate
+cross-owner process/reason gate remains unchanged and explicitly excludes Grok,
+including fresh process evidence in the existing negative table. Sequence and
+receipt gates are not relaxed. Two Claude tests and Grok's positive/negative
+pair are red first; the real-pane shell-asset table also proves old Grok remains
+anchored before the fix and gets the new session afterward over each native
+transport, without a receipt/delivery transition. Existing Codex flags/resume
+and all twelve assets' receipt classes remain asserted by that cohort.
+No asset edit is included here: the preceding asset commit already carries the
+unreleased matching marker bumps. CHANGELOG/SPEC describe the approved changes.
+Modified paths retain notices and NOTICE entries. No new schema, authority
+primitive, classification, timeout, dependency or package-version change.
+
+A2 operator addendum D7a (approved 2026-12-05): retain
+ui.sound.agents.muse and ui.sound.agents.letta exactly as introduced in
+af7b4677, consistent with the existing per-agent sound settings. Unset keys
+remain AgentSoundSetting::Default; default behavior is unchanged. No corrective
+commit or history rewrite is required. The existing CHANGELOG/SPEC text matches.

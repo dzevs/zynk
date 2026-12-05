@@ -2346,6 +2346,7 @@ impl TerminalState {
                 // may repoint this pane.
                 | ("zynk:opencode", "opencode", Some("select"))
                 | ("zynk:pi", "pi", Some("new" | "resume" | "fork"))
+                | ("zynk:grok", "grok", Some("new"))
                 | (
                     "zynk:omp",
                     "omp",
@@ -4646,6 +4647,7 @@ mod tests {
                 None,
             ),
             ("zynk:omp", "omp", None, Some("new")),
+            ("zynk:grok", "grok", Some(Agent::Grok), Some("new")),
             ("zynk:pi", "pi", Some(Agent::Pi), Some("startup")),
         ] {
             let mut terminal = persisted_owner_at(now);
@@ -6154,6 +6156,130 @@ mod tests {
             .expect("accepted report");
 
         assert!(mutation.session_ref_changed);
+    }
+
+    #[test]
+    fn a2_session_grok_new_replaces_only_its_current_session() {
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "zynk:grok".into(),
+                "grok".into(),
+                crate::agent_resume::AgentSessionRef::id("grok-old"),
+                Some(20),
+            )
+            .unwrap();
+        let mutation = terminal
+            .set_agent_session_ref_for_session_start(
+                "zynk:grok".into(),
+                "grok".into(),
+                crate::agent_resume::AgentSessionRef::id("grok-new"),
+                Some(21),
+                Some("new".into()),
+            )
+            .expect("new should replace the same Grok owner's session");
+        assert!(mutation.session_ref_changed);
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .unwrap()
+                .session_ref
+                .value,
+            "grok-new"
+        );
+        assert!(terminal.hook_authority.is_none());
+        assert!(terminal.hook_identity.is_none());
+    }
+
+    #[test]
+    fn a2_session_grok_new_keeps_foreign_and_stale_reports_refused() {
+        for reason in [None, Some("load"), Some("resume"), Some("new-extra")] {
+            let mut terminal = test_terminal();
+            terminal
+                .set_agent_session_ref(
+                    "zynk:grok".into(),
+                    "grok".into(),
+                    crate::agent_resume::AgentSessionRef::id("grok-old"),
+                    Some(20),
+                )
+                .unwrap();
+            assert!(
+                terminal
+                    .set_agent_session_ref_for_session_start(
+                        "zynk:grok".into(),
+                        "grok".into(),
+                        crate::agent_resume::AgentSessionRef::id("grok-new"),
+                        Some(21),
+                        reason.map(str::to_owned)
+                    )
+                    .is_none(),
+                "{reason:?}"
+            );
+            assert_eq!(
+                terminal
+                    .persisted_agent_session
+                    .as_ref()
+                    .unwrap()
+                    .session_ref
+                    .value,
+                "grok-old"
+            );
+        }
+        for source in ["zynk:claude", "zynk:pi"] {
+            let mut terminal = test_terminal();
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: source.into(),
+                agent: source.trim_start_matches("zynk:").into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("other-owner").unwrap(),
+            });
+            terminal.set_detected_state(Some(Agent::Grok), AgentState::Idle);
+            assert!(terminal
+                .set_agent_session_ref_for_session_start(
+                    "zynk:grok".into(),
+                    "grok".into(),
+                    crate::agent_resume::AgentSessionRef::id("grok-new"),
+                    Some(21),
+                    Some("new".into())
+                )
+                .is_none());
+            assert_eq!(
+                terminal
+                    .persisted_agent_session
+                    .as_ref()
+                    .unwrap()
+                    .session_ref
+                    .value,
+                "other-owner"
+            );
+        }
+        let mut terminal = test_terminal();
+        terminal
+            .set_agent_session_ref(
+                "zynk:grok".into(),
+                "grok".into(),
+                crate::agent_resume::AgentSessionRef::id("grok-old"),
+                Some(20),
+            )
+            .unwrap();
+        assert!(terminal
+            .set_agent_session_ref_for_session_start(
+                "zynk:grok".into(),
+                "grok".into(),
+                crate::agent_resume::AgentSessionRef::id("grok-new"),
+                Some(19),
+                Some("new".into())
+            )
+            .is_none());
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .unwrap()
+                .session_ref
+                .value,
+            "grok-old"
+        );
     }
 
     #[test]

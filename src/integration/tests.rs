@@ -771,7 +771,10 @@ fn install_claude_writes_hook_and_updates_settings() {
     );
     assert_eq!(hook_content, CLAUDE_HOOK_ASSET);
     assert!(settings["permissions"]["allow"].is_array());
-    assert_eq!(settings["hooks"]["SessionStart"][0]["matcher"], "*");
+    assert_eq!(
+        settings["hooks"]["SessionStart"][0]["matcher"],
+        "^(startup|resume|clear|compact|fork)$"
+    );
     assert!(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -970,7 +973,10 @@ fn install_then_uninstall_claude_restores_original_settings_bytes() {
     assert!(zeta < hooks && hooks < alpha, "{installed}");
     let parsed: Value = serde_json::from_str(&installed).unwrap();
     assert_eq!(parsed["zeta"]["number"], 100.0);
-    assert_eq!(parsed["hooks"]["SessionStart"][0]["matcher"], "*");
+    assert_eq!(
+        parsed["hooks"]["SessionStart"][0]["matcher"],
+        "^(startup|resume|clear|compact|fork)$"
+    );
 
     let removal = uninstall_claude().unwrap();
 

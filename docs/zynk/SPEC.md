@@ -1036,6 +1036,10 @@ or trust approval. Existing helper transport, retry bounds and receipt classific
 Claude's session asset ignores Cursor inputs and requires SessionStart. Grok carries its start source
 alongside the session ID, preferring GROK_SESSION_ID to the payload as before; neither asset emits
 lifecycle state or receipts. The server still validates the caller and decides session replacement.
+Claude installation matches only startup/resume/clear/compact/fork SessionStart sources; migration
+removes only its owned wildcard command and preserves unrelated handlers and formatting. Grok's
+`new` source may repoint an established same-owner session, not take over a different owner. Existing
+sequence fences and receipt classifications remain, including Grok's unverified receipt admission.
 
 ### Worktree removal retry
 
