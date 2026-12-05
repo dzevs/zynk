@@ -4409,7 +4409,10 @@ impl HeadlessServer {
         // (upstream 46a2b25)
         if matches!(
             &msg.request.method,
-            api::schema::Method::WorktreeCreate(_) | api::schema::Method::WorktreeRemove(_)
+            api::schema::Method::WorktreeCreate(_)
+                | api::schema::Method::WorktreeRemove(_)
+                | api::schema::Method::WorktreeList(_)
+                | api::schema::Method::WorktreeOpen(_)
         ) {
             let deferred_changed = self
                 .app
@@ -14972,6 +14975,90 @@ next_tab = ""
             RenderEncoding::SemanticFrame,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn a2_worktree_discovery_keeps_client_input_responsive() {
+        use api::schema::{Method, WorktreeListParams, WorktreeOpenParams};
+
+        let mut observations = Vec::new();
+        for open in [false, true] {
+            let mut server = test_headless_server();
+            let mut input_rx = install_focused_test_runtime(&mut server, b"");
+            let workspace = &mut server.app.state.workspaces[0];
+            let repo = std::env::temp_dir().join(format!("zynk-a2-blocked-{}", workspace.id));
+            workspace.identity_cwd = repo.clone();
+            workspace.cached_git_space = Some(crate::workspace::GitSpaceMetadata {
+                key: repo.display().to_string(),
+                checkout_key: repo.display().to_string(),
+                repo_name: "blocked".into(),
+                repo_root: repo.clone(),
+                is_linked_worktree: false,
+            });
+            let workspace_id = workspace.id.clone();
+            server.clients.insert(11, test_app_client(Some(true), 1));
+            server.foreground_client_id = Some(11);
+            let method = if open {
+                Method::WorktreeOpen(WorktreeOpenParams {
+                    workspace_id: Some(workspace_id),
+                    path: Some(repo.display().to_string()),
+                    focus: true,
+                    ..Default::default()
+                })
+            } else {
+                Method::WorktreeList(WorktreeListParams {
+                    workspace_id: Some(workspace_id),
+                    ..Default::default()
+                })
+            };
+            let (entered, release) = crate::worktree::test_list_gate::block(&repo);
+            let (progress, progress_rx) = std::sync::mpsc::channel();
+            // Always release the gate, including on the old synchronous implementation.
+            let gate = std::thread::spawn(move || {
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                let progressed = progress_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+                let _ = release.send(());
+                progressed
+            });
+            let (respond_to, response_rx) = std::sync::mpsc::channel();
+            server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                mach_admission: None,
+                request: api::schema::Request {
+                    id: "blocked-read".into(),
+                    method,
+                },
+                respond_to,
+                response_write_complete: None,
+                caller: api::ApiCaller::from_socket(None),
+            });
+            let pending = response_rx.try_recv().is_err();
+            server.handle_server_event(ServerEvent::ClientInput {
+                client_id: 11,
+                data: b"x".to_vec(),
+            });
+            let input = input_rx.try_recv().ok();
+            let _ = progress.send(());
+            let progressed = gate.join().unwrap();
+            if progressed {
+                let event =
+                    tokio::time::timeout(Duration::from_secs(5), server.app.event_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                server.handle_internal_event_with_forwarding(event);
+                let response = response_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let response: api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+                assert_eq!(response.error.code, "worktree_list_failed");
+            }
+            shutdown_test_runtimes(&mut server);
+            observations.push((open, pending, progressed, input));
+        }
+        assert!(
+            observations.iter().all(|(_, pending, progressed, input)| {
+                *pending && *progressed && input.as_deref() == Some(b"x".as_slice())
+            }),
+            "list/open must not hold the app loop during Git discovery: {observations:?}"
+        );
     }
 
     fn test_observer_client(last_activity: u64) -> ClientConnection {

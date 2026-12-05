@@ -87,6 +87,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/app/api/tabs.rs
 - src/app/api/workspaces.rs
 - src/app/api/worktrees.rs
+- src/app/api/worktrees/reads.rs
 - src/app/config_io.rs
 - src/app/creation.rs
 - src/app/git_refresh.rs

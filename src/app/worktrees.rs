@@ -4,8 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+#[cfg(test)]
+use super::state::{WorktreeOpenEntry, WorktreeOpenState};
 use super::{
-    state::{WorktreeCreateState, WorktreeOpenEntry, WorktreeOpenState, WorktreeRemoveState},
+    state::{WorktreeCreateState, WorktreeRemoveState},
     App, Mode,
 };
 #[cfg(test)]
@@ -154,85 +156,7 @@ impl App {
     }
 
     pub(crate) fn open_existing_worktree_dialog(&mut self, ws_idx: usize) {
-        let (existing_membership, space, source_checkout_path, source_workspace_id) =
-            match self.worktree_source_metadata(ws_idx) {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    self.state.config_diagnostic = Some(err);
-                    return;
-                }
-            };
-
-        let list = match crate::worktree::list_existing_worktrees(&space.repo_root) {
-            Ok(list) => list,
-            Err(err) => {
-                self.state.config_diagnostic = Some(err);
-                return;
-            }
-        };
-        let entries = list
-            .into_iter()
-            .filter(|entry| !entry.is_bare && !entry.is_prunable)
-            .map(|entry| {
-                let entry_checkout_path = crate::worktree::canonical_or_original(&entry.path);
-                let entry_checkout_key = entry_checkout_path.display().to_string();
-                let repo_checkout_path = crate::worktree::canonical_or_original(&space.repo_root);
-                let already_open_ws_idx = self.state.workspaces.iter().position(|ws| {
-                    if let Some(membership) = ws.worktree_space() {
-                        return crate::worktree::canonical_or_original(&membership.checkout_path)
-                            == entry_checkout_path;
-                    }
-
-                    let git_space = ws.git_space().cloned().or_else(|| {
-                        ws.resolved_identity_cwd_from(
-                            &self.state.terminals,
-                            &self.terminal_runtimes,
-                        )
-                        .as_deref()
-                        .and_then(crate::workspace::git_space_metadata)
-                    });
-                    if git_space
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.checkout_key == entry_checkout_key)
-                    {
-                        return true;
-                    }
-
-                    ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                        .as_deref()
-                        .is_some_and(|cwd| {
-                            crate::worktree::canonical_or_original(cwd) == entry_checkout_path
-                        })
-                });
-                WorktreeOpenEntry {
-                    is_linked_worktree: entry_checkout_path != repo_checkout_path,
-                    path: entry.path,
-                    branch: entry.branch,
-                    already_open_ws_idx,
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if entries.is_empty() {
-            self.state.config_diagnostic = Some("No Git worktrees found for this repo.".into());
-            return;
-        }
-
-        self.state.selected = ws_idx;
-        self.state.worktree_open = Some(WorktreeOpenState {
-            source_workspace_id,
-            source_existing_membership: existing_membership,
-            source_checkout_path,
-            source_repo_root: space.repo_root,
-            repo_key: space.key,
-            repo_name: space.repo_name,
-            entries,
-            selected: 0,
-            query: String::new(),
-            search_focused: false,
-            error: None,
-        });
-        self.state.mode = Mode::OpenExistingWorktree;
+        self.start_worktree_list_for_dialog(ws_idx);
     }
 
     pub(crate) fn handle_worktree_create_key(&mut self, key: KeyEvent) {
@@ -277,6 +201,7 @@ impl App {
     pub(crate) fn handle_worktree_open_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
+                self.pending_worktree_open = None;
                 self.state.worktree_open = None;
                 self.state.mode = if self.state.active.is_some() {
                     Mode::Terminal
@@ -678,27 +603,14 @@ impl App {
         };
         let source_workspace_id = open.source_workspace_id.clone();
 
-        let response = self.runtime_worktree_open(
-            "tui.worktree.open",
-            crate::api::schema::WorktreeOpenParams {
-                workspace_id: Some(source_workspace_id),
-                cwd: None,
-                path: Some(entry.path.display().to_string()),
-                branch: None,
-                focus: true,
-                label: None,
-            },
-        );
-        if serde_json::from_str::<crate::api::schema::SuccessResponse>(&response).is_ok() {
-            self.state.worktree_open = None;
-            self.state.mode = Mode::Terminal;
-        } else if let Ok(error) =
-            serde_json::from_str::<crate::api::schema::ErrorResponse>(&response)
-        {
-            if let Some(open) = &mut self.state.worktree_open {
-                open.error = Some(error.error.message);
-            }
-        }
+        self.start_worktree_open_from_dialog(crate::api::schema::WorktreeOpenParams {
+            workspace_id: Some(source_workspace_id),
+            cwd: None,
+            path: Some(entry.path.display().to_string()),
+            branch: None,
+            focus: true,
+            label: None,
+        });
     }
 
     pub(crate) fn submit_worktree_remove_via_api(&mut self) {
@@ -1492,6 +1404,9 @@ mod tests {
 
         app.open_existing_worktree_dialog(0);
 
+        let event = wait_for_worktree_event(&mut app);
+        app.handle_internal_event(event);
+
         let open = app.state.worktree_open.as_ref().unwrap();
         let checkout = crate::worktree::canonical_or_original(&checkout);
         let entry = open
@@ -1526,6 +1441,9 @@ mod tests {
 
         app.state.config_diagnostic = None;
         app.open_existing_worktree_dialog(0);
+
+        let event = wait_for_worktree_event(&mut app);
+        app.handle_internal_event(event);
 
         assert!(app.state.worktree_open.is_none());
         assert_eq!(
@@ -1657,6 +1575,9 @@ mod tests {
         });
 
         app.handle_worktree_open_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+
+        let event = wait_for_worktree_event(&mut app);
+        app.handle_internal_event(event);
 
         assert!(app.state.worktree_open.is_none());
         assert_eq!(

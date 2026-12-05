@@ -1098,6 +1098,14 @@ force-confirmation retry, not an automatic retry. The user may cancel. A forced 
 backend's registration and checkout-provenance checks and cannot remove an unrelated replacement.
 API error codes, trust/force policy and workspace focus/close behavior are otherwise unchanged.
 
+Worktree list/open discovery, including the existing-worktree picker, runs off the app loop with
+at most eight pending reads. Git and filesystem observations carry stable workspace IDs and the
+captured membership, cached repository and resolved CWD; completion re-resolves those IDs and refuses
+changed provenance before mutating any workspace. Reordering does not change the target. Opening
+uses the worker's prepared Git identity rather than repeating discovery in the app loop. Cancelled
+picker/open completions are discarded. Spawn failure, discovery error, panic or a discarded completion
+releases its owned admission slot. Wire shapes, repository trust and explicit force remain unchanged.
+
 ### CLI protocol compatibility
 
 Operational CLI `send_request` and agent subscription paths obtain server status

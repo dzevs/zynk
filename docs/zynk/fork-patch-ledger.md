@@ -9458,3 +9458,30 @@ assertions, test selection, retries, exclusions and timeouts are unchanged.
 The failed full check is retained; a single fresh full check and native focused
 parity bind the aligned source before this increment's signed commit. This is
 not a waiver of allocation, alternate-screen or retained-render boundaries.
+
+A2 D16 worktree read deferral (IMPLEMENTED / PENDING VERIFICATION), adapting
+`dd33ddf2` without its trust_repository fields: list/open and the existing
+worktree picker capture stable workspace provenance, then run Git, checkout
+canonicalization, open-workspace discovery and prepared Git identity on an
+owned background worker. Admission is bounded to eight reads per app. Launch
+failure completes directly on the owner, even with a full event queue; an
+unwinding worker panic becomes the existing discovery error. A permit follows
+the completion through application or drop. No synchronous worker fallback.
+At completion, compare the current workspace set and each stable ID's explicit
+membership, cached repository and resolved CWD; reindex reordered workspaces,
+and refuse changed or replaced provenance before any membership, label or
+focus mutation. No Git or checkout-path canonicalization runs in completion.
+The existing narrow live-CWD observation remains the provenance accessor, not
+a new process scan. Workspace creation accepts the worker's prepared Git
+identity instead of doing repository discovery again. Non-read constructors
+retain their previous discovery behavior. Preserve the fork's distinct
+membership precedence for API lookup (cwd/cache fallbacks) versus the picker
+(explicit membership wins), linked-source refusal, wire fields, trust, force,
+focus and lifecycle events. Picker/open operations carry a private generation;
+cancelled or superseded completions cannot reopen a dialog or apply a late
+open. Socket disconnect has no new public cancellation policy. Pure API list
+completion remains render-neutral. Existing test-only synchronous convenience
+calls now drive the same deferred implementation, rather than a second legacy
+handler. Deterministic held-discovery input evidence, stale/reorder cases,
+launch/panic/drop cleanup and native parity cover the changed read path; create
+and remove retain their separate existing semantics.

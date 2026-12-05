@@ -334,6 +334,26 @@ pub(crate) fn discover_workspace_git_identity(
     (space, auto_label, status_cache_key)
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkspaceGitIdentity {
+    space: Option<GitSpaceMetadata>,
+    auto_label: String,
+    status_cache_key: PathBuf,
+    branch: Option<String>,
+}
+
+impl WorkspaceGitIdentity {
+    pub(crate) fn discover(cwd: &std::path::Path) -> Self {
+        let (space, auto_label, status_cache_key) = discover_workspace_git_identity(cwd);
+        Self {
+            space,
+            auto_label,
+            status_cache_key,
+            branch: git_branch(cwd),
+        }
+    }
+}
+
 impl WorkspaceGitStatusSnapshot {
     pub fn into_workspace_status(
         self,
@@ -552,6 +572,7 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     pub fn new(
         initial_cwd: PathBuf,
         rows: u16,
@@ -576,6 +597,37 @@ impl Workspace {
             render_notify,
             render_dirty,
             None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_git_identity(
+        initial_cwd: PathBuf,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: crate::pane::PaneShellConfig<'_>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+        identity: Option<WorkspaceGitIdentity>,
+    ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
+        Self::new_with_tab(
+            initial_cwd,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            events,
+            render_notify,
+            render_dirty,
+            None,
+            identity,
         )
     }
 
@@ -604,6 +656,7 @@ impl Workspace {
             render_notify,
             render_dirty,
             Some(argv),
+            None,
         )
     }
 
@@ -620,6 +673,7 @@ impl Workspace {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
         argv: Option<&[String]>,
+        identity: Option<WorkspaceGitIdentity>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let id = generate_workspace_id();
         let launch_env = PaneLaunchEnv::from_extra(Vec::new()).with_identity(
@@ -660,19 +714,18 @@ impl Workspace {
         };
         let mut public_pane_numbers = HashMap::new();
         public_pane_numbers.insert(tab.root_pane, 1);
-        let (cached_git_space, cached_auto_label, cached_git_status_key) =
-            discover_workspace_git_identity(&initial_cwd);
+        let identity = identity.unwrap_or_else(|| WorkspaceGitIdentity::discover(&initial_cwd));
         Ok((
             Self {
                 id,
                 custom_name: None,
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
-                cached_auto_label,
-                cached_git_status_key,
-                cached_git_branch: git_branch(&initial_cwd),
+                cached_auto_label: identity.auto_label,
+                cached_git_status_key: identity.status_cache_key,
+                cached_git_branch: identity.branch,
                 cached_git_ahead_behind: None,
-                cached_git_space,
+                cached_git_space: identity.space,
                 worktree_space: None,
                 metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
                 metadata_token_sequences: HashMap::new(),

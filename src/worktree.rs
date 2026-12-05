@@ -386,6 +386,8 @@ pub(crate) fn parse_worktree_list_porcelain(output: &str) -> Vec<ExistingWorktre
 }
 
 pub(crate) fn list_existing_worktrees(repo_root: &Path) -> Result<Vec<ExistingWorktree>, String> {
+    #[cfg(test)]
+    test_list_gate::wait(repo_root);
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -404,6 +406,63 @@ pub(crate) fn list_existing_worktrees(repo_root: &Path) -> Result<Vec<ExistingWo
     } else {
         stderr
     })
+}
+
+#[cfg(test)]
+pub(crate) mod test_list_gate {
+    use super::*;
+    use std::sync::{mpsc, Mutex};
+
+    struct Gate {
+        path: PathBuf,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        panic: bool,
+    }
+
+    static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    pub(crate) fn block(path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        GATES.lock().unwrap().push(Gate {
+            path: canonical_or_original(path),
+            entered: entered_tx,
+            release: release_rx,
+            panic: false,
+        });
+        (entered, release)
+    }
+
+    pub(crate) fn panic_next(path: &Path) {
+        let (_entered, release) = block(path);
+        let path = canonical_or_original(path);
+        GATES
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|gate| gate.path == path)
+            .unwrap()
+            .panic = true;
+        let _ = release.send(());
+    }
+
+    fn take(path: &Path) -> Option<Gate> {
+        let path = canonical_or_original(path);
+        let mut gates = GATES.lock().unwrap();
+        let idx = gates.iter().position(|gate| gate.path == path)?;
+        Some(gates.remove(idx))
+    }
+
+    pub(super) fn wait(path: &Path) {
+        if let Some(gate) = take(path) {
+            let _ = gate.entered.send(());
+            let _ = gate
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10));
+            assert!(!gate.panic, "injected worktree discovery panic");
+        }
+    }
 }
 
 pub(crate) fn worktree_list_contains_path(repo_root: &Path, path: &Path) -> Result<bool, String> {

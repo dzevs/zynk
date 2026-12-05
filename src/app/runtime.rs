@@ -85,6 +85,8 @@ impl App {
             &msg.request.method,
             crate::api::schema::Method::WorktreeCreate(_)
                 | crate::api::schema::Method::WorktreeRemove(_)
+                | crate::api::schema::Method::WorktreeList(_)
+                | crate::api::schema::Method::WorktreeOpen(_)
         ) {
             self.drain_all_internal_events();
             let deferred_changed =

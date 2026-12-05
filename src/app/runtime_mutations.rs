@@ -1,11 +1,13 @@
 // Modified by the zynk project: this file differs from the upstream version it was derived from.
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+#[cfg(test)]
+use crate::api::schema::WorktreeOpenParams;
 use crate::api::schema::{
     EmptyParams, LayoutSetSplitRatioParams, Method, PaneFocusDirectionParams, PaneInputSetParams,
     PaneRenameParams, PaneResizeParams, PaneSplitParams, PaneSwapParams, PaneTarget,
     PaneZoomParams, TabCreateParams, TabMoveParams, TabRenameParams, TabTarget,
     WorkspaceCreateParams, WorkspaceMoveBlockParams, WorkspaceMoveParams, WorkspaceRenameParams,
-    WorkspaceTarget, WorktreeCreateParams, WorktreeOpenParams, WorktreeRemoveParams,
+    WorkspaceTarget, WorktreeCreateParams, WorktreeRemoveParams,
 };
 
 use super::App;
@@ -194,6 +196,7 @@ impl App {
         self.dispatch_deferred_runtime_mutation(id, Method::WorktreeCreate(params))
     }
 
+    #[cfg(test)]
     pub(crate) fn runtime_worktree_open(
         &mut self,
         id: &'static str,

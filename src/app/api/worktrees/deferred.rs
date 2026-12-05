@@ -34,6 +34,11 @@ impl App {
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
         match request.method {
+            crate::api::schema::Method::WorktreeList(_)
+            | crate::api::schema::Method::WorktreeOpen(_) => {
+                self.start_api_worktree_read(request, respond_to);
+                true
+            }
             crate::api::schema::Method::WorktreeCreate(params) => {
                 self.start_api_worktree_create(request.id, params, respond_to);
                 true
@@ -50,7 +55,7 @@ impl App {
         let _ = respond_to.send(response);
     }
 
-    fn next_api_worktree_operation_id(&mut self) -> u64 {
+    pub(super) fn next_api_worktree_operation_id(&mut self) -> u64 {
         let id = self.next_api_worktree_operation_id;
         self.next_api_worktree_operation_id = self.next_api_worktree_operation_id.saturating_add(1);
         id

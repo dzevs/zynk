@@ -15,7 +15,7 @@ mod responses;
 mod session;
 mod tabs;
 mod workspaces;
-mod worktrees;
+pub(crate) mod worktrees;
 mod zynk;
 
 use super::{api_helpers::pane_agent_status, App, Mode, OverlayPaneState, ToastKind};
@@ -81,6 +81,11 @@ impl App {
 
     pub(crate) fn handle_internal_event_with_render_impact(&mut self, ev: AppEvent) -> bool {
         match ev {
+            AppEvent::WorktreeReadFinished(result) => {
+                let changes_ui = result.affects_ui();
+                self.handle_api_worktree_read_finished(*result);
+                changes_ui
+            }
             AppEvent::GitStatusRefreshed {
                 results,
                 cache_updates,
@@ -241,6 +246,11 @@ impl App {
 
         if let AppEvent::WorktreeRemoveFinished(result) = ev {
             self.handle_worktree_remove_finished(*result);
+            return;
+        }
+
+        if let AppEvent::WorktreeReadFinished(result) = ev {
+            self.handle_api_worktree_read_finished(*result);
             return;
         }
 
@@ -1198,7 +1208,19 @@ impl App {
             Method::WorkspaceClose(target) => {
                 return self.handle_workspace_close(request.id, target)
             }
-            Method::WorktreeList(params) => return self.handle_worktree_list(request.id, params),
+            Method::WorktreeList(params) => {
+                #[cfg(test)]
+                return self.handle_worktree_list(request.id, params);
+                #[cfg(not(test))]
+                {
+                    let _ = params;
+                    return responses::encode_error(
+                        request.id,
+                        "invalid_request",
+                        "worktree.list is handled asynchronously by the app runtime",
+                    );
+                }
+            }
             Method::WorktreeCreate(params) => {
                 // Worktree create is dispatched asynchronously via the app-runtime
                 // deferral path (handle_deferred_worktree_api_request); reaching the
@@ -1210,7 +1232,19 @@ impl App {
                     "worktree.create is handled asynchronously by the app runtime",
                 );
             }
-            Method::WorktreeOpen(params) => return self.handle_worktree_open(request.id, params),
+            Method::WorktreeOpen(params) => {
+                #[cfg(test)]
+                return self.handle_worktree_open(request.id, params);
+                #[cfg(not(test))]
+                {
+                    let _ = params;
+                    return responses::encode_error(
+                        request.id,
+                        "invalid_request",
+                        "worktree.open is handled asynchronously by the app runtime",
+                    );
+                }
+            }
             Method::WorktreeRemove(params) => {
                 // Worktree remove is dispatched asynchronously via the app-runtime
                 // deferral path. (upstream 46a2b25)

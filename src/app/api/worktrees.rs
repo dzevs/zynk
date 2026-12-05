@@ -2,16 +2,16 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use std::path::{Path, PathBuf};
 
-use crate::api::schema::{
-    EventData, EventEnvelope, EventKind, ResponseResult, WorktreeInfo, WorktreeListParams,
-    WorktreeOpenParams, WorktreeSourceInfo,
-};
+use crate::api::schema::{EventData, EventEnvelope, EventKind, WorktreeInfo, WorktreeSourceInfo};
+#[cfg(test)]
+use crate::api::schema::{ResponseResult, WorktreeListParams, WorktreeOpenParams};
 use crate::app::App;
 
-use super::responses::{encode_error, encode_success};
-
 mod deferred;
+mod reads;
+pub(crate) use reads::WorktreeReadResult;
 
+#[derive(Debug)]
 struct ApiFailure {
     code: &'static str,
     message: String,
@@ -38,6 +38,7 @@ fn absolute_user_path(path: &str) -> Result<PathBuf, ApiFailure> {
     }
 }
 
+#[derive(Debug)]
 struct WorktreeSource {
     workspace_idx: Option<usize>,
     source_checkout_path: PathBuf,
@@ -47,128 +48,46 @@ struct WorktreeSource {
 }
 
 impl App {
+    #[cfg(test)]
     pub(super) fn handle_worktree_list(
         &mut self,
         id: String,
         params: WorktreeListParams,
     ) -> String {
-        let source = match self.resolve_worktree_list_source(params.workspace_id, params.cwd) {
-            Ok(source) => source,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
-        let entries = match crate::worktree::list_existing_worktrees(&source.source_repo_root) {
-            Ok(entries) => entries,
-            Err(err) => return encode_error(id, "worktree_list_failed", err),
-        };
-        let worktrees = entries
-            .into_iter()
-            .map(|entry| self.worktree_info_for_entry(&source, entry))
-            .collect();
-
-        encode_success(
-            id,
-            ResponseResult::WorktreeList {
-                source: self.worktree_source_info(&source),
-                worktrees,
-            },
-        )
+        self.run_worktree_read_for_test(id, crate::api::schema::Method::WorktreeList(params))
     }
 
+    #[cfg(test)]
     pub(super) fn handle_worktree_open(
         &mut self,
         id: String,
         params: WorktreeOpenParams,
     ) -> String {
-        if params.path.is_some() == params.branch.is_some() {
-            return encode_error(
-                id,
-                "invalid_request",
-                "exactly one of path or branch is required",
-            );
-        }
-        let mut source = match self.resolve_worktree_source(params.workspace_id, params.cwd) {
-            Ok(source) => source,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
-        let entry = match self.find_worktree_entry(&source, params.path, params.branch) {
-            Ok(entry) => entry,
-            Err(err) => return encode_error(id, err.code, err.message),
-        };
-        if entry.is_bare || entry.is_prunable {
-            return encode_error(id, "worktree_not_found", "worktree cannot be opened");
-        }
-        let canonical_path = crate::worktree::canonical_or_original(&entry.path);
-        let canonical_source = crate::worktree::canonical_or_original(&source.source_checkout_path);
-        let target_is_source = canonical_path == canonical_source;
-        let already_open = self.open_workspace_idx_for_checkout(&canonical_path);
-        let defer_source_created_event = target_is_source && already_open.is_none();
-        let created_source_workspace =
-            match self.ensure_source_parent_membership(&mut source, !defer_source_created_event) {
-                Ok(created) => created,
-                Err(err) => return encode_error(id, err.code, err.message),
-            };
-        let (ws_idx, created_workspace) = if let Some(ws_idx) = already_open {
-            if params.focus {
-                self.state.switch_workspace(ws_idx);
-            }
-            (ws_idx, false)
-        } else if target_is_source {
-            let ws_idx = source
-                .workspace_idx
-                .expect("source workspace should exist after membership ensure");
-            if params.focus {
-                self.state.switch_workspace(ws_idx);
-            }
-            (ws_idx, created_source_workspace)
-        } else {
-            match self.create_workspace_with_options(entry.path.clone(), params.focus) {
-                Ok(ws_idx) => (ws_idx, true),
-                Err(err) => return encode_error(id, "worktree_open_failed", err.to_string()),
-            }
-        };
-        self.mark_worktree_membership(
-            &source,
-            ws_idx,
-            entry.path.clone(),
-            canonical_path != crate::worktree::canonical_or_original(&source.source_repo_root),
-            !created_workspace,
-        );
-        if let Some(label) = params.label {
-            let workspace_id = self.public_workspace_id(ws_idx);
-            if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
-                ws.set_custom_name(label.clone());
-                crate::logging::workspace_renamed(&ws.id);
-            }
-            if !created_workspace {
-                self.emit_event(EventEnvelope {
-                    event: EventKind::WorkspaceRenamed,
-                    data: EventData::WorkspaceRenamed {
-                        workspace_id,
-                        label,
-                    },
-                });
-            }
-        }
-        self.state.mark_session_dirty();
-        if created_workspace {
-            self.emit_workspace_open_events(ws_idx);
-        }
+        self.run_worktree_read_for_test(id, crate::api::schema::Method::WorktreeOpen(params))
+    }
 
-        let tab_idx = self.state.workspaces[ws_idx].active_tab;
-        encode_success(
-            id,
-            ResponseResult::WorktreeOpened {
-                workspace: self.workspace_info(ws_idx),
-                tab: self
-                    .tab_info(ws_idx, tab_idx)
-                    .expect("opened worktree workspace should have an active tab"),
-                root_pane: self
-                    .root_pane_info(ws_idx, tab_idx)
-                    .expect("opened worktree workspace should have an active root pane"),
-                worktree: self.worktree_info_for_entry(&source, entry),
-                already_open: already_open.is_some(),
-            },
-        )
+    #[cfg(test)]
+    fn run_worktree_read_for_test(
+        &mut self,
+        id: String,
+        method: crate::api::schema::Method,
+    ) -> String {
+        let (respond_to, response) = std::sync::mpsc::channel();
+        self.start_api_worktree_read(crate::api::schema::Request { id, method }, respond_to);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(response) = response.try_recv() {
+                return response;
+            }
+            if let Ok(event) = self.event_rx.try_recv() {
+                self.handle_internal_event(event);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree read did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     fn resolve_worktree_source(
@@ -231,54 +150,6 @@ impl App {
         self.worktree_source_from_workspace(ws_idx)
     }
 
-    fn resolve_worktree_list_source(
-        &mut self,
-        workspace_id: Option<String>,
-        cwd: Option<String>,
-    ) -> Result<WorktreeSource, ApiFailure> {
-        if workspace_id.is_some() && cwd.is_some() {
-            return Err(ApiFailure::new(
-                "invalid_request",
-                "only one of workspace_id or cwd may be supplied",
-            ));
-        }
-
-        if let Some(workspace_id) = workspace_id {
-            let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
-                return Err(ApiFailure::new(
-                    "workspace_not_found",
-                    format!("workspace {workspace_id} not found"),
-                ));
-            };
-            return self.worktree_list_source_from_workspace(ws_idx);
-        }
-
-        if let Some(cwd) = cwd {
-            let path = absolute_user_path(&cwd)?;
-            let space = crate::workspace::git_space_metadata(&path).ok_or_else(|| {
-                ApiFailure::new(
-                    "not_git_worktree",
-                    "Zynk worktree actions require a path inside a Git work tree",
-                )
-            })?;
-            let workspace_idx = self.list_source_workspace_idx_for_space(&space);
-            return Ok(worktree_source_from_space(space, workspace_idx, true));
-        }
-
-        let Some(ws_idx) = self.state.active.or_else(|| {
-            self.state
-                .workspaces
-                .get(self.state.selected)
-                .map(|_| self.state.selected)
-        }) else {
-            return Err(ApiFailure::new(
-                "invalid_request",
-                "workspace_id or cwd is required when no workspace is active",
-            ));
-        };
-        self.worktree_list_source_from_workspace(ws_idx)
-    }
-
     fn worktree_source_from_workspace(&self, ws_idx: usize) -> Result<WorktreeSource, ApiFailure> {
         let Some(ws) = self.state.workspaces.get(ws_idx) else {
             return Err(ApiFailure::new(
@@ -328,59 +199,19 @@ impl App {
         })
     }
 
-    fn worktree_list_source_from_workspace(
-        &self,
-        ws_idx: usize,
-    ) -> Result<WorktreeSource, ApiFailure> {
-        let Some(ws) = self.state.workspaces.get(ws_idx) else {
-            return Err(ApiFailure::new(
-                "workspace_not_found",
-                "workspace not found",
-            ));
-        };
-        if let Some(membership) = ws.worktree_space() {
-            let source_checkout_path = if membership.is_linked_worktree {
-                membership.repo_root.clone()
-            } else {
-                membership.checkout_path.clone()
-            };
-            let workspace_idx = if membership.is_linked_worktree {
-                self.open_workspace_idx_for_checkout(&membership.repo_root)
-            } else {
-                Some(ws_idx)
-            };
-            return Ok(WorktreeSource {
-                workspace_idx,
-                source_checkout_path,
-                source_repo_root: membership.repo_root.clone(),
-                repo_key: membership.key.clone(),
-                repo_name: membership.label.clone(),
-            });
-        }
-
-        let git_space = ws.git_space().cloned().or_else(|| {
-            ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                .as_deref()
-                .and_then(crate::workspace::git_space_metadata)
-        });
-        let Some(space) = git_space else {
-            return Err(ApiFailure::new(
-                "not_git_worktree",
-                "Zynk worktree actions require a workspace inside a Git work tree",
-            ));
-        };
-        let workspace_idx = if space.is_linked_worktree {
-            self.list_source_workspace_idx_for_space(&space)
-        } else {
-            Some(ws_idx)
-        };
-        Ok(worktree_source_from_space(space, workspace_idx, true))
-    }
-
     fn ensure_source_parent_membership(
         &mut self,
         source: &mut WorktreeSource,
         emit_created_event: bool,
+    ) -> Result<bool, ApiFailure> {
+        self.ensure_source_parent_membership_with_identity(source, emit_created_event, None)
+    }
+
+    fn ensure_source_parent_membership_with_identity(
+        &mut self,
+        source: &mut WorktreeSource,
+        emit_created_event: bool,
+        identity: Option<crate::workspace::WorkspaceGitIdentity>,
     ) -> Result<bool, ApiFailure> {
         if source.workspace_idx.is_none() {
             source.workspace_idx = self.find_parent_workspace_by_key(&source.repo_key);
@@ -388,7 +219,11 @@ impl App {
         let mut created_parent = false;
         if source.workspace_idx.is_none() {
             let ws_idx = self
-                .create_workspace_with_options(source.source_checkout_path.clone(), false)
+                .create_workspace_with_git_identity(
+                    source.source_checkout_path.clone(),
+                    false,
+                    identity,
+                )
                 .map_err(|err| ApiFailure::new("worktree_open_failed", err.to_string()))?;
             source.workspace_idx = Some(ws_idx);
             created_parent = true;
@@ -410,18 +245,6 @@ impl App {
     ) -> Option<usize> {
         self.find_parent_workspace_by_key(&space.key)
             .or_else(|| self.open_workspace_idx_for_checkout(&space.repo_root))
-    }
-
-    fn list_source_workspace_idx_for_space(
-        &self,
-        space: &crate::workspace::GitSpaceMetadata,
-    ) -> Option<usize> {
-        if space.is_linked_worktree {
-            let parent_checkout = parent_checkout_path_for_space(space);
-            self.open_workspace_idx_for_checkout(&parent_checkout)
-        } else {
-            self.find_parent_workspace_for_space(space)
-        }
     }
 
     fn find_parent_workspace_by_key(&self, repo_key: &str) -> Option<usize> {
@@ -470,50 +293,6 @@ impl App {
         }
     }
 
-    fn find_worktree_entry(
-        &self,
-        source: &WorktreeSource,
-        path: Option<String>,
-        branch: Option<String>,
-    ) -> Result<crate::worktree::ExistingWorktree, ApiFailure> {
-        let entries = crate::worktree::list_existing_worktrees(&source.source_repo_root)
-            .map_err(|err| ApiFailure::new("worktree_list_failed", err))?;
-        if let Some(path) = path {
-            let expected = absolute_user_path(&path)?;
-            let expected = crate::worktree::canonical_or_original(&expected);
-            entries
-                .into_iter()
-                .find(|entry| crate::worktree::canonical_or_original(&entry.path) == expected)
-                .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree path not found"))
-        } else if let Some(branch) = branch {
-            let matches = entries
-                .into_iter()
-                .filter(|entry| {
-                    !entry.is_bare
-                        && !entry.is_prunable
-                        && !entry.is_detached
-                        && entry.branch.as_deref() == Some(branch.as_str())
-                })
-                .collect::<Vec<_>>();
-            match matches.len() {
-                0 => Err(ApiFailure::new(
-                    "worktree_not_found",
-                    "worktree branch not found",
-                )),
-                1 => Ok(matches.into_iter().next().expect("one match should exist")),
-                _ => Err(ApiFailure::new(
-                    "ambiguous_worktree_branch",
-                    "multiple worktrees matched branch",
-                )),
-            }
-        } else {
-            Err(ApiFailure::new(
-                "invalid_request",
-                "exactly one of path or branch is required",
-            ))
-        }
-    }
-
     fn worktree_source_info(&self, source: &WorktreeSource) -> WorktreeSourceInfo {
         WorktreeSourceInfo {
             repo_key: source.repo_key.clone(),
@@ -523,27 +302,6 @@ impl App {
             source_workspace_id: source
                 .workspace_idx
                 .map(|idx| self.public_workspace_id(idx)),
-        }
-    }
-
-    fn worktree_info_for_entry(
-        &self,
-        source: &WorktreeSource,
-        entry: crate::worktree::ExistingWorktree,
-    ) -> WorktreeInfo {
-        let canonical_path = crate::worktree::canonical_or_original(&entry.path);
-        let repo_root = crate::worktree::canonical_or_original(&source.source_repo_root);
-        WorktreeInfo {
-            path: entry.path.display().to_string(),
-            branch: entry.branch,
-            is_bare: entry.is_bare,
-            is_detached: entry.is_detached,
-            is_prunable: entry.is_prunable,
-            is_linked_worktree: canonical_path != repo_root,
-            open_workspace_id: self
-                .open_workspace_idx_for_checkout(&canonical_path)
-                .map(|idx| self.public_workspace_id(idx)),
-            label: source.repo_name.clone(),
         }
     }
 
@@ -649,6 +407,43 @@ impl App {
                 workspace: self.workspace_info(ws_idx),
             },
         });
+    }
+}
+
+fn find_worktree_entry(
+    entries: Vec<crate::worktree::ExistingWorktree>,
+    path: Option<String>,
+    branch: Option<String>,
+) -> Result<crate::worktree::ExistingWorktree, ApiFailure> {
+    if let Some(path) = path {
+        let expected = crate::worktree::canonical_or_original(&absolute_user_path(&path)?);
+        entries
+            .into_iter()
+            .find(|entry| crate::worktree::canonical_or_original(&entry.path) == expected)
+            .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree path not found"))
+    } else if let Some(branch) = branch {
+        let mut matches = entries.into_iter().filter(|entry| {
+            !entry.is_bare
+                && !entry.is_prunable
+                && !entry.is_detached
+                && entry.branch.as_deref() == Some(branch.as_str())
+        });
+        let first = matches
+            .next()
+            .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree branch not found"))?;
+        if matches.next().is_some() {
+            Err(ApiFailure::new(
+                "ambiguous_worktree_branch",
+                "multiple worktrees matched branch",
+            ))
+        } else {
+            Ok(first)
+        }
+    } else {
+        Err(ApiFailure::new(
+            "invalid_request",
+            "exactly one of path or branch is required",
+        ))
     }
 }
 
@@ -876,6 +671,343 @@ mod tests {
         app.state.active = Some(0);
         app.state.selected = 0;
         app
+    }
+
+    fn start_source_checkout_read(app: &mut App, repo: &Path) -> std::sync::mpsc::Receiver<String> {
+        let (respond_to, response) = response_channel();
+        let id = app.state.workspaces[0].id.clone();
+        assert!(app.handle_deferred_worktree_api_request(
+            Request {
+                id: "a2-read".into(),
+                method: crate::api::schema::Method::WorktreeOpen(WorktreeOpenParams {
+                    workspace_id: Some(id),
+                    path: Some(repo.display().to_string()),
+                    focus: true,
+                    ..Default::default()
+                }),
+            },
+            respond_to
+        ));
+        response
+    }
+
+    #[test]
+    fn a2_worktree_read_completion_reresolves_stable_workspace_ids() {
+        let repo = create_committed_repo("a2-read-reorder");
+        let mut app = app_with_parent(&repo);
+        let source_id = app.state.workspaces[0].id.clone();
+        app.state.workspaces.push(Workspace::test_new("unrelated"));
+        let unrelated_id = app.state.workspaces[1].id.clone();
+        let response = start_source_checkout_read(&mut app, &repo);
+        let finished = wait_for_app_event(&mut app);
+        app.state.workspaces.swap(0, 1);
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.handle_internal_event(finished);
+        let success: SuccessResponse = serde_json::from_str(&response.recv().unwrap()).unwrap();
+        let ResponseResult::WorktreeOpened {
+            workspace,
+            already_open,
+            ..
+        } = success.result
+        else {
+            panic!("not opened");
+        };
+        assert_eq!(workspace.workspace_id, source_id);
+        assert!(already_open);
+        assert_eq!(app.state.active, Some(1));
+        assert_eq!(app.state.workspaces[0].id, unrelated_id);
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+        assert!(app.state.workspaces[1].worktree_space().is_some());
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_read_rejects_closed_replaced_or_changed_sources() {
+        let repo = create_committed_repo("a2-read-stale");
+        let facts = |app: &App| {
+            app.state
+                .workspaces
+                .iter()
+                .map(|workspace| {
+                    (
+                        workspace.id.clone(),
+                        workspace.identity_cwd.clone(),
+                        workspace.worktree_space().cloned(),
+                        workspace.git_space().cloned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for change in ["closed", "replacement", "cwd", "membership", "cache"] {
+            let mut app = app_with_parent(&repo);
+            let response = start_source_checkout_read(&mut app, &repo);
+            let finished = wait_for_app_event(&mut app);
+            match change {
+                "closed" => app.state.workspaces.clear(),
+                "replacement" => {
+                    app.state.workspaces[0] = Workspace::test_new("replacement");
+                    app.state.workspaces[0].identity_cwd = repo.clone();
+                }
+                "cwd" => {
+                    app.state.workspaces[0].identity_cwd = repo.join("different");
+                    for terminal in app.state.terminals.values_mut() {
+                        terminal.cwd = repo.join("different");
+                    }
+                }
+                "membership" => {
+                    app.state.workspaces[0].worktree_space =
+                        Some(crate::workspace::WorktreeSpaceMembership {
+                            key: "different".into(),
+                            label: "other".into(),
+                            repo_root: repo.join("other"),
+                            checkout_path: repo.join("other"),
+                            is_linked_worktree: false,
+                        })
+                }
+                "cache" => {
+                    app.state.workspaces[0].cached_git_space =
+                        Some(crate::workspace::GitSpaceMetadata {
+                            key: "different".into(),
+                            checkout_key: "different".into(),
+                            repo_name: "other".into(),
+                            repo_root: repo.join("other"),
+                            is_linked_worktree: false,
+                        })
+                }
+                _ => unreachable!(),
+            }
+            let before = facts(&app);
+            app.handle_internal_event(finished);
+            let response = response.recv().unwrap();
+            let error: ErrorResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|error| panic!("{change}: {error}: {response}"));
+            assert_eq!(error.error.code, "stale_worktree_operation", "{change}");
+            assert_eq!(facts(&app), before, "{change}");
+            assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_read_spawn_failure_does_not_enqueue_into_full_owner_queue() {
+        let mut app = app_with_parent(Path::new("/not-read-on-spawn-failure"));
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        while app
+            .event_tx
+            .try_send(AppEvent::TerminalBell { pane_id, count: 1 })
+            .is_ok()
+        {}
+        let queued = app.event_rx.len();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let response =
+            start_source_checkout_read(&mut app, Path::new("/not-read-on-spawn-failure"));
+        let error: ErrorResponse = serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+        assert_eq!(error.error.code, "worktree_list_failed");
+        assert!(error
+            .error
+            .message
+            .contains("could not start worktree discovery"));
+        assert_eq!(app.event_rx.len(), queued);
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+    }
+
+    #[test]
+    fn a2_worktree_read_panic_completes_and_releases_its_slot() {
+        let repo = create_committed_repo("a2-read-panic");
+        let mut app = app_with_parent(&repo);
+        crate::worktree::test_list_gate::panic_next(&repo);
+        let response = start_source_checkout_read(&mut app, &repo);
+        let finished = wait_for_app_event(&mut app);
+        assert_eq!(app.worktree_read_slots.available_permits(), 7);
+        app.handle_internal_event(finished);
+        let error: ErrorResponse = serde_json::from_str(&response.recv().unwrap()).unwrap();
+        assert_eq!(error.error.code, "worktree_list_failed");
+        assert!(error.error.message.contains("panicked"));
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_read_admission_is_bounded_and_abandoned_results_release_slots() {
+        let repo = create_committed_repo("a2-read-bounded");
+        let mut app = app_with_parent(&repo);
+        let permits: Vec<_> = (0..8)
+            .map(|_| app.worktree_read_slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let response = start_source_checkout_read(&mut app, &repo);
+        let error: ErrorResponse = serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+        assert_eq!(error.error.code, "worktree_busy");
+        drop(permits);
+        let response = start_source_checkout_read(&mut app, &repo);
+        let finished = wait_for_app_event(&mut app);
+        assert_eq!(app.worktree_read_slots.available_permits(), 7);
+        drop(finished);
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        assert!(matches!(
+            response.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_dialog_cancellation_never_applies_a_late_read() {
+        let repo = create_committed_repo("a2-read-cancelled-dialog");
+        let mut app = app_with_parent(&repo);
+        app.state.mode = crate::app::Mode::Navigate;
+        app.open_existing_worktree_dialog(0);
+        let finished = wait_for_app_event(&mut app);
+        assert!(app.state.worktree_open.is_none());
+        app.state.mode = crate::app::Mode::Terminal;
+        app.handle_internal_event(finished);
+        assert!(app.state.worktree_open.is_none());
+        assert!(app.pending_worktree_open.is_none());
+
+        app.open_existing_worktree_dialog(0);
+        let finished = wait_for_app_event(&mut app);
+        app.handle_internal_event(finished);
+        assert!(app.state.worktree_open.is_some());
+        app.submit_worktree_open_via_api();
+        let finished = wait_for_app_event(&mut app);
+        app.handle_worktree_open_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::empty(),
+        ));
+        app.handle_internal_event(finished);
+        assert_eq!(app.state.mode, crate::app::Mode::Terminal);
+        assert!(app.state.worktree_open.is_none());
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_read_list_completion_is_render_neutral() {
+        let repo = create_committed_repo("a2-read-neutral");
+        let mut app = app_with_parent(&repo);
+        let (respond_to, response) = response_channel();
+        let source_id = app.state.workspaces[0].id.clone();
+        app.handle_deferred_worktree_api_request(
+            Request {
+                id: "read-only".into(),
+                method: crate::api::schema::Method::WorktreeList(WorktreeListParams {
+                    workspace_id: Some(source_id.clone()),
+                    ..Default::default()
+                }),
+            },
+            respond_to,
+        );
+        let event = wait_for_app_event(&mut app);
+        assert!(!app.handle_internal_event_with_render_impact(event));
+        let success: SuccessResponse = serde_json::from_str(&response.recv().unwrap()).unwrap();
+        let ResponseResult::WorktreeList { source, .. } = success.result else {
+            panic!("not listed");
+        };
+        assert_eq!(source.source_workspace_id, Some(source_id));
+        assert!(app.state.workspaces[0].worktree_space().is_none());
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_read_preserves_api_and_picker_membership_precedence() {
+        let repo = create_committed_repo("a2-read-membership");
+        let checkout = unique_temp_path("a2-read-membership-checkout");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "a2-read",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let mut app = app_with_parent(&repo);
+        let mut child = Workspace::test_new("child");
+        child.identity_cwd = checkout.clone();
+        child.worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
+            key: "other".into(),
+            label: "other".into(),
+            repo_root: repo.clone(),
+            checkout_path: repo.join("elsewhere"),
+            is_linked_worktree: true,
+        });
+        let child_id = child.id.clone();
+        app.state.workspaces.push(child);
+        let request = Request {
+            id: "membership".into(),
+            method: crate::api::schema::Method::WorktreeList(WorktreeListParams {
+                workspace_id: Some(app.state.workspaces[0].id.clone()),
+                ..Default::default()
+            }),
+        };
+        let success: SuccessResponse =
+            serde_json::from_str(&run_deferred_api_request(&mut app, request)).unwrap();
+        let ResponseResult::WorktreeList { worktrees, .. } = success.result else {
+            panic!("not listed");
+        };
+        let path = checkout.display().to_string();
+        assert_eq!(
+            worktrees
+                .iter()
+                .find(|worktree| worktree.path == path)
+                .unwrap()
+                .open_workspace_id
+                .as_ref(),
+            Some(&child_id)
+        );
+
+        app.open_existing_worktree_dialog(0);
+        let event = wait_for_app_event(&mut app);
+        app.handle_internal_event(event);
+        let picker = app.state.worktree_open.as_ref().unwrap();
+        assert_eq!(
+            picker
+                .entries
+                .iter()
+                .find(|entry| entry.path == checkout)
+                .unwrap()
+                .already_open_ws_idx,
+            None
+        );
+        run_git(
+            &repo,
+            &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a2_worktree_dialog_keeps_the_linked_cache_refusal() {
+        let repo = create_committed_repo("a2-read-linked-cache");
+        let mut app = app_with_parent(&repo);
+        let mut space = crate::workspace::git_space_metadata(&repo).unwrap();
+        app.state.workspaces[0].worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
+            key: space.key.clone(),
+            label: space.repo_name.clone(),
+            repo_root: repo.clone(),
+            checkout_path: repo.clone(),
+            is_linked_worktree: false,
+        });
+        space.is_linked_worktree = true;
+        app.state.workspaces[0].cached_git_space = Some(space);
+        app.open_existing_worktree_dialog(0);
+        let event = wait_for_app_event(&mut app);
+        app.handle_internal_event(event);
+        assert!(app.state.worktree_open.is_none());
+        assert_eq!(
+            app.state.config_diagnostic.as_deref(),
+            Some("New and open worktree actions start from the repo parent workspace.")
+        );
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[tokio::test]
@@ -1391,6 +1523,14 @@ mod tests {
         assert!(!already_open);
         assert_eq!(workspace.label, "source checkout");
         assert_eq!(app.state.workspaces.len(), 1);
+        assert_eq!(
+            app.state.workspaces[0].git_space(),
+            crate::workspace::git_space_metadata(&repo).as_ref()
+        );
+        assert_eq!(
+            app.state.workspaces[0].cached_git_branch,
+            crate::workspace::git_branch(&repo)
+        );
         assert!(event_hub.events_after(0).iter().any(|(_, event)| {
             matches!(
                 &event.data,
