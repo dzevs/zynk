@@ -17,6 +17,10 @@
 
 **Fixed**
 
+- Pi detects bordered and plain working spinners; Copilot recognizes its live waiting-agent row.
+  Cline and Kiro use current prompt/dialog controls, and Grok handles custom or absent OSC signals.
+  Antigravity recognizes live dialogs and turn controls; background task counts alone are idle
+  for Antigravity and Grok. Detection still grants no identity or receipt authority.
 - Cline detection accepts its `.cline` native launcher and Node wrapper when the runtime comm
   is `MainThread`; unrelated arguments/eval text still cannot identify an agent.
 - Codex screen detection handles live composers/sparkles, queued follow-ups, remapped interrupt

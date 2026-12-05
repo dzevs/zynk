@@ -9068,3 +9068,23 @@ fixtures; no real installed Cline session is claimed. CHANGELOG and SPEC record
 the approved recognition. Modified upstream paths already carry notices and
 NOTICE entries; hook classes, receipt authority, process observation bounds,
 resume allowlists and dependencies are unchanged.
+
+A2 baseline, remaining bundled screen rules (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D4: adapt `7fe5a7cd`, the remaining Pi hunk
+of `07e3840b`, `2290257a`, the remaining Cline hunk of `f3cbe03f`, `a3a1c94e`,
+`7df919d0` and `fabcab10`. Pi recognizes bordered/plain spinners; Copilot uses
+the current waiting-agent row; Cline distinguishes inline approval/question,
+composer and active-turn controls. Kiro receives bounded live controls and OSC,
+with narrowly bounded legacy boxed-prompt/approval rules retained for fork
+compatibility. Grok custom titles need spinner/progress evidence and current
+cancel controls override idle OSC. Antigravity receives current dialogs and
+turn controls. The later approved fabcab10 removes task-count-only working
+evidence for both Grok and Antigravity; the three older assertions are updated
+to this explicit decision rather than excluded. The existing Pi source alias
+remains zynk:pi, and manifest versions/dates are fork-owned 2026.12.05.1.
+Eight shared red-first cases cover all seven rows, with stale/quoted/control
+negatives. Native and Linux manifest cohorts retain the older Kiro contract.
+CHANGELOG and SPEC describe the effects. The new test module and newly modified
+manifests carry notices and NOTICE entries. No identity/receipt classification,
+hook asset, observation interval, automatic fetch, public limit or dependency
+change is introduced.

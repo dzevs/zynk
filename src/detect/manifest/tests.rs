@@ -4,6 +4,7 @@ use super::*;
 
 mod a2_claude;
 mod a2_codex;
+mod a2_remaining;
 
 fn remote_manifest(version: &str, state: &str, contains: &str) -> String {
     format!(
@@ -590,21 +591,15 @@ fn maki_manifest_detects_idle_working_and_blocked_states() {
 }
 
 #[test]
-fn antigravity_background_task_chip_is_working_without_the_tasks_hint() {
-    // The `/tasks` slash-command hint left the background-task status row
-    // (upstream #755), so a rule anchored on that literal stopped matching and
-    // a pane waiting on background work read as idle. The chip itself is the
-    // anchor now.
+fn antigravity_background_task_chip_alone_is_idle() {
+    // Approved fabcab10: task counts describe background work, not a live turn.
     let waiting = explain(
         Agent::Antigravity,
         "Wrote src/lib.rs\n\n\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\n\u{2502} > Ask Antigravity \u{2502}\n\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}\ngemini-3-pro \u{b7} 2 tasks \u{b7} ctrl-c quit",
     );
-    assert_eq!(waiting.state, AgentState::Working);
-    assert!(waiting.visible_working);
-    assert_eq!(
-        waiting.matched_rule.as_ref().map(|rule| rule.id.as_str()),
-        Some("background_tasks_working")
-    );
+    assert_eq!(waiting.state, AgentState::Idle);
+    assert!(!waiting.visible_working);
+    assert!(waiting.matched_rule.is_none());
 
     // Same footer with no chip: nothing to wait on, so nothing matches.
     let no_chip = explain(
@@ -614,8 +609,7 @@ fn antigravity_background_task_chip_is_working_without_the_tasks_hint() {
     assert!(!no_chip.visible_working);
     assert!(no_chip.matched_rule.is_none());
 
-    // The rule reads `bottom_non_empty_lines(5)`, so a chip left behind in
-    // scrollback above five newer lines is stale evidence and must not match.
+    // A chip in retained output is not evidence of a live turn either.
     let stale_chip = explain(
         Agent::Antigravity,
         "gemini-3-pro \u{b7} 2 tasks \u{b7} ctrl-c quit\nRead src/a.rs\nRead src/b.rs\n\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\n\u{2502} > Ask Antigravity \u{2502}\n\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}",
@@ -2057,7 +2051,15 @@ fn grok_prompt_hints_are_idle_only_without_a_cancel_hint() {
         "Running npm test\n\nCtrl+c:cancel \u{2502} Ctrl+.:shortcuts",
     );
     assert!(!cancelable.visible_idle);
-    assert!(cancelable.matched_rule.is_none());
+    assert!(cancelable.visible_working);
+    assert_eq!(cancelable.state, AgentState::Working);
+    assert_eq!(
+        cancelable
+            .matched_rule
+            .as_ref()
+            .map(|rule| rule.id.as_str()),
+        Some("esc_cancel_hints_working")
+    );
 }
 
 #[test]
@@ -2169,21 +2171,15 @@ fn grok_screen_blockers_outrank_the_generic_non_idle_title() {
 }
 
 #[test]
-fn grok_background_work_chip_is_working_from_the_pinned_top_row() {
-    // `99760f77`: Grok clears both OSC signals while background work runs, so
-    // the animated task-count chip in the first non-empty row of pinned
-    // chrome is the only remaining evidence -- which is what the engine-3
-    // `top_non_empty_lines(1)` region exists to address.
+fn grok_background_work_chip_alone_is_idle() {
+    // Approved fabcab10: a background count alone does not identify a live turn.
     let running = explain(
         Agent::Grok,
         "\u{2e2c} 2 \u{2502} grok 0.2.101\n\nWrote src/lib.rs\n",
     );
-    assert_eq!(running.state, AgentState::Working);
-    assert_eq!(
-        running.matched_rule.as_ref().map(|rule| rule.id.as_str()),
-        Some("background_work_chip_working")
-    );
-    assert!(running.visible_working);
+    assert_eq!(running.state, AgentState::Idle);
+    assert!(running.matched_rule.is_none());
+    assert!(!running.visible_working);
 
     // The count is the chip: zero running tasks is not background work.
     let zero = explain(

@@ -1006,6 +1006,14 @@ all three tab labels after the prompt. Startup update choosers require paired li
 trust dialogs remain inside the top-20-line region. The known-agent Idle fallback, PTY/hook arbitration,
 transcript-viewer skip, probe cadence, exact-process argv and receipt classes remain unchanged.
 
+Pi recognizes bordered and plain working spinners as well as its literal form. Copilot's current
+waiting-agent status row is working. Cline's inline dialogs and composer override its working
+fallback. Kiro uses bounded live controls and OSC evidence while retaining the fork's legacy boxed
+prompt/approval grammar. Grok's custom titles require activity evidence and visible cancel controls
+outrank idle OSC; Antigravity uses live permission/question/trust controls and current turn markers.
+Background task counts alone are idle for both Grok and Antigravity. Stale and quoted output remains
+non-authoritative; these corrections change neither identity nor receipt classes or probe intervals.
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the
