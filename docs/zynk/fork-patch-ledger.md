@@ -9269,3 +9269,16 @@ controls and the existing role/payload tests remain. The paired version 14
 markers/constants already bumped in this unreleased milestone stay in parity.
 No config registration, dependency, process/identity classification, wire,
 snapshot or database change is included. Modified paths retain their notices.
+
+A2 baseline, OpenCode V2 bundled entrypoint (IMPLEMENTED / PENDING VERIFICATION),
+under operator D5 and `fb5525fc`: add the dependency-free tui.js wrapper that
+re-exports the existing pane-local asset from its V2 installed directory layout.
+Keep its version marker at the already-bumped unreleased paired version 14;
+the Rust parity table includes the third asset. A Bun test copies the actual
+wrapper and actual TUI into the installed relative layout and imports both
+SDK entries, rather than replacing either with a test implementation. It is
+red without the wrapper on Linux and Darwin. The following separate core
+increment owns CLI registration, publication and status/uninstall wiring;
+this asset-only increment does not yet install or register the wrapper.
+The new inherited file carries its modified notice and NOTICE entry. No
+dependency, hook trust, receipt class, timeout or public schema change.

@@ -2932,11 +2932,15 @@ fn bundled_integration_asset_versions_match_expected_versions() {
             OPENCODE_PLUGIN_ASSET,
             OPENCODE_INTEGRATION_VERSION,
         ),
-        // opencode installs TWO artifacts and versions them together, so both
-        // markers have to move with the one const.
+        // OpenCode server, V1 TUI and V2 directory entry share one version.
         (
             "opencode_tui",
             OPENCODE_TUI_PLUGIN_ASSET,
+            OPENCODE_INTEGRATION_VERSION,
+        ),
+        (
+            "opencode_tui_v2",
+            include_str!("assets/opencode/tui.js"),
             OPENCODE_INTEGRATION_VERSION,
         ),
         ("kilo", KILO_PLUGIN_ASSET, KILO_INTEGRATION_VERSION),

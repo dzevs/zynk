@@ -180,6 +180,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/assets/opencode/zynk-agent-state.js
 - src/integration/assets/opencode/zynk-agent-state.test.ts
 - src/integration/assets/opencode/zynk-tui-session.js
+- src/integration/assets/opencode/tui.js
 - src/integration/assets/opencode/zynk-tui-session.test.ts
 - src/integration/assets/pi/zynk-agent-state.test.ts
 - src/integration/assets/pi/zynk-agent-state.ts

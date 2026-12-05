@@ -2,6 +2,10 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { mockAuthorityHelperThroughSocketSink } from "../authority.mock";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const requests: unknown[] = [];
 const activeDisposers: Array<() => void> = [];
@@ -160,6 +164,23 @@ function waitForNextRequest(): Promise<void> {
 function waitForStateReport(): Promise<void> {
   return new Promise((resolve) => stateWaiters.push(resolve));
 }
+
+test("bundled V2 directory entrypoint loads the actual shared TUI asset", async () => {
+  const root = mkdtempSync(join(tmpdir(), "zynk-opencode-v2-"));
+  try {
+    const plugin = join(root, "zynk-opencode");
+    mkdirSync(plugin);
+    copyFileSync(fileURLToPath(new URL("./zynk-tui-session.js", import.meta.url)), join(root, "zynk-tui-session.js"));
+    const wrapper = join(plugin, "tui.js");
+    copyFileSync(fileURLToPath(new URL("./tui.js", import.meta.url)), wrapper);
+    const { default: entry } = await import(wrapper);
+    expect(entry.id).toBe("zynk.opencode.session-selection");
+    expect(entry.tui).toBeFunction();
+    expect(entry.setup).toBeFunction();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("reports a root session when only the local route changes", async () => {
   const plugin = await loadPlugin();
