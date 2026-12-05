@@ -9485,3 +9485,19 @@ calls now drive the same deferred implementation, rather than a second legacy
 handler. Deterministic held-discovery input evidence, stale/reorder cases,
 launch/panic/drop cleanup and native parity cover the changed read path; create
 and remove retain their separate existing semantics.
+
+A2 test-only adaptations for `7201907b`, `0d5d6f1f` and `5608de06`
+(IMPLEMENTED / PENDING VERIFICATION): add synthetic engine-rule tests for
+independent OSC inputs/priority, neutral skip rules and structural regions;
+isolate the known-agent no-match assertion from bundled-manifest policy.
+Keep every existing bundled/fork screen regression and AGENTS.md unchanged.
+The fork has no upstream shell-is-idle API; cover the applicable PTY fixture
+contract with a real interactive shell, foreground cat and cooperative EOF,
+observing the owned group before each transition rather than interrupting a
+fork/exec window. Always close the held master and reap the owned child before
+asserting its observations. For shell-hook payload fixtures, accept until the
+owned hook has exited, then check the final queued connection before stopping;
+remove the unrelated 700 ms silence window and keep a 700 ms per-stream I/O
+cap. No product timeout, hook deadline, retry, authority, detection rule, test
+selection or process census changes. These are fixture/coverage adaptations,
+not product fixes or proof of native Mach authority.

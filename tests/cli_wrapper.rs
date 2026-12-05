@@ -1319,6 +1319,9 @@ fn run_shell_hook_with_env(
     let socket_path = base.join("zynk.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
 
+    let hook_exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_hook_exited = hook_exited.clone();
+
     // This fixture tests hook payload/filtering, not kernel caller authority.
     // Native Mach authority is exercised by the real-pane shell-asset cohort.
     #[cfg(target_os = "macos")]
@@ -1352,17 +1355,18 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
 
     let server = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(700);
-        while Instant::now() < deadline {
+        loop {
+            // Accept once more after exit so a final queued report is not lost.
+            let exited = server_hook_exited.load(std::sync::atomic::Ordering::Acquire);
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    stream.set_read_timeout(Some(remaining)).unwrap();
-                    stream.set_write_timeout(Some(remaining)).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(700)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_millis(700)))
+                        .unwrap();
                     let mut line = String::new();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     reader.read_line(&mut line).unwrap();
@@ -1373,13 +1377,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     let _ = stream.flush();
                     return Some(line);
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && exited => return None,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => panic!("accept failed: {err}"),
             }
         }
-        None
     });
 
     let hook_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(asset_path);
@@ -1405,7 +1409,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
     stdin.write_all(hook_input.as_bytes()).unwrap();
     drop(stdin);
 
-    let output = child.wait_with_output().unwrap();
+    let output = child.wait_with_output();
+    hook_exited.store(true, std::sync::atomic::Ordering::Release);
+    let output = output.unwrap();
     assert!(
         output.status.success(),
         "hook failed: status={:?} stderr={} stdout={}",

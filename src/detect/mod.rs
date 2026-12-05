@@ -1998,6 +1998,60 @@ mod tests {
     }
 
     #[test]
+    fn a2_interactive_shell_returns_to_its_foreground_group_after_eof() {
+        use std::io::Write;
+
+        let pair = open_test_pty();
+        let mut child = pair
+            .slave
+            .spawn_command(portable_pty::CommandBuilder::new("/bin/sh"))
+            .unwrap();
+        drop(pair.slave);
+        let pid = child.process_id().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let wait_for = |busy: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let job = foreground_job(pid);
+                if job.as_ref().is_some_and(|job| {
+                    if busy {
+                        job.process_group_id != pid
+                            && job.processes.iter().any(|process| process.name == "cat")
+                    } else {
+                        job.process_group_id == pid
+                    }
+                }) {
+                    return Ok(job.unwrap());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("foreground busy={busy}, last observation: {job:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let observed = (|| {
+            let initial = wait_for(false)?;
+            writer
+                .write_all(b"/bin/cat\n")
+                .map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())?;
+            let busy = wait_for(true)?;
+            // EOF ends the owned command without the fork/exec SIGINT race.
+            writer.write_all(&[4]).map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())?;
+            let idle = wait_for(false)?;
+            Ok::<_, String>([initial, busy, idle])
+        })();
+        drop(writer);
+        drop(pair.master);
+        child.kill().ok();
+        child.wait().ok();
+        for job in observed.expect("interactive shell/command transitions") {
+            assert_eq!(identify_agent_in_job(&job), None, "{job:?}");
+        }
+    }
+
+    #[test]
     fn foreground_job_detects_agent_behind_shell_wrapper() {
         use portable_pty::CommandBuilder;
 
