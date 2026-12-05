@@ -9347,3 +9347,25 @@ verify uid/gid/full mode before accepting the staging file; preflight uses
 the same verifier. Keep access metadata preparation before any content.
 This completes the already-approved mode-preservation contract, without a
 new config policy, dependency, authority change or timeout.
+
+A2 baseline, Git worker launch and panic completion (IMPLEMENTED / PENDING
+VERIFICATION), under operator D21, the applicable `3d9d2b18` Git hunk and
+the program's Git-refresh panic follow-up: launch through the existing fallible
+named-worker helper. A refused spawn completes failure state directly on the
+app owner, never sending into its possibly full event queue or running Git
+synchronously. Catch an unwinding worker panic with owned, unwind-safe job
+inputs, and send an internal failure completion through the existing bounded
+channel. On either failure clear in-flight state, preserve requested identity
+and the prior discovery timestamp, and retain a one-shot retry at the existing
+refresh interval even if the sidebar consumer has disappeared. Pending changes
+that arrived during the failed job are covered by that retry, not a busy loop.
+Successful output, deduplication, discovery intervals, demand and render behavior
+are unchanged. The new failure event and retry bit are App runtime-only data,
+not JSON, wire, database, snapshot or handoff fields. Tests use the real launch
+and app-completion path with injected spawn failure/panic, a full single-slot
+queue, controlled ownership and joined workers; no Git command runs in those
+fault fixtures. Existing actual-Git/cache/no-consumer tests remain in the cohort.
+The callback parameter only replaces owned Git work in tests; production passes
+the original refresh function. Aborting panics are not claimed recoverable.
+No platform, plugin, updater, identity, interval, dependency or lock change is
+included. Other D21 sites remain separate increments, not implicitly complete.

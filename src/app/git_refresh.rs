@@ -36,12 +36,31 @@ struct WorkspaceGitRefreshOutput {
 
 impl App {
     pub(crate) fn start_git_status_refresh_if_due(&mut self, now: Instant) {
-        let Some(deadline) = self.git_refresh_deadline() else {
-            return;
-        };
+        let _ = self.start_git_status_refresh_with(
+            now,
+            refresh_workspace_git_statuses_with_cache_and_demand,
+        );
+    }
+
+    fn start_git_status_refresh_with<F>(
+        &mut self,
+        now: Instant,
+        refresh: F,
+    ) -> Option<std::thread::JoinHandle<()>>
+    where
+        F: FnOnce(
+                Vec<WorkspaceGitRefreshItem>,
+                &HashMap<PathBuf, GitStatusCacheEntry>,
+                GitStatusRefreshDemand,
+            ) -> WorkspaceGitRefreshOutput
+            + Send
+            + std::panic::UnwindSafe
+            + 'static,
+    {
+        let deadline = self.git_refresh_deadline()?;
 
         if now < deadline {
-            return;
+            return None;
         }
 
         let refresh_repo_discovery = self.git_identity_refresh_requested
@@ -52,28 +71,57 @@ impl App {
         if workspaces.is_empty() {
             self.last_git_remote_status_refresh = now;
             self.git_identity_refresh_requested = false;
-            return;
+            self.git_refresh_retry_pending = false;
+            return None;
         }
 
-        self.git_refresh_in_flight = true;
         let event_tx = self.event_tx.clone();
         let cache = self.git_status_cache.clone();
+        let identity_refresh_requested = self.git_identity_refresh_requested;
+        let previous_repo_discovery_refresh = self.last_git_repo_discovery_refresh;
         let mut demand = self.git_refresh_demand();
         if self.git_identity_refresh_requested {
             demand.branch = true;
         }
-        self.git_identity_refresh_requested = false;
-        if refresh_repo_discovery {
-            self.last_git_repo_discovery_refresh = now;
-        }
-        std::thread::spawn(move || {
-            let output =
-                refresh_workspace_git_statuses_with_cache_and_demand(workspaces, &cache, demand);
-            let _ = event_tx.blocking_send(AppEvent::GitStatusRefreshed {
-                results: output.results,
-                cache_updates: output.cache_updates,
-            });
+        let spawned = crate::thread_spawn::spawn_named("zynk-git-refresh", move || {
+            let completed = match std::panic::catch_unwind(|| refresh(workspaces, &cache, demand)) {
+                Ok(output) => AppEvent::GitStatusRefreshed {
+                    results: output.results,
+                    cache_updates: output.cache_updates,
+                },
+                Err(_) => {
+                    tracing::warn!(
+                        "git refresh worker panicked; retrying after the normal interval"
+                    );
+                    AppEvent::GitStatusRefreshFailed {
+                        previous_repo_discovery_refresh,
+                        identity_refresh_requested,
+                    }
+                }
+            };
+            let _ = event_tx.blocking_send(completed);
         });
+        match spawned {
+            Ok(worker) => {
+                self.git_refresh_in_flight = true;
+                self.git_refresh_retry_pending = false;
+                self.git_identity_refresh_requested = false;
+                if refresh_repo_discovery {
+                    self.last_git_repo_discovery_refresh = now;
+                }
+                Some(worker)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to spawn git refresh worker; retrying after the normal interval");
+                // The app owns this call: never send into its potentially full queue.
+                self.handle_git_status_refresh_failed(
+                    previous_repo_discovery_refresh,
+                    identity_refresh_requested,
+                    now,
+                );
+                None
+            }
+        }
     }
 
     pub(crate) fn request_git_identity_refresh(&mut self, now: Instant) {
@@ -97,7 +145,9 @@ impl App {
     pub(crate) fn git_refresh_deadline(&self) -> Option<Instant> {
         (!self.git_refresh_in_flight
             && !self.state.workspaces.is_empty()
-            && (self.git_identity_refresh_requested || !self.git_refresh_demand().is_empty()))
+            && (self.git_identity_refresh_requested
+                || self.git_refresh_retry_pending
+                || !self.git_refresh_demand().is_empty()))
         .then_some(self.last_git_remote_status_refresh + GIT_REMOTE_STATUS_REFRESH_INTERVAL)
     }
 
@@ -210,6 +260,152 @@ fn refresh_workspace_git_statuses_with_cache_and_demand(
 mod tests {
     use super::*;
     use crate::workspace::Workspace;
+
+    fn a2_retry_app() -> App {
+        let mut config = crate::config::Config::default();
+        config.ui.sidebar.spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+        let mut app = test_app(&config);
+        let mut workspace = Workspace::test_new("worker-failure");
+        workspace.tabs.clear();
+        app.state.workspaces.push(workspace);
+        (app.event_tx, app.event_rx) = tokio::sync::mpsc::channel(1);
+        app
+    }
+
+    fn a2_empty_output() -> WorkspaceGitRefreshOutput {
+        WorkspaceGitRefreshOutput {
+            results: Vec::new(),
+            cache_updates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a2_git_spawn_failure_retains_startup_work_with_a_full_event_queue() {
+        let mut app = a2_retry_app();
+        let now = Instant::now();
+        app.request_git_identity_refresh(now);
+        let previous_discovery = app.last_git_repo_discovery_refresh;
+        app.event_tx
+            .try_send(AppEvent::TerminalBell {
+                pane_id: crate::layout::PaneId::alloc(),
+                count: 7,
+            })
+            .unwrap();
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_called = called.clone();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let worker = app.start_git_status_refresh_with(now, move |_, _, _| {
+            worker_called.store(true, std::sync::atomic::Ordering::SeqCst);
+            a2_empty_output()
+        });
+        crate::thread_spawn::test_hook::fail_next_spawns(0);
+        assert!(matches!(
+            app.event_rx.try_recv(),
+            Ok(AppEvent::TerminalBell { count: 7, .. })
+        ));
+        if let Some(worker) = worker {
+            worker.join().unwrap();
+        }
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!app.git_refresh_in_flight);
+        assert!(app.git_identity_refresh_requested);
+        assert_eq!(app.last_git_repo_discovery_refresh, previous_discovery);
+        let retry_at = now + GIT_REMOTE_STATUS_REFRESH_INTERVAL;
+        assert_eq!(app.git_refresh_deadline(), Some(retry_at));
+        assert!(app
+            .start_git_status_refresh_with(now, |_, _, _| panic!("early retry"))
+            .is_none());
+        assert!(app.event_rx.try_recv().is_err());
+
+        let retry = app
+            .start_git_status_refresh_with(retry_at, |items, _, demand| {
+                assert_eq!(items.len(), 1);
+                assert!(items[0].cache_key_hint.is_none());
+                assert!(demand.branch);
+                a2_empty_output()
+            })
+            .unwrap();
+        retry.join().unwrap();
+        let completed = app.event_rx.try_recv().unwrap();
+        assert!(!app.handle_internal_event_with_render_impact(completed));
+        assert!(!app.git_refresh_in_flight);
+        assert!(!app.git_identity_refresh_requested);
+        assert_eq!(app.git_refresh_deadline(), None);
+    }
+
+    #[test]
+    fn a2_git_panic_completes_and_preserves_pending_work_with_a_full_event_queue() {
+        let mut app = a2_retry_app();
+        let now = Instant::now();
+        app.request_git_identity_refresh(now);
+        let previous_discovery = app.last_git_repo_discovery_refresh;
+        app.event_tx
+            .try_send(AppEvent::TerminalBell {
+                pane_id: crate::layout::PaneId::alloc(),
+                count: 9,
+            })
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = app
+            .start_git_status_refresh_with(now, move |_, _, _| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                panic!("injected Git worker panic");
+            })
+            .unwrap();
+        entered_rx.recv().unwrap();
+        assert!(app.git_refresh_in_flight);
+        app.request_git_identity_refresh(now);
+        assert!(app.git_refresh_due_after_in_flight);
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            app.event_rx.try_recv(),
+            Ok(AppEvent::TerminalBell { count: 9, .. })
+        ));
+        assert!(worker.join().is_ok(), "panic escaped without completion");
+        let completed = app.event_rx.try_recv().expect("missing failure completion");
+        let before_completion = Instant::now();
+        assert!(!app.handle_internal_event_with_render_impact(completed));
+        let after_completion = Instant::now();
+        assert!(!app.git_refresh_in_flight);
+        assert!(app.git_identity_refresh_requested);
+        assert!(!app.git_refresh_due_after_in_flight);
+        assert_eq!(app.last_git_repo_discovery_refresh, previous_discovery);
+        let retry_at = app.git_refresh_deadline().expect("lost pending work");
+        assert!(retry_at >= before_completion + GIT_REMOTE_STATUS_REFRESH_INTERVAL);
+        assert!(retry_at <= after_completion + GIT_REMOTE_STATUS_REFRESH_INTERVAL);
+        assert!(app
+            .start_git_status_refresh_with(after_completion, |_, _, _| panic!("early retry"))
+            .is_none());
+    }
+
+    #[test]
+    fn a2_git_failed_periodic_refresh_retries_once_after_its_consumer_disappears() {
+        let mut app = a2_retry_app();
+        app.state.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Branch]];
+        let now = Instant::now();
+        app.mark_git_status_refresh_due(now);
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        assert!(app
+            .start_git_status_refresh_with(now, |_, _, _| panic!("failed spawn ran work"))
+            .is_none());
+        assert!(!app.git_identity_refresh_requested);
+        app.state.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+        let retry_at = now + GIT_REMOTE_STATUS_REFRESH_INTERVAL;
+        assert_eq!(app.git_refresh_deadline(), Some(retry_at));
+        let worker = app
+            .start_git_status_refresh_with(retry_at, |_, _, demand| {
+                assert!(demand.is_empty());
+                a2_empty_output()
+            })
+            .unwrap();
+        worker.join().unwrap();
+        let completed = app.event_rx.try_recv().unwrap();
+        app.handle_internal_event(completed);
+        assert!(!app.git_refresh_in_flight);
+        assert_eq!(app.git_refresh_deadline(), None);
+    }
 
     #[test]
     fn m828d2_live_row_changes_recompute_git_demand_without_replacing_workers() {

@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Git refresh recovers from a refused worker launch or an unwinding worker panic, clearing
+  in-flight state without dropping pending discovery. Failed work retries at the existing interval,
+  including headless startup; a full event queue cannot force synchronous Git work in the app loop.
 - Integration config updates stage exact bytes in exclusively created `.zynk-config-*.tmp`
   files beside the resolved target, preserving owner, permissions, ACLs, xattrs and supported
   symlinks before atomic replacement. Failed writes keep the last-good file; unsupported targets

@@ -157,6 +157,11 @@ pub enum AppEvent {
         results: Vec<WorkspaceGitStatus>,
         cache_updates: Vec<(std::path::PathBuf, GitStatusCacheEntry)>,
     },
+    /// A failed worker retains its work for the normal refresh interval.
+    GitStatusRefreshFailed {
+        previous_repo_discovery_refresh: Instant,
+        identity_refresh_requested: bool,
+    },
     /// A configured tab bar status command finished.
     TabBarCommandFinished {
         generation: u64,

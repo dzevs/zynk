@@ -85,6 +85,17 @@ impl App {
                 results,
                 cache_updates,
             } => self.handle_git_status_refreshed(results, cache_updates),
+            AppEvent::GitStatusRefreshFailed {
+                previous_repo_discovery_refresh,
+                identity_refresh_requested,
+            } => {
+                self.handle_git_status_refresh_failed(
+                    previous_repo_discovery_refresh,
+                    identity_refresh_requested,
+                    Instant::now(),
+                );
+                false
+            }
             AppEvent::TabBarCommandFinished {
                 generation,
                 segment_index,
@@ -107,6 +118,7 @@ impl App {
         cache_updates: Vec<(std::path::PathBuf, crate::workspace::GitStatusCacheEntry)>,
     ) -> bool {
         self.git_refresh_in_flight = false;
+        self.git_refresh_retry_pending = false;
         for (key, entry) in cache_updates {
             self.git_status_cache.insert(key, entry);
         }
@@ -126,7 +138,34 @@ impl App {
         changed
     }
 
+    pub(super) fn handle_git_status_refresh_failed(
+        &mut self,
+        previous_repo_discovery_refresh: Instant,
+        identity_refresh_requested: bool,
+        now: Instant,
+    ) {
+        self.git_refresh_in_flight = false;
+        self.git_refresh_retry_pending = true;
+        self.git_identity_refresh_requested |= identity_refresh_requested;
+        self.git_refresh_due_after_in_flight = false;
+        self.last_git_repo_discovery_refresh = previous_repo_discovery_refresh;
+        self.last_git_remote_status_refresh = now;
+    }
+
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {
+        if let AppEvent::GitStatusRefreshFailed {
+            previous_repo_discovery_refresh,
+            identity_refresh_requested,
+        } = ev
+        {
+            self.handle_git_status_refresh_failed(
+                previous_repo_discovery_refresh,
+                identity_refresh_requested,
+                Instant::now(),
+            );
+            return;
+        }
+
         if let AppEvent::TerminalBell { count, .. } = ev {
             if let Err(err) =
                 crate::terminal_effects::write_terminal_bells(&mut std::io::stdout(), count)

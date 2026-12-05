@@ -2988,6 +2988,7 @@ impl AppState {
                 Vec::new()
             }
             AppEvent::WorktreeAddFinished(_) => Vec::new(),
+            AppEvent::GitStatusRefreshFailed { .. } => Vec::new(),
             AppEvent::WorktreeRemoveFinished(_) => Vec::new(),
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
