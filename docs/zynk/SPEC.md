@@ -1048,7 +1048,7 @@ Muse recognizes its exact launch aliases and versioned binaries; its paired live
 approval/questions from transcript text and retain state through user-opened menus. Interactive Letta
 entrypoints exclude batch commands and use live OSC/status controls rather than retained spinners.
 Both have optional per-agent sound overrides. These additions do not change hook authority classes;
-Letta integration and known-binary resume are a separate approved slice, not detection-derived identity.
+Letta integration and known-binary resume are independent of detection-derived identity.
 Cline also recognizes the `.cline` native alias and a Cline Node script behind a runtime comm such
 as `MainThread`. Incidental arguments, eval text and unrelated script names remain unrecognized;
 leader-first selection still supplies that exact process's argv.
@@ -1142,6 +1142,30 @@ migration and reports that a V2 start and explicit reinstall are needed. The sta
 When cli.json exists, current status also requires its registration and current bundled wrapper.
 Uninstall attempts valid siblings even if another config is invalid, removes only the managed
 wrapper and entries, and removes the wrapper directory only if empty. Unrelated files remain.
+
+### Letta SessionStart integration
+
+Explicit `integration install letta` installs a versioned, quiet SessionStart command with a
+10000 ms host timeout. Install, status and uninstall use an absolute, trimmed `LETTA_CONFIG_DIR`
+when nonempty, otherwise `~/.letta`; Letta's `LETTA_HOME` changes state storage, not settings.
+Installation preserves unrelated hooks and preferences and uses the existing protected config
+publication, including supported symlinks and hard-link refusal. A final managed-asset publication
+failure restores the prior settings or prior absence, reporting a rollback failure explicitly.
+The two files are not a crash transaction and private staging can remain after a crash.
+
+Only the explicit `letta` integration target is added; all existing wire IDs and ordinary request
+and response shapes remain unchanged. An old server rejects that new target with typed
+`invalid_request`, without a protocol bump or unsolicited new-target response.
+
+The silent shipped hook reads at most 1 MiB of JSON and reports only a validated session selector.
+Selectors are ASCII alphanumeric-led components containing only letters, digits, underscore, dot
+and dash, at most 512 bytes in total. A conversation selects known argv `letta --conversation ID`;
+`default:AGENT` selects `letta --conversation default --agent AGENT`. Bare `default`, empty or
+malformed selectors refuse at report, snapshot and resume boundaries. Reported commands/flags are
+ignored. Darwin uses only the existing pane-descendant helper with 500/1500 ms parent bounds; Linux
+uses the CLI's Unix route. No shipped receipt is emitted and no new receipt-capable or lifecycle
+class is installed: a fresh session may identify its pane for whoami/who and save/restore, while
+receipt admission remains `receiver_identity_unverified` and stored delivery remains submitted.
 
 ### Worktree removal retry
 

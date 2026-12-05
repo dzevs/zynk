@@ -528,7 +528,7 @@ does not identify an agent or grant pane authority.
 
 Detected but not fully tested: gemini CLI, cline. For agents outside the list, zynk still works as a terminal
 multiplexer; custom integrations can report agent labels over the socket API. Install official integrations
-with `zynk integration install <agent>` (`claude`, `codex`, `copilot`, `droid`, `pi`, `opencode`, and more).
+with `zynk integration install <agent>` (`claude`, `codex`, `copilot`, `droid`, `pi`, `opencode`, `letta`, and more).
 
 Zynk-managed Codex requires Codex CLI 0.157.1 or newer and always starts or resumes it with `--no-daemon`.
 That keeps each hook reporter inside the pane that owns its session. Manual Codex launches intended to report

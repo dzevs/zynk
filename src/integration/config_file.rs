@@ -72,6 +72,11 @@ pub(super) fn write_config(path: &Path, contents: impl AsRef<[u8]>) -> io::Resul
     Replacement::prepare(path, contents.as_ref())?.commit()
 }
 
+// Undo a new configuration publication without removing a supported symbolic link.
+pub(super) fn remove_config_target(path: &Path) -> io::Result<()> {
+    fs::remove_file(resolve_target(path)?)
+}
+
 struct Replacement {
     target: PathBuf,
     temporary: tempfile::NamedTempFile,

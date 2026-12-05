@@ -32,6 +32,7 @@ pub enum IntegrationTarget {
     Mastracode,
     AntigravityCli,
     Grok,
+    Letta,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -73,6 +74,7 @@ mod tests {
             (IntegrationTarget::Mastracode, "mastracode"),
             (IntegrationTarget::AntigravityCli, "antigravity_cli"),
             (IntegrationTarget::Grok, "grok"),
+            (IntegrationTarget::Letta, "letta"),
         ] {
             assert_eq!(
                 serde_json::to_value(target).unwrap(),

@@ -9715,3 +9715,27 @@ authority. Mock executable tests cover payload, silence, missing-image PATH
 resolution, invalid input, failure/timeout and reply-ID retry. These are asset
 behavior tests, not authority proof; real-pane installation/resume parity is
 owned by the following M-L core increment.
+
+A2 Major M-L / D18 core increment (IMPLEMENTED / PENDING VERIFICATION), adapting
+`fc1cb77f` under ADR 0018: add explicit Letta install/status/uninstall, version-1
+compiled parity and canonical conversation/default-agent resume. Preserve all
+seventeen old target IDs and every other agent's argv, classification and flags.
+Letta is a reserved session-only source, not a new hook lifecycle or receipt class.
+Validate selectors at the report, snapshot and resume boundaries; never replay
+reported executable commands or flags. Actual shipped-hook, real-pane and cold
+restore tests complement the pure selector, wire and publication tables.
+
+Mirror the current official Letta settings root: absolute trimmed LETTA_CONFIG_DIR
+or HOME/.letta; LETTA_HOME remains state-only. Register only quiet SessionStart at
+10000 ms, preserving unrelated entries. Protected configuration publication is
+unchanged; final asset publication failure rolls back prior settings/absence and
+reports rollback failure. This is not a cross-file crash transaction. Add a narrow
+resolved-target removal for rollback of a newly created config, preserving a
+dangling supported symlink. No sweep, auto-install, consent or trust change.
+
+Name the exact real-pane test in the existing test-only platform list: its stop
+observation uses the existing Darwin teardown helper and unchanged Linux wait.
+No production target cfg, test selection or timeout changes. The independently
+launched old binary rejects explicit Letta requests as invalid_request on each OS;
+the first private probe incorrectly expected bad_request and is retained as author
+tooling, not a compatibility finding. No public error code or wire version changes.

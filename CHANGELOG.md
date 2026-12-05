@@ -4,6 +4,9 @@
 
 **Changed**
 
+- Explicit Letta integration installation adds a quiet SessionStart hook and validated
+  conversation/default-agent resume. Letta settings honor `LETTA_CONFIG_DIR`; `LETTA_HOME`
+  remains state-only. No automatic installation, lifecycle or receipt authority is added.
 - Updated bundled integrations are reported as outdated until explicitly reinstalled, on Linux too;
   no automatic installation or trust approval is performed.
 - Default `zynk inbox` reads only the caller's stable terminal in its namespace, excluding

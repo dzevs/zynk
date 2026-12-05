@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 mod a2_config_publication;
 mod a2_config_roots;
 mod a2_hermes;
+mod a2_letta;
 mod a2_letta_asset;
 mod a2_opencode_v2;
 
@@ -162,6 +163,7 @@ fn enforce_agent_version_accepts_current_version() {
 }
 
 fn clear_integration_path_env() {
+    std::env::remove_var("LETTA_CONFIG_DIR");
     std::env::remove_var(PI_CODING_AGENT_DIR_ENV_VAR);
     std::env::remove_var(OMP_CONFIG_DIR_ENV_VAR);
     std::env::remove_var(CLAUDE_CONFIG_DIR_ENV_VAR);
@@ -1812,6 +1814,7 @@ fn all_native_status_assets_pass_identity_gate() {
             ANTIGRAVITY_CLI_HOOK_ASSET,
         ),
         (IntegrationTarget::Grok, GROK_HOOK_ASSET),
+        (IntegrationTarget::Letta, LETTA_HOOK_ASSET),
     ];
     assert_eq!(
         assets.len(),
@@ -2971,6 +2974,7 @@ fn bundled_integration_asset_versions_match_expected_versions() {
             ANTIGRAVITY_CLI_INTEGRATION_VERSION,
         ),
         ("grok", GROK_HOOK_ASSET, GROK_INTEGRATION_VERSION),
+        ("letta", LETTA_HOOK_ASSET, LETTA_INTEGRATION_VERSION),
     ] {
         assert_eq!(
             parse_integration_version(asset),

@@ -908,6 +908,7 @@ fn integration_target_arg() -> Arg {
             "antigravity-cli",
             "antigravity_cli",
             "grok",
+            "letta",
         ])
 }
 
@@ -1211,8 +1212,8 @@ mod tests {
             );
         }
         for (path, values) in [
-            ("integration install", "pi omp claude codex copilot devin droid kimi opencode kilo hermes qodercli qwen cursor mastracode antigravity-cli antigravity_cli grok"),
-            ("integration uninstall", "pi omp claude codex copilot devin droid kimi opencode kilo hermes qodercli qwen cursor mastracode antigravity-cli antigravity_cli grok"),
+            ("integration install", "pi omp claude codex copilot devin droid kimi opencode kilo hermes qodercli qwen cursor mastracode antigravity-cli antigravity_cli grok letta"),
+            ("integration uninstall", "pi omp claude codex copilot devin droid kimi opencode kilo hermes qodercli qwen cursor mastracode antigravity-cli antigravity_cli grok letta"),
             ("skill install", "claude pi codex"),
             ("skill status", "claude pi codex omp copilot devin droid kimi opencode kilo hermes qodercli cursor"),
         ] {

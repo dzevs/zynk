@@ -197,6 +197,8 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/mod.rs
 - src/integration/opencode_config.rs
 - src/integration/registry.rs
+- src/integration/letta.rs
+- src/integration/tests/a2_letta.rs
 - src/integration/targets.rs
 - src/integration/tests.rs
 - src/integration/tests/a2_config_roots.rs

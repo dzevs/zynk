@@ -90,7 +90,9 @@ pub fn session_ref_from_report(
             .or_else(|| agent_session_id.and_then(AgentSessionRef::id));
     }
 
-    agent_session_id.and_then(AgentSessionRef::id)
+    agent_session_id
+        .and_then(AgentSessionRef::id)
+        .filter(|session| agent != "letta" || letta_selector(&session.value).is_some())
 }
 
 pub fn normalize_session_start_source(value: Option<String>) -> Option<String> {
@@ -114,6 +116,7 @@ pub fn is_reserved_native_state_source(source: &str, agent: &str) -> bool {
             | ("zynk:qodercli", "qodercli")
             | ("zynk:cursor", "cursor")
             | ("zynk:grok", "grok")
+            | ("zynk:letta", "letta")
     )
 }
 
@@ -131,6 +134,9 @@ pub fn session_ref_from_snapshot(
         (_, AgentSessionRefKind::Id) => AgentSessionRef::id(value)?,
         _ => return None,
     };
+    if agent == "letta" && letta_selector(&session_ref.value).is_none() {
+        return None;
+    }
     Some(PersistedAgentSession {
         source: source.to_string(),
         agent: agent.to_string(),
@@ -383,6 +389,14 @@ fn canonical_resume_argv(
         ("zynk:grok", "grok", AgentSessionRefKind::Id) => {
             vec!["grok".into(), "--resume".into(), session_ref.value.clone()]
         }
+        ("zynk:letta", "letta", AgentSessionRefKind::Id) => {
+            let (conversation, agent) = letta_selector(&session_ref.value)?;
+            let mut argv = vec!["letta".into(), "--conversation".into(), conversation.into()];
+            if let Some(agent) = agent {
+                argv.extend(["--agent".into(), agent.into()]);
+            }
+            argv
+        }
         _ => return None,
     };
 
@@ -416,11 +430,32 @@ fn is_official_agent_source(source: &str, agent: &str) -> bool {
             | ("zynk:cursor", "cursor")
             | ("zynk:antigravity_cli", "agy")
             | ("zynk:grok", "grok")
+            | ("zynk:letta", "letta")
     )
 }
 
 fn valid_session_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_SESSION_ID_LEN && !value.chars().any(char::is_control)
+}
+
+fn letta_selector(value: &str) -> Option<(&str, Option<&str>)> {
+    fn component(value: &str) -> bool {
+        value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    }
+    if value.len() > MAX_SESSION_ID_LEN {
+        return None;
+    }
+    match value.strip_prefix("default:") {
+        Some(agent) if component(agent) => Some(("default", Some(agent))),
+        None if value != "default" && component(value) => Some((value, None)),
+        _ => None,
+    }
 }
 
 fn valid_session_path(value: &str) -> bool {

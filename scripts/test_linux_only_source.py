@@ -74,6 +74,7 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
         "darwin_mach_symlink_server_image_keeps_authority_ready",
         "darwin_mach_symlink_import_handoff_preserves_unix_refusal",
         "shipped_shell_hooks_preserve_native_identity_and_receipt_admission",
+        "a2_letta_shipped_session_start_survives_save_and_known_binary_restore",
         "current_reply_budget_is_mach_only_without_truncation_or_fallback",
         "darwin_shipped_assets_use_real_pane_helpers_without_unix_fallback",
         "darwin_authority_helper_refuses_generic_relay_and_bounds_stalled_stdin",

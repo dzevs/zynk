@@ -31,6 +31,16 @@ fn install_target_inner(target: crate::api::schema::IntegrationTarget) -> io::Re
     };
 
     let mut messages = match target {
+        crate::api::schema::IntegrationTarget::Letta => {
+            let (hook, settings) = super::letta::install()?;
+            vec![
+                format!("installed letta integration hook to {}", hook.display()),
+                format!(
+                    "ensured Letta SessionStart settings at {}",
+                    settings.display()
+                ),
+            ]
+        }
         crate::api::schema::IntegrationTarget::Pi => {
             let path = install_pi()?;
             vec![format!("installed pi integration to {}", path.display())]
@@ -274,6 +284,7 @@ pub(crate) fn uninstall_target(
     target: crate::api::schema::IntegrationTarget,
 ) -> io::Result<Vec<String>> {
     let messages = match target {
+        crate::api::schema::IntegrationTarget::Letta => super::letta::uninstall()?,
         crate::api::schema::IntegrationTarget::Pi => {
             let result = uninstall_pi()?;
             if result.removed_extension {

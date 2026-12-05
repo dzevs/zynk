@@ -27,6 +27,7 @@ pub(crate) fn integration_target_label(
         crate::api::schema::IntegrationTarget::Mastracode => "mastracode",
         crate::api::schema::IntegrationTarget::AntigravityCli => "antigravity-cli",
         crate::api::schema::IntegrationTarget::Grok => "grok",
+        crate::api::schema::IntegrationTarget::Letta => "letta",
     }
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn integration_target_command_names(
         crate::api::schema::IntegrationTarget::Mastracode => &["mastracode"],
         crate::api::schema::IntegrationTarget::AntigravityCli => &["agy"],
         crate::api::schema::IntegrationTarget::Grok => &["grok"],
+        crate::api::schema::IntegrationTarget::Letta => &["letta"],
     }
 }
 
@@ -174,7 +176,7 @@ pub(crate) fn integration_specs() -> [(
     crate::api::schema::IntegrationTarget,
     io::Result<PathBuf>,
     u32,
-); 17] {
+); 18] {
     [
         (
             crate::api::schema::IntegrationTarget::Pi,
@@ -266,6 +268,12 @@ pub(crate) fn integration_specs() -> [(
             crate::api::schema::IntegrationTarget::Grok,
             grok_dir().map(|dir| dir.join("hooks").join(super::GROK_HOOK_INSTALL_NAME)),
             super::GROK_INTEGRATION_VERSION,
+        ),
+        (
+            crate::api::schema::IntegrationTarget::Letta,
+            super::letta::config_dir()
+                .map(|dir| dir.join("hooks").join(super::LETTA_HOOK_INSTALL_NAME)),
+            super::LETTA_INTEGRATION_VERSION,
         ),
     ]
 }
@@ -405,6 +413,12 @@ pub(crate) fn integration_status_at(
     {
         state = super::IntegrationStatusKind::Outdated;
     }
+    if target == crate::api::schema::IntegrationTarget::Letta
+        && state == super::IntegrationStatusKind::Current
+        && !super::letta::is_configured(&resolved)
+    {
+        state = super::IntegrationStatusKind::Outdated;
+    }
 
     super::IntegrationStatus {
         target,
@@ -486,5 +500,6 @@ pub(crate) fn expected_integration_id(
         IntegrationTarget::Mastracode => "mastracode",
         IntegrationTarget::AntigravityCli => "antigravity_cli",
         IntegrationTarget::Grok => "grok",
+        IntegrationTarget::Letta => "letta",
     }
 }

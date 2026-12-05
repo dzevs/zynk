@@ -25,6 +25,7 @@ impl ConfigRootEnv {
                 GROK_CONFIG_DIR_ENV_VAR,
                 GROK_HOME_ENV_VAR,
                 HERMES_HOME_ENV_VAR,
+                "LETTA_CONFIG_DIR",
             ]
             .into_iter()
             .map(|key| (key, std::env::var_os(key)))

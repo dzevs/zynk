@@ -120,13 +120,13 @@ fn parse_integration_target(
 ) -> std::io::Result<Option<IntegrationTarget>> {
     let Some(target) = args.first().map(|arg| arg.as_str()) else {
         eprintln!(
-            "usage: zynk integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|cursor|mastracode|antigravity-cli|grok>"
+            "usage: zynk integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|cursor|mastracode|antigravity-cli|grok|letta>"
         );
         return Ok(None);
     };
     if args.len() != 1 {
         eprintln!(
-            "usage: zynk integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|cursor|mastracode|antigravity-cli|grok>"
+            "usage: zynk integration {action} <pi|omp|claude|codex|copilot|devin|droid|kimi|opencode|kilo|hermes|qodercli|qwen|cursor|mastracode|antigravity-cli|grok|letta>"
         );
         return Ok(None);
     }
@@ -149,10 +149,11 @@ fn parse_integration_target(
         "mastracode" => IntegrationTarget::Mastracode,
         "antigravity-cli" | "antigravity_cli" => IntegrationTarget::AntigravityCli,
         "grok" => IntegrationTarget::Grok,
+        "letta" => IntegrationTarget::Letta,
         _ => {
             eprintln!("unknown integration target: {target}");
             eprintln!(
-                "currently supported: pi, omp, claude, codex, copilot, devin, droid, kimi, opencode, kilo, hermes, qodercli, qwen, cursor, mastracode, antigravity-cli, grok"
+                "currently supported: pi, omp, claude, codex, copilot, devin, droid, kimi, opencode, kilo, hermes, qodercli, qwen, cursor, mastracode, antigravity-cli, grok, letta"
             );
             return Ok(None);
         }
@@ -180,6 +181,7 @@ fn print_integration_help() {
     eprintln!("  zynk integration install mastracode");
     eprintln!("  zynk integration install antigravity-cli");
     eprintln!("  zynk integration install grok");
+    eprintln!("  zynk integration install letta");
     eprintln!("  zynk integration uninstall pi");
     eprintln!("  zynk integration uninstall omp");
     eprintln!("  zynk integration uninstall claude");
@@ -197,5 +199,6 @@ fn print_integration_help() {
     eprintln!("  zynk integration uninstall mastracode");
     eprintln!("  zynk integration uninstall antigravity-cli");
     eprintln!("  zynk integration uninstall grok");
+    eprintln!("  zynk integration uninstall letta");
     eprintln!("  zynk integration status [--outdated-only]");
 }

@@ -3795,6 +3795,266 @@ sys.stderr.buffer.write(result.stderr)
     );
 }
 
+#[test]
+fn a2_letta_shipped_session_start_survives_save_and_known_binary_restore() {
+    let _guard = test_lock();
+    let owned = tempfile::Builder::new()
+        .prefix("let-")
+        .tempdir_in(support::test_root())
+        .unwrap();
+    let config = owned.path().join("config");
+    let argv_dir = owned.path().join("argv");
+    let bin = owned.path().join("bin");
+    for dir in [&config, &argv_dir, &bin] {
+        fs::create_dir(dir).unwrap();
+    }
+    let source = owned.path().join("letta.c");
+    fs::write(&source, r#"#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char path[4096], temporary[4096];
+    if (snprintf(path, sizeof(path), "%s/%d", getenv("LETTA_FIXTURE_ARGV_ROOT"), getpid()) >= (int)sizeof(path)) return 2;
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp", path) >= (int)sizeof(temporary)) return 2;
+    FILE *out = fopen(temporary, "w");
+    if (!out) return 3;
+    for (int i = 0; i < argc; ++i) fprintf(out, "%s\n", argv[i]);
+    if (fclose(out) || rename(temporary, path)) return 4;
+    char bytes[4096];
+    ssize_t n;
+    while ((n = read(0, bytes, sizeof(bytes))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t written = write(1, bytes + off, (size_t)(n - off));
+            if (written <= 0) return 5;
+            off += written;
+        }
+    }
+    return 0;
+}
+"#).unwrap();
+    let executable = bin.join("letta");
+    let compiled = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let extra_env = [
+        ("LETTA_CONFIG_DIR", config.to_str().unwrap()),
+        ("LETTA_FIXTURE_ARGV_ROOT", argv_dir.to_str().unwrap()),
+        ("PATH", path.to_str().unwrap()),
+        ("LETTA_UNRELATED_FIXTURE", "preserved"),
+    ];
+    let mut fixture = spawn_fixture_with_session_and_env(PeerTrust::Real, None, &extra_env);
+    // Integration install is local to the CLI, not the server's environment.
+    let mut install = Command::new(env!("CARGO_BIN_EXE_zynk"));
+    support::scrub_pane_injected_env(&mut install);
+    let installed = install
+        .args(["integration", "install", "letta"])
+        .env("LETTA_CONFIG_DIR", &config)
+        .env("HOME", owned.path())
+        .output()
+        .unwrap();
+    assert_eq!(installed.status.code(), Some(0), "{installed:?}");
+    let asset = config.join("hooks/zynk-agent-session.sh");
+    let mut sessions = Vec::new();
+    for (name, conversation, agent, selector) in [
+        ("conversation", "conv-owned", "agent-ignored", "conv-owned"),
+        (
+            "default-agent",
+            "default",
+            "agent-owned",
+            "default:agent-owned",
+        ),
+    ] {
+        let pane = create_root_pane(&fixture.socket_path, name);
+        support::pane_authority::prepare_integration_driver(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+        );
+        let marker = format!("__a2_letta_{name}_ready__");
+        run_in_pane_until_ready(
+            &fixture,
+            &pane,
+            "owned Letta",
+            &format!(
+                "stty -echo 2>/dev/null; printf '{}\\n'; '{}'",
+                marker.replace("letta", "let''ta"),
+                executable.display()
+            ),
+            &marker,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let got = pane_get(&fixture.socket_path, &pane);
+            if got["result"]["pane"]["agent"] == "letta" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Letta detection: {got}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let payload = serde_json::json!({"event_type":"SessionStart", "is_new_session":true, "conversation_id":conversation, "agent_id":agent, "resume_command":"ignored --unsafe"});
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "python3",
+            r#"import os, subprocess, sys
+assert os.environ['LETTA_UNRELATED_FIXTURE'] == 'preserved'
+result = subprocess.run(['/bin/sh', sys.argv[1], 'session'], input=sys.argv[2].encode(), capture_output=True, timeout=4)
+assert result.stdout == b'' and result.stderr == b'', (result.stdout, result.stderr)
+raise SystemExit(result.returncode)
+"#,
+            &[asset.to_str().unwrap(), &payload.to_string()],
+        );
+        assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+        let got = pane_get(&fixture.socket_path, &pane);
+        let session = &got["result"]["pane"]["agent_session"];
+        assert_eq!(session["value"], selector, "{got}");
+        assert_eq!(session["source"], "zynk:letta");
+        let whoami = run_cli(&fixture, Some(&pane), &["whoami", "--json"]);
+        assert_eq!(whoami.code, 0, "{}", whoami.stderr);
+        assert_eq!(&parse_outcome(&whoami)["agent_session"], session);
+        let who = parse_outcome(&run_cli(&fixture, None, &["who", "--json"]));
+        let participant = who["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pane_id"] == pane)
+            .unwrap();
+        assert_eq!(&participant["agent_session"], session);
+        assert_eq!(participant["authoritative"], true);
+        let sent = parse_outcome(&run_cli(
+            &fixture,
+            None,
+            &["send", &pane, "--", "Letta receipt stays unverified"],
+        ));
+        assert_eq!(sent["delivery_status"], "submitted", "{sent}");
+        let receipt = support::pane_authority::cli_from_pane(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+            &[
+                "zynk",
+                "message-received",
+                "--pane-id",
+                &pane,
+                "--message-id",
+                sent["message_id"].as_str().unwrap(),
+                "--conversation-id",
+                sent["conversation_id"].as_str().unwrap(),
+                "--conversation-seq",
+                &sent["conversation_seq"].to_string(),
+                "--runtime-session-id",
+                sent["runtime_session_id"].as_str().unwrap(),
+                "--socket-namespace",
+                sent["socket_namespace"].as_str().unwrap(),
+            ],
+        );
+        assert_ne!(receipt.code, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&receipt.stdout).unwrap()["error"]["code"],
+            "receiver_identity_unverified"
+        );
+        assert_eq!(
+            latest_event(&fixture, sent["message_id"].as_str().unwrap()).0,
+            "submitted"
+        );
+        sessions.push(selector);
+    }
+    #[cfg(target_os = "macos")]
+    stop_darwin_fixture_server(&mut fixture);
+    #[cfg(target_os = "linux")]
+    {
+        let stopped = run_cli(&fixture, None, &["server", "stop"]);
+        assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture
+            .server
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "owned fixture did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fixture.server.take();
+    }
+    let snapshot: Value = serde_json::from_slice(
+        &fs::read(fixture.config_home.join(app_dir()).join("session.json")).unwrap(),
+    )
+    .unwrap();
+    let saved: Vec<_> = snapshot["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|w| w["tabs"].as_array().unwrap())
+        .flat_map(|t| t["panes"].as_object().unwrap().values())
+        .filter_map(|p| p["agent_session"]["value"].as_str())
+        .collect();
+    for session in sessions {
+        assert!(saved.contains(&session), "{snapshot}");
+    }
+    let before: std::collections::BTreeSet<_> = fs::read_dir(&argv_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    fixture.server = Some(spawn_server_process_with_env(
+        &fixture.config_home,
+        &fixture.runtime_dir,
+        &fixture.socket_path,
+        &fixture.sqlite_home,
+        PeerTrust::Real,
+        &extra_env,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut resumed;
+    loop {
+        resumed = fs::read_dir(&argv_dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| !before.contains(&e.file_name()) && e.path().extension().is_none())
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect::<Vec<_>>();
+        if resumed.len() == 2 && resumed.iter().all(|s| s.ends_with('\n')) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "known Letta restore not observed: {resumed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut actual: Vec<_> = resumed
+        .iter()
+        .map(|s| {
+            let mut lines = s.lines();
+            assert_eq!(
+                Path::new(lines.next().unwrap()).file_name().unwrap(),
+                "letta"
+            );
+            lines.collect::<Vec<_>>()
+        })
+        .collect();
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![
+            vec!["--conversation", "conv-owned"],
+            vec!["--conversation", "default", "--agent", "agent-owned"]
+        ]
+    );
+    fixture.cleanup();
+}
+
 fn compile_owned_passive_agent(base: &Path, name: &str) -> PathBuf {
     let source = base.join(format!("{name}.c"));
     let executable = base.join(name);
