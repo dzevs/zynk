@@ -9194,3 +9194,21 @@ duplex socket replaces timing assumptions, bounded by the previous child's
 owned Child kill-and-wait guard. No process reader, authority rule, production
 retry, timeout, signal group, public behavior or dependency is changed. The
 diagnostic instrumentation and raw records remain outside the committed tree.
+
+A2 baseline, OpenCode server entrypoint (IMPLEMENTED / PENDING VERIFICATION),
+under operator D5: adapt the server-asset hunk of `fb5525fc`. Its default V1
+server entrypoint delegates to the unchanged named hook implementation; V2
+shared-server setup is intentionally inert rather than attributing its process
+environment to every client. Pane-local V1/V2 TUI compatibility, role filtering
+and config registration remain owned by the following A2 increments. Existing
+root/child routing from `ec05328a` was already supplied by the fork, including
+nested-parent and cycle refusal, and is retained without replacement. The
+real-pane own/nested/foreign-child controls now drive the default entrypoint;
+the Darwin all-assets positive does too. These preserve existing receipt
+admission and root anchors, not new receipt-emitting assets. Bun adds a causal
+missing-entrypoint red and a payload-less-event control. OpenCode's paired
+markers and Rust constant move together from fork version 13 to 14, with the
+approved explicit-reinstallation effect on Linux too; no other asset is bumped.
+The M0b no-shell helper, PATH fallback, 500/1500 ms bounds and no Unix authority
+fallback are unchanged. Modified paths retain notices and NOTICE entries. No
+schema, identity classification, dependency, hook trust or public limit changes.

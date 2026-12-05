@@ -73,6 +73,26 @@ function waitForNextRequest(): Promise<void> {
   return new Promise((resolve) => requestWaiters.push(resolve));
 }
 
+test("dual server entrypoint preserves V1 hooks without attributing V2 shared-server events", async () => {
+  const module = await import(`./zynk-agent-state.js?entrypoint-test=${++importCounter}`);
+  expect(module.default.server).toBe(module.ZynkAgentStatePlugin);
+  expect(await module.default.setup({})).toBeUndefined();
+  expect(requests).toHaveLength(0);
+  const hooks = await module.default.server();
+  await hooks["chat.message"]({ sessionID: "v1-root" });
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    method: "pane.report_agent",
+    params: { agent_session_id: "v1-root", state: "working", source: "zynk:opencode" },
+  });
+});
+
+test("ignores payload-less OpenCode events without an identity or lifecycle report", async () => {
+  const plugin = await loadPlugin();
+  await plugin.event({});
+  expect(requests).toHaveLength(0);
+});
+
 for (const integration of ["opencode", "kilo"]) {
   test(`${integration} uses PATH when the inherited helper image is absent`, async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;

@@ -1192,7 +1192,9 @@ if (kind === 'pi' || kind === 'omp') {
   });
   dispose();
 } else {
-  const plugin = await mod.ZynkAgentStatePlugin();
+  const plugin = kind === 'opencode'
+    ? await mod.default.server()
+    : await mod.ZynkAgentStatePlugin();
   await plugin['chat.message']({sessionID:session});
 }
 "#;
@@ -2542,8 +2544,8 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
         "child-session"
     };
     let mut script = format!(
-        "const {{ ZynkAgentStatePlugin }} = await import({});\n\
-         const plugin = await ZynkAgentStatePlugin();\n\
+        "const mod = await import({});\n\
+         const plugin = await mod.default.server();\n\
          await plugin.event({{event: {{type: 'session.created', properties: {{\
             sessionID: 'child-session', info: {{id: 'child-session', parentID: {}}}\
          }}}}}});\n",

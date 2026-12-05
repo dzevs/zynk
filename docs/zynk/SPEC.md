@@ -1045,6 +1045,9 @@ including indentless forms. They retain raw quoted scalars, header/following com
 and unrelated siblings. Membership is scoped to direct enabled items, not `disabled` or nested
 collections; removing the final managed entry leaves an empty sequence. Repeated operations are
 idempotent. The existing legacy-plugin-name cleanup remains scoped to its supplied name.
+OpenCode's server asset supports the V1 default `server` entrypoint and retains its legacy
+named export. The V2 shared server's `setup` does not report pane identity or lifecycle from
+its inherited environment; pane attribution belongs to the pane-local TUI integration.
 
 ### Worktree removal retry
 

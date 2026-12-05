@@ -19,6 +19,8 @@
 
 **Fixed**
 
+- OpenCode's server plugin exposes the V1 `server` entrypoint alongside its legacy named export;
+  the shared V2 server setup does not attribute another client's events to its inherited pane.
 - Hermes configuration edits preserve supported inline and indentless plugin lists, quoting,
   comments, node properties and unrelated siblings. Uninstall removes only direct matching
   enabled entries and keeps empty sequences valid; repeated install/uninstall is idempotent.

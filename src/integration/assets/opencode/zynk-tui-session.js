@@ -3,7 +3,7 @@
 // installed by zynk
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // ZYNK_INTEGRATION_ID=opencode-tui
-// ZYNK_INTEGRATION_VERSION=13
+// ZYNK_INTEGRATION_VERSION=14
 
 import net from "node:net";
 import { execFile } from "node:child_process";

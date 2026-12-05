@@ -4,7 +4,7 @@
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // ZYNK_INTEGRATION_ID=opencode
-// ZYNK_INTEGRATION_VERSION=13
+// ZYNK_INTEGRATION_VERSION=14
 
 import net from "node:net";
 import { execFile } from "node:child_process";
@@ -258,4 +258,11 @@ export const ZynkAgentStatePlugin = async () => {
       }
     },
   };
+};
+
+// V1 uses server(); V2's shared server must leave pane attribution to its TUI.
+export default {
+  id: "zynk.opencode",
+  server: ZynkAgentStatePlugin,
+  setup() {},
 };
