@@ -1962,19 +1962,48 @@ mod tests {
 
     #[test]
     fn codex_process_facts_are_principal_pinned_and_hint_scoped() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt as _;
 
-        let mut child = Command::new("sleep")
-            .arg0("sleep")
-            .arg("30")
-            .env("CODEX_THREAD_ID", "thread-session")
-            .env("CODEX_SESSION_ID", "thread-session")
-            .env("SHOULD_NOT_BE_RETAINED", "private-value")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn process-facts child");
-        let pid = child.id();
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let (mut control, child_control) = UnixStream::pair().expect("process-facts control pair");
+        control
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("bound process-facts readiness by the original child lifetime");
+        let child_stdin: OwnedFd = child_control
+            .try_clone()
+            .expect("clone child control")
+            .into();
+        let child_stdout: OwnedFd = child_control.into();
+        let mut child = OwnedChild(
+            Command::new("/bin/sh")
+                .arg0("sleep")
+                .args(["-c", "printf R; IFS= read -r release"])
+                .env("CODEX_THREAD_ID", "thread-session")
+                .env("CODEX_SESSION_ID", "thread-session")
+                .env("SHOULD_NOT_BE_RETAINED", "private-value")
+                .stdin(Stdio::from(child_stdin))
+                .stdout(Stdio::from(child_stdout))
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn process-facts child"),
+        );
+        // A returned spawn can precede cmdline initialization; wait for userspace, not a procfs retry.
+        let mut ready = [0];
+        control
+            .read_exact(&mut ready)
+            .expect("child userspace ready");
+        assert_eq!(ready, *b"R");
+        let pid = child.0.id();
         let start_time = process_start_time(pid).expect("child start time");
         let principal = ProcessPrincipal { pid, start_time };
 
@@ -2000,8 +2029,10 @@ mod tests {
             "a reused principal must not inherit environment hints"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        control
+            .write_all(b"\n")
+            .expect("release process-facts child");
+        assert!(child.0.wait().expect("reap process-facts child").success());
     }
 
     #[test]
