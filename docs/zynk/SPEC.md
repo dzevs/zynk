@@ -994,6 +994,8 @@ also reloads a stale in-memory manifest and resets that agent's detector. Failed
 including retained status entries, keep their loaded rules. Only committed downloads produce the
 existing update notice; there is no new periodic fetch, automatic endpoint enablement or detection
 cadence change. Explicit full reload, engine/min-engine validation and local-override precedence remain.
+Compiled rules are immutable and shared across polls; reload publishes a new generation without
+invalidating readers still using the old one or holding the cache lock during matching.
 
 ### Worktree removal retry
 

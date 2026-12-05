@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Detection polls share immutable compiled regex rules until reload instead of cloning their
+  search caches; existing readers remain valid while a new rule generation is published.
 - Hermes detection recognizes both captured Python installer launcher forms, without treating helper
   modes or incidental Python source as an interactive agent or substituting a sibling's argv.
 - The first agent acquisition retains OSC title/progress evidence already emitted by that process;

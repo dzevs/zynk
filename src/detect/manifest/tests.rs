@@ -102,6 +102,69 @@ fn known_agent_no_match_defaults_to_idle_fallback() {
 }
 
 #[test]
+fn a2_compiled_rules_are_shared_until_the_selected_manifest_is_reloaded() {
+    with_manifest_dirs("a2-rule-sharing", || {
+        write_local_codex(&local_manifest("idle", "first generation"));
+        let first = load_manifest(Agent::Codex).unwrap();
+        let same = load_manifest(Agent::Codex).unwrap();
+        assert_eq!(
+            first.compiled_rules.as_ptr(),
+            same.compiled_rules.as_ptr(),
+            "polling must retain compiled Regex search caches instead of cloning them"
+        );
+        write_local_codex(&local_manifest("working", "second generation"));
+        let replacement = load_manifest(Agent::Codex).unwrap();
+        assert_ne!(
+            first.compiled_rules.as_ptr(),
+            replacement.compiled_rules.as_ptr()
+        );
+        let second = load_manifest(Agent::Codex).unwrap();
+        assert_eq!(
+            replacement.compiled_rules.as_ptr(),
+            second.compiled_rules.as_ptr()
+        );
+
+        let readers = (0..4)
+            .map(|_| {
+                let retained = first.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let result = evaluate_loaded_manifest(
+                            Agent::Codex,
+                            DetectionInput {
+                                screen: "first generation",
+                                unwrapped_tail: None,
+                                osc_title: "",
+                                osc_progress: "",
+                            },
+                            retained.clone(),
+                            false,
+                        );
+                        assert_eq!(result.state, AgentState::Idle);
+                        assert!(result.matched_rule.is_some());
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let current = evaluate_loaded_manifest(
+            Agent::Codex,
+            DetectionInput {
+                screen: "second generation",
+                unwrapped_tail: None,
+                osc_title: "",
+                osc_progress: "",
+            },
+            replacement,
+            false,
+        );
+        assert_eq!(current.state, AgentState::Working);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+}
+
+#[test]
 fn rule_semantics_apply_gates_priority_and_line_regex() {
     with_manifest_dirs("rule-semantics", || {
         write_local_codex(&rules_manifest(

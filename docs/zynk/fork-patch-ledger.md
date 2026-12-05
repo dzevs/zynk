@@ -8996,3 +8996,16 @@ selection/allowlist controls. CHANGELOG and SPEC record the approved observation
 change. The modified detection path already carries its notice; both new fixtures
 carry the literal notice and are indexed in NOTICE. No agent classification,
 identity/receipt rule, process probe cadence, resume policy or dependency change.
+
+A2 baseline, compiled rule sharing (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D4: adapt the cache hunk of `7e51b283` in
+`src/detect/manifest.rs`, retaining its screen-rule hunk for the separately
+tracked cumulative manifest increment. Store immutable compiled rules in one
+Arc slice so polls keep Regex search caches, and publish a new slice on reload.
+The existing global cache lock is still released before matching. A deterministic
+red-first test checks pointer reuse, reload replacement, retained old readers
+and concurrent evaluation without a wall-clock performance threshold. Existing
+selected-agent activation tests remain controls. CHANGELOG and SPEC describe
+the internal reliability property. Touched upstream files already carry their
+notices and NOTICE entries; no match semantics, cadence, public limit, dependency
+or new CPU measurement is introduced in this increment.
