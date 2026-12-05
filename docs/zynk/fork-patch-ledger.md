@@ -8777,3 +8777,14 @@ superseded by this bounded path, not applied separately. First tooling commit
 changes only `justfile` ci's status-level from fail to leak, retaining slow final
 status and test selection. Upstream `03ce02e1` is deferred to the first milestone
 touching `src/workspace/git`, otherwise a follow-up, not assigned to federation A5.
+
+A1 reliability, durable save slice (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D2: adapt upstream `6b1f9f6c` in `src/persist/io.rs`
+and `src/platform/unix.rs`. Write exact temporary bytes, sync the held file,
+replace atomically in the same directory, then sync that directory through the
+typed platform boundary. Pre-replacement failures keep the last-good target and
+clean temporary data; post-replacement directory-sync failure reports a durability
+error, not rollback. The private save-operations boundary provides deterministic
+write/sync/replace failure tests using real files. Existing symlink fixtures and
+session/history schemas remain unchanged, with no new multi-file transaction.
+`NOTICE`, `CHANGELOG.md` and `docs/zynk/SPEC.md` record provenance and behavior.

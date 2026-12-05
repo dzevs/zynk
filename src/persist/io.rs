@@ -1,4 +1,9 @@
-use std::path::{Path, PathBuf};
+// Modified by the zynk project: this file differs from the upstream version it was derived from.
+// See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use tracing::warn;
 
@@ -46,18 +51,67 @@ pub(super) fn save_to_path(path: &Path, snapshot: &SessionSnapshot) -> std::io::
 }
 
 fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io::Result<()> {
+    save_json_with_ops(path, snapshot, &NativeSaveOps)
+}
+
+trait SaveOps {
+    fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File>;
+    fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()>;
+    fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()>;
+    fn sync_parent(&self, directory: &Path) -> std::io::Result<()>;
+}
+
+struct NativeSaveOps;
+
+impl SaveOps for NativeSaveOps {
+    fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File> {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        Ok(file)
+    }
+
+    fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()> {
+        std::fs::rename(temporary, target)
+    }
+
+    fn sync_parent(&self, directory: &Path) -> std::io::Result<()> {
+        crate::platform::sync_parent_directory(directory)
+    }
+}
+
+fn save_json_with_ops<T: serde::Serialize>(
+    path: &Path,
+    snapshot: &T,
+    ops: &impl SaveOps,
+) -> std::io::Result<()> {
     let target = resolve_write_target(path)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(snapshot)?;
     let tmp_path = target.with_extension("json.tmp");
-    std::fs::write(&tmp_path, &json)?;
-    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+    let result = (|| {
+        let temporary = ops.write_temporary(&tmp_path, json.as_bytes())?;
+        ops.sync_temporary(&temporary)?;
+        drop(temporary);
+        ops.replace(&tmp_path, &target)
+    })();
+    if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    Ok(())
+    // Replacement is already visible; a durability error must not claim rollback.
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    ops.sync_parent(parent).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("session file replaced, but parent directory sync failed: {err}"),
+        )
+    })
 }
 
 pub(super) fn save_to_paths(
@@ -178,6 +232,135 @@ mod tests {
     use crate::persist::snapshot::{
         PaneHistorySnapshot, TabHistorySnapshot, WorkspaceHistorySnapshot,
     };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SaveStage {
+        Write,
+        FileSync,
+        Replace,
+        ParentSync,
+    }
+
+    struct RecordingSaveOps {
+        failure: Option<SaveStage>,
+        calls: std::cell::RefCell<Vec<SaveStage>>,
+        target: PathBuf,
+        expected: Vec<u8>,
+    }
+
+    impl RecordingSaveOps {
+        fn step(&self, stage: SaveStage) -> std::io::Result<()> {
+            self.calls.borrow_mut().push(stage);
+            if self.failure == Some(stage) {
+                Err(std::io::Error::other(format!("injected {stage:?}")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl SaveOps for RecordingSaveOps {
+        fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File> {
+            assert_eq!(path, self.target.with_extension("json.tmp"));
+            assert_eq!(bytes, self.expected);
+            if self.failure == Some(SaveStage::Write) {
+                std::fs::write(path, b"partial")?;
+            }
+            self.step(SaveStage::Write)?;
+            NativeSaveOps.write_temporary(path, bytes)
+        }
+        fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
+            assert_eq!(
+                std::fs::read(self.target.with_extension("json.tmp"))?,
+                self.expected
+            );
+            self.step(SaveStage::FileSync)?;
+            NativeSaveOps.sync_temporary(file)
+        }
+        fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()> {
+            self.step(SaveStage::Replace)?;
+            NativeSaveOps.replace(temporary, target)
+        }
+        fn sync_parent(&self, directory: &Path) -> std::io::Result<()> {
+            assert_eq!(directory, self.target.parent().unwrap());
+            assert_eq!(std::fs::read(&self.target)?, self.expected);
+            self.step(SaveStage::ParentSync)?;
+            NativeSaveOps.sync_parent(directory)
+        }
+    }
+
+    fn durable_save_case(failure: Option<SaveStage>) {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("session.json");
+        let old = empty_snapshot();
+        save_to_path(&target, &old).unwrap();
+        let last_good = std::fs::read(&target).unwrap();
+        let mut next = old;
+        next.selected = 7;
+        let expected = serde_json::to_string_pretty(&next).unwrap().into_bytes();
+        let ops = RecordingSaveOps {
+            failure,
+            calls: Default::default(),
+            target: target.clone(),
+            expected: expected.clone(),
+        };
+        let result = save_json_with_ops(&target, &next, &ops);
+        if let Some(stage) = failure {
+            assert!(result.is_err(), "missing injected {stage:?} failure");
+            if stage == SaveStage::ParentSync {
+                assert!(result
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("file replaced, but parent directory sync failed"));
+            }
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                if stage == SaveStage::ParentSync {
+                    expected
+                } else {
+                    last_good
+                }
+            );
+        } else {
+            result.unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            assert_eq!(
+                *ops.calls.borrow(),
+                [
+                    SaveStage::Write,
+                    SaveStage::FileSync,
+                    SaveStage::Replace,
+                    SaveStage::ParentSync
+                ]
+            );
+        }
+        assert!(
+            !target.with_extension("json.tmp").exists(),
+            "failed temporary data must be cleaned"
+        );
+    }
+
+    #[test]
+    fn durable_save_orders_exact_write_sync_replace_and_parent_sync() {
+        durable_save_case(None);
+    }
+    #[test]
+    fn durable_save_write_failure_preserves_last_good() {
+        durable_save_case(Some(SaveStage::Write));
+    }
+    #[test]
+    fn durable_save_file_sync_failure_preserves_last_good() {
+        durable_save_case(Some(SaveStage::FileSync));
+    }
+    #[test]
+    fn durable_save_replace_failure_preserves_last_good() {
+        durable_save_case(Some(SaveStage::Replace));
+    }
+    #[test]
+    fn durable_save_parent_sync_failure_reports_already_replaced_data() {
+        durable_save_case(Some(SaveStage::ParentSync));
+    }
 
     fn temp_session_path(name: &str) -> PathBuf {
         let unique = format!(

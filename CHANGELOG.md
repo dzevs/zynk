@@ -14,6 +14,9 @@
 
 **Fixed**
 
+- Session saves sync temporary file contents before atomic replacement, then sync the parent
+  directory. Failures before replacement keep the last-good file; a later directory-sync failure
+  reports a durability error without claiming rollback. Existing session/history schemas and symlinks remain.
 - Native clipboard helpers share a five-second read/write deadline across backends and image probes,
   with at most 250 ms for cleanup. Existing payload caps and OSC52 fallback remain; successful
   daemonizing Wayland selection owners stay alive.

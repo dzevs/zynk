@@ -14,6 +14,15 @@ use super::{
     RemoteSshConfigPaths, Signal,
 };
 
+pub(crate) fn sync_parent_directory(directory: &std::path::Path) -> io::Result<()> {
+    let directory = if directory.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        directory
+    };
+    std::fs::File::open(directory)?.sync_all()
+}
+
 pub(crate) fn remote_ssh_config_paths() -> RemoteSshConfigPaths {
     RemoteSshConfigPaths {
         user_config: std::env::var_os("HOME")

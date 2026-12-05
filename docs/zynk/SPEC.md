@@ -500,6 +500,11 @@ Native clipboard reads and writes share one five-second deadline across backends
 plus at most 250 ms of cleanup. Reads retain the 1 MiB text and 16 MiB image caps; failure keeps
 the existing bool/Option and OSC52 fallback behavior, without truncation or new feedback. Successful
 daemonizing Wayland selection owners survive; failed helpers are signalled before their leader is reaped.
+Session and history saves keep their existing schemas and separate-file behavior. Each save writes
+the exact temporary bytes, syncs the held file, atomically replaces the target in the same directory,
+then syncs the parent directory. Failure before replacement keeps the last-good target and removes
+temporary data. A directory-sync failure after replacement reports that the new file is already visible,
+without claiming rollback. Absolute, relative and dangling session symlinks keep their existing behavior.
 The source maintenance gate confines target declarations to the two supported backends and named test
 fixtures. On macOS, Unix requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`;
 the five caller-bound methods use the Mach path defined below, with no Unix-authority fallback.
