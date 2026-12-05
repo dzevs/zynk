@@ -8,6 +8,8 @@ use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use jsonc_parser::ParseOptions;
 use serde_json::Value;
 
+use super::config_file::{check_config_target, check_config_targets, write_config};
+
 const TUI_CONFIG_NAME: &str = "tui.jsonc";
 
 pub(crate) fn tui_config_path(config_dir: &Path) -> PathBuf {
@@ -19,6 +21,7 @@ fn tui_config_paths(config_dir: &Path) -> [PathBuf; 2] {
 }
 
 pub(crate) fn validate_tui_plugin_config(config_dir: &Path) -> io::Result<()> {
+    check_config_targets(config_dir, &["tui.jsonc", "tui.json", "cli.json"])?;
     for path in tui_config_paths(config_dir) {
         validate_plugin_config_at(&path, "plugin")?;
     }
@@ -43,6 +46,7 @@ fn validate_plugin_config_at(config_path: &Path, key: &str) -> io::Result<()> {
 }
 
 pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result<PathBuf> {
+    check_config_targets(config_dir, &["tui.jsonc", "tui.json"])?;
     if let Some(path) = tui_config_paths(config_dir)
         .into_iter()
         .find(|path| tui_plugin_is_configured_at(path, plugin_spec))
@@ -59,6 +63,7 @@ pub(crate) fn add_cli_plugin(
     plugin_spec: &str,
 ) -> io::Result<Option<PathBuf>> {
     let path = config_dir.join("cli.json");
+    check_config_target(&path)?;
     // OpenCode imports these V1 preferences only while cli.json is absent.
     if !path.is_file()
         && (config_dir.join("tui.json").is_file() || state_dir.join("kv.json").is_file())
@@ -99,7 +104,7 @@ fn add_plugin(config_path: PathBuf, key: &str, plugin_spec: &str) -> io::Result<
         }
     }
 
-    fs::write(&config_path, root.to_string())?;
+    write_config(&config_path, root.to_string())?;
     Ok(config_path)
 }
 
@@ -125,6 +130,7 @@ pub(crate) fn remove_cli_plugin(config_dir: &Path, plugin_spec: &str) -> io::Res
 }
 
 fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Result<bool> {
+    check_config_target(config_path)?;
     if !config_path.is_file() {
         return Ok(false);
     }
@@ -155,7 +161,7 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
         property.remove();
     }
 
-    fs::write(config_path, root.to_string())?;
+    write_config(config_path, root.to_string())?;
     Ok(true)
 }
 

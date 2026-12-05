@@ -188,6 +188,8 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/assets/qwen/zynk-agent-session.sh
 - src/integration/assets/zynk-agent-state.test.ts
 - src/integration/claude_settings.rs
+- src/integration/config_file.rs
+- src/integration/config_file/tests.rs
 - src/integration/env.rs
 - src/integration/mod.rs
 - src/integration/opencode_config.rs
@@ -195,6 +197,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/targets.rs
 - src/integration/tests.rs
 - src/integration/tests/a2_config_roots.rs
+- src/integration/tests/a2_config_publication.rs
 - src/integration/tests/a2_opencode_v2.rs
 - src/integration/tests/a2_hermes.rs
 - src/layout.rs
@@ -212,8 +215,13 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/persist/restore.rs
 - src/persist/snapshot.rs
 - src/persist/io.rs
+- src/platform/config_file.rs
 - src/platform/linux.rs
+- src/platform/linux/config_file.rs
+- src/platform/linux/config_file/tests.rs
 - src/platform/macos.rs
+- src/platform/macos/config_file.rs
+- src/platform/macos/config_file/tests.rs
 - src/platform/macos/input.rs
 - src/platform/macos/input_tests.rs
 - src/platform/unix.rs

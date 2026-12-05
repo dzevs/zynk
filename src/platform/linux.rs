@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod config_file;
+pub(crate) use config_file::{copy_config_access, create_config_temporary};
+
 pub(crate) const fn native_plugin_platform() -> crate::api::schema::PluginPlatform {
     crate::api::schema::PluginPlatform::Linux
 }

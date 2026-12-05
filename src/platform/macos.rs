@@ -11,6 +11,8 @@ use std::{
 };
 
 mod authority;
+mod config_file;
+pub(crate) use config_file::{copy_config_access, create_config_temporary};
 mod input;
 pub(crate) use input::PtyInputGuard;
 #[cfg(test)]

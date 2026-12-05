@@ -1,0 +1,183 @@
+// Modified by the zynk project: this file differs from the upstream version it was derived from.
+// See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+use super::*;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+#[test]
+fn staging_is_exact_and_owned_cleanup_never_removes_the_target_or_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config");
+    let unrelated = dir.path().join(".zynk-config-unrelated.tmp");
+    fs::write(&target, b"last-good").unwrap();
+    fs::write(&unrelated, b"unrelated").unwrap();
+    let staged = Replacement::prepare(&target, b"complete").unwrap();
+    let temporary = staged.temporary.path().to_path_buf();
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+    assert_eq!(fs::read(&temporary).unwrap(), b"complete");
+    drop(staged);
+    assert!(!temporary.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+    let failed = Replacement::prepare_with_write(&target, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("injected before replace"))
+    });
+    assert!(failed.is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+    let staged = Replacement::prepare(&target, b"complete").unwrap();
+    fs::remove_file(staged.temporary.path()).unwrap();
+    assert_eq!(staged.commit().unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn concurrent_writers_publish_only_complete_bytes_and_clean_only_their_staging() {
+    for (fail_second, linked) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config");
+        if linked {
+            fs::write(dir.path().join("resolved"), b"last-good").unwrap();
+            std::os::unix::fs::symlink("resolved", &target).unwrap();
+        } else {
+            fs::write(&target, b"last-good").unwrap();
+        }
+        let (a_ready_tx, a_ready_rx) = std::sync::mpsc::channel();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel();
+        let (b_ready_tx, b_ready_rx) = std::sync::mpsc::channel();
+        let (release_b_tx, release_b_rx) = std::sync::mpsc::channel();
+        let a_target = target.clone();
+        let a = std::thread::spawn(move || -> io::Result<()> {
+            let staged = Replacement::prepare(&a_target, b"writer-A-complete")?;
+            a_ready_tx
+                .send(staged.temporary.as_file().metadata()?.ino())
+                .map_err(io::Error::other)?;
+            release_a_rx.recv().map_err(io::Error::other)?;
+            staged.commit()
+        });
+        let a_inode = a_ready_rx.recv().unwrap();
+        let b_target = target.clone();
+        let b = std::thread::spawn(move || -> io::Result<()> {
+            let staged = Replacement::prepare_with_write(&b_target, |file| {
+                file.write_all(b"writer-B-")?;
+                b_ready_tx
+                    .send(file.metadata()?.ino())
+                    .map_err(io::Error::other)?;
+                release_b_rx.recv().map_err(io::Error::other)?;
+                if fail_second {
+                    return Err(io::Error::other("injected writer B failure"));
+                }
+                file.write_all(b"complete")
+            })?;
+            staged.commit()
+        });
+        let b_inode = b_ready_rx.recv().unwrap();
+        let before = fs::read(&target).unwrap();
+        release_a_tx.send(()).unwrap();
+        let a_result = a.join().unwrap();
+        let while_b_is_partial = fs::read(&target).unwrap();
+        release_b_tx.send(()).unwrap();
+        let b_result = b.join().unwrap();
+        assert_ne!(a_inode, b_inode);
+        assert_eq!(before, b"last-good");
+        a_result.unwrap();
+        assert_eq!(while_b_is_partial, b"writer-A-complete");
+        assert_eq!(b_result.is_err(), fail_second);
+        let expected = if fail_second {
+            b"writer-A-complete"
+        } else {
+            b"writer-B-complete"
+        };
+        assert_eq!(fs::read(&target).unwrap(), expected);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            if linked { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn relative_absolute_and_dangling_links_keep_their_targets_and_cycles_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("preferences");
+    let intermediate = dir.path().join("intermediate");
+    let entry = dir.path().join("config");
+    std::os::unix::fs::symlink(&target, &intermediate).unwrap();
+    std::os::unix::fs::symlink("intermediate", &entry).unwrap();
+    write_config(&entry, b"first").unwrap();
+    write_config(&entry, b"second").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"second");
+    assert_eq!(fs::read_link(&entry).unwrap(), Path::new("intermediate"));
+    assert_eq!(fs::read_link(&intermediate).unwrap(), target);
+    let alias = dir.path().join("alias");
+    fs::hard_link(&target, &alias).unwrap();
+    assert!(write_config(&entry, b"must not replace")
+        .unwrap_err()
+        .to_string()
+        .contains("multiple hard links"));
+    assert_eq!(fs::read(&alias).unwrap(), b"second");
+    let cycle = dir.path().join("cycle");
+    std::os::unix::fs::symlink("cycle", &cycle).unwrap();
+    assert!(write_config(&cycle, b"must not replace").is_err());
+    assert_eq!(fs::read_link(&cycle).unwrap(), Path::new("cycle"));
+    assert!(write_config(dir.path(), b"not a regular file").is_err());
+}
+
+#[test]
+fn replacement_keeps_mode_and_ownership_and_fresh_configs_keep_create_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config");
+    for mode in [0o640, 0o6750] {
+        fs::write(&target, b"before").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+        let prior = fs::metadata(&target).unwrap();
+        write_config(&target, b"after").unwrap();
+        let current = fs::metadata(&target).unwrap();
+        assert_ne!(prior.ino(), current.ino());
+        assert_eq!(
+            (current.mode(), current.uid(), current.gid()),
+            (prior.mode(), prior.uid(), prior.gid()),
+            "mode {mode:o}"
+        );
+    }
+    let ordinary = dir.path().join("ordinary");
+    let fresh = dir.path().join("fresh");
+    fs::write(&ordinary, b"normal creation").unwrap();
+    write_config(&fresh, b"atomic creation").unwrap();
+    assert_eq!(
+        fs::metadata(ordinary).unwrap().mode(),
+        fs::metadata(fresh).unwrap().mode()
+    );
+}
+
+#[test]
+fn commit_rechecks_a_new_hard_link_before_replacing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config");
+    fs::write(&target, b"last-good").unwrap();
+    let staged = Replacement::prepare(&target, b"complete").unwrap();
+    fs::hard_link(&target, dir.path().join("alias")).unwrap();
+    assert!(staged
+        .commit()
+        .unwrap_err()
+        .to_string()
+        .contains("multiple hard links"));
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn exclusive_native_temporary_creation_never_truncates_an_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("collision");
+    fs::write(&path, b"unrelated").unwrap();
+    for private in [false, true] {
+        assert_eq!(
+            crate::platform::create_config_temporary(&path, private)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+    }
+}

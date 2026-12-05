@@ -1029,6 +1029,18 @@ invalidating readers still using the old one or holding the cache lock during ma
 
 ### Integration compatibility
 
+User-owned integration configs publish through exclusively created, caller-owned
+`.zynk-config-*.tmp` files in the resolved target's directory. The held file receives exact
+bytes, syncs, then atomically replaces the target; failures before replacement clean only that
+temporary and keep the last-good target. Relative, absolute and dangling final symlinks are
+followed without replacing their links; cycles and nonregular targets refuse. Existing kernel
+write access, owner/group, mode, ACLs and xattrs must be preserved; inherited staging grants are
+removed before content is written. Multiple hard links and unpreservable targets refuse, with
+metadata/staging preflight before managed assets change and another target check before replace.
+Fresh config permissions keep ordinary create/umask/ACL defaults. A crash can leave an orphan
+temporary; there is no sweep, parent-directory durability claim or multi-file transaction.
+Managed assets and the plugin registry retain their separate existing write/custody rules.
+
 OMP end events with a scheduled continuation do not settle the root pane. Nested OMP runtimes marked
 with OMPCODE=1 install no reporters; ordinary older end events retain their existing behavior. Bumped
 integration assets show outdated until explicitly reinstalled on either OS, with no automatic install

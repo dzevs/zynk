@@ -19,6 +19,11 @@
 
 **Fixed**
 
+- Integration config updates stage exact bytes in exclusively created `.zynk-config-*.tmp`
+  files beside the resolved target, preserving owner, permissions, ACLs, xattrs and supported
+  symlinks before atomic replacement. Failed writes keep the last-good file; unsupported targets
+  and multiple hard links refuse before managed assets change. A crash can leave an orphan temporary;
+  no cleanup sweep or multi-file transaction is implied.
 - OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
   options and comments. Pending V1 preferences are left for OpenCode's own migration; installation
   reports when a V2 start and reinstall are needed. Status and uninstall cover all managed entries.

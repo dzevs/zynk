@@ -9309,3 +9309,41 @@ NOTICE entry. No dependency or lock change, automatic installation/trust,
 authority/receipt-class, wire, or timeout change. Atomic/metadata-safe config
 publication is still owned by the following approved D9 increment, not
 claimed by these config-registration tests.
+
+A2 baseline, protected integration config publication (IMPLEMENTED / PENDING
+VERIFICATION), under operator D9 and `5e38e5fb`: stage exact bytes in a unique
+exclusive same-directory .zynk-config-*.tmp, sync its held descriptor, then
+atomically persist it. Do not close and reopen the temporary by pathname.
+Resolve supported relative/absolute/dangling final symlinks without replacing
+the links; bound cycles. Open existing targets read/write, no-follow and
+nonblocking before accepting only regular single-link files; recheck before
+publication. Existing targets must preserve uid/gid, mode, ACLs and xattrs,
+with no inherited grant beyond the source before writing data. Native typed
+platform interfaces contain ownership, xattr and Darwin ACL/filesec operations;
+the generic publisher introduces no OS cfg outside that boundary. Linux
+xattr buffers use the VFS's 64 KiB bound. Darwin creates private empty staging
+ACLs without inheritance, then copies access metadata through held descriptors.
+Fresh targets keep ordinary create defaults. Preflight actually prepares and
+drops an empty staging file before assets change, so unsupported metadata and
+kernel write denials fail there; absent-directory uninstall remains idempotent.
+Route the 27 existing user-config writes and 26 install/uninstall preflights
+through this publisher, including all three OpenCode config names. Managed
+assets, Grok's wholly managed hook config and the plugin registry are unchanged;
+registry symlink refusal is retained. Pure config editing, hook trust, identity
+classes, schemas and unrelated handlers remain unchanged. Tests pin real EFBIG
+last-good failure, old-reader atomicity, hard-link refusal across 17 config
+cases, two writer schedules (including symlinks and one failed writer), exclusive
+collision handling, owned cleanup, mode/owner, actual ACL/xattrs and native
+inheritance suppression. New inherited modules carry notices/NOTICE entries.
+A crash can leave an orphan temporary; no sweeping, parent-directory sync or
+cross-file transaction is claimed. No dependency, Cargo.lock, timeout, child
+cleanup, release/update implementation or docs-oracle change is included.
+
+D9 author review additionally caught mode bits cleared by writing after the
+initial metadata copy. A real 06750 source goes red with the staged algorithm
+on Linux (and the source's accepted special bits on Darwin). Restore access
+metadata through the held descriptors after writing too, and
+verify uid/gid/full mode before accepting the staging file; preflight uses
+the same verifier. Keep access metadata preparation before any content.
+This completes the already-approved mode-preservation contract, without a
+new config policy, dependency, authority change or timeout.

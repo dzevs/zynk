@@ -1,0 +1,66 @@
+// Modified by the zynk project: this file differs from the upstream version it was derived from.
+// See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
+use std::{
+    fs::File,
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
+
+pub(crate) fn open_config_target(path: &Path) -> io::Result<Option<File>> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(format!(
+            "cannot update {}: config is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::other(format!(
+            "cannot update {}: config has multiple hard links; use a separate file or a symlink before retrying",
+            path.display()
+        )));
+    }
+    Ok(Some(file))
+}
+
+pub(crate) fn prepare_config_metadata(source: &File, destination: &File) -> io::Result<()> {
+    let original = source.metadata()?;
+    let current = destination.metadata()?;
+    if (original.uid(), original.gid()) != (current.uid(), current.gid()) {
+        // SAFETY: both descriptors stay owned and open; chown precedes mode/ACL restoration.
+        if unsafe { libc::fchown(destination.as_raw_fd(), original.uid(), original.gid()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    finish_config_metadata(source, destination)
+}
+
+pub(crate) fn finish_config_metadata(source: &File, destination: &File) -> io::Result<()> {
+    let original = source.metadata()?;
+    // Content writes can clear privileged attributes or mode bits. Reapply after data too.
+    super::copy_config_access(source, destination)?;
+    destination.set_permissions(original.permissions())?;
+    let current = destination.metadata()?;
+    if (current.mode(), current.uid(), current.gid())
+        != (original.mode(), original.uid(), original.gid())
+    {
+        return Err(io::Error::other(
+            "config mode or ownership cannot be preserved",
+        ));
+    }
+    Ok(())
+}
