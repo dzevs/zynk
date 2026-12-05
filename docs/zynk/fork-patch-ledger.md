@@ -9009,3 +9009,25 @@ selected-agent activation tests remain controls. CHANGELOG and SPEC describe
 the internal reliability property. Touched upstream files already carry their
 notices and NOTICE entries; no match semantics, cadence, public limit, dependency
 or new CPU measurement is introduced in this increment.
+
+A2 baseline, Claude screen rules (IMPLEMENTED / PENDING VERIFICATION), under
+the same Gate-1 and operator D4: adapt `ffc4e263`, `f72a5ef9`, `987b070f`,
+`4b5e9bda` and `c0e89d6b` in the bundled Claude manifest. Live turn/waiting-agent
+and bounded column-zero MCP summaries supply working evidence; the temporary
+background-shell rule from the early upstream row is not introduced because
+the later approved row removes it. Named-session controls require an anchored,
+structured auxiliary tail. Bash grammar accepts selected numbered Yes/No and
+the three-option don't-ask-again shape. Manifest version is fork-owned
+2026.12.05.1, with the current engine-3 minimum retained.
+The fork's 990 current-dialog rules, 970 busy-title arbitration, suffix-form
+and /btw priorities remain instead of upstream's wholesale priority replacement.
+`f807b697` is covered by the existing stricter current-footer rule: both quoted
+MCP captures are already blocked even with a busy title, while a newer output
+row restores working. No redundant broad MCP rule is imported to weaken that
+freshness contract. Six shared native tests retain five causal reds plus this
+existing-contract control, including negative stale/output, quoted, zero-count,
+wrapped and cursor-position cases. The Bash test checks grammar evidence, not
+that it defeats the fork's fresher winning rule. CHANGELOG and SPEC describe the
+approved effects. The new test module carries its notice and NOTICE entry;
+existing modified paths retain theirs. No probe interval, hook classification,
+authority, transport, dependency or automatic manifest-fetch change.

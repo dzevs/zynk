@@ -141,6 +141,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/detect/manifest.rs
 - src/detect/manifest_update.rs
 - src/detect/manifest/tests.rs
+- src/detect/manifest/tests/a2_claude.rs
 - src/detect/manifests/claude.toml
 - src/detect/manifests/cursor.toml
 - src/detect/manifests/hermes.toml

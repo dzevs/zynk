@@ -17,6 +17,8 @@
 
 **Fixed**
 
+- Claude detection recognizes live turn/MCP summaries and named-session dialogs, and Bash approval
+  options at every cursor position. Background shells alone remain idle; fork dialog freshness stays intact.
 - Detection polls share immutable compiled regex rules until reload instead of cloning their
   search caches; existing readers remain valid while a new rule generation is published.
 - Hermes detection recognizes both captured Python installer launcher forms, without treating helper

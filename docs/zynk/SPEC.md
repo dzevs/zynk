@@ -989,6 +989,13 @@ Hermes process detection recognizes its short and expanded isolated Python insta
 modes and unrelated source do not match; the selected leader/priority process still supplies its own argv.
 This recognition alone grants no session identity or receipt authority.
 
+Claude's bounded live turn, waiting-agent and MCP-task summaries can supply working evidence without a
+busy title; background shells alone remain idle. Bash approval grammar accepts the selected marker on
+two- or three-option layouts. Named-session dialogs require end-anchored controls followed only by a
+named divider and structured task rows. The fork's current unboxed/boxed dialog rules and stale-dialog
+versus busy-title priority remain; the existing current-footer rule also covers MCP elicitation. These
+are screen observations only, not identity or receipt authority.
+
 Manifest refresh distinguishes committed downloads from rule activation: a successful current check
 also reloads a stale in-memory manifest and resets that agent's detector. Failed and unchecked agents,
 including retained status entries, keep their loaded rules. Only committed downloads produce the
