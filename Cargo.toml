@@ -80,6 +80,7 @@ sha2 = "0.10"
 # sqlite3_vec_init for the static auto-extension registration in zynk::embed::vec.
 sqlite-vec = "0.1.9"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tempfile = "3"
 time = { version = "0.3.47", features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 toml = "0.8"
@@ -90,7 +91,6 @@ fastembed = { version = "5", optional = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
-tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }

@@ -55,27 +55,36 @@ fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io:
 }
 
 trait SaveOps {
-    fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File>;
+    fn write_temporary(
+        &self,
+        temporary: &mut tempfile::NamedTempFile,
+        bytes: &[u8],
+    ) -> std::io::Result<()>;
     fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()>;
-    fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()>;
+    fn replace(&self, temporary: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()>;
     fn sync_parent(&self, directory: &Path) -> std::io::Result<()>;
 }
 
 struct NativeSaveOps;
 
 impl SaveOps for NativeSaveOps {
-    fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(bytes)?;
-        Ok(file)
+    fn write_temporary(
+        &self,
+        temporary: &mut tempfile::NamedTempFile,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        temporary.as_file_mut().write_all(bytes)
     }
 
     fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
         file.sync_all()
     }
 
-    fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()> {
-        std::fs::rename(temporary, target)
+    fn replace(&self, temporary: tempfile::NamedTempFile, target: &Path) -> std::io::Result<()> {
+        temporary
+            .persist(target)
+            .map(|_| ())
+            .map_err(|err| err.error)
     }
 
     fn sync_parent(&self, directory: &Path) -> std::io::Result<()> {
@@ -89,23 +98,26 @@ fn save_json_with_ops<T: serde::Serialize>(
     ops: &impl SaveOps,
 ) -> std::io::Result<()> {
     let target = resolve_write_target(path)?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let json = serde_json::to_string_pretty(snapshot)?;
-    let tmp_path = target.with_extension("json.tmp");
-    let result = (|| {
-        let temporary = ops.write_temporary(&tmp_path, json.as_bytes())?;
-        ops.sync_temporary(&temporary)?;
-        drop(temporary);
-        ops.replace(&tmp_path, &target)
-    })();
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".zynk-save-")
+        .suffix(".tmp")
+        // Keep File::create's permissions, but require exclusive creation and retain its handle.
+        .make_in(parent, |path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })?;
+    ops.write_temporary(&mut temporary, json.as_bytes())?;
+    ops.sync_temporary(temporary.as_file())?;
+    ops.replace(temporary, &target)?;
     // Replacement is already visible; a durability error must not claim rollback.
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
     ops.sync_parent(parent).map_err(|err| {
         std::io::Error::new(
             err.kind(),
@@ -244,6 +256,7 @@ mod tests {
     struct RecordingSaveOps {
         failure: Option<SaveStage>,
         calls: std::cell::RefCell<Vec<SaveStage>>,
+        temporary: std::cell::RefCell<Option<PathBuf>>,
         target: PathBuf,
         expected: Vec<u8>,
     }
@@ -260,24 +273,36 @@ mod tests {
     }
 
     impl SaveOps for RecordingSaveOps {
-        fn write_temporary(&self, path: &Path, bytes: &[u8]) -> std::io::Result<std::fs::File> {
-            assert_eq!(path, self.target.with_extension("json.tmp"));
+        fn write_temporary(
+            &self,
+            temporary: &mut tempfile::NamedTempFile,
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            let path = temporary.path();
+            assert_eq!(path.parent(), self.target.parent());
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(".zynk-save-") && name.ends_with(".tmp"));
+            self.temporary.replace(Some(path.to_owned()));
             assert_eq!(bytes, self.expected);
             if self.failure == Some(SaveStage::Write) {
-                std::fs::write(path, b"partial")?;
+                temporary.as_file_mut().write_all(b"partial")?;
             }
             self.step(SaveStage::Write)?;
-            NativeSaveOps.write_temporary(path, bytes)
+            NativeSaveOps.write_temporary(temporary, bytes)
         }
         fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
             assert_eq!(
-                std::fs::read(self.target.with_extension("json.tmp"))?,
+                std::fs::read(self.temporary.borrow().as_ref().unwrap())?,
                 self.expected
             );
             self.step(SaveStage::FileSync)?;
             NativeSaveOps.sync_temporary(file)
         }
-        fn replace(&self, temporary: &Path, target: &Path) -> std::io::Result<()> {
+        fn replace(
+            &self,
+            temporary: tempfile::NamedTempFile,
+            target: &Path,
+        ) -> std::io::Result<()> {
             self.step(SaveStage::Replace)?;
             NativeSaveOps.replace(temporary, target)
         }
@@ -297,10 +322,13 @@ mod tests {
         let last_good = std::fs::read(&target).unwrap();
         let mut next = old;
         next.selected = 7;
+        let foreign = dir.path().join(".zynk-save-foreign.tmp");
+        std::fs::write(&foreign, b"another writer").unwrap();
         let expected = serde_json::to_string_pretty(&next).unwrap().into_bytes();
         let ops = RecordingSaveOps {
             failure,
             calls: Default::default(),
+            temporary: Default::default(),
             target: target.clone(),
             expected: expected.clone(),
         };
@@ -336,9 +364,10 @@ mod tests {
             );
         }
         assert!(
-            !target.with_extension("json.tmp").exists(),
+            !ops.temporary.borrow().as_ref().unwrap().exists(),
             "failed temporary data must be cleaned"
         );
+        assert_eq!(std::fs::read(foreign).unwrap(), b"another writer");
     }
 
     #[test]
@@ -360,6 +389,213 @@ mod tests {
     #[test]
     fn durable_save_parent_sync_failure_reports_already_replaced_data() {
         durable_save_case(Some(SaveStage::ParentSync));
+    }
+
+    #[test]
+    fn durable_save_preserves_creation_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = std::fs::File::create(directory.path().join("control")).unwrap();
+        let target = directory.path().join("session.json");
+        save_to_path(&target, &empty_snapshot()).unwrap();
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions(),
+            control.metadata().unwrap().permissions()
+        );
+    }
+
+    struct ConcurrentSaveOps {
+        partial: bool,
+        fail: bool,
+        started: std::sync::mpsc::Sender<PathBuf>,
+        resume: std::sync::mpsc::Receiver<()>,
+        temporary: std::cell::RefCell<Option<PathBuf>>,
+    }
+
+    impl SaveOps for ConcurrentSaveOps {
+        fn write_temporary(
+            &self,
+            temporary: &mut tempfile::NamedTempFile,
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            let path = temporary.path().to_owned();
+            self.temporary.replace(Some(path.to_owned()));
+            if !self.partial {
+                return NativeSaveOps.write_temporary(temporary, bytes);
+            }
+            let file = temporary.as_file_mut();
+            let split = bytes.len() / 2;
+            file.write_all(&bytes[..split])?;
+            self.started.send(path.to_owned()).unwrap();
+            self.resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            if self.fail {
+                return Err(std::io::Error::other("writer B failed before replacement"));
+            }
+            file.write_all(&bytes[split..])?;
+            Ok(())
+        }
+
+        fn sync_temporary(&self, file: &std::fs::File) -> std::io::Result<()> {
+            NativeSaveOps.sync_temporary(file)?;
+            if !self.partial {
+                self.started
+                    .send(self.temporary.borrow().as_ref().unwrap().clone())
+                    .unwrap();
+                self.resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(())
+        }
+
+        fn replace(
+            &self,
+            temporary: tempfile::NamedTempFile,
+            target: &Path,
+        ) -> std::io::Result<()> {
+            NativeSaveOps.replace(temporary, target)
+        }
+
+        fn sync_parent(&self, directory: &Path) -> std::io::Result<()> {
+            NativeSaveOps.sync_parent(directory)
+        }
+    }
+
+    fn concurrent_save_case(symlink: bool, fail_b: bool, fail_before_a: bool) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let last_good = empty_snapshot();
+        save_to_path(&target, &last_good).unwrap();
+        let previous = std::fs::read(&target).unwrap();
+        let b_target = if symlink {
+            let link = directory.path().join("linked-session.json");
+            std::os::unix::fs::symlink("session.json", &link).unwrap();
+            link
+        } else {
+            target.clone()
+        };
+        let mut a = empty_snapshot();
+        a.selected = 111;
+        let a_bytes = serde_json::to_vec_pretty(&a).unwrap();
+        let mut b = last_good;
+        b.selected = 222;
+        let b_bytes = serde_json::to_vec_pretty(&b).unwrap();
+        let (a_started_tx, a_started) = mpsc::channel();
+        let (a_resume, a_resume_rx) = mpsc::channel();
+        let (b_started_tx, b_started) = mpsc::channel();
+        let (b_resume, b_resume_rx) = mpsc::channel();
+        let a_target = target.clone();
+        let writer_a = std::thread::spawn(move || {
+            save_json_with_ops(
+                &a_target,
+                &a,
+                &ConcurrentSaveOps {
+                    partial: false,
+                    fail: false,
+                    started: a_started_tx,
+                    resume: a_resume_rx,
+                    temporary: Default::default(),
+                },
+            )
+        });
+        let a_temporary = a_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let writer_b = std::thread::spawn(move || {
+            save_json_with_ops(
+                &b_target,
+                &b,
+                &ConcurrentSaveOps {
+                    partial: true,
+                    fail: fail_b,
+                    started: b_started_tx,
+                    resume: b_resume_rx,
+                    temporary: Default::default(),
+                },
+            )
+        });
+        let b_temporary = b_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut samples = vec![std::fs::read(&target).unwrap()];
+        let a_temporary_after_b;
+        let (a_result, b_result) = if fail_before_a {
+            b_resume.send(()).unwrap();
+            let b_result = writer_b.join().unwrap();
+            a_temporary_after_b = std::fs::read(&a_temporary).ok();
+            samples.push(std::fs::read(&target).unwrap());
+            a_resume.send(()).unwrap();
+            (writer_a.join().unwrap(), b_result)
+        } else {
+            a_resume.send(()).unwrap();
+            let a_result = writer_a.join().unwrap();
+            samples.push(std::fs::read(&target).unwrap());
+            b_resume.send(()).unwrap();
+            a_temporary_after_b = None;
+            (a_result, writer_b.join().unwrap())
+        };
+        samples.push(std::fs::read(&target).unwrap());
+        // Release and join both writers before assertions, including on the old shared-path bug.
+        for sample in samples {
+            assert!(
+                [&previous, &a_bytes, &b_bytes].contains(&&sample),
+                "a competing save exposed partial or empty bytes: {sample:?}"
+            );
+        }
+        if fail_before_a {
+            assert_eq!(
+                a_temporary_after_b.as_ref(),
+                Some(&a_bytes),
+                "failed B removed or altered A's synced temporary"
+            );
+        }
+        a_result.unwrap();
+        assert_eq!(b_result.is_err(), fail_b, "{b_result:?}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            if fail_b { a_bytes } else { b_bytes }
+        );
+        assert_ne!(a_temporary, b_temporary);
+        assert!(!a_temporary.exists());
+        assert!(!b_temporary.exists());
+        if symlink {
+            assert!(
+                std::fs::symlink_metadata(directory.path().join("linked-session.json"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[test]
+    fn durable_save_two_writers_never_publish_partial_bytes() {
+        concurrent_save_case(false, false, false);
+    }
+
+    #[test]
+    fn durable_save_two_writers_never_publish_partial_bytes_through_symlink() {
+        concurrent_save_case(true, false, false);
+    }
+
+    #[test]
+    fn durable_save_two_writers_failed_write_keeps_exact_promoted_bytes() {
+        concurrent_save_case(false, true, false);
+    }
+
+    #[test]
+    fn durable_save_two_writers_failed_write_keeps_exact_promoted_bytes_through_symlink() {
+        concurrent_save_case(true, true, false);
+    }
+
+    #[test]
+    fn durable_save_two_writers_failure_removes_only_its_own_temporary() {
+        concurrent_save_case(false, true, true);
+    }
+
+    #[test]
+    fn durable_save_two_writers_failure_removes_only_its_own_temporary_through_symlink() {
+        concurrent_save_case(true, true, true);
     }
 
     fn temp_session_path(name: &str) -> PathBuf {

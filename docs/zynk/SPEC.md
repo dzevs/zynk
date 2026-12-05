@@ -503,7 +503,10 @@ daemonizing Wayland selection owners survive; failed helpers are signalled befor
 Session and history saves keep their existing schemas and separate-file behavior. Each save writes
 the exact temporary bytes, syncs the held file, atomically replaces the target in the same directory,
 then syncs the parent directory. Failure before replacement keeps the last-good target and removes
-temporary data. A directory-sync failure after replacement reports that the new file is already visible,
+only that save's temporary data. Each save exclusively creates its own hidden `.zynk-save-*.tmp` file
+beside the resolved target, retaining the existing creation permissions. A crash before replacement
+can leave an orphan temporary; no sweeping or retention scheme is applied.
+A directory-sync failure after replacement reports that the new file is already visible,
 without claiming rollback. Absolute, relative and dangling session symlinks keep their existing behavior.
 An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
 server startup remains valid without one. A real terminal geometry failure detaches only that client,

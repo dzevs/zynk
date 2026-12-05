@@ -8815,3 +8815,15 @@ injected failure tests cover listener recovery, all four spawn sites, no partial
 client registration, and timeout preservation. Wire, credentials, path custody,
 Mach admission and handoff behavior stay unchanged. `NOTICE`, `CHANGELOG.md` and
 `docs/zynk/SPEC.md` record the approved scope.
+
+A1 Gate-3 successor, WARDEN-A1-001 (IMPLEMENTED / PENDING VERIFICATION), under
+`msg_520941f00cc86d31`: replace the shared `json.tmp` pathname in `src/persist/io.rs`
+with caller-owned, exclusively created `.zynk-save-*.tmp` files beside the resolved
+target. Keep the held descriptor through exact write, file sync and atomic replace,
+then sync the parent. The existing tempfile dependency supplies unique naming and
+owned cleanup; standard exclusive OpenOptions preserves creation permissions.
+Six deterministic two-writer cases cover partial writes, failed writes and cleanup
+ownership on a direct or symlinked target, alongside the single-writer fault cases.
+Crashes can leave orphan temporaries; no sweeping or retention scheme is added.
+Symlink resolution, schemas, separate session/history files and D2 error wording
+are unchanged. `CHANGELOG.md` and `docs/zynk/SPEC.md` disclose the temporary pattern.
