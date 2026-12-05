@@ -19,6 +19,8 @@
 
 **Fixed**
 
+- Worktree creation/removal reports a worker-launch failure through its existing completion
+  path, releasing pending operations and returning the owned request even when the event queue is full.
 - Refused background-check worker launches leave the server running and keep the existing
   check schedule, without a synchronous fallback or changes to update/manifest policy.
 - Git refresh recovers from a refused worker launch or an unwinding worker panic, clearing

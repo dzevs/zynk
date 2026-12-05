@@ -1031,6 +1031,208 @@ mod tests {
         app_for_worktree_tests_with_event_hub(crate::api::EventHub::default())
     }
 
+    fn a2_worktree_spawn_refusal(create: bool, api: bool) {
+        let owned = tempfile::Builder::new()
+            .prefix("a2-worktree-spawn-")
+            .tempdir()
+            .unwrap();
+        let repo = owned.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "--quiet"]);
+        set_repo_identity(&repo);
+        std::fs::write(repo.join("README.md"), "last-good\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "--quiet", "-m", "initial"]);
+        let root = owned.path().join("worktrees");
+        let branch = "spawn-refused";
+        let checkout = crate::worktree::default_checkout_path(&root, "repo", branch);
+        if !create {
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    branch,
+                    checkout.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+        }
+        let mut app = app_for_worktree_tests();
+        let mut workspace = crate::workspace::Workspace::test_new("source");
+        workspace.tabs.clear();
+        workspace.identity_cwd = if create {
+            repo.clone()
+        } else {
+            checkout.clone()
+        };
+        let workspace_id = workspace.id.clone();
+        if !create {
+            workspace.worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
+                key: "repo-key".into(),
+                label: "repo".into(),
+                repo_root: repo.clone(),
+                checkout_path: checkout.clone(),
+                is_linked_worktree: true,
+            });
+        }
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.worktree_directory = root.clone();
+        if !api && create {
+            app.state.name_input = branch.into();
+            app.state.worktree_create = Some(WorktreeCreateState {
+                source_workspace_id: workspace_id.clone(),
+                source_checkout_path: repo.clone(),
+                source_existing_membership: None,
+                source_repo_root: repo.clone(),
+                repo_key: "repo-key".into(),
+                repo_name: "repo".into(),
+                branch: branch.into(),
+                checkout_path: checkout.clone(),
+                error: None,
+                creating: false,
+            });
+        } else if !api {
+            app.state.worktree_remove = Some(WorktreeRemoveState {
+                workspace_id: workspace_id.clone(),
+                repo_root: repo.clone(),
+                path: checkout.clone(),
+                error: None,
+                removing: false,
+                force_confirmation: false,
+            });
+        }
+        (app.event_tx, app.event_rx) = tokio::sync::mpsc::channel(1);
+        app.event_tx
+            .try_send(AppEvent::TerminalBell {
+                pane_id: crate::layout::PaneId::alloc(),
+                count: 11,
+            })
+            .unwrap();
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        if api {
+            let method = if create {
+                crate::api::schema::Method::WorktreeCreate(
+                    crate::api::schema::WorktreeCreateParams {
+                        workspace_id: Some(workspace_id.clone()),
+                        branch: Some(branch.into()),
+                        path: Some(checkout.display().to_string()),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                crate::api::schema::Method::WorktreeRemove(
+                    crate::api::schema::WorktreeRemoveParams {
+                        workspace_id: workspace_id.clone(),
+                        force: false,
+                    },
+                )
+            };
+            assert!(app.handle_deferred_worktree_api_request(
+                crate::api::schema::Request {
+                    id: "spawn-refusal".into(),
+                    method,
+                },
+                respond_to,
+            ));
+        } else if create {
+            app.submit_worktree_create_via_api();
+        } else {
+            app.submit_worktree_remove_via_api();
+        }
+        crate::thread_spawn::test_hook::fail_next_spawns(0);
+        let pending = !app.pending_api_worktree_creates.is_empty()
+            || !app.pending_api_worktree_removes.is_empty()
+            || !app.pending_api_worktree_remove_paths.is_empty();
+        assert!(matches!(
+            app.event_rx.try_recv(),
+            Ok(AppEvent::TerminalBell { count: 11, .. })
+        ));
+        if pending {
+            // Join the old path through its result before failing the red assertion.
+            // Never apply a successful old result: that would open a real terminal.
+            let completed = wait_for_worktree_event(&mut app);
+            assert!(matches!(
+                completed,
+                AppEvent::WorktreeAddFinished(_) | AppEvent::WorktreeRemoveFinished(_)
+            ));
+        }
+        assert!(
+            !pending,
+            "refused spawn left an uncompleted worktree operation"
+        );
+        assert_eq!(app.state.workspaces.len(), 1);
+        assert_eq!(app.terminal_runtimes.len(), 0);
+        if api {
+            let response: crate::api::schema::ErrorResponse =
+                serde_json::from_str(&response_rx.try_recv().expect("request lost its response"))
+                    .unwrap();
+            assert_eq!(
+                response.error.code,
+                if create {
+                    "worktree_create_failed"
+                } else {
+                    "worktree_remove_failed"
+                }
+            );
+            assert!(response
+                .error
+                .message
+                .contains("injected thread spawn failure"));
+        } else if create {
+            let dialog = app.state.worktree_create.as_ref().unwrap();
+            assert!(!dialog.creating);
+            assert!(dialog
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("injected thread spawn failure"));
+        } else {
+            let dialog = app.state.worktree_remove.as_ref().unwrap();
+            assert!(!dialog.removing);
+            assert!(!dialog.force_confirmation);
+            assert!(dialog
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("injected thread spawn failure"));
+        }
+        if create {
+            assert!(!root.exists(), "refused creation ran filesystem work");
+        } else {
+            assert_eq!(
+                std::fs::read(checkout.join("README.md")).unwrap(),
+                b"last-good\n"
+            );
+        }
+        assert!(app.event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a2_worktree_create_api_spawn_failure_preserves_a_full_queue() {
+        a2_worktree_spawn_refusal(true, true);
+    }
+
+    #[test]
+    fn a2_worktree_remove_api_spawn_failure_preserves_a_full_queue() {
+        a2_worktree_spawn_refusal(false, true);
+    }
+
+    #[test]
+    fn a2_worktree_create_ui_spawn_failure_preserves_a_full_queue() {
+        a2_worktree_spawn_refusal(true, false);
+    }
+
+    #[test]
+    fn a2_worktree_remove_ui_spawn_failure_preserves_a_full_queue() {
+        a2_worktree_spawn_refusal(false, false);
+    }
+
     fn app_for_worktree_tests_with_event_hub(event_hub: crate::api::EventHub) -> App {
         App::new(
             &crate::config::Config::default(),

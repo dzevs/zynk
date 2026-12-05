@@ -205,38 +205,44 @@ impl App {
             respond_to,
         };
         let source_checkout_path = source.source_checkout_path;
-        let path = checkout_path;
         let event_tx = self.event_tx.clone();
-        std::thread::spawn(move || {
-            // Preserve upstream 89ca3ba: run_worktree_add_command checks out an
-            // existing local branch instead of failing on `git worktree add -b`.
-            let result = if let Some(parent_dir) = parent_dir {
-                std::fs::create_dir_all(&parent_dir)
-                    .map_err(|err| err.to_string())
-                    .and_then(|()| {
-                        crate::worktree::run_worktree_add_command(
-                            &source_checkout_path,
-                            &path,
-                            &branch,
-                            &base,
-                        )
-                    })
-            } else {
-                crate::worktree::run_worktree_add_command(
-                    &source_checkout_path,
-                    &path,
-                    &branch,
-                    &base,
-                )
-            };
-            let _ = event_tx.blocking_send(AppEvent::WorktreeAddFinished(Box::new(
-                crate::events::WorktreeAddResult {
-                    path,
-                    api_request: Some(api_request),
-                    result,
-                },
-            )));
-        });
+        let finished = crate::events::WorktreeAddResult {
+            path: checkout_path,
+            api_request: Some(api_request),
+            result: Ok(()),
+        };
+        let spawned = crate::thread_spawn::spawn_named_with(
+            "zynk-worktree-add",
+            finished,
+            move |mut finished| {
+                // Preserve existing-branch checkout, never silently replace it.
+                finished.result = if let Some(parent_dir) = parent_dir {
+                    std::fs::create_dir_all(&parent_dir)
+                        .map_err(|err| err.to_string())
+                        .and_then(|()| {
+                            crate::worktree::run_worktree_add_command(
+                                &source_checkout_path,
+                                &finished.path,
+                                &branch,
+                                &base,
+                            )
+                        })
+                } else {
+                    crate::worktree::run_worktree_add_command(
+                        &source_checkout_path,
+                        &finished.path,
+                        &branch,
+                        &base,
+                    )
+                };
+                let _ = event_tx.blocking_send(AppEvent::WorktreeAddFinished(Box::new(finished)));
+            },
+        );
+        if let Err((mut finished, err)) = spawned {
+            finished.result = Err(format!("could not start worktree creation: {err}"));
+            // Already on the app owner: do not enqueue into its possibly full channel.
+            self.handle_api_worktree_add_finished(finished);
+        }
     }
 
     fn start_api_worktree_remove(
@@ -329,24 +335,33 @@ impl App {
             respond_to,
         };
         let repo_root = space.repo_root;
-        let path = space.checkout_path;
-        let force = params.force;
         let event_tx = self.event_tx.clone();
-        std::thread::spawn(move || {
-            let result = crate::worktree::run_worktree_remove_command_with_recovery(
-                &command, &repo_root, &path, force,
-            );
-            let _ = event_tx.blocking_send(AppEvent::WorktreeRemoveFinished(Box::new(
-                crate::events::WorktreeRemoveResult {
-                    workspace_id: workspace_internal_id,
-                    path,
-                    workspace: Some(Box::new(workspace_snapshot)),
-                    forced: force,
-                    api_request: Some(api_request),
-                    result,
-                },
-            )));
-        });
+        let finished = crate::events::WorktreeRemoveResult {
+            workspace_id: workspace_internal_id,
+            path: space.checkout_path,
+            workspace: Some(Box::new(workspace_snapshot)),
+            forced: params.force,
+            api_request: Some(api_request),
+            result: Ok(()),
+        };
+        let spawned = crate::thread_spawn::spawn_named_with(
+            "zynk-worktree-remove",
+            finished,
+            move |mut finished| {
+                finished.result = crate::worktree::run_worktree_remove_command_with_recovery(
+                    &command,
+                    &repo_root,
+                    &finished.path,
+                    finished.forced,
+                );
+                let _ =
+                    event_tx.blocking_send(AppEvent::WorktreeRemoveFinished(Box::new(finished)));
+            },
+        );
+        if let Err((mut finished, err)) = spawned {
+            finished.result = Err(format!("could not start worktree removal: {err}"));
+            self.handle_api_worktree_remove_finished(finished);
+        }
     }
 
     pub(crate) fn handle_api_worktree_add_finished(

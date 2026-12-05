@@ -9381,3 +9381,25 @@ kind, pin exactly-once owned cleanup and no execution, and characterize an
 accepted off-app-thread launch plus unchanged disabled-path behavior. No
 network is used by the test callbacks; no release/update implementation,
 wire, environment contract, timeout, dependency or lock file is changed.
+
+A2 baseline, worktree worker launch reliability (IMPLEMENTED / PENDING
+VERIFICATION), under operator D21 and `3d9d2b18`: use the upstream owned-payload
+recovery pattern on the two runtime deferred create/remove worker sites. If a
+thread cannot start, the app owner directly invokes the existing failure
+completion handler with its recovered request/result, clearing only the
+matching operation IDs and returning existing worktree_create_failed or
+worktree_remove_failed. Never run Git synchronously or block sending into the
+app's own possibly full event queue. Accepted workers keep their original
+Git commands, force/trust/provenance rules, snapshots and channel completion.
+The runtime UI already calls this same deferred API path; its older direct
+add/remove launchers are cfg(test)-only and are not new runtime port work.
+Four causal tests cover the actual UI and API entry points, create/remove,
+the full channel, returned request/UI failure state, untouched checkout on
+refusal and absence of invented force confirmation. Owned temporary repository
+fixtures await any old-path completion before red cleanup, without applying a
+successful old result or opening a terminal. The shared launcher recovers the
+payload only after Builder refuses the thread; user work is outside the
+recovery mutex. No new wire or persisted field, timer, dependency, lock or
+source-parent policy change. The pre-existing forced-remove runtime shutdown
+before launch is unchanged; a forced request still authorizes that shutdown
+even if the later launch fails. Plugin worker launch work remains in D6/D21.
