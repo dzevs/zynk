@@ -9512,3 +9512,16 @@ overrides through the actual CommandBuilder API. Keep the existing std-Command
 pane-context scrub, runtime/DB isolation and process census unchanged. The
 upstream host_shutdown test file and named-server helper do not exist in this
 fork; no absent fixture or production lifecycle is introduced for those hunks.
+
+A2 test-only `a2008661` native worker fixture (IMPLEMENTED / PENDING
+VERIFICATION): the fork has no upstream plugin-installation lease or automatic
+checkout deletion on App drop. Do not add that lifecycle. Adapt the applicable
+fixture principle through an ordinary plugin command that runs the native test
+binary, with an owned request/ready/release/result handshake and the existing
+five-second observation bounds. Drop App while the command is held, then release
+and observe its real PluginCommandFinished after process reap/output collection;
+the owned payload remains readable and the result is exact. The auxiliary test
+returns immediately outside its private request directory, so it is a normal
+test, not a new ignored test or selection exception. Cleanup is cooperative with
+no numeric-PID signalling. This proves the fork command's ownership/continuation
+contract, not an upstream file-lease guarantee or new production behavior.

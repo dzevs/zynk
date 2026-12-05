@@ -1018,6 +1018,114 @@ action = "bootstrap"
     }
 
     #[test]
+    fn a2_plugin_owned_command_child() {
+        let request = std::path::Path::new(".zynk-test-owned-command");
+        if !request.is_file() {
+            return;
+        }
+        std::fs::write("ready", "ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new("release").exists() {
+            if !request.exists() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned worker was not released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::write("result", std::fs::read("payload").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a2_plugin_native_command_completes_after_app_teardown() {
+        use crate::events::AppEvent;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::Builder::new()
+            .prefix("a2-plugin-native-worker-")
+            .tempdir()
+            .unwrap();
+        write_manifest_content(
+            root.path(),
+            r#"
+id = "example.native-owned-command"
+name = "Native owned command"
+version = "0.1.0"
+min_zynk_version = "0.6.10"
+platforms = ["linux", "macos"]
+"#,
+        );
+        std::fs::write(root.path().join(".zynk-test-owned-command"), "owned").unwrap();
+        std::fs::write(root.path().join("payload"), "owned payload").unwrap();
+        let mut app = test_app();
+        link_manifest(&mut app, root.path());
+        let plugin = app.state.installed_plugins["example.native-owned-command"].clone();
+        let context = app.current_plugin_context("plugin.action.invoke");
+        let (_unused, placeholder) = tokio::sync::mpsc::channel(1);
+        let mut completions = std::mem::replace(&mut app.event_rx, placeholder);
+        let log = app
+            .start_plugin_command(
+                &plugin,
+                Some("owned".into()),
+                None,
+                vec![
+                    std::env::current_exe()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    "--exact".into(),
+                    "app::api::plugins::tests::a2_plugin_owned_command_child".into(),
+                ],
+                &context,
+                None,
+            )
+            .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !root.path().join("ready").exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = root.path().join("ready").exists();
+        drop(app);
+        let retained_payload = std::fs::read(root.path().join("payload"));
+        let release = std::fs::write(root.path().join("release"), "release");
+        if release.is_err() {
+            let _ = std::fs::remove_file(root.path().join(".zynk-test-owned-command"));
+        }
+        let finish_deadline = Instant::now() + Duration::from_secs(5);
+        let finished = loop {
+            if let Ok(event) = completions.try_recv() {
+                if matches!(event, AppEvent::PluginCommandFinished { .. }) {
+                    break Some(event);
+                }
+            }
+            if Instant::now() >= finish_deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let result = std::fs::read(root.path().join("result"));
+        drop(root);
+        assert!(ready, "native command did not become ready");
+        release.unwrap();
+        assert_eq!(retained_payload.unwrap(), b"owned payload");
+        assert_eq!(result.unwrap(), b"owned payload");
+        let Some(AppEvent::PluginCommandFinished {
+            log_id,
+            exit_code,
+            error,
+            ..
+        }) = finished
+        else {
+            panic!("owned command did not finish after App teardown");
+        };
+        assert_eq!(log_id, log.log_id);
+        assert_eq!(exit_code, Some(0));
+        assert!(error.is_none(), "{error:?}");
+    }
+
+    #[test]
     fn m842_manifest_preserves_literal_argv_and_rejects_empty_elements() {
         let whitespace_root = unique_temp_path("plugin-whitespace-argv");
         write_manifest_content(
