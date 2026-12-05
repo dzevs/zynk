@@ -34,6 +34,7 @@ pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 1024 * 1024;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 pub struct ServerHandle {
     pub(crate) authority: Arc<Mutex<crate::platform::AuthorityServer>>,
@@ -180,46 +181,49 @@ fn start_server_inner(
 
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let api_tx = api_tx.clone();
-                    let event_hub = event_hub.clone();
-                    let mut capabilities = capabilities.clone();
-                    if let (Some(capabilities), Some(status)) =
-                        (&mut capabilities, &authority_status)
-                    {
-                        capabilities.pane_authority = Some(
-                            status
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .clone(),
-                        );
+    let spawned = crate::thread_spawn::spawn_named("zynk-api-accept", move || {
+        run_accept_loop(
+            listener.incoming(),
+            &listener_running,
+            ACCEPT_ERROR_BACKOFF,
+            |stream| {
+                let api_tx = api_tx.clone();
+                let event_hub = event_hub.clone();
+                let mut capabilities = capabilities.clone();
+                if let (Some(capabilities), Some(status)) = (&mut capabilities, &authority_status) {
+                    capabilities.pane_authority = Some(
+                        status
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone(),
+                    );
+                }
+                let server_stop = server_stop.clone();
+                let connection_running = Arc::clone(&listener_running);
+                spawn_connection_handler(move || {
+                    if let Err(err) = handle_connection_with_stop(
+                        stream,
+                        &api_tx,
+                        &event_hub,
+                        &connection_running,
+                        capabilities,
+                        server_stop.as_ref(),
+                    ) {
+                        warn!(err = %err, "api connection failed");
                     }
-                    let server_stop = server_stop.clone();
-                    let connection_running = Arc::clone(&listener_running);
-                    std::thread::spawn(move || {
-                        if let Err(err) = handle_connection_with_stop(
-                            stream,
-                            &api_tx,
-                            &event_hub,
-                            &connection_running,
-                            capabilities,
-                            server_stop.as_ref(),
-                        ) {
-                            warn!(err = %err, "api connection failed");
-                        }
-                    });
-                }
-                Err(err) => {
-                    error!(err = %err, "api listener accept failed");
-                    break;
-                }
-            }
-        }
+                });
+            },
+        );
         debug!("api server thread exiting");
     });
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(err) => {
+            // No ServerHandle owns cleanup until the accept worker starts.
+            let _ = remove_socket_file_if_owned(&path, &identity);
+            return Err(err);
+        }
+    };
 
     Ok(ServerHandle {
         authority,
@@ -228,6 +232,45 @@ fn start_server_inner(
         identity,
         running,
     })
+}
+
+fn spawn_connection_handler(work: impl FnOnce() + Send + 'static) {
+    if let Err(err) = crate::thread_spawn::spawn_named("zynk-api-connection", work) {
+        warn!(err = %err, "failed to spawn api worker; dropping connection");
+    }
+}
+
+fn run_accept_loop<S>(
+    incoming: impl IntoIterator<Item = std::io::Result<S>>,
+    running: &AtomicBool,
+    backoff: Duration,
+    mut handle: impl FnMut(S),
+) {
+    let mut consecutive_errors = 0_u64;
+    for stream in incoming {
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+        match stream {
+            Ok(stream) => {
+                if consecutive_errors > 0 {
+                    info!(consecutive_errors, "api listener accept recovered");
+                    consecutive_errors = 0;
+                }
+                handle(stream);
+            }
+            Err(err) => {
+                if consecutive_errors == 0 {
+                    error!(err = %err, "api listener accept failed; retrying");
+                }
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                std::thread::sleep(backoff);
+            }
+        }
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+    }
 }
 
 fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
@@ -1419,6 +1462,81 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn transport_accept_loop_recovers_after_repeated_errors() {
+        let running = AtomicBool::new(true);
+        let mut handled = Vec::new();
+        run_accept_loop(
+            [
+                Ok(1),
+                Err(std::io::Error::other("accept")),
+                Err(std::io::Error::other("accept")),
+                Ok(2),
+            ],
+            &running,
+            Duration::ZERO,
+            |value| handled.push(value),
+        );
+        assert_eq!(handled, [1, 2]);
+    }
+
+    #[test]
+    fn transport_accept_loop_stops_during_errors() {
+        let running = AtomicBool::new(true);
+        let mut attempts = 0;
+        let incoming = std::iter::from_fn(|| {
+            attempts += 1;
+            if attempts == 3 {
+                running.store(false, Ordering::Relaxed);
+            }
+            Some(Err::<(), _>(std::io::Error::other("accept")))
+        });
+        run_accept_loop(incoming, &running, Duration::ZERO, |_| {
+            panic!("unexpected connection")
+        });
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn transport_connection_spawn_failure_drops_only_that_work() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        for value in [1, 2] {
+            let tx = tx.clone();
+            spawn_connection_handler(move || {
+                tx.send(value).unwrap();
+            });
+        }
+        drop(tx);
+        let mut values: Vec<_> = rx.iter().collect();
+        values.sort();
+        assert_eq!(values, [2]);
+    }
+
+    #[test]
+    fn transport_accept_spawn_failure_removes_its_socket() {
+        let _guard = env_lock().lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sock");
+        let old = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR);
+        unsafe {
+            std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
+        }
+        let (tx, _rx) = mpsc::unbounded_channel();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let result = start_server_inner(tx, EventHub::default(), None, None, None);
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, value),
+                None => std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR),
+            }
+        }
+        let failed = result.is_err();
+        drop(result);
+        assert!(failed, "accept worker spawn failure must return an error");
+        assert!(!path.exists());
     }
 
     fn unique_test_path(name: &str) -> PathBuf {

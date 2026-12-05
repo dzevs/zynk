@@ -509,6 +509,10 @@ An attaching client must have a usable terminal before socket lookup or autostar
 server startup remains valid without one. A real terminal geometry failure detaches only that client,
 without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending
 resize signal through the existing polling interval; ordinary pixel-size fallback is unchanged.
+The API accept loop retries errors with stop-aware 50 ms backoff, logging the first failure and
+recovery. A failed API accept-worker spawn cleans its owned socket; a failed connection, handshake
+or writer-worker spawn drops only that work, without running it synchronously. Unix connect timeout
+preserves the socket and returns the original error. Wire, peer credentials and path-custody rules remain unchanged.
 The source maintenance gate confines target declarations to the two supported backends and named test
 fixtures. On macOS, Unix requests requiring ADR 0014 pane-tree authority fail with `caller_outside_pane`;
 the five caller-bound methods use the Mach path defined below, with no Unix-authority fallback.

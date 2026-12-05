@@ -1229,9 +1229,9 @@ fn handle_client_handshake_inner(
     // Spawn a writer thread that forwards messages from the channels to the stream.
     let write_stream = stream.try_clone()?;
     let writer_event_tx = server_event_tx.clone();
-    std::thread::spawn(move || {
+    crate::thread_spawn::spawn_named("zynk-client-writer", move || {
         client_writer_loop(write_stream, client_id, writer_queue, writer_event_tx);
-    });
+    })?;
 
     checkpoint(HandshakeStopCheckpoint::BeforeRegistration);
     if should_quit.load(Ordering::Acquire) {
@@ -1632,6 +1632,25 @@ mod tests {
             },
         )
         .expect("write hello");
+    }
+
+    #[test]
+    fn transport_writer_spawn_failure_never_registers_a_client() {
+        let (mut client, server, _path) = local_stream_pair("writer-spawn-failure");
+        write_valid_hello(&mut client);
+        let peer = std::thread::spawn(move || {
+            let _ = protocol::read_message::<_, ServerMessage>(&mut client, MAX_FRAME_SIZE);
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let result = handle_client_handshake(server, 42, &tx, &should_quit);
+        peer.join().unwrap();
+        assert!(
+            result.is_err(),
+            "writer spawn failure must be returned before registration"
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     fn recv_server_event(receiver: &mut mpsc::Receiver<ServerEvent>, context: &str) -> ServerEvent {

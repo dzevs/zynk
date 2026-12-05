@@ -8800,3 +8800,18 @@ sample retains the last grid and pending signal at the same polling interval.
 unit tests pin zero/recovery/error routing, and existing owned-PTY hangup tests
 retain server-survival coverage. Ordinary layout and pixel fallback are unchanged.
 `NOTICE`, `CHANGELOG.md` and `docs/zynk/SPEC.md` record these paths and behavior.
+
+A1 reliability, transport slice (IMPLEMENTED / PENDING VERIFICATION), under the
+same Gate-1 and operator D4: adapt `bde45262`, partial `3d9d2b18`, and `ff5881ef`
+in `src/api/server.rs`, `src/server/{client_accept,client_transport}.rs`, and
+`src/ipc.rs`. API accept errors back off 50 ms with stop checks and first/recovery
+logging. Failed spawns clean only owned startup/connection resources, without a
+synchronous fallback. The minimal fallible `spawn_named` helper lives in
+`src/thread_spawn.rs`; `src/main.rs` only declares the module. Its failure seam
+is test-only and does not use runtime environment variables or global OS limits.
+No payload-return helper or agent/plugin/Git spawn consumer is ported. Unix
+connect timeout keeps the existing socket and original error. Real-socket and
+injected failure tests cover listener recovery, all four spawn sites, no partial
+client registration, and timeout preservation. Wire, credentials, path custody,
+Mach admission and handoff behavior stay unchanged. `NOTICE`, `CHANGELOG.md` and
+`docs/zynk/SPEC.md` record the approved scope.

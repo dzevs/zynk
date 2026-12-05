@@ -14,6 +14,9 @@
 
 **Fixed**
 
+- API listeners retry accept errors with stop-aware 50 ms backoff. Failed transport-worker spawns
+  clean only their owned startup or connection resources without a synchronous fallback, and a
+  Unix connect timeout preserves the existing socket instead of treating it as stale.
 - Attaching without a usable terminal refuses before autostart. Terminal loss detaches only that
   client instead of fabricating an 80x24 grid; transient zero-size samples retain the last grid and pending resize.
 - Session saves sync temporary file contents before atomic replacement, then sync the parent

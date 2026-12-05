@@ -33,16 +33,20 @@ pub(crate) fn accept_pending_client_connections(
 
                 let should_quit = should_quit.clone();
                 let server_event_tx = server_event_tx.clone();
-                std::thread::spawn(move || {
-                    if let Err(err) = client_transport::handle_client_handshake(
-                        stream,
-                        client_id,
-                        &server_event_tx,
-                        &should_quit,
-                    ) {
-                        debug!(client_id, err = %err, "client handshake failed");
-                    }
-                });
+                let spawned =
+                    crate::thread_spawn::spawn_named("zynk-client-handshake", move || {
+                        if let Err(err) = client_transport::handle_client_handshake(
+                            stream,
+                            client_id,
+                            &server_event_tx,
+                            &should_quit,
+                        ) {
+                            debug!(client_id, err = %err, "client handshake failed");
+                        }
+                    });
+                if let Err(err) = spawned {
+                    warn!(client_id, err = %err, "failed to spawn client handshake; dropping connection");
+                }
             }
             Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
             Err(err) => {
@@ -96,6 +100,61 @@ mod tests {
             "zynk-client-accept-{name}-{}-{nanos}.sock",
             std::process::id()
         )))
+    }
+
+    #[test]
+    fn transport_handshake_spawn_failure_drops_only_the_connection() {
+        use crate::protocol::{
+            self, ClientKeybindings, ClientLaunchMode, ClientMessage, RenderEncoding,
+            PROTOCOL_VERSION,
+        };
+        use std::io::Read as _;
+        use std::time::Duration;
+
+        let path = unique_test_path("spawn");
+        let listener = crate::ipc::bind_local_listener(&path.0).unwrap();
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .unwrap();
+        let mut client = crate::ipc::connect_local_stream(&path.0).unwrap();
+        client
+            .set_recv_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        protocol::write_message(
+            &mut client,
+            &ClientMessage::Hello {
+                version: PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                requested_encoding: RenderEncoding::TerminalAnsi,
+                keybindings: ClientKeybindings::Server,
+                launch_mode: ClientLaunchMode::App,
+            },
+        )
+        .unwrap();
+        let quit = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut next = 17;
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        accept_pending_client_connections(&listener, &mut next, &quit, &tx).unwrap();
+        let mut byte = [0];
+        let closed = match client.read(&mut byte) {
+            Ok(0) => true,
+            Err(err) => matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        };
+        assert!(
+            closed,
+            "failed handshake spawn must drop the connection, not run it inline"
+        );
+        assert_eq!(next, 18);
+        assert!(!quit.load(Ordering::Acquire));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

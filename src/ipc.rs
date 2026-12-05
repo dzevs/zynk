@@ -91,6 +91,16 @@ pub(crate) fn prepare_socket_path(
     path: &Path,
     busy_message: impl FnOnce(&Path) -> String,
 ) -> io::Result<()> {
+    prepare_socket_path_with_probe(path, busy_message, |path| {
+        connect_local_stream(path).map(|_| ())
+    })
+}
+
+fn prepare_socket_path_with_probe(
+    path: &Path,
+    busy_message: impl FnOnce(&Path) -> String,
+    probe: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -99,7 +109,7 @@ pub(crate) fn prepare_socket_path(
         return Ok(());
     }
 
-    match connect_local_stream(path) {
+    match probe(path) {
         Ok(_) => {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, busy_message(path)));
         }
@@ -119,7 +129,7 @@ pub(crate) fn prepare_socket_path(
 fn stale_socket_connect_error(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
-        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound | io::ErrorKind::TimedOut
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
     )
 }
 
@@ -340,7 +350,21 @@ mod tests {
     fn stale_socket_connect_errors_keep_unix_would_block_strict() {
         assert!(stale_socket_connect_error(io::ErrorKind::ConnectionRefused));
         assert!(stale_socket_connect_error(io::ErrorKind::NotFound));
-        assert!(stale_socket_connect_error(io::ErrorKind::TimedOut));
+        assert!(!stale_socket_connect_error(io::ErrorKind::TimedOut));
         assert!(!stale_socket_connect_error(io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn transport_connect_timeout_preserves_the_owned_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slow.sock");
+        let _listener = bind_local_listener(&path).unwrap();
+        let result = prepare_socket_path_with_probe(
+            &path,
+            |_| "busy".into(),
+            |_| Err(io::ErrorKind::TimedOut.into()),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(path.exists());
     }
 }

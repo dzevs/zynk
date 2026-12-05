@@ -224,6 +224,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/server/notifications.rs
 - src/server/render_stream.rs
 - src/server/socket_paths.rs
+- src/thread_spawn.rs
 - tests/auto_detect.rs
 - src/server/terminal_attach.rs
 - src/sound.rs
