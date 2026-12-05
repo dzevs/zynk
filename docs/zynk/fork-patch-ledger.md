@@ -9428,3 +9428,33 @@ the child fixtures use a private process group and always release stdin and
 join even on red. No bare-PID signal or shared child-cleanup-helper edit. The
 agent-prompt waiter hunk is absent from this fork's exact-queue/F4 path, so no
 upstream waiter, actor or prompt-semantics replacement is added here.
+
+A2 D21 headless Git scheduling completion (IMPLEMENTED / PENDING VERIFICATION):
+the whole-hunk comparison found the outer server scheduler still gated the
+new retry state on has_app_client alone. App-only retry tests were insufficient.
+Use a shared has_app_client-or-retry predicate for both the headless wait
+deadline and scheduled Git work, matching the applicable `3d9d2b18` hunk.
+A real attached-client launch refusal followed by disconnection must retry
+exactly at the existing interval, then return to disabled clientless polling.
+The panic-completion scheduler case uses the actual internal failure event;
+the original Git unit test separately proves the real unwinding worker emits
+that event. Both share the real headless completion path and consume the
+retry's actual worker result. No new initial/startup refresh or regular
+clientless discovery is introduced. A normal no-client control stays idle,
+including when its ordinary Git deadline is due. The new tests use owned
+temporary source directories and no PTYs or live server, with no timer change.
+This closes the outer scheduling gap, not a retrospective reclassification
+of the earlier App-only evidence. Upstream Windows accept and absent restored
+membership-validation/PTY-actor hunks remain inapplicable to this fork.
+
+Reviewed A2 D21 architecture-guard alignment (IMPLEMENTED / PENDING
+VERIFICATION): the two headless predicate call replacements and the helper
+were independently reviewed before updating the run/scheduled-task body
+fingerprints and run's exact reviewed-call set. Add an explicit whole-body
+invariant for git_refresh_scheduled: only has_app_client OR the runtime retry
+bit, with no extra statement, call or I/O. A causal mutation test rejects both
+an extra self call and a filesystem read in that helper. All previous guard
+assertions, test selection, retries, exclusions and timeouts are unchanged.
+The failed full check is retained; a single fresh full check and native focused
+parity bind the aligned source before this increment's signed commit. This is
+not a waiver of allocation, alternate-screen or retained-render boundaries.

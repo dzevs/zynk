@@ -78,6 +78,7 @@ HEADLESS_RUN_SELF_METHODS = frozenset(
         "drain_server_events",
         "drain_server_events_with_render_impact",
         "expire_direct_graphics",
+        "git_refresh_scheduled",
         "handle_api_request_with_render_impact",
         "handle_api_request_with_shutdown_check",
         "handle_deferred_requests_headless",
@@ -85,7 +86,6 @@ HEADLESS_RUN_SELF_METHODS = frozenset(
         "handle_scheduled_tasks_headless_with_impact",
         "handle_server_event",
         "handle_server_event_with_render_impact",
-        "has_app_client",
         "has_pending_presentation_work_with_graphics",
         "pane_graphics_runtime_active",
         "process_pending_alt_screen_reads",
@@ -104,7 +104,7 @@ HEADLESS_RUN_SELF_METHODS = frozenset(
     }
 )
 HEADLESS_RUN_BODY_FINGERPRINT = (
-    "e9584bc8edb0f7ff9c2c881b5a8c845a92bd3d47fcaf40cb69e64f06ae9d3a19"
+    "f1dad71851ace40ec1217ac63749188367572bc6f0360213f3b8e5f87eed0114"
 )
 SELF_METHOD_CALL = re.compile(r"\bself\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 ALT_SCREEN_MAINTENANCE_BODY = (
@@ -130,7 +130,7 @@ ALT_SCREEN_MAINTENANCE_BODY_FINGERPRINTS = {
 }
 WORKING_ANIMATION_BODY_FINGERPRINTS = {
     "handle_scheduled_tasks_headless_with_impact": (
-        "997e33d12d945f4cb83daec6fff1751cb4397291c09eb6a2beb8ffab57ab0668"
+        "4f285e77ea3fa1c8596074e253205650756ff258325dac66919e911ff2aa5475"
     ),
     "render_retained_animation_update_and_stream": (
         "b82a678c41498c5ab3030286522883d6a9b094b27e8ec74f8049b2986966dbc4"
@@ -461,6 +461,13 @@ def headless_alt_screen_maintenance_violations(source: str) -> list[str]:
         violations.append(f"run contains unreviewed self method call {method}")
     for method in sorted(HEADLESS_RUN_SELF_METHODS - run_self_methods):
         violations.append(f"run is missing reviewed self method call {method}")
+    git_refresh_body = rust_function_body(source, "git_refresh_scheduled")
+    if re.sub(r"\s+", "", git_refresh_body) != (
+        "self.has_app_client()||self.app.git_refresh_retry_pending"
+    ):
+        violations.append(
+            "git_refresh_scheduled must be exactly the reviewed client-or-retry predicate"
+        )
     helper_call = "self.process_pending_alt_screen_reads(now)"
     if run_body.count(helper_call) != 1:
         violations.append("run must call process_pending_alt_screen_reads(now) exactly once")
@@ -802,6 +809,27 @@ class UiHotPathArchitectureTests(unittest.TestCase):
             "Headless alternate-screen maintenance must stay transition-only:\n"
             + "\n".join(violations),
         )
+
+    def test_git_refresh_scheduled_is_only_the_reviewed_predicate(self) -> None:
+        body = rust_function_body(
+            HEADLESS_SOURCE.read_text(encoding="utf-8"), "git_refresh_scheduled"
+        )
+        self.assertEqual(
+            re.sub(r"\s+", "", body),
+            "self.has_app_client()||self.app.git_refresh_retry_pending",
+        )
+
+    def test_headless_guard_rejects_extra_work_in_git_refresh_predicate(self) -> None:
+        source = HEADLESS_SOURCE.read_text(encoding="utf-8")
+        predicate = "self.has_app_client() || self.app.git_refresh_retry_pending"
+        self.assertEqual(source.count(predicate), 1)
+        for extra in ["self.unreviewed_scan();", 'let _ = std::fs::read("unused");']:
+            with self.subTest(extra=extra):
+                mutated = source.replace(predicate, f"{extra}\n{predicate}", 1)
+                self.assertIn(
+                    "git_refresh_scheduled must be exactly the reviewed client-or-retry predicate",
+                    headless_alt_screen_maintenance_violations(mutated),
+                )
 
     def test_headless_working_animation_boundary_is_reviewed_and_narrow(self) -> None:
         violations = headless_working_animation_violations(

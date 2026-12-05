@@ -1016,7 +1016,7 @@ impl HeadlessServer {
                 .next_headless_loop_deadline_with_git_refresh(
                     now,
                     needs_render,
-                    self.has_app_client(),
+                    self.git_refresh_scheduled(),
                 )
                 .map(|deadline| deadline.min(now + CLIENT_ACCEPT_POLL_INTERVAL))
                 .or(Some(now + CLIENT_ACCEPT_POLL_INTERVAL));
@@ -1919,6 +1919,10 @@ impl HeadlessServer {
 
     fn has_app_client(&self) -> bool {
         self.app_client_count() > 0
+    }
+
+    fn git_refresh_scheduled(&self) -> bool {
+        self.has_app_client() || self.app.git_refresh_retry_pending
     }
 
     fn remove_client(&mut self, client_id: u64) -> bool {
@@ -5717,7 +5721,7 @@ impl HeadlessServer {
 
         changed |= self.app.clear_due_selection_highlight(now);
 
-        if self.has_app_client() {
+        if self.git_refresh_scheduled() {
             self.app.start_git_status_refresh_if_due(now);
         }
 
@@ -13135,6 +13139,102 @@ next_tab = ""
     #[test]
     fn semantic_app_client_marks_git_refresh_due_on_first_attach() {
         app_client_marks_git_refresh_due_on_first_attach(RenderEncoding::SemanticFrame);
+    }
+
+    #[test]
+    fn a2_headless_without_clients_keeps_normal_git_refresh_disabled() {
+        let mut server = test_headless_server();
+        let mut workspace = crate::workspace::Workspace::test_new("no-client");
+        workspace.tabs.clear();
+        server.app.state.workspaces.push(workspace);
+        let now = Instant::now();
+        server.app.mark_git_status_refresh_due(now);
+        assert!(server.app.git_refresh_deadline().is_some());
+        assert!(!server.git_refresh_scheduled());
+        server.handle_scheduled_tasks_headless(now, false);
+        assert!(!server.app.git_refresh_in_flight);
+    }
+
+    async fn a2_headless_failed_git_refresh_retries_after_disconnect(panicked: bool) {
+        let owned = tempfile::Builder::new()
+            .prefix("a2-headless-git-")
+            .tempdir()
+            .unwrap();
+        let mut server = test_headless_server();
+        let mut workspace = crate::workspace::Workspace::test_new("worker");
+        workspace.tabs.clear();
+        workspace.identity_cwd = owned.path().to_path_buf();
+        server.app.state.workspaces.push(workspace);
+        let (writer, _control_rx, _render_rx) = test_client_writer();
+        server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 7,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            direct_graphics: false,
+            writer,
+        });
+        assert!(server.has_app_client());
+        let now = Instant::now();
+        server.app.mark_git_status_refresh_due(now);
+        if panicked {
+            // The actual panic-to-event path is covered by app::git_refresh's worker test.
+            server.app.git_refresh_in_flight = true;
+            server.handle_internal_event_with_forwarding(AppEvent::GitStatusRefreshFailed {
+                previous_repo_discovery_refresh: server.app.last_git_repo_discovery_refresh,
+                identity_refresh_requested: false,
+            });
+        } else {
+            crate::thread_spawn::test_hook::fail_next_spawns(1);
+            server.handle_scheduled_tasks_headless(now, false);
+            crate::thread_spawn::test_hook::fail_next_spawns(0);
+        }
+        assert!(!server.app.git_refresh_in_flight);
+        assert!(server.app.git_refresh_retry_pending);
+        server.remove_client(7);
+        assert!(!server.has_app_client());
+        assert!(
+            server.git_refresh_scheduled(),
+            "clientless retry was suppressed"
+        );
+        let retry_at = server.app.git_refresh_deadline().unwrap();
+        assert_eq!(
+            server.app.next_headless_loop_deadline_with_git_refresh(
+                now,
+                false,
+                server.git_refresh_scheduled(),
+            ),
+            Some(retry_at)
+        );
+        server.handle_scheduled_tasks_headless(retry_at - Duration::from_nanos(1), false);
+        assert!(!server.app.git_refresh_in_flight);
+        server.handle_scheduled_tasks_headless(retry_at, false);
+        assert!(server.app.git_refresh_in_flight);
+        let event = tokio::time::timeout(Duration::from_secs(2), server.app.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&event, AppEvent::GitStatusRefreshed { .. }));
+        server.handle_internal_event_with_forwarding(event);
+        assert!(!server.app.git_refresh_in_flight);
+        assert!(!server.app.git_refresh_retry_pending);
+        assert!(!server.git_refresh_scheduled());
+        server.handle_scheduled_tasks_headless(retry_at + Duration::from_secs(5), false);
+        assert!(!server.app.git_refresh_in_flight);
+    }
+
+    #[tokio::test]
+    async fn a2_headless_failed_git_launch_retries_once_after_disconnect() {
+        a2_headless_failed_git_refresh_retries_after_disconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn a2_headless_git_panic_completion_retries_once_after_disconnect() {
+        a2_headless_failed_git_refresh_retries_after_disconnect(true).await;
     }
 
     #[test]
