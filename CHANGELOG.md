@@ -26,6 +26,10 @@
 
 **Fixed**
 
+- Live handoff retains full-lifecycle hook status and its session-bound message when the
+  same live process generation and pane tree can be revalidated. Unknown, changed or retired
+  owners keep the conservative behavior; imported receipt identity still needs a fresh
+  native process observation. Cold restores gain no hook authority.
 - Interrupted pane exits preserve the preceding session layout, including an imported PTY
   whose child exit status is unavailable. Automatic replacement cannot overwrite that checkpoint;
   a newer user mutation or explicit close still wins. Session writers remain serialized.

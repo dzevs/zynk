@@ -58,7 +58,11 @@ ALLOWED_PLATFORM_TEST_ITEMS = {
     },
     "tests/client_image_drop.rs": {"await_terminal_setup"},
     "tests/linux_image_artifact.rs": {"<file>"},
-    "tests/live_handoff.rs": {"server_ptmx_fd_count", "report_pi_agent", "handoff_receipt_after_snapshot", "darwin_wrapper_handoff_refuses_before_authority_transfer"},
+    "tests/live_handoff.rs": {
+        "server_ptmx_fd_count", "report_pi_agent", "handoff_receipt_after_snapshot",
+        "darwin_wrapper_handoff_refuses_before_authority_transfer",
+        "a2_live_handoff_does_not_activate_a_hook_whose_owner_exited_after_capture",
+    },
     "tests/support/mod.rs": {
         "iter_worktree_server_pids", "proc_link_target", "read_cmdline",
         "read_process_environment", "darwin_process",

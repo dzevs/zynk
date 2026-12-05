@@ -9,7 +9,8 @@ pub mod manifest;
 pub mod manifest_update;
 
 /// The detected state of a terminal pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentState {
     /// Agent finished, prompt visible, nothing happening.
     Idle,
@@ -344,6 +345,22 @@ fn foreground_agent_argv_from_job(
 pub fn foreground_agent_argv(child_pid: u32, expected_agent: &str) -> Option<Vec<String>> {
     let job = foreground_job(child_pid)?;
     foreground_agent_argv_from_job(&job, expected_agent)
+}
+
+/// Handoff-only live witness for an ALREADY hook-authoritative owner. This does
+/// not identify a session or grant authority from detection.
+pub(crate) fn foreground_agent_inspection(
+    child_pid: u32,
+    expected_agent: &str,
+) -> Option<crate::platform::ProcessInspection> {
+    let job = foreground_job(child_pid)?;
+    let selected = select_agent_in_job(&job)?;
+    if Some(selected.agent) != parse_canonical_agent_label(expected_agent) {
+        return None;
+    }
+    let process = job.processes.get(selected.process_index)?;
+    let inspection = crate::platform::process_inspection(process.pid)?;
+    (Some(&inspection.argv) == process.argv.as_ref()).then_some(inspection)
 }
 
 /// Detect the state of an agent from the live terminal tail snapshot.

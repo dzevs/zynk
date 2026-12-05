@@ -1522,6 +1522,23 @@ impl HeadlessServer {
                 continue;
             };
             let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
+            if let Some(terminal) = self.app.state.terminals.get(terminal_id) {
+                // Project already-observed exits without consuming the rollback
+                // owner's events, matching the retirement snapshot's capture.
+                let mut projected = terminal.clone();
+                for (agent, observed_at) in runtime.pending_process_exits() {
+                    projected.set_detected_state_with_screen_signals_at(
+                        agent,
+                        crate::detect::AgentState::Idle,
+                        false,
+                        false,
+                        false,
+                        true,
+                        observed_at,
+                    );
+                }
+                handoff_runtime.capture_hook_state(&projected);
+            }
             let has_agent_session = self
                 .app
                 .state
@@ -17508,6 +17525,7 @@ next_tab = ""
                     input_state: None,
                     terminal_title: None,
                     initial_history_ansi: None,
+                    hook_state: None,
                 },
             },
             0,

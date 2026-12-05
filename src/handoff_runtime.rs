@@ -23,12 +23,112 @@ pub(crate) struct HandoffRuntimeState {
     pub terminal_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_history_ansi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_state: Option<HandoffHookState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffHookState {
+    owner_pid: u32,
+    owner_start_time: u64,
+    owner_parent_pid: u32,
+    owner_argv_sha256: String,
+    hook: crate::terminal::state::HandoffHookSnapshot,
+}
+
+fn argv_sha256(argv: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for value in argv {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+impl HandoffHookState {
+    pub(crate) fn restore(
+        &self,
+        terminal: &mut crate::terminal::TerminalState,
+        root: crate::platform::ProcessPrincipal,
+    ) -> bool {
+        let Some(selected) =
+            crate::detect::foreground_agent_inspection(root.pid, &self.hook.agent_label)
+        else {
+            return false;
+        };
+        selected.principal.pid == self.owner_pid
+            && selected.principal.start_time == self.owner_start_time
+            && self.validates_with(root, crate::platform::process_inspection)
+            && terminal.restore_handoff_hook(self.hook.clone(), std::time::Instant::now())
+    }
+
+    fn validates_with(
+        &self,
+        root: crate::platform::ProcessPrincipal,
+        mut inspect: impl FnMut(u32) -> Option<crate::platform::ProcessInspection>,
+    ) -> bool {
+        let principal = crate::platform::ProcessPrincipal {
+            pid: self.owner_pid,
+            start_time: self.owner_start_time,
+        };
+        let matches = |process: &crate::platform::ProcessInspection| {
+            process.principal == principal
+                && process.parent_pid == self.owner_parent_pid
+                && argv_sha256(&process.argv) == self.owner_argv_sha256
+        };
+        if root.pid <= 1
+            || root.start_time == 0
+            || principal.pid <= 1
+            || principal.start_time == 0
+            || !inspect(principal.pid).as_ref().is_some_and(&matches)
+        {
+            return false;
+        }
+        if crate::platform::place_process_in_tree(principal, root, |pid| {
+            inspect(pid).map(|process| (process.parent_pid, process.principal.start_time))
+        }) != crate::platform::TreePlacement::Inside
+        {
+            return false;
+        }
+        // The complete ancestry walk must not straddle an exec, reparent or reuse.
+        inspect(principal.pid).as_ref().is_some_and(matches)
+            && inspect(root.pid).is_some_and(|process| process.principal == root)
+    }
 }
 
 impl HandoffRuntimeState {
     pub fn with_pane_id(mut self, pane_id: crate::layout::PaneId) -> Self {
         self.pane_id = pane_id.raw();
         self
+    }
+
+    pub(crate) fn capture_hook_state(&mut self, terminal: &crate::terminal::TerminalState) {
+        let Some(hook) = terminal.export_handoff_hook(std::time::Instant::now()) else {
+            return;
+        };
+        let Some(owner) =
+            crate::detect::foreground_agent_inspection(self.child_pid, &hook.agent_label)
+        else {
+            return;
+        };
+        let state = HandoffHookState {
+            owner_pid: owner.principal.pid,
+            owner_start_time: owner.principal.start_time,
+            owner_parent_pid: owner.parent_pid,
+            owner_argv_sha256: argv_sha256(&owner.argv),
+            hook,
+        };
+        if state.validates_with(self.root_principal(), crate::platform::process_inspection) {
+            self.hook_state = Some(state);
+        }
+    }
+
+    fn root_principal(&self) -> crate::platform::ProcessPrincipal {
+        crate::platform::ProcessPrincipal {
+            pid: self.child_pid,
+            start_time: self.child_start_time,
+        }
     }
 }
 
@@ -41,6 +141,140 @@ pub(crate) struct ImportedHandoffRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hook_state() -> HandoffHookState {
+        HandoffHookState {
+            owner_pid: 20,
+            owner_start_time: 2,
+            owner_parent_pid: 10,
+            owner_argv_sha256: argv_sha256(&["pi".into()]),
+            hook: crate::terminal::state::HandoffHookSnapshot {
+                source: "zynk:pi".into(),
+                agent_label: "pi".into(),
+                state: crate::detect::AgentState::Blocked,
+                message: Some("awaiting approval".into()),
+                session_ref: None,
+                sequence: None,
+                reported_age_ms: 0,
+                completion_work_started: false,
+            },
+        }
+    }
+
+    fn process(
+        pid: u32,
+        start_time: u64,
+        parent_pid: u32,
+        argv: &str,
+    ) -> crate::platform::ProcessInspection {
+        crate::platform::ProcessInspection {
+            principal: crate::platform::ProcessPrincipal { pid, start_time },
+            parent_pid,
+            argv: vec![argv.into()],
+        }
+    }
+
+    #[test]
+    fn a2_handoff_hook_owner_generation_tree_and_exec_are_pinned() {
+        let state = hook_state();
+        let root = crate::platform::ProcessPrincipal {
+            pid: 10,
+            start_time: 1,
+        };
+        let good = || {
+            std::collections::HashMap::from([
+                (10, process(10, 1, 1, "shell")),
+                (20, process(20, 2, 10, "pi")),
+            ])
+        };
+        assert!(state.validates_with(root, |pid| good().get(&pid).cloned()));
+        for altered in [
+            None,
+            Some(process(20, 3, 10, "pi")),
+            Some(process(20, 2, 11, "pi")),
+            Some(process(20, 2, 10, "other-image")),
+        ] {
+            let mut facts = good();
+            facts.remove(&20);
+            if let Some(process) = altered {
+                facts.insert(20, process);
+            }
+            assert!(!state.validates_with(root, |pid| facts.get(&pid).cloned()));
+        }
+        for invalid in [
+            crate::platform::ProcessPrincipal {
+                pid: 10,
+                start_time: 0,
+            },
+            crate::platform::ProcessPrincipal {
+                pid: 10,
+                start_time: 99,
+            },
+            crate::platform::ProcessPrincipal {
+                pid: 99,
+                start_time: 1,
+            },
+        ] {
+            assert!(!state.validates_with(invalid, |pid| good().get(&pid).cloned()));
+        }
+        let mut reads = 0;
+        assert!(
+            !state.validates_with(root, |pid| {
+                let mut found = good().get(&pid)?.clone();
+                if pid == 20 {
+                    reads += 1;
+                    if reads > 1 {
+                        found.parent_pid = 99;
+                    }
+                }
+                Some(found)
+            }),
+            "a reparent during the walk must fail closed"
+        );
+    }
+
+    #[test]
+    fn a2_handoff_hook_payload_is_optional_typed_and_remaps_with_its_runtime() {
+        let old = serde_json::json!({"pane_id":3, "child_pid":10, "child_start_time":1,
+            "rows":24, "cols":80, "cell_width_px":8, "cell_height_px":16});
+        for value in [None, Some(serde_json::Value::Null)] {
+            let mut input = old.clone();
+            if let Some(value) = value {
+                input["hook_state"] = value;
+            }
+            let decoded: HandoffRuntimeState = serde_json::from_value(input).unwrap();
+            assert!(decoded.hook_state.is_none());
+        }
+        let mut input = old.clone();
+        input["hook_state"] = serde_json::to_value(hook_state()).unwrap();
+        let decoded: HandoffRuntimeState = serde_json::from_value(input.clone()).unwrap();
+        let remapped = decoded.with_pane_id(crate::layout::PaneId::from_raw(88));
+        assert_eq!(remapped.pane_id, 88);
+        assert_eq!(remapped.child_pid, 10);
+        assert_eq!(
+            serde_json::to_value(remapped.hook_state).unwrap(),
+            input["hook_state"]
+        );
+        #[derive(Deserialize)]
+        struct OldReader {
+            pane_id: u32,
+            child_pid: u32,
+        }
+        let old_reader: OldReader = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!((old_reader.pane_id, old_reader.child_pid), (3, 10));
+        for invalid in [
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(7),
+        ] {
+            input["hook_state"] = invalid;
+            assert!(serde_json::from_value::<HandoffRuntimeState>(input.clone()).is_err());
+        }
+        input["hook_state"] = serde_json::to_value(hook_state()).unwrap();
+        input["hook_state"]["hook"]["state"] = serde_json::json!("unrecognized");
+        assert!(serde_json::from_value::<HandoffRuntimeState>(input).is_err());
+    }
 
     #[test]
     fn m828c_handoff_title_defaults_round_trips_and_remaps() {
@@ -117,6 +351,7 @@ mod tests {
             input_state: None,
             terminal_title: None,
             initial_history_ansi: None,
+            hook_state: None,
         };
         let round_tripped: HandoffRuntimeState =
             serde_json::from_str(&serde_json::to_string(&state).expect("serialize"))

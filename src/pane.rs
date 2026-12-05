@@ -1736,6 +1736,7 @@ impl PaneRuntime {
             input_state: self.input_state(),
             terminal_title: self.terminal_title(),
             initial_history_ansi: None,
+            hook_state: None,
         }
     }
 
@@ -1942,6 +1943,7 @@ impl PaneRuntime {
             input_state,
             terminal_title,
             initial_history_ansi,
+            hook_state: _,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;
@@ -4010,6 +4012,7 @@ mod tests {
                 input_state: None,
                 terminal_title: None,
                 initial_history_ansi: None,
+                hook_state: None,
             },
         };
         let (events, mut rx) = mpsc::channel(32);

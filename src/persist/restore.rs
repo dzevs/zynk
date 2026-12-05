@@ -715,6 +715,9 @@ fn restore_tab(
         // conflicting identity/resume state.
         let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
         let was_imported = imported_runtime.is_some();
+        let handoff_hook = imported_runtime
+            .as_ref()
+            .and_then(|imported| imported.state.hook_state.clone());
         if !was_imported && !cwd.is_dir() {
             if let Some(key) = startup.reserved_agent_session.as_deref() {
                 resumed_agent_sessions.remove(key);
@@ -837,6 +840,18 @@ fn restore_tab(
                     runtime_context.handoff,
                     saved_hook_retirement,
                 );
+                if runtime_context.handoff {
+                    if let (Some(hook), Some(pid), Some(start_time)) = (
+                        handoff_hook,
+                        runtime.child_pid(),
+                        runtime.child_start_time(),
+                    ) {
+                        hook.restore(
+                            &mut terminal,
+                            crate::platform::ProcessPrincipal { pid, start_time },
+                        );
+                    }
+                }
                 panes.insert(*id, PaneState::new(terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);

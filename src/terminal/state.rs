@@ -357,6 +357,20 @@ pub struct AgentSessionRefSnapshot {
     pub value: String,
 }
 
+/// Live-handoff continuity, separate from the cold snapshot's retirement fences.
+/// The runtime envelope must prove its live process binding before applying this.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandoffHookSnapshot {
+    pub source: String,
+    pub agent_label: String,
+    pub state: AgentState,
+    pub message: Option<String>,
+    pub session_ref: Option<AgentSessionRefSnapshot>,
+    pub sequence: Option<u64>,
+    pub reported_age_ms: u64,
+    pub completion_work_started: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SuppressedHookReportSnapshot {
     pub source: String,
@@ -1189,12 +1203,103 @@ impl TerminalState {
 
     pub fn require_imported_hook_identity_confirmation(&mut self, imported_at: Instant) {
         self.advance_session_owner_epoch(imported_at);
-        self.handoff_confirmation = self.hook_identity.as_ref().map(|identity| {
-            (
-                HookOwner::new(&identity.source, &identity.agent_label),
-                imported_at,
-            )
+        self.handoff_confirmation = self
+            .hook_authority
+            .as_ref()
+            .map(|authority| {
+                (
+                    HookOwner::new(&authority.source, &authority.agent_label),
+                    imported_at,
+                )
+            })
+            .or_else(|| {
+                self.hook_identity.as_ref().map(|identity| {
+                    (
+                        HookOwner::new(&identity.source, &identity.agent_label),
+                        imported_at,
+                    )
+                })
+            });
+    }
+
+    pub(crate) fn export_handoff_hook(&self, now: Instant) -> Option<HandoffHookSnapshot> {
+        let authority = self.hook_authority.as_ref()?;
+        if !self.live_full_lifecycle_hook_authority()
+            || self.confirmed_hook_owner()
+                != Some((authority.source.as_str(), authority.agent_label.as_str()))
+        {
+            return None;
+        }
+        Some(HandoffHookSnapshot {
+            source: authority.source.clone(),
+            agent_label: authority.agent_label.clone(),
+            state: authority.state,
+            message: authority.message.clone(),
+            session_ref: authority
+                .session_ref
+                .as_ref()
+                .map(AgentSessionRefSnapshot::capture),
+            sequence: self.hook_report_sequences.get(&authority.source).copied(),
+            reported_age_ms: age_ms(now, authority.reported_at),
+            completion_work_started: self.completion_work_started,
+        })
+    }
+
+    pub(crate) fn restore_handoff_hook(
+        &mut self,
+        snapshot: HandoffHookSnapshot,
+        now: Instant,
+    ) -> bool {
+        let session = snapshot
+            .session_ref
+            .clone()
+            .map(AgentSessionRefSnapshot::restore);
+        if !crate::detect::full_lifecycle_hook_authority(&snapshot.source, &snapshot.agent_label)
+            || self.owned_session_ref(&snapshot.source, &snapshot.agent_label) != session
+            || self
+                .persisted_agent_session
+                .as_ref()
+                .is_some_and(|persisted| {
+                    persisted.source != snapshot.source || persisted.agent != snapshot.agent_label
+                })
+            || self.hook_identity.as_ref().is_some_and(|identity| {
+                identity.source != snapshot.source || identity.agent_label != snapshot.agent_label
+            })
+            || self.hook_report_sequences.get(&snapshot.source).copied() != snapshot.sequence
+            || self.suppressed_hook_reports.contains_key(&snapshot.source)
+            || self
+                .unanswered_exit_to_inherit(&snapshot.source, &snapshot.agent_label)
+                .is_some()
+            || session.as_ref().is_some_and(|session| {
+                self.stale_hook_sessions
+                    .get(&snapshot.source)
+                    .is_some_and(|sessions| {
+                        sessions.iter().any(|stale| {
+                            stale.agent_label == snapshot.agent_label
+                                && &stale.session_ref == session
+                        })
+                    })
+            })
+        {
+            return false;
+        }
+        // Restore presentation directly, not as a new observation or completion.
+        self.detected_agent = crate::detect::parse_canonical_agent_label(&snapshot.agent_label);
+        self.state = snapshot.state;
+        self.completion_work_started = snapshot.completion_work_started;
+        self.hook_authority = Some(HookAuthority {
+            source: snapshot.source,
+            agent_label: snapshot.agent_label,
+            state: snapshot.state,
+            message: snapshot.message,
+            reported_at: instant_from_age_ms(now, snapshot.reported_age_ms),
+            session_ref: session,
+            unconfirmed_since: None,
         });
+        // Preserve the receipt fence: only a fresh native observation can confirm
+        // the owner after import, just as for the existing identity-only path.
+        self.require_imported_hook_identity_confirmation(now);
+        true
     }
 
     /// The unanswered exit an owner recorded NOW has to inherit, for the INCOMING
@@ -3255,6 +3360,78 @@ pub(crate) fn stabilize_agent_detection(detection: crate::detect::AgentDetection
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a2_handoff_hook_state_keeps_fences_and_does_not_fabricate_completion() {
+        let now = Instant::now();
+        let mut original = test_terminal();
+        let session = crate::agent_resume::AgentSessionRef::id("live-pi").unwrap();
+        original
+            .set_hook_authority_with_session_ref(
+                "zynk:pi".into(),
+                "pi".into(),
+                AgentState::Working,
+                Some("live status".into()),
+                Some(session.clone()),
+                Some(7),
+            )
+            .unwrap();
+        original.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "zynk:pi".into(),
+            agent: "pi".into(),
+            session_ref: session.clone(),
+        });
+        let snapshot = original.export_handoff_hook(now).unwrap();
+        let mut imported = test_terminal();
+        imported.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "zynk:pi".into(),
+            agent: "pi".into(),
+            session_ref: session,
+        });
+        imported.restore_hook_retirement(original.export_hook_retirement(now).unwrap(), now);
+        assert!(imported.restore_handoff_hook(snapshot.clone(), now));
+        assert_eq!(imported.state, AgentState::Working);
+        assert_eq!(
+            imported.hook_authority.as_ref().unwrap().message.as_deref(),
+            Some("live status")
+        );
+        assert_eq!(
+            imported.confirmed_hook_owner(),
+            None,
+            "import alone cannot confirm a receipt"
+        );
+        assert_eq!(imported.current_completion_seq(), None);
+        assert!(
+            imported.export_handoff_hook(now).is_none(),
+            "an unconfirmed second handoff cannot raise authority"
+        );
+        for conflict in ["session", "source", "sequence", "retired", "pending-exit"] {
+            let mut target = test_terminal();
+            target.set_persisted_agent_session(original.persisted_agent_session.clone().unwrap());
+            target.restore_hook_retirement(original.export_hook_retirement(now).unwrap(), now);
+            let mut incoming = snapshot.clone();
+            match conflict {
+                "session" => incoming.session_ref.as_mut().unwrap().value = "different".into(),
+                "source" => incoming.source = "other:pi".into(),
+                "sequence" => incoming.sequence = Some(8),
+                "retired" => {
+                    target.suppress_hook_report_with_session_ref(
+                        "zynk:pi".into(),
+                        "pi".into(),
+                        None,
+                        HookSuppressionReason::HookClear,
+                        now,
+                    );
+                }
+                "pending-exit" => {
+                    target.unanswered_hook_exit = Some((HookOwner::new("zynk:pi", "pi"), now))
+                }
+                _ => unreachable!(),
+            }
+            assert!(!target.restore_handoff_hook(incoming, now), "{conflict}");
+            assert!(target.hook_authority.is_none(), "{conflict}");
+        }
+    }
+
     #[test]
     fn m839a_restore_presentation_seed_does_not_supply_a_visible_blocker() {
         let restored_at = Instant::now();

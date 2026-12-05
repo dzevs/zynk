@@ -578,6 +578,52 @@ mod daemon_tests {
     }
 
     #[test]
+    fn a2_hook_metadata_keeps_the_existing_handoff_line_budget() {
+        use std::io::Write;
+        const LIMIT: usize = 16 * 1024 * 1024;
+        for extra in [0, 1] {
+            let mut manifest =
+                serde_json::to_value(manifest_for(empty_snapshot(), Vec::new(), None, None, None))
+                    .unwrap();
+            manifest["panes"] = serde_json::json!([{
+                "pane_id":1, "child_pid":10, "child_start_time":1,
+                "rows":24, "cols":80, "cell_width_px":8, "cell_height_px":16,
+                "hook_state": {"owner_pid":20, "owner_start_time":2, "owner_parent_pid":10,
+                    "owner_argv_sha256":"not-authority", "hook":{
+                    "source":"zynk:pi", "agent_label":"pi", "state":"working",
+                    "message":"", "session_ref":null, "sequence":null,
+                    "reported_age_ms":0, "completion_work_started":false}}
+            }]);
+            let overhead = serde_json::to_vec(&manifest).unwrap().len();
+            let message_bytes = LIMIT + extra - overhead;
+            manifest["panes"][0]["hook_state"]["hook"]["message"] =
+                serde_json::json!("x".repeat(message_bytes));
+            let mut bytes = serde_json::to_vec(&manifest).unwrap();
+            assert_eq!(bytes.len(), LIMIT + extra);
+            bytes.push(b'\n');
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let sending = std::thread::spawn(move || writer.write_all(&bytes));
+            let result = read_line_unbuffered(&mut reader);
+            drop(reader);
+            let sent = sending.join().unwrap();
+            if extra == 0 {
+                sent.unwrap();
+                let decoded: HandoffManifest = serde_json::from_str(&result.unwrap()).unwrap();
+                let decoded = serde_json::to_value(decoded).unwrap();
+                assert_eq!(
+                    decoded["panes"][0]["hook_state"]["hook"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    message_bytes
+                );
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
     fn absent_authority_extension_preserves_linux_handshake_bytes_and_darwin_fence() {
         #[derive(Serialize)]
         struct Legacy<'a> {

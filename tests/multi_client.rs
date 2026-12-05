@@ -984,7 +984,23 @@ fn multi_client_disconnect_recalculates_to_next_smallest() {
     assert!(wait_for_frame(&mut c100, Duration::from_secs(2)));
     assert!(wait_for_frame(&mut c80, Duration::from_secs(2)));
 
-    let size_with_three = read_pane_tty_size(&api_socket, &pane_id, Duration::from_secs(5));
+    // c80 must have applied its 80x24 grid before detaching it. The fixture's
+    // default 26-column sidebar, divider and tab row leave a 53x23 PTY.
+    let size_deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_size = None;
+    let size_with_three = loop {
+        let remaining = size_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "three-client pane size never reached (23, 53): last_size={last_size:?}"
+        );
+        if let Some(size) = try_read_pane_tty_size(&api_socket, &pane_id, remaining) {
+            last_size = Some(size);
+            if size == (23, 53) {
+                break size;
+            }
+        }
+    };
 
     drain_server_messages(&mut c100, Duration::from_millis(250));
 

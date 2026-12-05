@@ -9663,3 +9663,37 @@ without stripping hints in the test, and reads only the declared fixture keys.
 Retain the existing full shell-hook identity/receipt-class table and native Codex
 contradiction controls. Share its unchanged owned passive-agent C fixture with
 the new test; no hook asset, trust policy, timeout or arbitrary command is added.
+
+A2 Major M-H / D15 (IMPLEMENTED / PENDING VERIFICATION), adapting `90b0e40a`:
+add optional live-runtime hook state, not a cold snapshot authority. A previously
+confirmed full-lifecycle owner can carry status, message, session, sequence and
+observed-work continuity. Capture only a known selected foreground process and
+pin its PID/start, parent and argv digest under the original pane-root principal.
+Project already-observed exits without consuming the old server's rollback state.
+Import rechecks selection, both principals, ancestry and the complete process
+inspection before applying; restore also checks session, source, replay and
+retirement coherence. Reused, unknown, unreadable, changed and retired owners
+cannot activate metadata. Keep the post-import native-observation receipt fence.
+Identity-only owners retain their existing retirement/confirmation path.
+
+The field is optional for old/new manifests and follows runtime pane-ID remapping.
+It carries no AuthorityProof, Mach right or arbitrary process argv. Only a digest
+of the selected process argv is retained. No periodic scan or render-loop work;
+all extra inspection is at live handoff. Linux handshake, 16 MiB manifest/FD
+bounds, Mach five-method/budget/guard/right custody, admission and rollback are
+unchanged. Real-pane Working/Blocked continuity and owner/fence/compatibility
+tables complement the existing wrapper, symlink, rollback and receipt negatives.
+
+M-H fixture disposition: before the smallest raw client detaches, require the
+existing three-client test's PTY to reach its expected 80x24 content grid within
+the existing 5 s read budget. Receiving any frame did not establish that baseline.
+Keep the post-detach 8 s strict growth/frame assertion unchanged. The bounded
+isolated diagnostic did not reproduce the original failure; it stays unclassified,
+and only this missing precondition is corrected. Diagnostic instrumentation is
+not part of the candidate. No geometry policy, production path or timeout changes.
+
+Register the exact new post-capture-exit test name in the platform test allowlist:
+it uses the existing Darwin-only direct-import hold and the unchanged Linux
+wrapper fixture. The production platform allowlist and all guard assertions stay
+unchanged. The omitted declaration was an author tooling error, not a new OS branch
+in production; the guard correctly refused it before commit.

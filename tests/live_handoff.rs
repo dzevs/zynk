@@ -2888,6 +2888,251 @@ fn report_pi_from_pane(
     )
 }
 
+#[test]
+fn a2_live_handoff_preserves_owned_hook_status() {
+    let _lock = test_lock();
+    for (state, failure) in [
+        ("working", None),
+        ("blocked", None),
+        (
+            "blocked",
+            Some(("ZYNK_TEST_HANDOFF_IMPORT_FAIL", "after_restored")),
+        ),
+        ("working", Some(("ZYNK_TEST_HANDOFF_COMMIT_FAIL", "1"))),
+    ] {
+        let mut env = vec![("ZYNK_TEST_TRUST_PEER_PID", "disabled")];
+        env.extend(failure);
+        let f = handoff_fixture(&env);
+        support::pane_authority::prepare_integration_driver(
+            &f.api_socket,
+            env!("CARGO_BIN_EXE_zynk"),
+            &f.pane_id,
+        );
+        let agent = f.base.join("pi");
+        let source = f.base.join("pi.c");
+        fs::write(
+            &source,
+            "#include <stdio.h>\nint main(void) { while (getchar() != EOF) {} return 0; }\n",
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&agent)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        send_pane_line(&f.api_socket, &f.pane_id, &format!("'{}'", agent.display()));
+        let pane = || {
+            request(
+                &f.api_socket,
+                serde_json::json!({"id":"a2-hook-state", "method":"pane.get",
+                    "params":{"pane_id":f.pane_id}}),
+            )["result"]["pane"]
+                .clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while pane()["agent"] != "pi" {
+            assert!(
+                Instant::now() < deadline,
+                "owned Pi not detected: {}",
+                pane()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Both transports get a real pane-descendant CLI, without the peer seam.
+        let script = format!(
+            "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:pi', '--agent', 'pi', '--state', {state:?}, '--agent-session-id', 'a2-live-owner', '--seq', '5', '--message', 'handoff hook message'], capture_output=True, timeout=5)\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n"
+        );
+        let output = support::pane_authority::integration_from_pane(
+            &f.api_socket,
+            &f.pane_id,
+            "python3",
+            &script,
+            &[],
+        );
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        assert_eq!(pane()["agent_status"], state);
+        let handed_over = request(
+            &f.api_socket,
+            serde_json::json!({"id":"a2-handoff", "method":"server.live_handoff", "params":{}}),
+        );
+        if failure.is_some() {
+            assert!(handed_over.get("error").is_some(), "{handed_over}");
+        } else {
+            assert_ok(handed_over);
+            register_replacement(&f.runtime_dir, f.spawned.child.process_id());
+        }
+        wait_for_api(&f.api_socket, Duration::from_secs(10));
+        let after = pane();
+        let identity = support::pane_authority::cli_from_pane(
+            &f.api_socket,
+            env!("CARGO_BIN_EXE_zynk"),
+            &f.pane_id,
+            &["whoami", "--json"],
+        );
+        let _ = request(
+            &f.api_socket,
+            serde_json::json!({
+            "id":"a2-stop", "method":"server.stop", "params":{}}),
+        );
+        drop(f.spawned);
+        cleanup_test_base(&f.base);
+        assert_eq!(
+            after["agent_status"], state,
+            "live hook status lost: {after}"
+        );
+        assert_eq!(identity.code, 0, "{}", identity.stderr);
+        assert!(
+            identity.stdout.contains("a2-live-owner"),
+            "{}",
+            identity.stdout
+        );
+    }
+}
+
+#[test]
+fn a2_live_handoff_does_not_activate_a_hook_whose_owner_exited_after_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = test_lock();
+    let hold = unique_test_dir();
+    fs::create_dir_all(&hold).unwrap();
+    let mut env = vec![("ZYNK_TEST_TRUST_PEER_PID", "disabled")];
+    if cfg!(target_os = "macos") {
+        env.push(("ZYNK_TEST_HANDOFF_IMPORT_HOLD", hold.to_str().unwrap()));
+    }
+    let f = handoff_fixture(&env);
+    support::pane_authority::prepare_integration_driver(
+        &f.api_socket,
+        env!("CARGO_BIN_EXE_zynk"),
+        &f.pane_id,
+    );
+    let source = f.base.join("pi.c");
+    let agent = f.base.join("pi");
+    fs::write(
+        &source,
+        r#"#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    char temporary[4096];
+    int size = snprintf(temporary, sizeof temporary, "%s.tmp", argv[2]);
+    if (size < 0 || size >= (int)sizeof temporary) return 3;
+    FILE *f = fopen(temporary, "w"); if (!f) return 4;
+    fprintf(f, "%d", getpid()); fclose(f);
+    if (rename(temporary, argv[2])) return 5;
+    int parent = getppid();
+    while (access(argv[1], F_OK) && getppid() == parent) usleep(10000);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = std::process::Command::new("cc")
+        .arg(source)
+        .arg("-o")
+        .arg(&agent)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let release = f.base.join("agent-release");
+    let pid_file = f.base.join("agent-pid");
+    send_pane_line(
+        &f.api_socket,
+        &f.pane_id,
+        &format!(
+            "'{}' '{}' '{}'",
+            agent.display(),
+            release.display(),
+            pid_file.display()
+        ),
+    );
+    support::wait_for_file(&pid_file, Duration::from_secs(10));
+    let pid: u32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    let report = "import os, subprocess\nsubprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:pi', '--agent', 'pi', '--state', 'blocked', '--agent-session-id', 'a2-live-exit', '--seq', '5'], check=True, timeout=5)\n";
+    let output = support::pane_authority::integration_from_pane(
+        &f.api_socket,
+        &f.pane_id,
+        "python3",
+        report,
+        &[],
+    );
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let params = if cfg!(target_os = "macos") {
+        serde_json::json!({})
+    } else {
+        let wrapper = f.base.join("import.sh");
+        fs::write(&wrapper, format!("#!/bin/sh\ntouch '{}/ready'\nwhile ! test -f '{}/release'; do sleep .01; done\nexec '{}' \"$@\"\n", hold.display(), hold.display(), env!("CARGO_BIN_EXE_zynk"))).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        serde_json::json!({"import_exe":wrapper})
+    };
+    let socket = f.api_socket.clone();
+    let handoff = thread::spawn(move || {
+        request(
+            &socket,
+            serde_json::json!({
+        "id":"a2-held-handoff", "method":"server.live_handoff", "params":params}),
+        )
+    });
+    let marker = hold.join(if cfg!(target_os = "macos") {
+        "snapshot-taken"
+    } else {
+        "ready"
+    });
+    support::wait_for_file(&marker, Duration::from_secs(10));
+    fs::write(release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Native ps is an independent exit oracle; never signal a stored PID.
+        let state = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+            break;
+        }
+        assert!(Instant::now() < deadline, "owned Pi did not exit: {state}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(
+        hold.join(if cfg!(target_os = "macos") {
+            "import-now"
+        } else {
+            "release"
+        }),
+        "",
+    )
+    .unwrap();
+    assert_ok(handoff.join().unwrap());
+    register_replacement(&f.runtime_dir, f.spawned.child.process_id());
+    wait_for_api(&f.api_socket, Duration::from_secs(10));
+    let pane = request(
+        &f.api_socket,
+        serde_json::json!({
+        "id":"a2-after-exit", "method":"pane.get", "params":{"pane_id":f.pane_id}}),
+    );
+    let _ = request(
+        &f.api_socket,
+        serde_json::json!({"id":"a2-stop", "method":"server.stop", "params":{}}),
+    );
+    drop(f.spawned);
+    cleanup_test_base(&f.base);
+    fs::remove_dir_all(hold).unwrap();
+    assert_ne!(
+        pane["result"]["pane"]["agent_status"], "blocked",
+        "dead hook activated: {pane}"
+    );
+}
+
 fn pi_report_request(pane_id: &str, seq: u64, session: &str) -> serde_json::Value {
     serde_json::json!({
         "id": "test:report",
