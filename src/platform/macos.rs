@@ -11,6 +11,10 @@ use std::{
 };
 
 mod authority;
+mod input;
+pub(crate) use input::PtyInputGuard;
+#[cfg(test)]
+mod input_tests;
 mod mach;
 pub(crate) use authority::{
     authority_handoff_version, request_authority, run_authority_mode, validate_authority_handoff,

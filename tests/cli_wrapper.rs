@@ -9894,6 +9894,50 @@ fn m839c_prompt_unverified_response_never_claims_submitted_or_waits() {
 }
 
 #[test]
+fn a2_canonical_prompt_refusal_records_only_failed_with_the_original_body() {
+    use sha2::{Digest, Sha256};
+
+    let body = "canonical refusal body";
+    let (fixture, requests, output) = m839_cli_exchange(
+        &["agent", "prompt", "worker", "--wait", body],
+        |request, base| match request["method"].as_str().unwrap() {
+            "ping" => m839_pong(),
+            "agent.get" => {
+                fs::write(base.join("runtime.id"), "rt_m839\n").unwrap();
+                m839_agent_reply(m839_agent_json("idle", "worker", "term_original", 5))
+            }
+            "agent.prompt" => {
+                assert_eq!(request["params"]["expected_terminal_id"], "term_original");
+                serde_json::json!({"error": {
+                    "code": "agent_prompt_failed",
+                    "message": "input exceeds the terminal canonical mode limit"
+                }})
+            }
+            other => panic!("unexpected request after refusal: {other}"),
+        },
+    );
+    assert_eq!(requests.len(), 4);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "agent_prompt_failed", "{value}");
+    assert!(value.get("delivery_status").is_none());
+    assert!(value.get("wait").is_none());
+    let db = fixture.base.join("cli-sqlite/zynk.db");
+    let messages = m839_message_rows(&db, "canonical refusal CLI child reaped").into_value();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], body);
+    assert_eq!(
+        messages[0]["body_hash"],
+        format!("{:x}", Sha256::digest(body.as_bytes()))
+    );
+    let events = m839_delivery_rows(&db, "canonical refusal CLI child reaped").into_value();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["event_type"], "failed");
+    assert_eq!(events[0]["proof_source"], "agent.prompt");
+}
+
+#[test]
 fn m839c_prompt_precondition_refusal_and_unresolved_transport_stay_distinct() {
     let mut gets = 0;
     let (fixture, requests, output) = m839_cli_exchange(

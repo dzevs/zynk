@@ -1191,6 +1191,14 @@ enum PaneRuntimeIo {
 }
 
 impl PaneRuntimeIo {
+    fn validate_input_submission(&self, bytes: &[u8], suffix: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Actor(actor) => actor.validate_input_submission(bytes, suffix),
+            #[cfg(test)]
+            Self::TestChannel { .. } => Ok(()),
+        }
+    }
+
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
@@ -2983,6 +2991,14 @@ impl PaneRuntime {
         self.io.send_bytes(bytes).await
     }
 
+    pub(crate) fn validate_input_submission(
+        &self,
+        bytes: &[u8],
+        suffix: &[u8],
+    ) -> std::io::Result<()> {
+        self.io.validate_input_submission(bytes, suffix)
+    }
+
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         #[cfg(test)]
         let observed =
@@ -3283,6 +3299,12 @@ impl PaneRuntime {
 
     pub(crate) fn test_with_channel(cols: u16, rows: u16) -> (Self, mpsc::Receiver<Bytes>) {
         Self::test_with_channel_and_scrollback_bytes(cols, rows, 0, &[], 4)
+    }
+
+    pub(crate) fn test_with_actor(actor: crate::pty::actor::PtyIoActorHandle) -> Self {
+        let (mut runtime, _rx) = Self::test_with_channel(80, 24);
+        runtime.io = PaneRuntimeIo::Actor(actor);
+        runtime
     }
 
     pub(crate) fn test_with_channel_capacity(

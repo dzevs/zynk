@@ -1832,6 +1832,9 @@ impl App {
         for key in encoded_keys {
             bytes.extend(key);
         }
+        if let Err(error) = runtime.validate_input_submission(&bytes, &[]) {
+            return encode_error(id, "pane_send_failed", error.to_string());
+        }
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }

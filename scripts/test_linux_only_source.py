@@ -33,6 +33,7 @@ ALLOWED_PLATFORM_CFG_ITEMS = {
 }
 
 ALLOWED_PLATFORM_TEST_ITEMS = {
+    "src/app/api/agents.rs": {"a2_assert_canonical_agent_admission"},
     "tests/support/pane_authority.rs": {"request_from_pane", "prepare_for_agent"},
     "tests/zynk_native_cli.rs": {"run_cli"},
     "src/api/server.rs": {

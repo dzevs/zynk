@@ -200,6 +200,9 @@ impl App {
         let command = crate::platform::interactive_shell_command(&argv, &shell)
             .ok_or(AgentStartError::InvalidArgument)?;
         let bytes = super::api_helpers::encode_api_submission(runtime, &command);
+        runtime
+            .validate_input_submission(&bytes, &[])
+            .map_err(|error| AgentStartError::InputFailed(error.to_string()))?;
         let previous_label = terminal.manual_label.clone();
         let terminal = self
             .state

@@ -247,6 +247,13 @@ Prompt submission separates the encoded text from Enter and schedules Enter 300 
 PTY actor command. Input queued after that command remains behind the delayed suffix. GitHub Copilot receives
 a focus-gained sequence before the prompt text on that same submission. A Working target returns
 `agent_working`; a Blocked target returns `agent_blocked`; neither path writes input or records Submitted.
+On Darwin, `pane.send_input`, `agent.prompt` and `agent.start` preflight the complete encoded submission
+against the live PTY's sampled ICANON mode and `_PC_MAX_CANON`, including the delayed Enter suffix.
+An over-capacity canonical line refuses the entire submission through the existing failure envelope,
+before enqueue or managed-start identity mutation; no prefix is written, truncated or split. Failed-attempt
+audit recording remains. Linux, raw mode and input fragments retain their behavior. The check does not
+account for an earlier incomplete line or promise a mode cannot change while queued input drains.
+The guard holds only a weak reference to the actor-owned master file and cannot keep a closed PTY alive.
 The Codex `trust_directory` detector rule is a priority-950 `visible_blocker` over the top 20
 nonempty lines. It is status evidence only: it may gate prompt admission but cannot mint identity,
 `agent_session`, managed ownership, proof, or receipt authority.

@@ -170,6 +170,9 @@ impl App {
             focused.append(&mut text);
             text = focused;
         }
+        if let Err(error) = runtime.validate_input_submission(&text, &enter) {
+            return encode_error(id, "agent_prompt_failed", error.to_string());
+        }
         if let Err(err) = runtime.try_send_bytes_with_delayed_suffix(
             Bytes::from(text),
             Bytes::from(enter),
@@ -413,6 +416,100 @@ mod tests {
             expected_terminal_id: terminal,
             wait: None,
         }
+    }
+
+    async fn a2_assert_canonical_agent_admission(start: bool) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut fixture = m839_real_agent_fixture(start).await;
+        if !start {
+            m839_name_detected_fixture(&mut fixture);
+        }
+        let (_, terminal, pane) = m839_fixture_target(&fixture.app);
+        let runtime = fixture.app.terminal_runtimes.get(&terminal).unwrap();
+        runtime
+            .pause_handoff_reader(std::time::Duration::from_secs(1))
+            .unwrap();
+        let master = unsafe { OwnedFd::from_raw_fd(runtime.duplicate_handoff_fd().unwrap()) };
+        runtime.set_handoff_reader_paused(false);
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        let mut settings = unsafe { settings.assume_init() };
+        settings.c_lflag |= libc::ICANON;
+        settings.c_lflag &= !libc::ECHO;
+        assert_eq!(
+            unsafe { libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &settings) },
+            0
+        );
+        let limit = unsafe { libc::fpathconf(master.as_raw_fd(), libc::_PC_MAX_CANON) };
+        assert!(limit > 0 && limit < 16384);
+        let text = "x".repeat(limit as usize);
+        let fingerprint =
+            fixture.app.state.terminals[&terminal].test_identity_mutation_fingerprint();
+        let call = |app: &mut App| {
+            if start {
+                let mut params = m839_start_params(pane.clone());
+                params.args = vec!["resume".into(), text.clone()];
+                m839_call(app, Method::AgentStart(params))
+            } else {
+                m839_call(
+                    app,
+                    Method::AgentPrompt(m839_prompt_params(Some(terminal.to_string()), &text)),
+                )
+            }
+        };
+        let (response, attempts) = crate::pane::test_observe_try_sends(|| call(&mut fixture.app));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                response["error"]["code"],
+                if start {
+                    "agent_start_input_failed"
+                } else {
+                    "agent_prompt_failed"
+                },
+                "{response}"
+            );
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("canonical mode"));
+            assert!(
+                attempts.is_empty(),
+                "preflight must precede the one queue item"
+            );
+            assert_eq!(
+                fixture.app.state.terminals[&terminal].test_identity_mutation_fingerprint(),
+                fingerprint
+            );
+            settings.c_lflag &= !libc::ICANON;
+            assert_eq!(
+                unsafe { libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &settings) },
+                0
+            );
+            let (raw, attempts) = crate::pane::test_observe_try_sends(|| call(&mut fixture.app));
+            assert!(raw.get("error").is_none(), "raw mode: {raw}");
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].outcome, crate::pane::TestInputOutcome::Accepted);
+        } else {
+            assert!(
+                response.get("error").is_none(),
+                "Linux policy stays unchanged: {response}"
+            );
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].outcome, crate::pane::TestInputOutcome::Accepted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a2_canonical_agent_prompt_checks_delayed_enter_before_queue() {
+        a2_assert_canonical_agent_admission(false).await;
+    }
+
+    #[tokio::test]
+    async fn a2_canonical_agent_start_checks_before_managed_identity_mutation() {
+        a2_assert_canonical_agent_admission(true).await;
     }
 
     #[tokio::test]

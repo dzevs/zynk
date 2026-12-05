@@ -17,6 +17,9 @@
 
 **Fixed**
 
+- On macOS, complete input submissions that exceed the live canonical terminal's line capacity
+  refuse before queueing, including delayed Enter. No partial text is written or truncated;
+  Linux, raw-mode input and existing failed-attempt audit behavior remain unchanged.
 - A failed partial worktree removal offers the existing explicit force-confirmation retry.
   Cancelling remains available; retries still refuse unrelated replacement directories.
 - Manifest refresh activates checked, already-current on-disk rules when the in-memory cache is

@@ -495,6 +495,22 @@ fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Result<S
 
 mod unix;
 pub use unix::*;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub(crate) struct PtyInputGuard;
+
+#[cfg(target_os = "linux")]
+impl PtyInputGuard {
+    pub(crate) fn new(_master: &std::sync::Arc<std::fs::File>) -> Self {
+        Self
+    }
+
+    pub(crate) fn validate(&self, _bytes: &[u8], _suffix: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 mod linux_image;
 pub(crate) use linux_image::{review_install_override, ReviewedImage};
 

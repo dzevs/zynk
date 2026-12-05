@@ -8940,3 +8940,22 @@ drives the safe failure, user-confirmed retry and completed owned cleanup end to
 end. CHANGELOG and SPEC record the approved
 effect. All touched upstream paths already have modification notices and NOTICE
 entries. No trust policy, schema, timing, socket or helper-lifecycle change.
+
+A2 baseline, Darwin canonical admission (IMPLEMENTED / PENDING VERIFICATION),
+under Gate-1 `msg_616c0c92893351b7` and operator D3: adapt `be0e73f7` behind
+the typed platform boundary, with a Linux no-op guard. Before `pane.send_input`,
+`agent.prompt` or `agent.start` admits its complete encoded submission, sample
+the live PTY's ICANON and `_PC_MAX_CANON`, checking text and delayed Enter as
+one stream. Oversized canonical lines retain the existing error codes and
+failed-attempt auditing, with no queued prefix or managed-start mutation.
+Raw mode, fragments, single-queue ordering, handoff gates and Linux behavior
+stay unchanged. The guard weakly references the actor's master instead of
+duplicating or prolonging its file lifetime. This is admission-time validation,
+not a promise about prior incomplete lines or later termios changes. Native
+real-PTY tests cover all three entry points, exact byte boundaries, UTF-8,
+multiline delimiters, quoting/translations, PARMRK, EXTPROC, busy-actor admission,
+raw delivery and closed-file ownership. Shared tests preserve the Linux oracle,
+identity fingerprints and one delayed queue item. CHANGELOG and SPEC document
+the approved refusal. New platform input/test files carry modification notices
+and NOTICE entries; the named platform-conditional test helper is not a test
+exclusion. No identity class, wire field, timeout or dependency changes.

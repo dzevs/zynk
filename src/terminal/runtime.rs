@@ -483,6 +483,14 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub(crate) fn validate_input_submission(
+        &self,
+        bytes: &[u8],
+        suffix: &[u8],
+    ) -> std::io::Result<()> {
+        self.0.validate_input_submission(bytes, suffix)
+    }
+
     pub fn try_send_bytes_with_delayed_suffix(
         &self,
         immediate: Bytes,
@@ -658,6 +666,10 @@ impl TerminalRuntime {
     pub(crate) fn test_with_channel(cols: u16, rows: u16) -> (Self, mpsc::Receiver<Bytes>) {
         let (runtime, rx) = crate::pane::PaneRuntime::test_with_channel(cols, rows);
         (Self(runtime), rx)
+    }
+
+    pub(crate) fn test_with_actor(actor: crate::pty::actor::PtyIoActorHandle) -> Self {
+        Self(crate::pane::PaneRuntime::test_with_actor(actor))
     }
 
     pub(crate) fn test_with_channel_capacity(
