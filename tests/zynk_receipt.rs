@@ -1141,7 +1141,7 @@ asset, agent, session, removed, bin = sys.argv[1:]
 env = dict(os.environ, ZYNK_BIN_PATH=removed, PATH=bin + os.pathsep + os.environ['PATH'])
 if agent == 'claude':
     args = ['/bin/sh', asset, 'session']
-    data = json.dumps({'session_id':session}).encode()
+    data = json.dumps({'hook_event_name':'SessionStart', 'session_id':session}).encode()
 else:
     host = '''const [asset, session] = process.argv.slice(1);
 const mod = await import(asset);

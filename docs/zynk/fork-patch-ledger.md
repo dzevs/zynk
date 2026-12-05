@@ -9739,3 +9739,12 @@ No production target cfg, test selection or timeout changes. The independently
 launched old binary rejects explicit Letta requests as invalid_request on each OS;
 the first private probe incorrectly expected bad_request and is retained as author
 tooling, not a compatibility finding. No public error code or wire version changes.
+
+A2 native-fixture correction (IMPLEMENTED / PENDING VERIFICATION): the Darwin
+removed-image/PATH helper test now sends Claude's actual SessionStart event name
+alongside its session ID. The already-enforced session-only filter otherwise
+correctly ignored that old fixture before invoking a helper. Preserve the removed
+image, executable PATH entry, real pane ancestry, Pi case, exact identity assertion
+and existing budgets. No production, timeout, retry, test selection or exclusion
+change. Audit the other native asset fixtures and retain their positive session
+and negative no-fallback assertions; no silence-only positive is accepted.
