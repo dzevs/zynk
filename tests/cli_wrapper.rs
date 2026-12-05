@@ -1394,6 +1394,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         .env("ZYNK_PANE_ID", "p_test")
         .env_remove("CODEX_THREAD_ID")
         .env_remove("CODEX_SESSION_ID")
+        .env_remove("CURSOR_VERSION")
+        .env_remove("GROK_SESSION_ID")
         .envs(extra_env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1415,6 +1417,54 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
     let request = server.join().unwrap();
     cleanup_test_base(&base);
     request.map(|line| serde_json::from_str(&line).unwrap())
+}
+
+#[test]
+fn a2_hook_claude_ignores_cursor_session_payloads() {
+    for (payload, env) in [
+        (
+            r#"{"hook_event_name":"SessionStart","session_id":"cursor-session"}"#,
+            vec![("CURSOR_VERSION", "")],
+        ),
+        (
+            r#"{"hook_event_name":"SessionStart","session_id":"cursor-session","cursor_version":"1.0"}"#,
+            vec![],
+        ),
+    ] {
+        assert!(run_shell_hook_with_env(
+            "src/integration/assets/claude/zynk-agent-state.sh",
+            &["session"],
+            payload,
+            &env
+        )
+        .is_none());
+    }
+}
+
+#[test]
+fn a2_hook_claude_ignores_non_session_start_events_with_a_session_id() {
+    for event in ["UserPromptSubmit", "SessionEnd", "SubagentStop"] {
+        let payload = serde_json::json!({"hook_event_name":event,"session_id":"not-a-start"});
+        assert!(
+            run_claude_hook("session", &payload.to_string()).is_none(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn a2_hook_grok_reports_the_new_session_source_without_lifecycle_state() {
+    let request = run_shell_hook_with_env(
+        "src/integration/assets/grok/zynk-agent-state.sh",
+        &["session"],
+        r#"{"hook_event_name":"session_start","source":"new","session_id":"payload-session"}"#,
+        &[("GROK_SESSION_ID", "grok-new-session")],
+    )
+    .expect("new session should report identity");
+    assert_eq!(request["method"], "pane.report_agent_session");
+    assert_eq!(request["params"]["agent_session_id"], "grok-new-session");
+    assert_eq!(request["params"]["session_start_source"], "new");
+    assert!(request["params"].get("state").is_none());
 }
 
 #[test]

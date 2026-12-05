@@ -33,7 +33,7 @@ pub(crate) const OMP_EXTENSION_ASSET: &str = include_str!("assets/omp/zynk-agent
 pub(crate) const OMP_INTEGRATION_VERSION: u32 = 9;
 pub(crate) const CLAUDE_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const CLAUDE_HOOK_ASSET: &str = include_str!("assets/claude/zynk-agent-state.sh");
-pub(crate) const CLAUDE_INTEGRATION_VERSION: u32 = 9;
+pub(crate) const CLAUDE_INTEGRATION_VERSION: u32 = 10;
 pub(crate) const CODEX_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const CODEX_HOOK_ASSET: &str = include_str!("assets/codex/zynk-agent-state.sh");
 pub(crate) const CODEX_INTEGRATION_VERSION: u32 = 9;
@@ -208,7 +208,7 @@ pub(crate) const ANTIGRAVITY_CLI_HOOK_EVENTS: [(&str, &str); 1] = [("PreInvocati
 pub(crate) const GROK_HOOK_INSTALL_NAME: &str = "zynk-agent-state.sh";
 pub(crate) const GROK_HOOK_CONFIG_INSTALL_NAME: &str = "zynk.json";
 pub(crate) const GROK_HOOK_ASSET: &str = include_str!("assets/grok/zynk-agent-state.sh");
-pub(crate) const GROK_INTEGRATION_VERSION: u32 = 2;
+pub(crate) const GROK_INTEGRATION_VERSION: u32 = 3;
 pub(crate) const INTEGRATION_VERSION_MARKER: &str = "ZYNK_INTEGRATION_VERSION=";
 // Pre-rebrand installs embedded `ZYNK_INTEGRATION_VERSION=`. status() still
 // recognizes it (legacy installs surface as Outdated → prompt reinstall) and

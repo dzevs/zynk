@@ -9121,3 +9121,20 @@ The OMP marker and Rust constant move together from fork version 8 to 9. No
 other asset is bumped. CHANGELOG and SPEC disclose the behavior and explicit
 reinstallation requirement on Linux too. Modified files retain their notices
 and NOTICE entries; no wire, classification, trust or dependency change.
+
+A2 baseline, Claude/Grok session assets (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D5: adapt `c5051933` and the asset hunk of
+`aa6b531a`. Claude ignores Cursor inputs and non-SessionStart events without
+dropping valid SessionStart identity. Grok carries the start source, retaining
+environment-session precedence and no lifecycle state. The native-source Claude
+matcher and server-side Grok replacement remain separately owned by the next
+A2 core increment. M0b helper resolution, no-shell subprocess, 500/1500 ms bounds
+and lack of Unix authority fallback are unchanged. Claude's marker/constant
+move from fork 9 to 10, and Grok's from 2 to 3; no other integration is bumped.
+The existing payload fixture now scrubs inherited CURSOR_VERSION/GROK_SESSION_ID
+before explicit case overrides. Three causal red-first cases and existing
+Claude/Codex/Copilot positives exercise payload/filter parity; these mocks are
+not a claim of caller authority. The existing real-pane shell-asset cohort
+remains the authority oracle in final runs. CHANGELOG/SPEC record the effects.
+Modified paths already carry notices and NOTICE entries. No wire, receipt class,
+trust workflow, resume rule or dependency change.

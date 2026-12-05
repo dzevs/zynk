@@ -19,6 +19,8 @@
 
 **Fixed**
 
+- The Claude session hook ignores Cursor payloads and non-SessionStart events. Grok reports the
+  session-start source while retaining its environment-session precedence and identity-only payload.
 - OMP stays working across scheduled continuations and ignores nested OMP sessions. Older end
   events still settle normally, and existing retry, blocked-state and helper bounds remain.
 - Muse and interactive Letta Code processes have bounded screen/process detection and per-agent
