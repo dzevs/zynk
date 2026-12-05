@@ -18,6 +18,7 @@ const originalEnvironment = {
   ZYNK_OMP_IDLE_DEBOUNCE_MS: process.env.ZYNK_OMP_IDLE_DEBOUNCE_MS,
   ZYNK_PANE_ID: process.env.ZYNK_PANE_ID,
   ZYNK_SOCKET_PATH: process.env.ZYNK_SOCKET_PATH,
+  OMPCODE: process.env.OMPCODE,
 };
 
 let server: Server | undefined;
@@ -81,6 +82,8 @@ function createExtensionHarness() {
 }
 
 function configureIntegrationEnvironment(recordingSocketPath: string) {
+  // Root fixtures do not inherit a containing OMP shell's nested-session marker.
+  delete process.env.OMPCODE;
   process.env.ZYNK_ENV = "1";
   process.env.ZYNK_SOCKET_PATH = recordingSocketPath;
   process.env.ZYNK_PANE_ID = "test:p1";
@@ -399,6 +402,51 @@ async function startDroppedFirstResponseServer(name: string) {
     connectionCount: () => connectionCount,
   };
 }
+
+test("Oh My Pi keeps working across a scheduled continuation", async () => {
+  const requests = await startRecordingServer("omp-continuation");
+  process.env.ZYNK_OMP_IDLE_DEBOUNCE_MS = "0";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/zynk-agent-state.ts");
+  install(pi);
+  const context = piContext(() => false);
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  expect(requestStates(requests)).toEqual(["working"]);
+
+  try {
+    // Observe scheduling synchronously: no sleep is needed to prove a false settle.
+    const originalSetTimeout = globalThis.setTimeout;
+    const scheduled: number[] = [];
+    globalThis.setTimeout = ((callback, delay, ...args) => {
+      scheduled.push(Number(delay));
+      return originalSetTimeout(callback, delay, ...args);
+    }) as typeof setTimeout;
+    try {
+      handlers.get("agent_end")?.({ messages: [], willContinue: true }, context);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+    expect(scheduled).toEqual([]);
+
+    handlers.get("agent_end")?.({ messages: [], willContinue: false }, context);
+    await waitFor(() => requestStates(requests).length === 2);
+    expect(requestStates(requests)).toEqual(["working", "idle"]);
+  } finally {
+    await handlers.get("session_shutdown")?.({ reason: "reload" }, context);
+  }
+});
+
+test("Oh My Pi ignores a nested session without installing handlers", async () => {
+  const requests = await startRecordingServer("omp-nested");
+  process.env.OMPCODE = "1";
+  const { handlers, eventHandlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/zynk-agent-state.ts");
+  install(pi);
+  expect(handlers.size).toBe(0);
+  expect(eventHandlers.size).toBe(0);
+  expect(requests).toEqual([]);
+});
 
 test("Oh My Pi retries working before a queued idle state", async () => {
   const { attemptedRequests } = await startDroppedFirstResponseServer("omp-retry");

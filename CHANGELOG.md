@@ -4,6 +4,8 @@
 
 **Changed**
 
+- Updated bundled integrations are reported as outdated until explicitly reinstalled, on Linux too;
+  no automatic installation or trust approval is performed.
 - Default `zynk inbox` reads only the caller's stable terminal in its namespace, excluding
   unanchored legacy participants. Same-label helpers no longer see each other's messages by
   default; explicit `--agent NAME` retains the label-wide, database-only view.
@@ -17,6 +19,8 @@
 
 **Fixed**
 
+- OMP stays working across scheduled continuations and ignores nested OMP sessions. Older end
+  events still settle normally, and existing retry, blocked-state and helper bounds remain.
 - Muse and interactive Letta Code processes have bounded screen/process detection and per-agent
   sound settings. Batch Letta commands and incidental launcher names are not interactive agents;
   detection alone grants neither hook identity nor receipt authority.

@@ -9106,3 +9106,18 @@ incidental negatives, screen/OSC freshness, sound and unchanged authority.
 Existing Agent roster and manifest validation tests remain controls. CHANGELOG
 and SPEC record these additions. The new manifests and test module carry
 notices and NOTICE entries; no dependency, probe interval, DB or wire change.
+
+A2 baseline, OMP compatibility assets (IMPLEMENTED / PENDING VERIFICATION),
+under the same Gate-1 and operator D5: adapt `2bbb7c91` and the asset hunk of
+`a5d5f6f6`. A scheduled continuation does not publish a false idle; OMPCODE=1
+nested runtimes install no reporters. Older end events, retry holds, blocked
+precedence and M0b helper resolution/500-1500 ms bounds remain. The pane-launch
+OMPCODE scrub hunk stays explicitly owned by the approved A2 M-E environment
+slice. Adapt test-only `3f2a6e74` by scrubbing the inherited marker for root
+fixtures and restoring its original value afterward. Two causal reds use
+synchronous scheduling observation and absence of installed handlers, not a
+fixed silence sleep; the terminal end still produces a real socket idle report.
+The OMP marker and Rust constant move together from fork version 8 to 9. No
+other asset is bumped. CHANGELOG and SPEC disclose the behavior and explicit
+reinstallation requirement on Linux too. Modified files retain their notices
+and NOTICE entries; no wire, classification, trust or dependency change.

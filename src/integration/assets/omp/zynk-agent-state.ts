@@ -4,7 +4,7 @@
 // managed by zynk; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // ZYNK_INTEGRATION_ID=omp
-// ZYNK_INTEGRATION_VERSION=8
+// ZYNK_INTEGRATION_VERSION=9
 // @ts-nocheck
 
 import net from "node:net";
@@ -47,9 +47,10 @@ const zynkEnv = process.env.ZYNK_ENV ?? process.env.ZYNK_ENV;
 const socketPath = process.env.ZYNK_SOCKET_PATH ?? process.env.ZYNK_SOCKET_PATH;
 const paneId = process.env.ZYNK_PANE_ID ?? process.env.ZYNK_PANE_ID;
 const source = "zynk:omp";
+const nestedOmpSession = process.env.OMPCODE === "1";
 
 function enabled() {
-  return zynkEnv === "1" && !!socketPath && !!paneId;
+  return zynkEnv === "1" && !!socketPath && !!paneId && !nestedOmpSession;
 }
 
 let requestQueue = Promise.resolve();
@@ -501,6 +502,10 @@ export default function (pi) {
       // OMP can emit duplicate/late end events while auto-retry is already
       // holding the pane in Working. Do not let an unqualified duplicate end
       // cancel the retry hold and publish a false Idle.
+      return;
+    }
+    if (event?.willContinue === true) {
+      // A scheduled continuation has not settled; older events omit the field.
       return;
     }
 

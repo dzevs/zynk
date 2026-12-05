@@ -1027,6 +1027,13 @@ cadence change. Explicit full reload, engine/min-engine validation and local-ove
 Compiled rules are immutable and shared across polls; reload publishes a new generation without
 invalidating readers still using the old one or holding the cache lock during matching.
 
+### Integration compatibility
+
+OMP end events with a scheduled continuation do not settle the root pane. Nested OMP runtimes marked
+with OMPCODE=1 install no reporters; ordinary older end events retain their existing behavior. Bumped
+integration assets show outdated until explicitly reinstalled on either OS, with no automatic install
+or trust approval. Existing helper transport, retry bounds and receipt classifications remain unchanged.
+
 ### Worktree removal retry
 
 An unforced worktree removal that reports a partially removed checkout offers the existing explicit
