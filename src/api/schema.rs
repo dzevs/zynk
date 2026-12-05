@@ -1860,6 +1860,31 @@ mod tests {
     }
 
     #[test]
+    fn a2_pane_restore_error_is_an_additive_optional_field() {
+        let old = serde_json::json!({
+            "pane_id":"w1:p1", "terminal_id":"term1", "workspace_id":"w1", "tab_id":"w1:t1",
+            "focused":false, "agent_status":"unknown", "revision":0,
+        });
+        let parsed: PaneInfo = serde_json::from_value(old.clone()).unwrap();
+        assert!(parsed.restore_error.is_none());
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old);
+        let mut unavailable = old.clone();
+        unavailable["restore_error"] = serde_json::json!("Saved directory is unavailable.");
+        let parsed: PaneInfo = serde_json::from_value(unavailable.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), unavailable);
+        #[derive(serde::Deserialize)]
+        struct OldPane {
+            pane_id: String,
+        }
+        assert_eq!(
+            serde_json::from_value::<OldPane>(unavailable)
+                .unwrap()
+                .pane_id,
+            "w1:p1"
+        );
+    }
+
+    #[test]
     fn pane_send_input_defaults_to_empty_text_and_keys() {
         let json = r#"
         {
@@ -2136,6 +2161,7 @@ mod tests {
                     focused: true,
                     cwd: Some("/worktrees/zynk/worktree-api".into()),
                     foreground_cwd: None,
+                    restore_error: None,
                     label: None,
                     agent: None,
                     title: None,
@@ -2191,6 +2217,7 @@ mod tests {
                     focused: false,
                     cwd: Some("/tmp/review".into()),
                     foreground_cwd: None,
+                    restore_error: None,
                     label: None,
                     agent: None,
                     title: None,

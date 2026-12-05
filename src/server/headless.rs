@@ -13723,8 +13723,10 @@ next_tab = ""
     #[cfg(unix)]
     #[tokio::test]
     async fn headless_scheduled_tasks_start_pending_agent_resume_without_foreground_client() {
+        let cwd = tempfile::tempdir().unwrap();
         let mut server = test_headless_server();
-        let workspace = crate::workspace::Workspace::test_new("restored");
+        let mut workspace = crate::workspace::Workspace::test_new("restored");
+        workspace.identity_cwd = cwd.path().canonicalize().unwrap();
         let pane_id = workspace.tabs[0].root_pane;
         let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
         server.app.state.workspaces = vec![workspace];
@@ -13787,6 +13789,58 @@ next_tab = ""
             .is_none());
         assert!(server.app.pending_agent_resume_deadline.is_none());
         shutdown_test_runtimes(&mut server);
+    }
+
+    #[tokio::test]
+    async fn headless_scheduled_resume_keeps_an_unavailable_cwd_as_a_placeholder() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().canonicalize().unwrap().join("unavailable");
+        let mut server = test_headless_server();
+        let mut workspace = crate::workspace::Workspace::test_new("unavailable");
+        workspace.identity_cwd = missing.clone();
+        let pane = workspace.tabs[0].root_pane;
+        let terminal_id = workspace.terminal_id(pane).cloned().unwrap();
+        server.app.state.workspaces = vec![workspace];
+        server.app.state.active = Some(0);
+        server.app.state.ensure_test_terminals();
+        server.foreground_client_id = None;
+        server.effective_size = (80, 24);
+        let session = crate::agent_resume::PersistedAgentSession {
+            source: "zynk:codex".into(),
+            agent: "codex".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("saved-intent").unwrap(),
+        };
+        let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_persisted_agent_session(session.clone());
+        terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()],
+            dedupe_key: "saved-intent".into(),
+        });
+        assert!(server.clients.is_empty());
+        assert!(server.app.state.host_terminal_theme.is_empty());
+        server.render_and_stream();
+        assert_ne!(server.app.state.view.terminal_area, Rect::default());
+        let now = Instant::now();
+        assert!(!server.handle_scheduled_tasks_headless(now, false));
+        let deadline = server.app.pending_agent_resume_deadline.unwrap();
+        assert_eq!(deadline, now + Duration::from_millis(750));
+        assert!(server.handle_scheduled_tasks_headless(deadline, false));
+        assert!(server.app.terminal_runtimes.get(&terminal_id).is_none());
+        let terminal = &server.app.state.terminals[&terminal_id];
+        assert_eq!(terminal.cwd, missing);
+        assert!(terminal
+            .restore_error
+            .as_deref()
+            .is_some_and(|cause| cause.contains("Saved directory is unavailable")));
+        assert_eq!(terminal.persisted_agent_session.as_ref(), Some(&session));
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert_eq!(terminal.state, crate::detect::AgentState::Unknown);
+        assert!(!terminal.managed_agent_interactive_ready());
+        assert!(terminal.confirmed_hook_owner().is_none());
+        assert!(!server.app.has_pending_agent_resumes());
+        assert!(server.app.pending_agent_resume_deadline.is_none());
+        assert_eq!(server.app.state.workspaces[0].tabs[0].panes.len(), 1);
     }
 
     #[tokio::test]

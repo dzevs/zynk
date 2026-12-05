@@ -2032,7 +2032,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_falls_back_to_home_when_cwd_missing() {
+    fn snapshot_parsing_preserves_the_missing_cwd() {
         let mut panes = HashMap::new();
         panes.insert(
             0,

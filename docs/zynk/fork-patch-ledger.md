@@ -9560,3 +9560,40 @@ A1 exclusive-temporary, sync/replace/parent-sync and history-after-durability-
 error paths are unchanged and remain in the full persistence cohort. The
 interrupted checkpoint, serialized save and unavailable-pane parts of M-S
 remain separately owned increments, not claimed here.
+
+A2 Major M-S / D11 unavailable restoration (IMPLEMENTED / PENDING
+VERIFICATION), adapting the selected `0ff0f27e` hunk: missing/non-directory
+saved cwd and failed shell spawn retain the pane's layout, cwd, label, argv
+and validated nonconflicting session intent without creating a HOME shell.
+Keep imported runtimes on their held PTY even if that saved path vanished.
+Cold placeholders have no runtime, fresh hook owner, native resume plan or
+interactive readiness. A deferred resume failure retains its session intent,
+reports Unknown plus its cause and stops automatic retries; an owned runtime
+is shut down if queueing fails. No receipt classification change. The cause is
+visible in the pane and in optional PaneInfo.restore_error, omitted for healthy
+panes and defaulted by old/new JSON readers. The normal populated render path
+is unchanged; only the previously empty no-runtime branch reads the active
+pane's borrowed cause, with no filesystem/process work or background-pane scan.
+The visible cause wraps within the existing inner rectangle and has no cursor.
+Two duplicate failed placeholders still drop both conflicting identity anchors.
+
+The old pane_spawn_cwd_fallback_in_server test is explicitly replaced by
+pane_spawn_cwd_failure_retains_an_unavailable_pane_in_server under D11, with
+owned server cleanup before assertions, exact saved cwd, cause and no runtime.
+The pure snapshot-parsing test is renamed to describe what it already asserted,
+not a removed runtime oracle. Eight successful deferred-resume fixtures and two
+cold title/metadata fixtures used the pure test constructor's non-existent
+/zynk-test/workspace. Give those successful-launch fixtures a real existing cwd;
+keep every original geometry, runtime, metadata and argv assertion. The new
+missing-directory/file/shell negatives stay distinct and causal on old bytes.
+No timeout, selection, process census, hook trust or CWD-follow policy changes.
+
+Reviewed D11 fixture correction: the full Linux check additionally found the
+clientless headless successful-resume fixture using that same pure sentinel
+cwd. Under the recorded disposition, keep an owned temporary cwd alive for
+that one positive test. Add its explicit inverse on the very same headless
+scheduler path: an unavailable cwd reaches a retained non-running placeholder
+at the existing 750 ms theme deadline, keeps its saved session intent, and has
+no runtime, readiness, hook owner or automatic resume retry. The original
+exact-grid/no-client assertions and both no-launch controls are unchanged.
+No production change accompanies this post-stop correction.

@@ -596,6 +596,37 @@ fn restored_worktree_space_membership(
     })
 }
 
+fn unavailable_restored_terminal(
+    pane: Option<&super::snapshot::PaneSnapshot>,
+    cwd: PathBuf,
+    reason: String,
+    duplicate_agent_session: bool,
+) -> TerminalState {
+    warn!(cwd = %cwd.display(), reason, "preserving unavailable restored pane");
+    let mut terminal = TerminalState::new(TerminalId::alloc(), cwd);
+    terminal.restore_error = Some(reason);
+    if let Some(pane) = pane {
+        terminal.manual_label = pane.label.clone();
+        terminal.launch_argv = pane.launch_argv.clone();
+        if let Some(session) =
+            restored_terminal_agent_session(pane.agent_session.as_ref(), duplicate_agent_session)
+        {
+            terminal.set_persisted_agent_session(session);
+        }
+        match (
+            pane.agent_name.as_ref(),
+            pane.managed_agent_kind
+                .as_deref()
+                .and_then(crate::detect::parse_canonical_agent_label),
+        ) {
+            (Some(name), Some(agent)) => terminal.restore_managed_agent(name.clone(), agent),
+            (Some(name), None) => terminal.set_agent_name(name.clone()),
+            _ => {}
+        }
+    }
+    terminal
+}
+
 fn restore_tab(
     snap: &TabSnapshot,
     history: Option<&TabHistorySnapshot>,
@@ -627,22 +658,7 @@ fn restore_tab(
             .map(|p| p.cwd.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
 
-        let cwd = if saved_cwd.exists() {
-            saved_cwd
-        } else {
-            warn!(
-                cwd = %saved_cwd.display(),
-                "saved pane cwd does not exist, falling back to HOME"
-            );
-            let home = std::env::var("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("/"));
-            if home.exists() {
-                home
-            } else {
-                PathBuf::from("/")
-            }
-        };
+        let cwd = saved_cwd;
 
         let saved_label = saved_pane.and_then(|p| p.label.clone());
         let saved_agent_name = saved_pane.and_then(|p| p.agent_name.clone());
@@ -699,6 +715,21 @@ fn restore_tab(
         // conflicting identity/resume state.
         let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
         let was_imported = imported_runtime.is_some();
+        if !was_imported && !cwd.is_dir() {
+            if let Some(key) = startup.reserved_agent_session.as_deref() {
+                resumed_agent_sessions.remove(key);
+            }
+            let terminal = unavailable_restored_terminal(
+                saved_pane,
+                cwd,
+                "Saved directory is unavailable. Restore the directory and restart this session."
+                    .into(),
+                startup.duplicate_agent_session,
+            );
+            panes.insert(*id, PaneState::new(terminal.id.clone()));
+            terminals.push(terminal);
+            continue;
+        }
         let pending_native_agent_restore = if was_imported {
             None
         } else {
@@ -827,8 +858,18 @@ fn restore_tab(
                     tab = ?snap.custom_name,
                     pane_id = id.raw(),
                     err = %e,
-                    "failed to restore pane, skipping"
+                    "failed to restore pane"
                 );
+                if !was_imported {
+                    let terminal = unavailable_restored_terminal(
+                        saved_pane,
+                        cwd,
+                        format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
+                        startup.duplicate_agent_session,
+                    );
+                    panes.insert(*id, PaneState::new(terminal.id.clone()));
+                    terminals.push(terminal);
+                }
             }
         }
     }
@@ -1442,6 +1483,7 @@ mod tests {
 
         let mut state = crate::app::AppState::test_new();
         state.workspaces = vec![Workspace::test_new("cold-title")];
+        state.workspaces[0].identity_cwd = std::env::current_dir().unwrap();
         state.active = Some(0);
         state.ensure_test_terminals();
         let pane = state.workspaces[0].tabs[0].root_pane;
@@ -1631,6 +1673,7 @@ mod tests {
 
         let mut state = crate::app::AppState::test_new();
         state.workspaces = vec![Workspace::test_new("ephemeral")];
+        state.workspaces[0].identity_cwd = std::env::current_dir().unwrap();
         state.active = Some(0);
         state.ensure_test_terminals();
         let capture = |state: &crate::app::AppState| {
@@ -3134,6 +3177,153 @@ mod tests {
                 super::super::snapshot::parse_history_snapshot(&value.to_string()).is_err(),
                 "malformed history provenance was accepted: {value}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a2_failed_cold_restore_keeps_cwd_layout_and_session_intent() {
+        for case in ["missing-cwd", "file-cwd", "missing-shell"] {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = root.path().canonicalize().unwrap();
+            let bad_cwd = root_path.join(case);
+            if case == "file-cwd" {
+                std::fs::write(&bad_cwd, b"not a directory").unwrap();
+            }
+            let (mut snapshot, _) = snapshot_with_saved_pane_history();
+            let expected_cwd = if case == "missing-shell" {
+                root_path
+            } else {
+                bad_cwd
+            };
+            let saved = snapshot.workspaces[0].tabs[0].panes.get_mut(&0).unwrap();
+            saved.cwd = expected_cwd.clone();
+            saved.label = Some("keep this pane".into());
+            saved.agent_name = Some("worker".into());
+            saved.agent_session = Some(PaneAgentSessionSnapshot {
+                source: "zynk:hermes".into(),
+                agent: "hermes".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: "saved-intent".into(),
+            });
+            let (events, _rx) = mpsc::channel(8);
+            let (workspaces, terminals, runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                0,
+                if case == "missing-shell" {
+                    "__zynk_missing_restore_shell__"
+                } else {
+                    test_restore_shell()
+                },
+                crate::config::ShellModeConfig::NonLogin,
+                false,
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
+            let mut registry = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+            let captured = crate::persist::capture(
+                &workspaces,
+                &terminals,
+                &registry,
+                Some(0),
+                0,
+                26,
+                0.5,
+                Default::default(),
+            );
+            let runtime_count = registry.len();
+            for (_, runtime) in registry.drain() {
+                runtime.shutdown();
+            }
+            assert_eq!(
+                captured.workspaces.len(),
+                1,
+                "{case}: failed launch deleted the workspace"
+            );
+            assert_eq!(captured.workspaces[0].tabs.len(), 1, "{case}");
+            let pane = captured.workspaces[0].tabs[0]
+                .panes
+                .values()
+                .next()
+                .unwrap();
+            assert_eq!(
+                pane.cwd, expected_cwd,
+                "{case}: do not replace saved intent with HOME"
+            );
+            assert_eq!(pane.label.as_deref(), Some("keep this pane"), "{case}");
+            assert_eq!(pane.agent_name.as_deref(), Some("worker"), "{case}");
+            assert_eq!(
+                pane.agent_session
+                    .as_ref()
+                    .map(|session| session.value.as_str()),
+                Some("saved-intent"),
+                "{case}"
+            );
+            assert_eq!(
+                runtime_count, 0,
+                "{case}: no fallback or fabricated running shell"
+            );
+            for terminal in terminals.values() {
+                assert!(terminal
+                    .restore_error
+                    .as_deref()
+                    .is_some_and(|cause| cause.contains("Saved directory is unavailable")
+                        || cause.contains("Could not start the saved shell")));
+                assert!(terminal.confirmed_hook_owner().is_none());
+                assert!(!terminal.managed_agent_interactive_ready());
+                assert!(terminal.pending_agent_resume_plan.is_none());
+            }
+            let mut state = crate::app::AppState::test_new();
+            state.workspaces = workspaces;
+            state.terminals = terminals;
+            state.active = Some(0);
+            state.assert_invariants_for_test();
+        }
+    }
+
+    #[tokio::test]
+    async fn a2_unavailable_restore_does_not_retain_conflicting_session_anchors() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut snapshot, _) = snapshot_with_saved_pane_history();
+        let tab = &mut snapshot.workspaces[0].tabs[0];
+        let first = tab.panes.get_mut(&0).unwrap();
+        first.cwd = root.path().join("unavailable");
+        first.agent_session = Some(PaneAgentSessionSnapshot {
+            source: "zynk:hermes".into(),
+            agent: "hermes".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "duplicate".into(),
+        });
+        let second = serde_json::from_value(serde_json::to_value(first).unwrap()).unwrap();
+        tab.panes.insert(1, second);
+        tab.layout = LayoutSnapshot::Split {
+            direction: DirectionSnapshot::Horizontal,
+            ratio: 0.5,
+            first: Box::new(LayoutSnapshot::Pane(0)),
+            second: Box::new(LayoutSnapshot::Pane(1)),
+        };
+        let (workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            mpsc::channel(8).0,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        assert!(runtimes.is_empty());
+        assert_eq!(workspaces[0].tabs[0].panes.len(), 2);
+        for terminal in terminals.values() {
+            assert!(terminal.restore_error.is_some());
+            assert!(terminal.persisted_agent_session.is_none());
+            assert!(terminal.confirmed_hook_owner().is_none());
         }
     }
 

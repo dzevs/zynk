@@ -236,6 +236,15 @@ impl App {
             .and_then(|(ws_idx, _)| self.pane_launch_env(ws_idx, pane_id, Vec::new()))
             .unwrap_or_default();
 
+        if !cwd.is_dir() {
+            self.retain_failed_agent_restore(
+                &terminal_id,
+                "Saved directory is unavailable. Restore the directory and restart this session."
+                    .into(),
+            );
+            return true;
+        }
+
         let runtime = match crate::terminal::TerminalRuntime::spawn(
             pane_id,
             rows,
@@ -259,10 +268,11 @@ impl App {
                     err = %err,
                     "failed to start shell for deferred agent resume"
                 );
-                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-                    terminal.clear_agent_runtime_identity_after_respawn();
-                }
-                return false;
+                self.retain_failed_agent_restore(
+                    &terminal_id,
+                    format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."),
+                );
+                return true;
             }
         };
 
@@ -277,7 +287,13 @@ impl App {
                 "failed to send deferred agent resume command to shell"
             );
             runtime.shutdown();
-            return false;
+            self.retain_failed_agent_restore(
+                &terminal_id,
+                format!(
+                    "Could not queue the saved agent resume: {err}. Restart this session to retry."
+                ),
+            );
+            return true;
         }
 
         runtime.replace_agent_resume_observation(crate::agent_resume::managed_resume_observation(
@@ -289,9 +305,23 @@ impl App {
             // resumed with (the adapter strips the resume selector again on the next restore).
             terminal.launch_argv = Some(plan.argv.clone());
             terminal.pending_agent_resume_plan = None;
+            terminal.restore_error = None;
             terminal.respawn_shell_on_exit = false;
         }
         true
+    }
+
+    fn retain_failed_agent_restore(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        reason: String,
+    ) {
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.pending_agent_resume_plan = None;
+            terminal.restore_error = Some(reason);
+            terminal.state = crate::detect::AgentState::Unknown;
+            terminal.revision = terminal.revision.saturating_add(1);
+        }
     }
 }
 
@@ -360,6 +390,73 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a2_failed_deferred_restore_keeps_intent_without_automatic_retry() {
+        for missing_shell in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = test_app();
+            let workspace = crate::workspace::Workspace::test_new("unavailable");
+            let pane = workspace.tabs[0].root_pane;
+            let terminal_id = workspace.terminal_id(pane).unwrap().clone();
+            app.state.workspaces = vec![workspace];
+            app.state.active = Some(0);
+            app.state.ensure_test_terminals();
+            if missing_shell {
+                app.state.default_shell = "__zynk_missing_resume_shell__".into();
+            }
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.cwd = if missing_shell {
+                root.path().canonicalize().unwrap()
+            } else {
+                root.path().join("missing")
+            };
+            let session = crate::agent_resume::PersistedAgentSession {
+                source: "zynk:codex".into(),
+                agent: "codex".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("resume-intent").unwrap(),
+            };
+            terminal.set_persisted_agent_session(session.clone());
+            terminal.restore_managed_agent("worker".into(), crate::detect::Agent::Codex);
+            terminal.seed_restored_agent_presentation(crate::detect::Agent::Codex);
+            terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+                agent: "codex".into(),
+                argv: long_running_test_argv(),
+                dedupe_key: "resume-intent".into(),
+            });
+            let changed = app.start_pending_agent_resume_for_terminal(&terminal_id, 24, 80, true);
+            assert!(app.terminal_runtimes.get(&terminal_id).is_none());
+            assert!(
+                changed,
+                "the retained failure cause is an observable state change"
+            );
+            let terminal = &app.state.terminals[&terminal_id];
+            assert!(terminal.pending_agent_resume_plan.is_none());
+            assert_eq!(terminal.persisted_agent_session.as_ref(), Some(&session));
+            assert!(terminal.confirmed_hook_owner().is_none());
+            assert!(!terminal.managed_agent_interactive_ready());
+            assert!(terminal.restore_error.is_some());
+            assert_eq!(terminal.state, crate::detect::AgentState::Unknown);
+            let info = app.pane_info(0, pane).unwrap();
+            assert!(info.restore_error.is_some());
+            assert!(app.authoritative_receiver_identity(&info.pane_id).is_none());
+            let prompt = app.handle_api_request(crate::api::schema::Request {
+                id: "unavailable-prompt".into(),
+                method: crate::api::schema::Method::AgentPrompt(
+                    crate::api::schema::AgentPromptParams {
+                        target: "worker".into(),
+                        text: "must not be queued".into(),
+                        expected_terminal_id: Some(terminal_id.to_string()),
+                        wait: None,
+                    },
+                ),
+            });
+            let prompt: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+            assert_eq!(prompt["error"]["code"], "agent_not_ready", "{prompt}");
+            assert!(!app.has_pending_agent_resumes());
+            assert!(!app.start_pending_agent_resume_for_terminal(&terminal_id, 24, 80, true));
+        }
+    }
+
     use super::*;
 
     fn test_app() -> App {
@@ -398,10 +495,16 @@ mod tests {
         ]
     }
 
+    fn resumable_workspace(name: &str) -> crate::workspace::Workspace {
+        let mut workspace = crate::workspace::Workspace::test_new(name);
+        workspace.identity_cwd = std::env::current_dir().unwrap();
+        workspace
+    }
+
     #[tokio::test]
     async fn pending_agent_resume_waits_for_host_theme_before_launch() {
         let mut app = test_app();
-        let workspace = crate::workspace::Workspace::test_new("restored");
+        let workspace = resumable_workspace("restored");
         let pane_id = workspace.tabs[0].root_pane;
         let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
         let pane_infos = workspace.tabs[0]
@@ -480,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_can_launch_after_theme_wait_expires() {
         let mut app = test_app();
-        let workspace = crate::workspace::Workspace::test_new("restored");
+        let workspace = resumable_workspace("restored");
         let pane_id = workspace.tabs[0].root_pane;
         let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
         app.state.view.pane_infos = workspace.tabs[0]
@@ -513,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_records_effective_argv_back_into_launch_argv() {
         let mut app = test_app();
-        let workspace = crate::workspace::Workspace::test_new("restored");
+        let workspace = resumable_workspace("restored");
         let pane_id = workspace.tabs[0].root_pane;
         let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
         app.state.view.pane_infos = workspace.tabs[0]
@@ -563,10 +666,10 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_launches_hidden_panes_with_current_terminal_area() {
         let mut app = test_app();
-        let active_workspace = crate::workspace::Workspace::test_new("active");
+        let active_workspace = resumable_workspace("active");
         let active_pane = active_workspace.tabs[0].root_pane;
         let active_terminal = active_workspace.terminal_id(active_pane).cloned().unwrap();
-        let hidden_workspace = crate::workspace::Workspace::test_new("hidden");
+        let hidden_workspace = resumable_workspace("hidden");
         let hidden_pane = hidden_workspace.tabs[0].root_pane;
         let hidden_terminal = hidden_workspace.terminal_id(hidden_pane).cloned().unwrap();
         app.state.view.pane_infos = active_workspace.tabs[0]
@@ -619,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_launches_inactive_tab_panes_with_current_terminal_area() {
         let mut app = test_app();
-        let mut workspace = crate::workspace::Workspace::test_new("tabs");
+        let mut workspace = resumable_workspace("tabs");
         let active_pane = workspace.tabs[0].root_pane;
         let inactive_tab = workspace.test_add_tab(Some("agents"));
         let inactive_pane = workspace.tabs[inactive_tab].root_pane;
@@ -683,7 +786,7 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_launches_zoom_hidden_active_tab_panes() {
         let mut app = test_app();
-        let mut workspace = crate::workspace::Workspace::test_new("zoomed");
+        let mut workspace = resumable_workspace("zoomed");
         let hidden_pane = workspace.tabs[0].root_pane;
         let visible_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
         workspace.tabs[0].zoomed = true;
@@ -743,13 +846,13 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_uses_current_terminal_area_for_background_panes() {
         let mut app = test_app();
-        let previous_workspace = crate::workspace::Workspace::test_new("previous");
+        let previous_workspace = resumable_workspace("previous");
         let previous_pane = previous_workspace.tabs[0].root_pane;
         let previous_terminal = previous_workspace
             .terminal_id(previous_pane)
             .cloned()
             .unwrap();
-        let current_workspace = crate::workspace::Workspace::test_new("current");
+        let current_workspace = resumable_workspace("current");
         app.state.view.pane_infos = previous_workspace.tabs[0]
             .layout
             .panes(ratatui::layout::Rect::new(0, 0, 100, 30));
@@ -802,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn pending_agent_resume_launches_with_inner_rect_size() {
         let mut app = test_app();
-        let mut workspace = crate::workspace::Workspace::test_new("split");
+        let mut workspace = resumable_workspace("split");
         let pane_id = workspace.test_split(ratatui::layout::Direction::Horizontal);
         let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
         app.state.view.pane_infos = vec![crate::layout::PaneInfo {

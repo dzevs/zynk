@@ -1102,10 +1102,7 @@ fn client_receives_frame_after_pane_output() {
 }
 
 #[test]
-fn pane_spawn_cwd_fallback_in_server() {
-    // Pane spawn failure cwd fallback in server context.
-    // This test verifies that the server can start even with invalid
-    // session data pointing to non-existent directories.
+fn pane_spawn_cwd_failure_retains_an_unavailable_pane_in_server() {
     let _lock = test_lock();
     let base = unique_test_dir();
     let config_home = base.join("config");
@@ -1157,17 +1154,28 @@ fn pane_spawn_cwd_fallback_in_server() {
         &api_socket,
         &format!(r#"{{"id":"pane_get","method":"pane.get","params":{{"pane_id":"{pane_id}"}}}}"#),
     );
-    assert_eq!(pane["result"]["pane"]["workspace_id"], workspace_id);
-    let cwd = pane["result"]["pane"]["cwd"]
-        .as_str()
-        .expect("restored pane should report fallback cwd");
-    assert_ne!(cwd, missing_cwd);
-    assert!(
-        std::path::Path::new(cwd).exists(),
-        "fallback cwd should exist: {cwd}"
+    let process = send_json_request(
+        &api_socket,
+        &format!(
+            r#"{{"id":"pane_process","method":"pane.process_info","params":{{"pane_id":"{pane_id}"}}}}"#
+        ),
     );
-
+    let unavailable = pane["result"]["pane"]["restore_error"]
+        .as_str()
+        .map(String::from);
+    let restored_cwd = pane["result"]["pane"]["cwd"].as_str().map(String::from);
+    let expected_cwd = missing_cwd.to_string();
+    let expected_workspace = workspace_id.to_string();
     cleanup_spawned_zynk(spawned, base);
+    assert_eq!(pane["result"]["pane"]["workspace_id"], expected_workspace);
+    assert_eq!(restored_cwd.as_deref(), Some(expected_cwd.as_str()));
+    assert!(
+        unavailable
+            .as_deref()
+            .is_some_and(|message| message.contains("Saved directory is unavailable")),
+        "{pane}"
+    );
+    assert_eq!(process["error"]["code"], "pane_not_found", "{process}");
 }
 
 #[test]

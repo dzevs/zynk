@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Failed session restores keep non-running panes with their saved directory, label and session
+  intent instead of substituting HOME or deleting the layout. The pane and `pane.get` expose the
+  restore cause; deferred failures stop automatic retries and grant no readiness or receipt authority.
 - New pane-history snapshots carry an optional layout fingerprint. A tagged mismatch is ignored
   with a diagnostic instead of replaying history into another layout; legacy untagged history
   keeps its loading behavior. Session and history still use separate files, not a transaction.

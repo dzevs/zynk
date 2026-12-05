@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
@@ -476,6 +476,16 @@ pub(super) fn render_panes(
                 true,
             );
             render_copy_mode_cursor(app, frame, info);
+        } else if let Some(reason) = ws
+            .active_tab()
+            .and_then(|tab| tab.terminal_id(info.id))
+            .and_then(|id| app.terminals.get(id))
+            .and_then(|terminal| terminal.restore_error.as_deref())
+        {
+            frame.render_widget(
+                Paragraph::new(reason).wrap(Wrap { trim: false }),
+                info.inner_rect,
+            );
         }
     }
 
@@ -1151,6 +1161,38 @@ mod tests {
     use crate::terminal::TerminalRuntime;
     use crate::terminal::TerminalState;
     use crate::workspace::Workspace;
+
+    #[test]
+    fn unavailable_pane_renders_its_cause_without_a_runtime_or_cursor() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            Workspace::test_new("unavailable"),
+            Workspace::test_new("hidden"),
+        ];
+        app.active = Some(0);
+        app.ensure_test_terminals();
+        let pane = app.workspaces[0].tabs[0].root_pane;
+        let terminal = app.workspaces[0].terminal_id(pane).unwrap().clone();
+        app.terminals.get_mut(&terminal).unwrap().restore_error =
+            Some("Saved directory is unavailable. Restore it and restart this session.".into());
+        let hidden = app.workspaces[1].tabs[0].root_pane;
+        let hidden_terminal = app.workspaces[1].terminal_id(hidden).unwrap().clone();
+        app.terminals
+            .get_mut(&hidden_terminal)
+            .unwrap()
+            .restore_error = Some("HIDDEN_RESTORE_CAUSE".into());
+        let (buffer, cursor) = crate::server::render_stream::render_virtual_with_runtime_registry(
+            &mut app,
+            &TerminalRuntimeRegistry::new(),
+            Rect::new(0, 0, 80, 24),
+            false,
+            Default::default(),
+        );
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Saved directory is unavailable."), "{text}");
+        assert!(!text.contains("HIDDEN_RESTORE_CAUSE"));
+        assert!(cursor.is_none_or(|cursor| !cursor.visible));
+    }
 
     fn render_view_pane_borders(app: &AppState, ws: &Workspace, frame: &mut Frame) {
         render_pane_borders(

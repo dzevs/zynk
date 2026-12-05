@@ -527,6 +527,12 @@ session JSON with sorted object keys and set entries, computed from the same cap
 paired with that history. Restore ignores a newly tagged mismatch with a diagnostic, without
 deleting it. Missing or null legacy tags keep their old loading behavior; malformed field types
 are rejected as invalid history. This is correlation, not authentication, and changes no DB schema.
+Unavailable saved directories or shells retain non-running placeholders with the original cwd,
+label, layout and validated session intent. They never fall back to HOME, grant interactive readiness
+or hook/receipt authority, or fabricate a live runtime. The pane displays its cause, also available
+as optional `PaneInfo.restore_error`; healthy responses omit it and older readers ignore it.
+Failed deferred resumes stop automatic retries and retain that intent for a later session restart.
+Imported handoff runtimes are not replaced just because their recorded directory is now unavailable.
 An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
 server startup remains valid without one. A real terminal geometry failure detaches only that client,
 without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending
