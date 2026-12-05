@@ -1062,6 +1062,7 @@ fn wait_after_prompt(
     baseline: u64,
     until: &[AgentStatus],
     timeout_ms: Option<u64>,
+    started: Instant,
 ) -> Result<AgentInfo, crate::zynk::message::SendError> {
     use crate::zynk::message::SendError;
     let error = |body: ErrorBody| SendError {
@@ -1071,7 +1072,7 @@ fn wait_after_prompt(
     };
     let deadline = timeout_ms
         .map(|ms| {
-            Instant::now()
+            started
                 .checked_add(Duration::from_millis(ms))
                 .ok_or_else(|| {
                     error(ErrorBody {
@@ -1082,12 +1083,15 @@ fn wait_after_prompt(
         })
         .transpose()?;
     let mut first = true;
+    let timeout = || {
+        error(ErrorBody {
+            code: "timeout".into(),
+            message: "timed out waiting for agent completion".into(),
+        })
+    };
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(error(ErrorBody {
-                code: "timeout".into(),
-                message: "timed out waiting for agent completion".into(),
-            }));
+            return Err(timeout());
         }
         let request = Request {
             id: "cli:agent:prompt".into(),
@@ -1119,6 +1123,9 @@ fn wait_after_prompt(
                 }
             }
         })?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(timeout());
+        }
         if value.get("error").is_some() && value.get("result").is_some() {
             return Err(error(invalid_agent_response()));
         }
@@ -1146,7 +1153,12 @@ fn wait_after_prompt(
         if status_matches {
             return Ok(agent);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let pause = deadline.map_or(Duration::from_millis(100), |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100))
+        });
+        std::thread::sleep(pause);
     }
 }
 
@@ -1296,6 +1308,7 @@ fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
     } else {
         args.text.clone()
     };
+    let wait_started = Instant::now();
     let response = super::send_request(&Request {
         id: "cli:agent:prompt".into(),
         method: Method::AgentPrompt(AgentPromptParams {
@@ -1404,6 +1417,7 @@ fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
                 baseline,
                 &args.until,
                 args.timeout_ms,
+                wait_started,
             ) {
                 Ok(agent) => AgentPromptWaitOutcome::Ok {
                     agent: Box::new(agent),

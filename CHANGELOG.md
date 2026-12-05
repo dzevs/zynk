@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Prompt waits count dispatch time against the same observation budget and do not accept a
+  status received after it expires. A proven submission remains submitted on wait failure;
+  zero-budget waits still submit once, and no input is retried or receipt fabricated.
 - Worktree list/open discovery runs on bounded background workers, including the existing-worktree
   picker. Typing stays responsive during slow Git queries; stale workspace results and cancelled
   dialogs cannot open or relabel a replacement workspace. Worker errors release their admission slot.

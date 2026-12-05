@@ -216,8 +216,12 @@ either spelling can repeat and the requested states use any-of semantics. `agent
 alias. Wait does not require launch readiness or a sequence advance, so a Pending
 managed agent whose detector already reports Idle can satisfy it; use `agent start` when interactive
 launch readiness is required. Prompt `--wait` is stricter: completion must be later than the prompt
-baseline sequence. Timeouts are checked between requests and do not bound a blocked in-flight IPC
-read. A changed terminal or name fails instead of retargeting.
+baseline sequence. The prompt observation budget starts immediately before its dispatch and is
+shared by activity and completion observation; it never restarts after admission. A status received
+after that budget expires cannot complete the prompt wait. A zero budget still submits once, then
+reports the wait failure without undoing a proven submission or resubmitting. Timeouts do not cancel
+admission or bound a blocked in-flight IPC read. Ordinary `agent wait` retains its existing timeout
+behavior. A changed terminal or name fails instead of retargeting.
 
 The source-derived agent-prompt transport contract is: `zynk agent prompt` dispatches `agent.prompt`, which
 queues prompt text immediately and Enter 300 ms later through one ordered PTY actor command; `zynk agent send`,

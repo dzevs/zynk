@@ -9731,6 +9731,115 @@ fn m839c_prompt_wait_requires_new_sequence_and_keeps_original_party() {
     assert_eq!(before_wait.unwrap(), events);
 }
 
+fn assert_a2_prompt_wait_rpc_budget(delayed_dispatch: bool) {
+    let mut prompts = 0;
+    let mut polls = 0;
+    let (fixture, requests, output) = m839_cli_exchange(
+        &[
+            "agent",
+            "prompt",
+            "worker",
+            "--wait",
+            "--until",
+            "blocked",
+            "--timeout",
+            "100",
+            "body",
+        ],
+        |request, base| {
+            match request["method"].as_str().unwrap() {
+                "ping" => m839_pong(),
+                "agent.prompt" => {
+                    prompts += 1;
+                    assert_eq!(prompts, 1);
+                    if delayed_dispatch {
+                        // Deliberately spend more than the observation budget in this RPC.
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    let mut agent = m839_agent_json("idle", "worker", "term_original", 7);
+                    agent["agent_session"] = m839_session("submission-session-B");
+                    serde_json::json!({"result":{"type":"agent_prompted", "agent":agent, "baseline_state_change_seq":7}})
+                }
+                "agent.get" if prompts == 0 => {
+                    fs::write(base.join("runtime.id"), "rt_m839\n").unwrap();
+                    let mut agent = m839_agent_json("idle", "worker", "term_original", 5);
+                    agent["agent_session"] = m839_session("resolution-session-A");
+                    m839_agent_reply(agent)
+                }
+                "agent.get" => {
+                    polls += 1;
+                    assert_eq!(request["params"]["target"], "term_original");
+                    if !delayed_dispatch {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    m839_agent_reply(m839_agent_json("blocked", "worker", "term_original", 8))
+                }
+                other => panic!("unexpected {other}"),
+            }
+        },
+    );
+    assert_eq!(prompts, 1);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "agent.prompt")
+            .count(),
+        1
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "delayed_dispatch={delayed_dispatch}, polls={polls}: {output:?}"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["result"], "ok");
+    assert_eq!(value["delivery_status"], "submitted");
+    assert_eq!(value["proof"]["proof_source"], "agent.prompt");
+    assert_eq!(
+        value["to"],
+        m839_original_party(Some("resolution-session-A"))
+    );
+    assert_eq!(value["wait"]["result"], "failed");
+    assert_eq!(value["wait"]["error"]["code"], "timeout");
+    assert_eq!(
+        value["wait"]["error"]["context"]["transport_effect"],
+        "submitted_wait_timeout"
+    );
+    assert!(value["next"].as_str().unwrap().contains("do not resubmit"));
+    if delayed_dispatch {
+        assert_eq!(
+            polls, 0,
+            "expired dispatch must not start a fresh status wait"
+        );
+    }
+    let messages = m839_message_rows(
+        &fixture.base.join("cli-sqlite/zynk.db"),
+        "A2 budget CLI child reaped",
+    )
+    .into_value();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["session_value"], "resolution-session-A");
+    let events = m839_delivery_rows(
+        &fixture.base.join("cli-sqlite/zynk.db"),
+        "A2 budget CLI child reaped",
+    )
+    .into_value();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event_type"], "submitted");
+    assert_eq!(events[0]["message_id"], value["message_id"]);
+}
+
+#[test]
+fn a2_prompt_wait_budget_includes_the_dispatch_rpc() {
+    assert_a2_prompt_wait_rpc_budget(true);
+}
+
+#[test]
+fn a2_prompt_wait_budget_does_not_accept_a_late_status_rpc() {
+    assert_a2_prompt_wait_rpc_budget(false);
+}
+
 #[test]
 fn m839c_prompt_known_submit_append_failure_never_waits_or_records_failed() {
     use sqlx::{Connection, Executor};

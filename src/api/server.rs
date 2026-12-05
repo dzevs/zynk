@@ -1686,6 +1686,138 @@ mod tests {
         )
     }
 
+    fn a2_api_prompt_wait_budget_case(delayed_dispatch: bool, delayed_observation: bool) {
+        use crate::api::schema::{
+            AgentInfo, AgentPromptParams, AgentPromptWaitOptions, AgentStatus, EventData, EventKind,
+        };
+
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let event_hub = crate::api::EventHub::default();
+        let worker_hub = event_hub.clone();
+        let worker = std::thread::spawn(move || {
+            let mut prompts = 0;
+            while let Some(message) = api_rx.blocking_recv() {
+                let agent = |status: AgentStatus, sequence: u64| -> AgentInfo {
+                    serde_json::from_value(serde_json::json!({
+                        "terminal_id":"term_budget", "name":"worker", "agent":"codex",
+                        "agent_status":status, "interactive_ready":true, "state_change_seq":sequence,
+                        "workspace_id":"w1", "tab_id":"w1:t1", "pane_id":"w1:p1", "focused":false, "revision":0,
+                    })).unwrap()
+                };
+                let result = match message.request.method {
+                    Method::AgentGet(_) => {
+                        if prompts > 0 && delayed_observation {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        ResponseResult::AgentInfo {
+                            agent: if prompts > 0 {
+                                agent(
+                                    if delayed_dispatch || delayed_observation {
+                                        AgentStatus::Blocked
+                                    } else {
+                                        AgentStatus::Idle
+                                    },
+                                    if delayed_dispatch || delayed_observation {
+                                        8
+                                    } else {
+                                        7
+                                    },
+                                )
+                            } else {
+                                agent(
+                                    if delayed_dispatch || delayed_observation {
+                                        AgentStatus::Idle
+                                    } else {
+                                        AgentStatus::Working
+                                    },
+                                    5,
+                                )
+                            },
+                        }
+                    }
+                    Method::AgentPrompt(_) => {
+                        prompts += 1;
+                        if delayed_dispatch {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        if delayed_dispatch || delayed_observation {
+                            worker_hub.push(crate::api::schema::EventEnvelope {
+                                event: EventKind::PaneAgentStatusChanged,
+                                data: EventData::PaneAgentStatusChanged {
+                                    pane_id: "w1:p1".into(),
+                                    workspace_id: "w1".into(),
+                                    agent_status: AgentStatus::Blocked,
+                                    agent: Some("codex".into()),
+                                    title: None,
+                                    display_agent: None,
+                                    state_labels: std::collections::HashMap::new(),
+                                },
+                            });
+                        }
+                        ResponseResult::AgentPrompted {
+                            agent: agent(AgentStatus::Idle, 7),
+                            baseline_state_change_seq: 7,
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let response = serde_json::to_string(&SuccessResponse {
+                    id: message.request.id,
+                    result,
+                })
+                .unwrap();
+                let _ = message.respond_to.send(response);
+            }
+            prompts
+        });
+        let (_peer, mut stream) = m827_socket_pair();
+        let result = crate::api::wait::prompt_agent(
+            "budget-api".into(),
+            AgentPromptParams {
+                target: "worker".into(),
+                text: "body".into(),
+                expected_terminal_id: Some("term_budget".into()),
+                wait: Some(AgentPromptWaitOptions {
+                    until: vec![if delayed_dispatch || delayed_observation {
+                        AgentStatus::Blocked
+                    } else {
+                        AgentStatus::Idle
+                    }],
+                    timeout_ms: Some(100),
+                }),
+            },
+            &mut stream,
+            &api_tx,
+            &event_hub,
+            &Arc::new(AtomicBool::new(true)),
+            crate::api::ApiCaller::default(),
+        );
+        drop(api_tx);
+        assert_eq!(
+            worker.join().unwrap(),
+            1,
+            "the admitted prompt must not be retried"
+        );
+        let response: serde_json::Value = serde_json::from_str(&result.unwrap().unwrap()).unwrap();
+        assert_eq!(response["id"], "budget-api");
+        assert_eq!(response["error"]["code"], "timeout", "{response}");
+    }
+
+    #[test]
+    fn a2_api_prompt_wait_budget_includes_the_dispatch_rpc() {
+        a2_api_prompt_wait_budget_case(true, false);
+    }
+
+    #[test]
+    fn a2_api_prompt_wait_budget_does_not_accept_a_late_status_rpc() {
+        a2_api_prompt_wait_budget_case(false, true);
+    }
+
+    #[test]
+    fn a2_api_prompt_wait_does_not_count_pre_admission_work_as_new_activity() {
+        a2_api_prompt_wait_budget_case(false, false);
+    }
+
     fn m827_queued_stream(bytes: &[u8]) -> LocalStream {
         let (mut client, server) = m827_socket_pair();
         client.write_all(bytes).unwrap();
@@ -2199,6 +2331,72 @@ mod tests {
         assert_eq!(response["result"]["type"], "agent_prompted");
         assert_eq!(response["result"]["baseline_state_change_seq"], 7);
         assert_eq!(response["result"]["agent"]["agent_status"], "working");
+    }
+
+    #[test]
+    fn a2_prompt_wait_replays_fast_work_and_blocked_activity_without_resubmitting() {
+        use crate::api::schema::{AgentPromptParams, AgentPromptWaitOptions, AgentStatus};
+
+        for status in [AgentStatus::Idle, AgentStatus::Blocked] {
+            let mut connection = M827InitialConnection::start();
+            let request = Request {
+                id: "prompt-fast".into(),
+                method: Method::AgentPrompt(AgentPromptParams {
+                    target: "worker".into(),
+                    text: "continue".into(),
+                    expected_terminal_id: Some("term-1".into()),
+                    wait: Some(AgentPromptWaitOptions {
+                        until: vec![status],
+                        timeout_ms: Some(500),
+                    }),
+                }),
+            };
+            writeln!(
+                connection.client.as_mut().unwrap(),
+                "{}",
+                serde_json::to_string(&request).unwrap()
+            )
+            .unwrap();
+            let initial = recv_api_request_for(&mut connection.requests, Duration::from_secs(2))
+                .expect("pre-prompt observation");
+            m840_reply(
+                initial,
+                ResponseResult::AgentInfo {
+                    agent: m840_agent_info("term-1", AgentStatus::Idle, 6),
+                },
+            );
+            let prompt = recv_api_request_for(&mut connection.requests, Duration::from_secs(2))
+                .expect("one prompt admission");
+            assert!(matches!(prompt.request.method, Method::AgentPrompt(_)));
+            connection
+                .hub
+                .push(m840_agent_status_event(AgentStatus::Working));
+            connection.hub.push(m840_agent_status_event(status));
+            m840_reply(
+                prompt,
+                ResponseResult::AgentPrompted {
+                    agent: m840_agent_info("term-1", AgentStatus::Idle, 7),
+                    baseline_state_change_seq: 7,
+                },
+            );
+            let probe = recv_api_request_for(&mut connection.requests, Duration::from_secs(2))
+                .expect("replayed activity must trigger the existing sequence check");
+            m840_reply(
+                probe,
+                ResponseResult::AgentInfo {
+                    agent: m840_agent_info("term-1", status, 9),
+                },
+            );
+            let response = connection.response();
+            assert_eq!(response["result"]["type"], "agent_prompted");
+            assert_eq!(response["result"]["baseline_state_change_seq"], 7);
+            assert_eq!(response["result"]["agent"]["state_change_seq"], 9);
+            assert_eq!(
+                response["result"]["agent"]["agent_status"],
+                serde_json::to_value(status).unwrap()
+            );
+            assert!(connection.requests.try_recv().is_err());
+        }
     }
 
     struct EventWaitConnection {

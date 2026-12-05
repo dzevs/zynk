@@ -160,7 +160,8 @@ pub(super) fn wait_for_agent(
         ResolvedAgentWait {
             target: params.target,
             until,
-            timeout_ms: params.timeout_ms,
+            deadline: agent_wait_deadline(params.timeout_ms, std::time::Instant::now()),
+            probe_at_deadline: true,
             initial,
             initial_sequence,
             after_state_change_seq: None,
@@ -205,6 +206,8 @@ pub(super) fn prompt_agent(
         Err(response) => return encode_agent_response(response).map(Some),
     };
     let target = params.target.clone();
+    let wait_started = std::time::Instant::now();
+    let wait_deadline = agent_wait_deadline(wait.timeout_ms, wait_started);
     let prompt_response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
@@ -228,18 +231,15 @@ pub(super) fn prompt_agent(
         return agent_wait_not_running(request_id).map(Some);
     }
 
-    let wait_started = std::time::Instant::now();
     let until = agent_wait_statuses(wait.until);
     let mut initial = prompted;
     let mut after_state_change_seq = Some(prompt_state_change_seq);
     if initial.agent_status != crate::api::schema::AgentStatus::Working {
-        let effect_timeout_ms = wait
-            .timeout_ms
-            .map_or(AGENT_PROMPT_EFFECT_TIMEOUT_MS, |timeout_ms| {
-                timeout_ms.min(AGENT_PROMPT_EFFECT_TIMEOUT_MS)
-            });
-        let timeout_kind = if wait
-            .timeout_ms
+        let remaining_ms = remaining_timeout_ms(wait.timeout_ms, wait_started);
+        let effect_timeout_ms = remaining_ms.map_or(AGENT_PROMPT_EFFECT_TIMEOUT_MS, |timeout_ms| {
+            timeout_ms.min(AGENT_PROMPT_EFFECT_TIMEOUT_MS)
+        });
+        let timeout_kind = if remaining_ms
             .is_some_and(|timeout_ms| timeout_ms <= AGENT_PROMPT_EFFECT_TIMEOUT_MS)
         {
             AgentWaitTimeoutKind::Status
@@ -254,7 +254,9 @@ pub(super) fn prompt_agent(
             ResolvedAgentWait {
                 target: target.clone(),
                 until: all_agent_statuses(),
-                timeout_ms: Some(effect_timeout_ms),
+                deadline: agent_wait_deadline(Some(effect_timeout_ms), std::time::Instant::now())
+                    .map(|effect| wait_deadline.map_or(effect, |total| total.min(effect))),
+                probe_at_deadline: false,
                 initial,
                 initial_sequence,
                 after_state_change_seq,
@@ -284,7 +286,8 @@ pub(super) fn prompt_agent(
         ResolvedAgentWait {
             target,
             until,
-            timeout_ms: remaining_timeout_ms(wait.timeout_ms, wait_started),
+            deadline: wait_deadline,
+            probe_at_deadline: false,
             initial,
             initial_sequence,
             after_state_change_seq,
@@ -305,6 +308,13 @@ pub(super) fn prompt_agent(
         }
         AgentWaitOutcome::Response(response) => Ok(Some(response)),
     }
+}
+
+fn agent_wait_deadline(
+    timeout_ms: Option<u64>,
+    started: std::time::Instant,
+) -> Option<std::time::Instant> {
+    timeout_ms.and_then(|ms| started.checked_add(std::time::Duration::from_millis(ms)))
 }
 
 fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> Option<u64> {
@@ -341,7 +351,8 @@ fn agent_wait_statuses(
 struct ResolvedAgentWait {
     target: String,
     until: Vec<crate::api::schema::AgentStatus>,
-    timeout_ms: Option<u64>,
+    deadline: Option<std::time::Instant>,
+    probe_at_deadline: bool,
     initial: crate::api::schema::AgentInfo,
     initial_sequence: u64,
     after_state_change_seq: Option<u64>,
@@ -368,10 +379,7 @@ fn wait_for_resolved_agent(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<AgentWaitOutcome>> {
-    let now = std::time::Instant::now();
-    let deadline = wait
-        .timeout_ms
-        .and_then(|ms| now.checked_add(std::time::Duration::from_millis(ms)));
+    let deadline = wait.deadline;
     let expected_terminal_id = wait.initial.terminal_id.clone();
     let expected_name = wait
         .initial
@@ -386,6 +394,13 @@ fn wait_for_resolved_agent(
     loop {
         if should_stop_connection(stream, running)? {
             return Ok(None);
+        }
+        if !wait.probe_at_deadline
+            && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return agent_wait_timeout(request_id, wait.timeout_kind, &wait.initial)
+                .map(AgentWaitOutcome::Response)
+                .map(Some);
         }
 
         let mut should_probe = false;
@@ -462,6 +477,13 @@ fn wait_for_resolved_agent(
                         .map(Some)
                 }
             };
+            if !wait.probe_at_deadline
+                && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return agent_wait_timeout(request_id, wait.timeout_kind, &current)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             if !agent_wait_identity_matches(
                 &current,
                 &expected_terminal_id,
@@ -483,6 +505,11 @@ fn wait_for_resolved_agent(
         }
 
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            if !wait.probe_at_deadline {
+                return agent_wait_timeout(request_id, wait.timeout_kind, &wait.initial)
+                    .map(AgentWaitOutcome::Response)
+                    .map(Some);
+            }
             let current = match agent_get(&request_id, &wait.target, api_tx) {
                 Ok(agent) => agent,
                 Err(response) => {
@@ -508,7 +535,16 @@ fn wait_for_resolved_agent(
                 .map(AgentWaitOutcome::Response)
                 .map(Some);
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        let pause = if wait.probe_at_deadline {
+            CONNECTION_POLL_INTERVAL
+        } else {
+            deadline.map_or(CONNECTION_POLL_INTERVAL, |deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(CONNECTION_POLL_INTERVAL)
+            })
+        };
+        std::thread::sleep(pause);
     }
 }
 

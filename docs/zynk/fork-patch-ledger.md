@@ -9525,3 +9525,23 @@ returns immediately outside its private request directory, so it is a normal
 test, not a new ignored test or selection exception. Cleanup is cooperative with
 no numeric-PID signalling. This proves the fork command's ownership/continuation
 contract, not an upstream file-lease guarantee or new production behavior.
+
+A2 Major M-P / D10 prompt observation budget (IMPLEMENTED / PENDING
+VERIFICATION), adapting `8633a398`: start the existing optional wait's clock
+immediately before prompt dispatch, retain its absolute deadline across the
+activity/completion phases, and refuse observations received after it. Clamp
+prompt polling sleeps to the remaining budget. Standalone agent.wait keeps its
+existing final-probe behavior; no actor, second dispatch, method, reply field,
+transport timeout or cancellation policy is imported. A blocked in-flight IPC
+read still follows the existing transport contract. A zero observation budget
+does not prevent the one submission, and a known admission remains submitted
+with its original Party/body hash and exit-3 wait error, never a compensating
+failed/received event or automatic retry. Preserve the post-admission baseline
+gate and replay of fast working-to-idle/blocked activity. In particular, the
+fork refuses Working before admission: upstream's pre-prompt Working shortcut
+would mistake an older turn for the new item and is deliberately not adopted.
+Deterministic delayed-dispatch and delayed-observation cases are causal red on
+the preceding production bytes on both targets. Fast-transition and unchanged
+activity controls supplement the retained real-PTY readiness, queue, pending
+exit and F4/body/receipt tests. No identity classification, argv, receipt or DB
+contract changes in this slice.
