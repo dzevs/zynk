@@ -9403,3 +9403,28 @@ recovery mutex. No new wire or persisted field, timer, dependency, lock or
 source-parent policy change. The pre-existing forced-remove runtime shutdown
 before launch is unchanged; a forced request still authorizes that shutdown
 even if the later launch fails. Plugin worker launch work remains in D6/D21.
+
+A2 baseline, plugin worker and output-reader launch reliability (IMPLEMENTED /
+PENDING VERIFICATION), under operator D6/D21 and `3d9d2b18`: the outer command
+launch now uses the existing fallible helper. Record a finished Failed log and
+no in-flight slot if it is refused, without a synchronous fallback or a send
+into the app owner's full event queue. Accepted startup processing stays on
+the unchanged bounded native helper: 10 seconds, 64 KiB streams, failure group
+signal before reap and success daemon survival. Extract the ordinary-child
+finish path without moving its process-exit timestamp past the output joins.
+Its two output readers are prepared through typed one-shot channels and only
+receive their pipes after both launches succeed. If the second launch fails,
+close and join the still-empty first reader before returning; neither can
+remain blocked on an inherited pipe. On refusal close owned output handles,
+use the existing cancellation helper to stop/reap the held ordinary Child with
+terminate_process_group=false, and emit the existing failed completion. Log a
+cleanup error separately instead of silently claiming success. Ordinary wait
+and capture policy, startup deadlines, receipt classes, command argv/env,
+platform enforcement and redaction are unchanged. Test-only thread-local
+failure plans now support one accepted reader before a refused second launch.
+Six causal cases on both targets pin failed outer logs, full-queue/slot handling,
+no pipe reads before dual launch, exact owned drops, and actual child cleanup;
+the child fixtures use a private process group and always release stdin and
+join even on red. No bare-PID signal or shared child-cleanup-helper edit. The
+agent-prompt waiter hunk is absent from this fork's exact-queue/F4 path, so no
+upstream waiter, actor or prompt-semantics replacement is added here.

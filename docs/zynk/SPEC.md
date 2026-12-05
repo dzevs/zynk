@@ -902,6 +902,10 @@ server process after registry refresh, not during CLI-only linking, restore repl
 logs redact command argv; one failed hook does not prevent another hook or server readiness. A failed startup
 signals its process group before reaping; a successful one leaves its group alone. In both cases output
 capture ends by the startup deadline, even if a descendant still holds a pipe.
+Worker-launch refusal records a finished failed command without occupying a slot or running it
+synchronously. An ordinary command's output-reader launch failure closes its owned pipes and
+stops/reaps only that command, never its inherited process group; its normal finish timestamp
+remains the process exit observation before output-reader joins.
 
 `agent.view.set` installs one bounded, typed projection with recursive filters over status, workspace, tab,
 pane, agent kind, seen state, state sequence, or metadata tokens, plus stable sort fields. `agent.view.clear`

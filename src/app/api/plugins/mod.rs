@@ -1317,6 +1317,85 @@ command = ["sh", "-c", "printf started > {}"]
         assert_plugin_startup_with_pipe_holder(7, false);
     }
 
+    fn a2_plugin_command_spawn_refusal(startup: bool) {
+        let root = tempfile::Builder::new()
+            .prefix("a2-plugin-launch-")
+            .tempdir()
+            .unwrap();
+        write_manifest_content(
+            root.path(),
+            "id = \"example.launch\"\nname = \"Launch\"\nversion = \"0.1.0\"\nmin_zynk_version = \"0.6.10\"\nplatforms = [\"linux\", \"macos\"]\n",
+        );
+        let plugin = load_plugin_manifest(root.path().to_str().unwrap(), true).unwrap();
+        let mut app = test_app();
+        let context = app.current_plugin_context("plugin.startup");
+        (app.event_tx, app.event_rx) = tokio::sync::mpsc::channel(1);
+        app.event_tx
+            .try_send(crate::events::AppEvent::TerminalBell {
+                pane_id: crate::layout::PaneId::alloc(),
+                count: 13,
+            })
+            .unwrap();
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let log = app
+            .start_plugin_command(
+                &plugin,
+                None,
+                startup.then(|| "startup".into()),
+                ["/bin/sh", "-c", "printf executed > started"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                &context,
+                None,
+            )
+            .unwrap();
+        crate::thread_spawn::test_hook::fail_next_spawns(0);
+        assert!(matches!(
+            app.event_rx.try_recv(),
+            Ok(crate::events::AppEvent::TerminalBell { count: 13, .. })
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.state.plugin_commands_in_flight > 0 {
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+            } else {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "owned worker never finished"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(log.status, crate::api::schema::PluginCommandStatus::Failed);
+        assert_eq!(app.state.plugin_commands_in_flight, 0);
+        assert!(!root.path().join("started").exists());
+        assert_eq!(app.state.plugin_command_logs.len(), 1);
+        let stored = &app.state.plugin_command_logs[0];
+        assert_eq!(
+            stored.status,
+            crate::api::schema::PluginCommandStatus::Failed
+        );
+        assert!(stored
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("injected thread spawn failure"));
+        assert!(stored.finished_unix_ms.is_some());
+        assert_eq!(stored.exit_code, None);
+        assert!(app.event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a2_plugin_startup_spawn_failure_returns_a_finished_log_without_a_slot() {
+        a2_plugin_command_spawn_refusal(true);
+    }
+
+    #[test]
+    fn a2_plugin_action_spawn_failure_returns_a_finished_log_without_a_slot() {
+        a2_plugin_command_spawn_refusal(false);
+    }
+
     #[test]
     fn successful_plugin_startup_releases_slot_without_killing_pipe_holder() {
         assert_plugin_startup_with_pipe_holder(0, true);

@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- Refused plugin worker launches return a finished failed log without occupying a command slot.
+  Output-reader launch failures close owned pipes and stop/reap only the owned ordinary command;
+  startup bounds and successful background-child behavior are unchanged.
 - Worktree creation/removal reports a worker-launch failure through its existing completion
   path, releasing pending operations and returning the owned request even when the event queue is full.
 - Refused background-check worker launches leave the server running and keep the existing

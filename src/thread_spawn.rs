@@ -73,14 +73,30 @@ mod tests {
 pub(crate) mod test_hook {
     use std::cell::Cell;
     thread_local! { static FAILURES: Cell<usize> = const { Cell::new(0) }; }
+    thread_local! { static ALLOWED: Cell<usize> = const { Cell::new(0) }; }
 
     pub(crate) fn fail_next_spawns(count: usize) {
+        fail_spawns_after(0, count);
+    }
+
+    pub(crate) fn fail_spawns_after(allowed: usize, count: usize) {
+        ALLOWED.with(|cell| cell.set(allowed));
         FAILURES.with(|cell| cell.set(count));
     }
 
     pub(super) fn take_failure() -> bool {
         FAILURES.with(|cell| {
             let count = cell.get();
+            if count == 0 {
+                return false;
+            }
+            if ALLOWED.with(|allowed| {
+                let count = allowed.get();
+                allowed.set(count.saturating_sub(1));
+                count > 0
+            }) {
+                return false;
+            }
             cell.set(count.saturating_sub(1));
             count > 0
         })

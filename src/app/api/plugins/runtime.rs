@@ -125,10 +125,8 @@ impl App {
             stderr: None,
             error: None,
         };
-        self.push_plugin_command_log(log.clone());
-        self.state.plugin_commands_in_flight += 1;
         let event_tx = self.event_tx.clone();
-        std::thread::spawn(move || {
+        let spawned = crate::thread_spawn::spawn_named("zynk-plugin-command", move || {
             let mut command =
                 crate::plugin_command::command_for_argv_in_dir(&program, &args, &plugin_root);
             if is_startup {
@@ -154,45 +152,7 @@ impl App {
                         current_unix_ms(),
                     )
                 }
-                Ok(mut child) => {
-                    let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-                    let stdout_reader = stdout.map(|stdout| {
-                        std::thread::spawn(move || {
-                            read_capped_plugin_output(stdout, PLUGIN_COMMAND_OUTPUT_MAX_BYTES)
-                        })
-                    });
-                    let stderr_reader = stderr.map(|stderr| {
-                        std::thread::spawn(move || {
-                            read_capped_plugin_output(stderr, PLUGIN_COMMAND_OUTPUT_MAX_BYTES)
-                        })
-                    });
-                    let status = crate::platform::wait_for_bounded_child(
-                        &mut child,
-                        crate::platform::BoundedChildWaitOptions {
-                            timeout: None,
-                            terminate_process_group: false,
-                            cancel: None,
-                        },
-                    )
-                    .map(|outcome| match outcome {
-                        crate::platform::BoundedChildWait::Exited(status)
-                        | crate::platform::BoundedChildWait::TimedOut(status)
-                        | crate::platform::BoundedChildWait::Cancelled(status) => status,
-                    });
-                    // Ordinary actions report process completion, not pipe EOF.
-                    let finished_unix_ms = current_unix_ms();
-                    (
-                        status,
-                        stdout_reader
-                            .and_then(|reader| reader.join().ok())
-                            .unwrap_or_default(),
-                        stderr_reader
-                            .and_then(|reader| reader.join().ok())
-                            .unwrap_or_default(),
-                        finished_unix_ms,
-                    )
-                }
+                Ok(child) => finish_ordinary_plugin_child(child),
                 Err(err) => (Err(err), String::new(), String::new(), current_unix_ms()),
             };
             let finished = crate::events::AppEvent::PluginCommandFinished {
@@ -205,6 +165,24 @@ impl App {
             };
             let _ = event_tx.blocking_send(finished);
         });
+        let log = match spawned {
+            Ok(_) => {
+                self.state.plugin_commands_in_flight += 1;
+                log
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to spawn plugin command worker");
+                PluginCommandLogInfo {
+                    status: PluginCommandStatus::Failed,
+                    finished_unix_ms: Some(current_unix_ms()),
+                    stdout: Some(String::new()),
+                    stderr: Some(String::new()),
+                    error: Some(format!("could not start plugin command: {err}")),
+                    ..log
+                }
+            }
+        };
+        self.push_plugin_command_log(log.clone());
         Ok(log)
     }
 
@@ -311,6 +289,128 @@ impl App {
     }
 }
 
+type PluginOutputReader = std::thread::JoinHandle<String>;
+type PluginCommandOutput = (
+    std::io::Result<std::process::ExitStatus>,
+    String,
+    String,
+    u64,
+);
+
+fn finish_ordinary_plugin_child(mut child: std::process::Child) -> PluginCommandOutput {
+    let (stdout_reader, stderr_reader) = match spawn_plugin_output_readers(
+        child.stdout.take(),
+        child.stderr.take(),
+    ) {
+        Ok(readers) => readers,
+        Err(err) => {
+            let cancel = std::sync::atomic::AtomicBool::new(true);
+            if let Err(cleanup_error) = crate::platform::wait_for_bounded_child(
+                &mut child,
+                crate::platform::BoundedChildWaitOptions {
+                    timeout: None,
+                    terminate_process_group: false,
+                    cancel: Some(&cancel),
+                },
+            ) {
+                tracing::warn!(%cleanup_error, "failed to clean up plugin after reader launch refusal");
+            }
+            return (
+                Err(std::io::Error::new(
+                    err.kind(),
+                    format!("could not start output reader: {err}"),
+                )),
+                String::new(),
+                String::new(),
+                current_unix_ms(),
+            );
+        }
+    };
+    let status = crate::platform::wait_for_bounded_child(
+        &mut child,
+        crate::platform::BoundedChildWaitOptions {
+            timeout: None,
+            terminate_process_group: false,
+            cancel: None,
+        },
+    )
+    .map(|outcome| match outcome {
+        crate::platform::BoundedChildWait::Exited(status)
+        | crate::platform::BoundedChildWait::TimedOut(status)
+        | crate::platform::BoundedChildWait::Cancelled(status) => status,
+    });
+    // Ordinary actions report process completion, not pipe EOF.
+    let finished_unix_ms = current_unix_ms();
+    (
+        status,
+        stdout_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default(),
+        stderr_reader
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default(),
+        finished_unix_ms,
+    )
+}
+
+fn spawn_plugin_output_readers<R, E>(
+    stdout: Option<R>,
+    stderr: Option<E>,
+) -> std::io::Result<(Option<PluginOutputReader>, Option<PluginOutputReader>)>
+where
+    R: Read + Send + 'static,
+    E: Read + Send + 'static,
+{
+    let stdout_pending = stdout
+        .as_ref()
+        .map(|_| prepare_plugin_output_reader::<R>("zynk-plugin-stdout"))
+        .transpose()?;
+    let stderr_pending = match stderr
+        .as_ref()
+        .map(|_| prepare_plugin_output_reader::<E>("zynk-plugin-stderr"))
+        .transpose()
+    {
+        Ok(reader) => reader,
+        Err(err) => {
+            if let Some((handoff, reader)) = stdout_pending {
+                drop(handoff);
+                let _ = reader.join();
+            }
+            return Err(err);
+        }
+    };
+    // Neither reader can own a pipe until both launches have succeeded.
+    let stdout_reader = stdout_pending.map(|(handoff, reader)| {
+        if let Some(stdout) = stdout {
+            let _ = handoff.send(stdout);
+        }
+        reader
+    });
+    let stderr_reader = stderr_pending.map(|(handoff, reader)| {
+        if let Some(stderr) = stderr {
+            let _ = handoff.send(stderr);
+        }
+        reader
+    });
+    Ok((stdout_reader, stderr_reader))
+}
+
+fn prepare_plugin_output_reader<R>(
+    name: &str,
+) -> std::io::Result<(std::sync::mpsc::Sender<R>, PluginOutputReader)>
+where
+    R: Read + Send + 'static,
+{
+    let (handoff, pending) = std::sync::mpsc::channel::<R>();
+    let reader = crate::thread_spawn::spawn_named(name, move || {
+        pending
+            .recv()
+            .map(|pipe| read_capped_plugin_output(pipe, PLUGIN_COMMAND_OUTPUT_MAX_BYTES))
+            .unwrap_or_default()
+    })?;
+    Ok((handoff, reader))
+}
+
 fn current_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,6 +459,117 @@ fn format_plugin_output(bytes: &[u8], cap: usize, truncated: bool) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    struct OutputProbe {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for OutputProbe {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        }
+    }
+
+    impl Drop for OutputProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn a2_plugin_reader_refusal(allowed: usize) {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = || OutputProbe {
+            reads: reads.clone(),
+            drops: drops.clone(),
+        };
+        crate::thread_spawn::test_hook::fail_spawns_after(allowed, 1);
+        let outcome = spawn_plugin_output_readers(Some(probe()), Some(probe()));
+        crate::thread_spawn::test_hook::fail_next_spawns(0);
+        let refused = outcome.is_err();
+        match outcome {
+            Ok((stdout, stderr)) => {
+                for reader in [stdout, stderr].into_iter().flatten() {
+                    reader.join().unwrap();
+                }
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+        }
+        assert!(refused, "reader launch refusal was ignored");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a2_plugin_first_reader_spawn_failure_never_hands_off_output() {
+        a2_plugin_reader_refusal(0);
+    }
+
+    #[test]
+    fn a2_plugin_second_reader_spawn_failure_never_hands_off_output() {
+        a2_plugin_reader_refusal(1);
+    }
+
+    fn a2_plugin_reader_failure_reaps_child(allowed: usize) {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf r; read line"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0; 1];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, [b'r']);
+        let stdin = child.stdin.take().unwrap();
+        let pid = child.id();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::thread_spawn::test_hook::fail_spawns_after(allowed, 1);
+            let result = finish_ordinary_plugin_child(child);
+            completed_tx.send(()).unwrap();
+            result
+        });
+        let completed = completed_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        // Always release the owned old-path child before joining a red run.
+        drop(stdin);
+        let (status, stdout, stderr, _) = worker.join().unwrap();
+        assert!(completed, "reader refusal did not stop the owned child");
+        assert!(status
+            .unwrap_err()
+            .to_string()
+            .starts_with("could not start output reader:"));
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn a2_plugin_first_reader_refusal_reaps_the_owned_child() {
+        a2_plugin_reader_failure_reaps_child(0);
+    }
+
+    #[test]
+    fn a2_plugin_second_reader_refusal_reaps_the_owned_child() {
+        a2_plugin_reader_failure_reaps_child(1);
+    }
 
     #[test]
     fn shared_wait_preserves_normal_plugin_exit_and_output_behavior() {
