@@ -1048,6 +1048,11 @@ idempotent. The existing legacy-plugin-name cleanup remains scoped to its suppli
 OpenCode's server asset supports the V1 default `server` entrypoint and retains its legacy
 named export. The V2 shared server's `setup` does not report pane identity or lifecycle from
 its inherited environment; pane attribution belongs to the pane-local TUI integration.
+OpenCode's integration root is nonempty `OPENCODE_CONFIG_DIR`, otherwise `opencode` under
+nonempty `XDG_CONFIG_HOME` or `$HOME/.config`. Kilo uses `kilo` under that same config-home
+selection, not OpenCode's override. Supplied paths are literal, including an unexpanded tilde;
+empty overrides are absent. Install, status and uninstall agree on the selected root. No files
+are automatically moved between old and new roots, and a missing config directory still refuses.
 
 ### Worktree removal retry
 

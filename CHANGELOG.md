@@ -19,6 +19,9 @@
 
 **Fixed**
 
+- OpenCode integration paths honor a nonempty `OPENCODE_CONFIG_DIR`, then `XDG_CONFIG_HOME`;
+  Kilo honors `XDG_CONFIG_HOME`. Empty values are ignored; the default stays `~/.config`, and
+  supplied paths remain literal. Install, status and uninstall share the root without moving old files.
 - OpenCode's server plugin exposes the V1 `server` entrypoint alongside its legacy named export;
   the shared V2 server setup does not attribute another client's events to its inherited pane.
 - Hermes configuration edits preserve supported inline and indentless plugin lists, quoting,

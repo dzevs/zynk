@@ -39,6 +39,7 @@ pub(crate) const GROK_HOME_ENV_VAR: &str = "GROK_HOME";
 /// name: it is hermes' variable, so the plugin must be installed where hermes
 /// itself will look for it.
 pub(crate) const HERMES_HOME_ENV_VAR: &str = "HERMES_HOME";
+pub(crate) const OPENCODE_CONFIG_DIR_ENV_VAR: &str = "OPENCODE_CONFIG_DIR";
 
 /// Export the Zynk-branded base env (`ZYNK_SOCKET_PATH`) that every spawned pane
 /// receives regardless of whether it carries a pane/tab/workspace identity. The
@@ -108,12 +109,25 @@ pub(crate) fn droid_dir() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".factory"))
 }
 
+fn opencode_kilo_config_home() -> io::Result<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        Some(value) => Ok(PathBuf::from(value)),
+        None => Ok(home_dir()?.join(".config")),
+    }
+}
+
 pub(crate) fn opencode_dir() -> io::Result<PathBuf> {
-    Ok(home_dir()?.join(".config/opencode"))
+    if let Some(value) =
+        std::env::var_os(OPENCODE_CONFIG_DIR_ENV_VAR).filter(|value| !value.is_empty())
+    {
+        // OpenCode consumes this override literally, including an unexpanded tilde.
+        return Ok(PathBuf::from(value));
+    }
+    Ok(opencode_kilo_config_home()?.join("opencode"))
 }
 
 pub(crate) fn kilo_dir() -> io::Result<PathBuf> {
-    Ok(home_dir()?.join(".config/kilo"))
+    Ok(opencode_kilo_config_home()?.join("kilo"))
 }
 
 pub(crate) fn hermes_dir() -> io::Result<PathBuf> {

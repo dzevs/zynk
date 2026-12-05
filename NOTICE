@@ -193,6 +193,7 @@ directions — every listed file carries the notice, and no unlisted file does.
 - src/integration/registry.rs
 - src/integration/targets.rs
 - src/integration/tests.rs
+- src/integration/tests/a2_config_roots.rs
 - src/integration/tests/a2_hermes.rs
 - src/layout.rs
 - src/kitty_graphics.rs

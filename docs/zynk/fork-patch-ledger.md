@@ -9212,3 +9212,20 @@ approved explicit-reinstallation effect on Linux too; no other asset is bumped.
 The M0b no-shell helper, PATH fallback, 500/1500 ms bounds and no Unix authority
 fallback are unchanged. Modified paths retain notices and NOTICE entries. No
 schema, identity classification, dependency, hook trust or public limit changes.
+
+A2 baseline, OpenCode/Kilo config roots (IMPLEMENTED / PENDING VERIFICATION),
+under operator D5: adapt `2713feb5`. A nonempty OPENCODE_CONFIG_DIR is literal
+and takes precedence over XDG_CONFIG_HOME; otherwise OpenCode and Kilo each
+use their own child of XDG_CONFIG_HOME or HOME/.config. Empty values retain
+the home fallback. Do not apply the tilde expansion used by other agents or
+reinterpret Kilo through OpenCode's override. Installation, status and removal
+share these existing resolvers; they do not migrate files or broaden missing-
+directory consent. Three red-first tests cover precedence/literal values and
+real install/status/uninstall at both XDG and explicit roots, preserving an
+unrelated user file and avoiding writes to unselected roots. Each test owns
+its temp directory and restores the environment it changes; existing install
+fixtures scrub the new third-party override. The new test module carries its
+notice and NOTICE entry. No managed asset changes or version bump, wire,
+identity, publication algorithm or dependency change is included. TUI/CLI
+registration remains in the following A2 config increment; protected config
+publication remains owned by D9.

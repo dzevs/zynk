@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use portable_pty::CommandBuilder;
 use serde_json::{json, Map, Value};
 
+mod a2_config_roots;
 mod a2_hermes;
 
 #[test]
@@ -164,6 +165,7 @@ fn clear_integration_path_env() {
     std::env::remove_var(CODEX_HOME_ENV_VAR);
     std::env::remove_var(COPILOT_HOME_ENV_VAR);
     std::env::remove_var(KIMI_CODE_HOME_ENV_VAR);
+    std::env::remove_var(OPENCODE_CONFIG_DIR_ENV_VAR);
     std::env::remove_var("XDG_CONFIG_HOME");
     std::env::remove_var(QODERCLI_CONFIG_DIR_ENV_VAR);
     std::env::remove_var(QWEN_HOME_ENV_VAR);
