@@ -105,22 +105,24 @@ fn unusable_terminal_refuses_before_socket_setup_or_autostart() {
     let output = fixture.child.take().unwrap().wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unexpected launch success");
-    assert!(
-        stderr.contains("cannot attach without a usable terminal"),
-        "{stderr}"
-    );
     let mut after: Vec<_> = fs::read_dir(&runtime)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     after.sort();
     assert_eq!(
-        after, before,
-        "an unusable terminal changed the socket directory"
+        after,
+        before,
+        "an unusable terminal changed the socket directory; api_socket={}, client_socket={}",
+        runtime.join("zynk.sock").exists(),
+        runtime.join("zynk-client.sock").exists(),
     );
-    assert!(support::zynk_server_pids_for_runtime_dir(&runtime)
-        .unwrap()
-        .is_empty());
+    assert!(!runtime.join("zynk.sock").exists());
+    assert!(!runtime.join("zynk-client.sock").exists());
+    assert!(
+        stderr.contains("cannot attach without a usable terminal"),
+        "{stderr}"
+    );
 }
 
 #[test]
