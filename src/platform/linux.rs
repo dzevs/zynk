@@ -360,6 +360,36 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     (start_time > 0).then_some(start_time)
 }
 
+pub(crate) fn process_evidence_time() -> Option<super::ProcessEvidenceTime> {
+    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: time is a writable timespec, in the same clock domain as /proc starttime.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return None;
+    }
+    let nanos = u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)?;
+    Some(super::ProcessEvidenceTime(nanos))
+}
+
+pub(crate) fn process_evidence_start(
+    principal: super::ProcessPrincipal,
+) -> Option<super::ProcessEvidenceTime> {
+    if process_start_time(principal.pid)? != principal.start_time {
+        return None;
+    }
+    // SAFETY: sysconf has no pointer arguments. Refuse an unavailable clock rate.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|ticks| *ticks > 0)?;
+    // /proc rounds down to a tick. Discard the ambiguous birth tick as well.
+    let nanos =
+        ((u128::from(principal.start_time) + 1) * 1_000_000_000).div_ceil(u128::from(ticks));
+    (process_start_time(principal.pid)? == principal.start_time)
+        .then_some(super::ProcessEvidenceTime(u64::try_from(nanos).ok()?))
+}
+
 /// The effective UID this server runs as. A peer on another UID is refused by
 /// the pane-bound methods before any ancestry is walked (ADR 0014).
 pub fn current_uid() -> u32 {

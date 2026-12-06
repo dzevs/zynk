@@ -198,6 +198,37 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     started_at(&process_bsdinfo(pid)?)
 }
 
+pub(crate) fn process_evidence_time() -> Option<super::ProcessEvidenceTime> {
+    // SAFETY: mach_absolute_time has no pointer arguments.
+    let time = unsafe { libc::mach_absolute_time() };
+    (time > 0).then_some(super::ProcessEvidenceTime(time))
+}
+
+pub(crate) fn process_evidence_start(
+    principal: super::ProcessPrincipal,
+) -> Option<super::ProcessEvidenceTime> {
+    if process_start_time(principal.pid)? != principal.start_time {
+        return None;
+    }
+    let pid = i32::try_from(principal.pid).ok().filter(|pid| *pid > 0)?;
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: RUSAGE_INFO_V2 writes exactly this structure. Its start is mach absolute time.
+    if unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut usage as *mut libc::rusage_info_v2).cast(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    (usage.ri_proc_start_abstime > 0
+        && usage.ri_proc_exit_abstime == 0
+        && process_start_time(principal.pid)? == principal.start_time)
+        .then_some(super::ProcessEvidenceTime(usage.ri_proc_start_abstime))
+}
+
 pub fn process_parent_and_start_time(pid: u32) -> Option<(u32, u64)> {
     let info = process_bsdinfo(pid)?;
     let start = started_at(&info)?;

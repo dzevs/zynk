@@ -99,6 +99,10 @@ pub struct ProcessPrincipal {
     pub start_time: u64,
 }
 
+/// OS-local monotonic evidence time, never an identity or a persisted timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ProcessEvidenceTime(u64);
+
 /// One PID/start-time-pinned ancestry observation. Linux builds bracket the
 /// argv read with two stat reads and return `None` if the process changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +552,49 @@ pub use macos::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a2_process_evidence_start_is_generation_pinned() {
+        struct OwnedProcess(std::process::Child);
+        impl Drop for OwnedProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let before = process_evidence_time().unwrap();
+        let mut child = OwnedProcess(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let principal = ProcessPrincipal {
+            pid: child.0.id(),
+            start_time: process_start_time(child.0.id()).unwrap(),
+        };
+        let started = process_evidence_start(principal).unwrap();
+        assert!(
+            started >= before,
+            "birth clock must match the observation domain"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while process_evidence_time().unwrap() <= started {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "birth must not be later than the current clock beyond tick rounding"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(process_evidence_start(ProcessPrincipal {
+            start_time: principal.start_time + 1,
+            ..principal
+        })
+        .is_none());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(process_evidence_start(principal).is_none());
+    }
 
     #[test]
     fn terminal_resize_signal_is_recorded_once_per_delivery() {

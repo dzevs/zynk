@@ -9826,3 +9826,16 @@ CLI config after removing that entry, rather than leaving an empty import fence;
 user comments, other settings/plugins and unowned empty files are retained.
 Drop the now-unused migration-source probe; no upstream state file is read or
 changed by installation. Config protection and publication tests remain required.
+
+A2 Gate-2 R2 / D4 first-acquisition OSC (IMPLEMENTED / PENDING VERIFICATION):
+timestamp completed retained title/progress observations in an OS-local monotonic
+clock, then retain only observations at/after the selected process's pinned
+kernel birth on first acquisition. Linux discards its ambiguous rounded birth
+tick; Darwin uses public rusage start absolute time. Unknown/stale process facts
+clear the retained evidence. Replacements still clear it, and terminal window
+titles/in-flight parsing keep their existing behavior. This remains untrusted
+stream evidence, not writer provenance or hook authority. The selected process
+inspection runs only on first acquisition, outside terminal-core locks; the PTY
+collector adds scalar timestamps only on completed relevant OSC messages.
+Real-child, stale/reaped-principal, mixed old/new evidence, replacement and OSC
+stream controls cover both clock domains through the native parity sequence.

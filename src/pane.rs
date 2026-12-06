@@ -462,9 +462,28 @@ fn foreground_shell_agent_action(
     ForegroundShellAgentAction::ObserveProbe
 }
 
-fn clear_osc_evidence_for_agent_transition(terminal: &PaneTerminal, previous_agent: Option<Agent>) {
+fn first_agent_osc_cutoff(
+    shell_pid: u32,
+    previous_agent: Option<Agent>,
+    agent: Option<Agent>,
+) -> Option<crate::platform::ProcessEvidenceTime> {
+    if previous_agent.is_some() {
+        return None;
+    }
+    let inspection =
+        crate::detect::foreground_agent_inspection(shell_pid, crate::detect::agent_label(agent?))?;
+    crate::platform::process_evidence_start(inspection.principal)
+}
+
+fn clear_osc_evidence_for_agent_transition(
+    terminal: &PaneTerminal,
+    previous_agent: Option<Agent>,
+    cutoff: Option<crate::platform::ProcessEvidenceTime>,
+) {
     if previous_agent.is_some() {
         terminal.clear_agent_osc_state();
+    } else {
+        terminal.retain_agent_osc_since(cutoff);
     }
 }
 
@@ -916,9 +935,11 @@ fn spawn_basic_detection_task(
                     if agent_changed {
                         pending_idle.clear();
                         last_screen_scan_detection_content_seq = None;
-                        // First acquisition keeps the new process's own early OSC;
-                        // replacements cannot inherit the previous agent's evidence.
-                        clear_osc_evidence_for_agent_transition(&terminal, previous_agent);
+                        clear_osc_evidence_for_agent_transition(
+                            &terminal,
+                            previous_agent,
+                            first_agent_osc_cutoff(pid, previous_agent, agent),
+                        );
                         if agent.is_some() {
                             agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
                             state = AgentState::Idle;
@@ -2472,11 +2493,10 @@ impl PaneRuntime {
                                 if agent != previous_agent {
                                     pending_idle.clear();
                                     last_screen_scan_detection_content_seq = None;
-                                    // First acquisition keeps the new process's own early OSC;
-                                    // replacements cannot inherit the previous agent's evidence.
                                     clear_osc_evidence_for_agent_transition(
                                         &terminal,
                                         previous_agent,
+                                        first_agent_osc_cutoff(pid, previous_agent, agent),
                                     );
                                     if agent.is_some() {
                                         agent_startup_grace_until =
@@ -5010,10 +5030,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a2_first_agent_acquisition_discards_predecessor_osc_not_new_progress() {
+        struct OwnedProcess(std::process::Child);
+        impl Drop for OwnedProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(b"\x1b]2;predecessor title\x1b\\\x1b]9;4;3;\x1b\\");
+        let child = OwnedProcess(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let cutoff = osc_cutoff_for_process(child.0.id());
+        runtime.test_process_pty_bytes(b"\x1b]9;4;1;\x1b\\");
+        clear_osc_evidence_for_agent_transition(&runtime.terminal, None, Some(cutoff));
+        assert_eq!(
+            runtime.agent_osc_title(),
+            "",
+            "a predecessor's title is not the new process's evidence"
+        );
+        assert_eq!(
+            runtime.agent_osc_progress(),
+            "4;1;",
+            "keep only the new process's early progress"
+        );
+    }
+
+    #[tokio::test]
     async fn a2_first_agent_acquisition_keeps_its_own_osc_evidence() {
         let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        let cutoff = osc_cutoff_for_process(std::process::id());
         runtime.test_process_pty_bytes(b"\x1b]2;startup title\x1b\\\x1b]9;4;1;\x1b\\");
-        clear_osc_evidence_for_agent_transition(&runtime.terminal, None);
+        clear_osc_evidence_for_agent_transition(&runtime.terminal, None, Some(cutoff));
         assert_eq!(runtime.agent_osc_title(), "startup title");
         assert_eq!(runtime.agent_osc_progress(), "4;1;");
     }
@@ -5023,10 +5076,47 @@ mod tests {
         let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
         for previous in [Agent::Claude, Agent::Codex] {
             runtime.test_process_pty_bytes(b"\x1b]2;old title\x1b\\\x1b]9;4;1;\x1b\\");
-            clear_osc_evidence_for_agent_transition(&runtime.terminal, Some(previous));
+            clear_osc_evidence_for_agent_transition(&runtime.terminal, Some(previous), None);
             assert_eq!(runtime.agent_osc_title(), "");
             assert_eq!(runtime.agent_osc_progress(), "");
         }
+    }
+
+    fn osc_cutoff_for_process(pid: u32) -> crate::platform::ProcessEvidenceTime {
+        let principal = crate::platform::ProcessPrincipal {
+            pid,
+            start_time: crate::platform::process_start_time(pid).unwrap(),
+        };
+        let cutoff = crate::platform::process_evidence_start(principal).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Linux's rounded-up birth tick can be a few milliseconds in the future.
+        while crate::platform::process_evidence_time().unwrap() <= cutoff {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "kernel evidence clock did not advance"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        cutoff
+    }
+
+    #[tokio::test]
+    async fn a2_first_agent_acquisition_discards_old_progress_but_keeps_new_title() {
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(b"\x1b]9;4;3;\x1b\\");
+        let cutoff = crate::platform::process_evidence_time().unwrap();
+        runtime.test_process_pty_bytes(b"\x1b]2;new title\x1b\\");
+        clear_osc_evidence_for_agent_transition(&runtime.terminal, None, Some(cutoff));
+        assert_eq!(runtime.agent_osc_title(), "new title");
+        assert_eq!(runtime.agent_osc_progress(), "");
+        runtime.test_process_pty_bytes(b"\x1b]9;4;3;\x1b\\");
+        clear_osc_evidence_for_agent_transition(&runtime.terminal, None, None);
+        assert_eq!(runtime.agent_osc_title(), "");
+        assert_eq!(
+            runtime.agent_osc_progress(),
+            "",
+            "unreadable process start must not inherit evidence"
+        );
     }
 
     #[test]

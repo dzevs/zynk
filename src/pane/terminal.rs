@@ -545,6 +545,13 @@ impl PaneTerminal {
         self.ghostty.clear_agent_osc_state()
     }
 
+    pub(super) fn retain_agent_osc_since(
+        &self,
+        cutoff: Option<crate::platform::ProcessEvidenceTime>,
+    ) {
+        self.ghostty.retain_agent_osc_since(cutoff);
+    }
+
     pub fn keyboard_protocol(
         &self,
         fallback: crate::input::KeyboardProtocol,
@@ -1196,6 +1203,12 @@ impl GhosttyPaneTerminal {
     pub fn clear_agent_osc_state(&self) {
         if let Ok(mut core) = self.core.lock() {
             core.agent_osc_state.clear_retained();
+        }
+    }
+
+    fn retain_agent_osc_since(&self, cutoff: Option<crate::platform::ProcessEvidenceTime>) {
+        if let Ok(mut core) = self.core.lock() {
+            core.agent_osc_state.retain_since(cutoff);
         }
     }
 

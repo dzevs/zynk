@@ -460,6 +460,8 @@ pub(super) struct AgentOscStateTracker {
     collector: OscStreamCollector,
     latest_title: Option<String>,
     latest_progress: Option<String>,
+    latest_title_at: Option<crate::platform::ProcessEvidenceTime>,
+    latest_progress_at: Option<crate::platform::ProcessEvidenceTime>,
     terminal_title: Option<String>,
 }
 
@@ -473,11 +475,20 @@ impl AgentOscStateTracker {
     }
 
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
-        let (collector, latest_title, latest_progress, terminal_title) = (
+        let (
+            collector,
+            latest_title,
+            latest_progress,
+            terminal_title,
+            latest_title_at,
+            latest_progress_at,
+        ) = (
             &mut self.collector,
             &mut self.latest_title,
             &mut self.latest_progress,
             &mut self.terminal_title,
+            &mut self.latest_title_at,
+            &mut self.latest_progress_at,
         );
         let mut terminal_title_changed = false;
         collector.observe(bytes, |body| {
@@ -486,6 +497,7 @@ impl AgentOscStateTracker {
             };
             match command {
                 b"0" | b"2" => {
+                    *latest_title_at = crate::platform::process_evidence_time();
                     let title = (!payload.is_empty())
                         .then(|| sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS))
                         .filter(|title| !title.is_empty());
@@ -494,6 +506,7 @@ impl AgentOscStateTracker {
                     *terminal_title = title;
                 }
                 b"9" => {
+                    *latest_progress_at = crate::platform::process_evidence_time();
                     *latest_progress =
                         Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
                 }
@@ -523,6 +536,19 @@ impl AgentOscStateTracker {
     pub(super) fn clear_retained(&mut self) {
         self.latest_title = None;
         self.latest_progress = None;
+        self.latest_title_at = None;
+        self.latest_progress_at = None;
+    }
+
+    pub(super) fn retain_since(&mut self, cutoff: Option<crate::platform::ProcessEvidenceTime>) {
+        if cutoff.is_none_or(|cutoff| self.latest_title_at.is_none_or(|at| at < cutoff)) {
+            self.latest_title = None;
+            self.latest_title_at = None;
+        }
+        if cutoff.is_none_or(|cutoff| self.latest_progress_at.is_none_or(|at| at < cutoff)) {
+            self.latest_progress = None;
+            self.latest_progress_at = None;
+        }
     }
 }
 
