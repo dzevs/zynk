@@ -114,6 +114,24 @@ impl App {
         self.session_save_deadline = None;
     }
 
+    pub(crate) fn checkpoint_internal_pane_exit(
+        &mut self,
+        event: &crate::events::AppEvent,
+    ) -> bool {
+        let checkpointed = matches!(
+            event,
+            crate::events::AppEvent::PaneDied { pane_id, exit_reason }
+                if exit_reason.requires_session_checkpoint()
+                    && self.find_pane(*pane_id).is_some()
+                    && !self.overlay_panes.contains_key(pane_id)
+                    && !self.state.popup_pane.as_ref().is_some_and(|popup| popup.pane_id == *pane_id)
+        );
+        if checkpointed {
+            self.checkpoint_session_before_pane_exit();
+        }
+        checkpointed
+    }
+
     pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
         if self.no_session || (self.pane_exit_checkpoint_pending && !self.state.session_dirty) {
             return;
@@ -237,6 +255,58 @@ mod tests {
         assert!(!app.state.session_dirty);
         assert!(app.session_save_deadline.is_none());
         assert!(app.session_save_thread.is_none());
+    }
+
+    #[test]
+    fn a2_checkpoint_keeps_single_agent_resume_intent_before_exit_bookkeeping() {
+        assert_agent_exit_checkpoint(false);
+    }
+
+    #[test]
+    fn a2_checkpoint_keeps_shell_then_agent_burst_before_exit_bookkeeping() {
+        assert_agent_exit_checkpoint(true);
+    }
+
+    fn assert_agent_exit_checkpoint(burst: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("confirmed-agent");
+        let first = app.state.workspaces[0].tabs[0].root_pane;
+        let agent_pane = if burst {
+            app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal)
+        } else {
+            first
+        };
+        app.state.ensure_test_terminals();
+        let terminal = &app.state.workspaces[0].tabs[0].panes[&agent_pane].attached_terminal_id;
+        let terminal = app.state.terminals.get_mut(terminal).unwrap();
+        terminal.restore_managed_agent("kept-agent".into(), crate::detect::Agent::Codex);
+        terminal.seed_restored_agent_presentation(crate::detect::Agent::Codex);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "zynk:codex".into(),
+            agent: "codex".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("kept-session").unwrap(),
+        });
+        if burst {
+            app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                pane_id: first,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+        }
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id: agent_pane,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        app.save_session_now();
+        let snapshot = crate::persist::load().unwrap();
+        let panes = &snapshot.workspaces[0].tabs[0].panes;
+        assert_eq!(panes.len(), if burst { 2 } else { 1 });
+        let agent = panes
+            .values()
+            .find(|pane| pane.agent_name.as_deref() == Some("kept-agent"))
+            .expect("checkpoint must precede managed-name clearing");
+        assert_eq!(agent.managed_agent_kind.as_deref(), Some("codex"));
+        assert_eq!(agent.agent_session.as_ref().unwrap().value, "kept-session");
     }
 
     #[test]

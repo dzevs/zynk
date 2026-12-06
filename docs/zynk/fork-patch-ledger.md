@@ -9748,3 +9748,13 @@ image, executable PATH entry, real pane ancestry, Pi case, exact identity assert
 and existing budgets. No production, timeout, retry, test selection or exclusion
 change. Audit the other native asset fixtures and retain their positive session
 and negative no-fallback assertions; no silence-only positive is accepted.
+
+A2 Gate-2 R2 / M-S checkpoint correction (IMPLEMENTED / PENDING VERIFICATION):
+capture an interrupted pane's checkpoint before exit publication clears its
+managed name or unanchored resume intent, in both App and headless forwarding.
+The headless pre-publication checkpoint also consumes only the exit bookkeeping's
+dirtiness before App dispatch, preserving the first snapshot throughout a burst.
+Explicit user mutations still supersede that checkpoint through the existing
+dirty/save scheduling contract. No snapshot schema or exit/respawn policy change.
+Four red-first single-agent and shell-then-agent cases cover both entry paths;
+the existing explicit-mutation and explicit-close controls stay mandatory.

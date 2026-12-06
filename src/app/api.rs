@@ -254,6 +254,7 @@ impl App {
             return;
         }
 
+        let checkpointed_pane_exit = self.checkpoint_internal_pane_exit(&ev);
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if self
                 .state
@@ -279,17 +280,6 @@ impl App {
                 self.render_notify.notify_one();
                 return;
             }
-        }
-
-        let checkpointed_pane_exit = matches!(
-            &ev,
-            AppEvent::PaneDied { pane_id, exit_reason }
-                if exit_reason.requires_session_checkpoint()
-                    && self.find_pane(*pane_id).is_some()
-                    && !self.overlay_panes.contains_key(pane_id)
-        );
-        if checkpointed_pane_exit {
-            self.checkpoint_session_before_pane_exit();
         }
 
         let overlay_state = if let AppEvent::PaneDied { pane_id, .. } = &ev {

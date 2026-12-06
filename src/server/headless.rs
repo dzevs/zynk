@@ -2894,6 +2894,7 @@ impl HeadlessServer {
                 true
             }
             AppEvent::PaneDied { pane_id, .. } => {
+                let checkpointed = self.app.checkpoint_internal_pane_exit(&ev);
                 let pane_id_val = *pane_id;
                 let terminal_id = self.app.state.workspaces.iter().find_map(|ws| {
                     ws.tabs.iter().find_map(|tab| {
@@ -2909,6 +2910,10 @@ impl HeadlessServer {
                 {
                     self.app.emit_pane_state_update(&update);
                     self.forward_pane_state_update_notifications_to_clients(&update);
+                }
+                if checkpointed {
+                    // Exit bookkeeping is not a user mutation of the preserved checkpoint.
+                    self.app.finish_checkpointed_pane_exit();
                 }
 
                 self.app.handle_internal_event(ev);
@@ -7904,6 +7909,85 @@ mod tests {
         for (_, runtime) in server.app.terminal_runtimes.drain() {
             runtime.shutdown();
         }
+    }
+
+    #[test]
+    fn a2_headless_checkpoint_keeps_single_agent_resume_intent() {
+        assert_headless_agent_exit_checkpoint(false);
+    }
+
+    #[test]
+    fn a2_headless_checkpoint_keeps_shell_then_agent_burst() {
+        assert_headless_agent_exit_checkpoint(true);
+    }
+
+    fn assert_headless_agent_exit_checkpoint(burst: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            ["XDG_CONFIG_HOME", "ZYNK_CONFIG_PATH", "ZYNK_SESSION"]
+                .map(|key| (key, std::env::var_os(key)))
+                .into(),
+        );
+        std::env::set_var("XDG_CONFIG_HOME", root.path());
+        std::env::remove_var("ZYNK_CONFIG_PATH");
+        std::env::remove_var("ZYNK_SESSION");
+        let _registry =
+            crate::persist::plugin_registry::set_test_registry_dir(root.path().join("registry"));
+        let mut server = test_headless_server();
+        server.app.no_session = false;
+        let mut workspace = crate::workspace::Workspace::test_new("confirmed-agent");
+        workspace.identity_cwd = root.path().canonicalize().unwrap();
+        let first = workspace.tabs[0].root_pane;
+        let agent_pane = if burst {
+            workspace.test_split(ratatui::layout::Direction::Horizontal)
+        } else {
+            first
+        };
+        server.app.state.workspaces = vec![workspace];
+        server.app.state.active = Some(0);
+        server.app.state.ensure_test_terminals();
+        let terminal =
+            &server.app.state.workspaces[0].tabs[0].panes[&agent_pane].attached_terminal_id;
+        let terminal = server.app.state.terminals.get_mut(terminal).unwrap();
+        terminal.restore_managed_agent("kept-agent".into(), crate::detect::Agent::Codex);
+        terminal.seed_restored_agent_presentation(crate::detect::Agent::Codex);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "zynk:codex".into(),
+            agent: "codex".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("kept-session").unwrap(),
+        });
+        if burst {
+            server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+                pane_id: first,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+        }
+        server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+            pane_id: agent_pane,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        server.app.save_session_now();
+        let snapshot = crate::persist::load().unwrap();
+        let panes = &snapshot.workspaces[0].tabs[0].panes;
+        assert_eq!(panes.len(), if burst { 2 } else { 1 });
+        let agent = panes
+            .values()
+            .find(|pane| pane.agent_name.as_deref() == Some("kept-agent"))
+            .expect("headless checkpoint must precede managed-name clearing");
+        assert_eq!(agent.managed_agent_kind.as_deref(), Some("codex"));
+        assert_eq!(agent.agent_session.as_ref().unwrap().value, "kept-session");
     }
 
     fn read_server_message(bytes: Vec<u8>) -> ServerMessage {
