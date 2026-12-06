@@ -243,6 +243,10 @@ reports the wait failure without undoing a proven submission or resubmitting. Ti
 admission or bound a blocked in-flight IPC read. Ordinary `agent wait` retains its existing timeout
 behavior. A changed terminal or name fails instead of retargeting.
 
+At the internal prompt-effect deadline, drain pending activity events and consider a completed
+matching state probe before declaring `agent_prompt_stalled`. This does not extend the overall
+observation budget or admit a status received after that overall deadline.
+
 The source-derived agent-prompt transport contract is: `zynk agent prompt` dispatches `agent.prompt`, which
 queues prompt text immediately and Enter 300 ms later through one ordered PTY actor command; `zynk agent send`,
 `zynk pane run`, `zynk send`, and `zynk reply` dispatch `pane.send_input` as one validated encoded byte vector;
@@ -542,12 +546,14 @@ without claiming rollback. Absolute, relative and dangling session symlinks keep
 If the session was replaced before its durability error, history save/clear is still attempted before
 returning that original session error. A pre-replacement session error leaves history untouched.
 Session and history remain separate files, not an atomic multi-file transaction.
-Before removing a signal-interrupted pane, save its preceding session layout after joining any
-older writer. Imported PTYs have no child wait status, so their exit conservatively receives the
-same checkpoint treatment. Normal known exit statuses retain ordinary close behavior. An automatic
-replacement and subsequent saves or shutdown cannot overwrite the checkpoint without a newer user
-mutation; a later explicit close still wins. Background writers remain serialized, and a synchronous
-save joins the older writer before writing the current snapshot. No global signal handler is added.
+Before exit bookkeeping clears a signal-interrupted pane's managed name or resume intent, save
+its preceding session layout after joining any older writer. Imported PTYs have no child wait
+status, so their exit conservatively receives the same checkpoint treatment. Normal known exit
+statuses retain ordinary close behavior. An automatic
+replacement, later exit bookkeeping in the same burst, and subsequent saves or shutdown cannot
+overwrite the first checkpoint without a newer user mutation; a later explicit close still wins.
+Background writers remain serialized, and a synchronous save joins the older writer before writing
+the current snapshot. No global signal handler is added.
 New history captures add an optional `layout_fingerprint`, SHA-256 of deterministic structural
 session JSON with sorted object keys and set entries, computed from the same captured snapshot
 paired with that history. Restore ignores a newly tagged mismatch with a diagnostic, without
@@ -666,8 +672,9 @@ honored; repository `.gitignore` and repository-local excludes still apply. No G
 the render path; non-Git and pure `jj` spaces remain unaffected.
 
 HEAD and loose-ref file reads are limited to 64 KiB without truncation. A genuinely absent loose
-ref may resolve through packed-refs; an empty, unreadable, oversized, invalid-UTF-8 or broken-symlink
-loose ref is unavailable and must not resurrect an older same-name packed OID. The size cap is for
+ref, including a directory at the loose-ref path, may resolve through packed-refs; an empty,
+unreadable, oversized, invalid-UTF-8 or broken-symlink loose ref is unavailable and must not
+resurrect an older same-name packed OID. The size cap is for
 these small files, not the whole packed-refs table. Normal packed and reftable handling and refresh
 cadence remain unchanged; this is not a new filesystem I/O deadline.
 
@@ -954,8 +961,8 @@ server process after registry refresh, not during CLI-only linking, restore repl
 logs redact command argv; one failed hook does not prevent another hook or server readiness. A failed startup
 signals its process group before reaping; a successful one leaves its group alone. In both cases output
 capture ends by the startup deadline, even if a descendant still holds a pipe.
-Worker-launch refusal records a finished failed command without occupying a slot or running it
-synchronously. An ordinary command's output-reader launch failure closes its owned pipes and
+Worker-launch refusal or an unwinding command worker records a finished failed command and releases
+its slot, without synchronous fallback. An ordinary command's output-reader launch failure closes its owned pipes and
 stops/reaps only that command, never its inherited process group; its normal finish timestamp
 remains the process exit observation before output-reader joins.
 
@@ -1037,9 +1044,14 @@ in the graphics section remain in force.
 
 ### Agent detection refresh
 
-First process acquisition retains its already-parsed OSC title/progress evidence. Changing away from
-an identified agent still clears that evidence in both detection paths, so a replacement cannot inherit
-it. This changes observation only, not hook identity, probe/acquisition timing or the known-agent fallback.
+First process acquisition retains completed OSC title/progress observations only at or after the
+selected process's pinned kernel birth, using an OS-local monotonic clock. Linux discards the
+ambiguous rounded birth tick; unknown or stale process facts clear the retained evidence. This
+excludes a predecessor's retained observations, not unauthenticated stream-writer provenance.
+Changing away from an identified agent still clears that evidence in both detection paths.
+Terminal window titles and in-flight parsing are unchanged. This changes observation only, not
+hook identity, probe/acquisition timing or the known-agent fallback. Claude working-progress
+text must be above the prompt box; composed prompt lines cannot impersonate that row.
 
 Hermes process detection recognizes its short and expanded isolated Python installer bootstraps. Helper
 modes and unrelated source do not match; the selected leader/priority process still supplies its own argv.
@@ -1093,6 +1105,8 @@ followed without replacing their links; cycles and nonregular targets refuse. Ex
 write access, owner/group, mode, ACLs and xattrs must be preserved; inherited staging grants are
 removed before content is written. Multiple hard links and unpreservable targets refuse, with
 metadata/staging preflight before managed assets change and another target check before replace.
+That check requires the captured device, inode, mode, owner/group, size and change/modification
+times, or continued absence. Concurrent content or metadata changes refuse publication.
 Fresh config permissions keep ordinary create/umask/ACL defaults. A crash can leave an orphan
 temporary; there is no sweep, parent-directory durability claim or multi-file transaction.
 Managed assets and the plugin registry retain their separate existing write/custody rules.
@@ -1134,14 +1148,17 @@ either supported registration. Uninstall attempts both files, preserves unrelate
 preferences, and reports parse/write errors without claiming a multi-file rollback.
 V2 loads the bundled `zynk-opencode/tui.js` directory entry through `cli.json`'s `plugins` list.
 Existing string, tuple and package/options entries retain their exact registration and preferences.
-Installation validates all three configs before writing assets. If cli.json is absent while
-`tui.json` or OpenCode's state `kv.json` remains, it leaves cli.json absent for the application's
-migration and reports that a V2 start and explicit reinstall are needed. The state directory is
-`opencode` under nonempty XDG_STATE_HOME (with the existing tilde expansion), otherwise
-`$HOME/.local/state/opencode`; config-root overrides retain their separate literal semantics.
+Installation validates all three configs before writing assets. An absent cli.json always stays
+absent for the application's first-start importer, regardless of whether its preference sources
+exist yet; installation reports that a V2 start and explicit reinstall are needed. Installation
+does not probe or modify OpenCode's state directory to decide whether import may run.
 When cli.json exists, current status also requires its registration and current bundled wrapper.
 Uninstall attempts valid siblings even if another config is invalid, removes only the managed
 wrapper and entries, and removes the wrapper directory only if empty. Unrelated files remain.
+A comment-free CLI config containing only the managed plugin entry is removed when uninstall
+empties it; user comments, other settings/plugins and an unowned empty file remain.
+Returning from a V2 session to the home route settles the previous selection to idle under the
+existing bounded retry policy, guarded against stale reports into a new selection.
 
 ### Letta SessionStart integration
 
@@ -1163,7 +1180,7 @@ and dash, at most 512 bytes in total. A conversation selects known argv `letta -
 `default:AGENT` selects `letta --conversation default --agent AGENT`. Bare `default`, empty or
 malformed selectors refuse at report, snapshot and resume boundaries. Reported commands/flags are
 ignored. Darwin uses only the existing pane-descendant helper with 500/1500 ms parent bounds; Linux
-uses the CLI's Unix route. No shipped receipt is emitted and no new receipt-capable or lifecycle
+reports directly over the Unix socket, without resolving a zynk executable. No shipped receipt is emitted and no new receipt-capable or lifecycle
 class is installed: a fresh session may identify its pane for whoami/who and save/restore, while
 receipt admission remains `receiver_identity_unverified` and stored delivery remains submitted.
 
@@ -1173,11 +1190,14 @@ An unforced worktree removal that reports a partially removed checkout offers th
 force-confirmation retry, not an automatic retry. The user may cancel. A forced cleanup retains the
 backend's registration and checkout-provenance checks and cannot remove an unrelated replacement.
 API error codes, trust/force policy and workspace focus/close behavior are otherwise unchanged.
+Creation/removal worker panics complete through the existing failed-operation path. A forced
+remove shuts down terminals only after its worker is admitted; a refused spawn leaves them running.
 
 Worktree list/open discovery, including the existing-worktree picker, runs off the app loop with
 at most eight pending reads. Git and filesystem observations carry stable workspace IDs and the
-captured membership, cached repository and resolved CWD; completion re-resolves those IDs and refuses
-changed provenance before mutating any workspace. Reordering does not change the target. Opening
+captured membership and Git space, plus the source workspace's resolved identity CWD. Completion
+re-resolves those IDs and refuses changed dependencies before mutating any workspace; a shell cd
+in an unrelated workspace is not a stale result. Reordering does not change the target. Opening
 uses the worker's prepared Git identity rather than repeating discovery in the app loop. Cancelled
 picker/open completions are discarded. Spawn failure, discovery error, panic or a discarded completion
 releases its owned admission slot. Wire shapes, repository trust and explicit force remain unchanged.

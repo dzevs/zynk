@@ -34,7 +34,8 @@
   owners keep the conservative behavior; imported receipt identity still needs a fresh
   native process observation. Cold restores gain no hook authority.
 - Interrupted pane exits preserve the preceding session layout, including an imported PTY
-  whose child exit status is unavailable. Automatic replacement cannot overwrite that checkpoint;
+  whose child exit status is unavailable, before exit bookkeeping clears its managed name or
+  resume intent. Later exits in the same burst cannot overwrite the first checkpoint;
   a newer user mutation or explicit close still wins. Session writers remain serialized.
 - Failed session restores keep non-running panes with their saved directory, label and session
   intent instead of substituting HOME or deleting the layout. The pane and `pane.get` expose the
@@ -44,15 +45,19 @@
   keeps its loading behavior. Session and history still use separate files, not a transaction.
 - Prompt waits count dispatch time against the same observation budget and do not accept a
   status received after it expires. A proven submission remains submitted on wait failure;
-  zero-budget waits still submit once, and no input is retried or receipt fabricated.
+  zero-budget waits still submit once, and no input is retried or receipt fabricated. Pending
+  activity and a completed probe are checked before declaring the internal effect deadline stalled.
 - Worktree list/open discovery runs on bounded background workers, including the existing-worktree
   picker. Typing stays responsive during slow Git queries; stale workspace results and cancelled
-  dialogs cannot open or relabel a replacement workspace. Worker errors release their admission slot.
+  dialogs cannot open or relabel a replacement workspace. An unrelated workspace's shell cd does
+  not invalidate the source. Worker errors release their admission slot.
 - Refused plugin worker launches return a finished failed log without occupying a command slot.
   Output-reader launch failures close owned pipes and stop/reap only the owned ordinary command;
-  startup bounds and successful background-child behavior are unchanged.
+  startup bounds and successful background-child behavior are unchanged. An unwinding command
+  worker also completes with failure and releases its slot.
 - Worktree creation/removal reports a worker-launch failure through its existing completion
   path, releasing pending operations and returning the owned request even when the event queue is full.
+  Worker panics use that same failure path; refused forced-removal launches leave terminals running.
 - Refused background-check worker launches leave the server running and keep the existing
   check schedule, without a synchronous fallback or changes to update/manifest policy.
 - Git refresh recovers from a refused worker launch or an unwinding worker panic, clearing
@@ -62,13 +67,16 @@
 - Integration config updates stage exact bytes in exclusively created `.zynk-config-*.tmp`
   files beside the resolved target, preserving owner, permissions, ACLs, xattrs and supported
   symlinks before atomic replacement. Failed writes keep the last-good file; unsupported targets
-  and multiple hard links refuse before managed assets change. A crash can leave an orphan temporary;
-  no cleanup sweep or multi-file transaction is implied.
+  and multiple hard links refuse before managed assets change. A concurrent target or metadata
+  change refuses publication instead of overwriting the newer state. A crash can leave an orphan
+  temporary; no cleanup sweep or multi-file transaction is implied.
 - OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
-  options and comments. Pending V1 preferences are left for OpenCode's own migration; installation
-  reports when a V2 start and reinstall are needed. Status and uninstall cover all managed entries.
+  options and comments. An absent `cli.json` stays absent for OpenCode's first-start migration;
+  installation reports when a V2 start and reinstall are needed. Uninstall removes a comment-free
+  plugin-only CLI config when it becomes empty, but retains user settings, comments and other plugins.
 - OpenCode V1/V2 full TUIs report their pane-local root and lifecycle, including child blockers,
-  completion/interruption, late hydration and route changes. Shared servers and remote attachments
+  completion/interruption, late hydration and route changes. Returning home settles the previous
+  selection to idle without overwriting a new selection. Shared servers and remote attachments
   do not claim the inherited pane; local `run` and Mini retain server hooks.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving
   their options without a shadow registration. Install validates both files before writing assets;
@@ -100,13 +108,17 @@
   controls, mention popups and both startup choosers. Stale controls stay non-authoritative, and
   the fork's known-agent Idle fallback and hook/PTY arbitration remain unchanged.
 - Claude detection recognizes live turn/MCP summaries and named-session dialogs, and Bash approval
-  options at every cursor position. Background shells alone remain idle; fork dialog freshness stays intact.
+  options at every cursor position. Composer text cannot impersonate the working progress row;
+  background shells alone remain idle and fork dialog freshness stays intact.
 - Detection polls share immutable compiled regex rules until reload instead of cloning their
   search caches; existing readers remain valid while a new rule generation is published.
 - Hermes detection recognizes both captured Python installer launcher forms, without treating helper
   modes or incidental Python source as an interactive agent or substituting a sibling's argv.
-- The first agent acquisition retains OSC title/progress evidence already emitted by that process;
-  replacing or clearing an identified agent still drops its old evidence.
+- The first agent acquisition retains only completed OSC title/progress observations at or after
+  the selected process's pinned kernel birth, dropping a predecessor's retained evidence.
+  Unknown process facts clear it; replacing or clearing an identified agent still drops old evidence.
+- Letta's Linux SessionStart hook reports directly over the Unix socket without requiring a zynk
+  executable. Darwin retains its bounded helper route, with no Unix-authority fallback.
 - On macOS, complete input submissions that exceed the live canonical terminal's line capacity
   refuse before queueing, including delayed Enter. No partial text is written or truncated;
   Linux, raw-mode input and existing failed-attempt audit behavior remain unchanged.
@@ -125,6 +137,7 @@
   PWD values, including an empty value, keep their existing precedence.
 - Workspace Git status limits HEAD and loose-ref reads to 64 KiB. Empty, unreadable, oversized or
   broken loose refs are unavailable instead of falling back to an older same-name packed OID.
+  A loose-ref directory counts as absent and permits the normal packed-ref fallback.
 - API listeners retry accept errors with stop-aware 50 ms backoff. Failed transport-worker spawns
   clean only their owned startup or connection resources without a synchronous fallback, and a
   Unix connect timeout preserves the existing socket instead of treating it as stale.
