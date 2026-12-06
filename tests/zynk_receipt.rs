@@ -4002,7 +4002,24 @@ int main(int argc, char **argv) {
         .unwrap();
     assert_eq!(installed.status.code(), Some(0), "{installed:?}");
     let asset = config.join("hooks/zynk-agent-session.sh");
+    let call_session_cli = |pane: &str, args: &[&str]| {
+        let mut argv = vec![env!("CARGO_BIN_EXE_zynk")];
+        argv.extend_from_slice(args);
+        support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            pane,
+            "python3",
+            r#"import subprocess,sys
+result=subprocess.run(sys.argv[1:],capture_output=True,timeout=4)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+raise SystemExit(result.returncode)
+"#,
+            &argv,
+        )
+    };
     let mut sessions = Vec::new();
+    let mut panes = Vec::new();
     for (name, conversation, agent, selector) in [
         ("conversation", "conv-owned", "agent-ignored", "conv-owned"),
         (
@@ -4105,8 +4122,113 @@ raise SystemExit(result.returncode)
             latest_event(&fixture, sent["message_id"].as_str().unwrap()).0,
             "submitted"
         );
-        sessions.push(selector);
+        let (new_conversation, new_agent, replacement, is_new) = if name == "conversation" {
+            ("conv-resumed", "ignored", "conv-resumed", false)
+        } else {
+            ("default", "agent-resumed", "default:agent-resumed", true)
+        };
+        let payload = serde_json::json!({"event_type":"SessionStart", "is_new_session":is_new,
+            "conversation_id":new_conversation, "agent_id":new_agent, "resume_command":"untrusted --do-not-run"});
+        let replaced = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "python3",
+            r#"import subprocess,sys
+result=subprocess.run(['/bin/sh',sys.argv[1],'session'],input=sys.argv[2].encode(),capture_output=True,timeout=4)
+assert result.stdout==b'' and result.stderr==b''
+raise SystemExit(result.returncode)
+"#,
+            &[asset.to_str().unwrap(), &payload.to_string()],
+        );
+        assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+        let current = pane_get(&fixture.socket_path, &pane);
+        assert_eq!(
+            current["result"]["pane"]["agent_session"]["value"], replacement,
+            "{current}"
+        );
+        let whoami = parse_outcome(&run_cli(&fixture, Some(&pane), &["whoami", "--json"]));
+        assert_eq!(
+            whoami["agent_session"],
+            current["result"]["pane"]["agent_session"]
+        );
+        let stale = call_session_cli(
+            &pane,
+            &[
+                "pane",
+                "report-agent-session",
+                &pane,
+                "--source",
+                "zynk:letta",
+                "--agent",
+                "letta",
+                "--agent-session-id",
+                "stale-selector",
+                "--seq",
+                "1",
+                "--session-start-source",
+                "resume",
+            ],
+        );
+        assert_eq!(stale.code, 0, "{}", stale.stderr);
+        assert_eq!(
+            pane_session_value(&fixture.socket_path, &pane),
+            Some(replacement.into())
+        );
+        sessions.push(replacement);
+        panes.push((pane, replacement));
     }
+    let (first, first_session) = &panes[0];
+    let (second, second_session) = &panes[1];
+    let foreign = call_session_cli(
+        second,
+        &[
+            "pane",
+            "report-agent-session",
+            first,
+            "--source",
+            "zynk:letta",
+            "--agent",
+            "letta",
+            "--agent-session-id",
+            "foreign-selector",
+            "--session-start-source",
+            "resume",
+        ],
+    );
+    assert_ne!(foreign.code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&foreign.stderr).unwrap()["error"]["code"],
+        "caller_outside_pane"
+    );
+    let duplicate = call_session_cli(
+        second,
+        &[
+            "pane",
+            "report-agent-session",
+            second,
+            "--source",
+            "zynk:letta",
+            "--agent",
+            "letta",
+            "--agent-session-id",
+            first_session,
+            "--session-start-source",
+            "resume",
+        ],
+    );
+    assert_ne!(duplicate.code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&duplicate.stderr).unwrap()["error"]["code"],
+        "duplicate_agent_session"
+    );
+    assert_eq!(
+        pane_session_value(&fixture.socket_path, first).as_deref(),
+        Some(*first_session)
+    );
+    assert_eq!(
+        pane_session_value(&fixture.socket_path, second).as_deref(),
+        Some(*second_session)
+    );
     #[cfg(target_os = "macos")]
     stop_darwin_fixture_server(&mut fixture);
     #[cfg(target_os = "linux")]
@@ -4188,8 +4310,8 @@ raise SystemExit(result.returncode)
     assert_eq!(
         actual,
         vec![
-            vec!["--conversation", "conv-owned"],
-            vec!["--conversation", "default", "--agent", "agent-owned"]
+            vec!["--conversation", "conv-resumed"],
+            vec!["--conversation", "default", "--agent", "agent-resumed"]
         ]
     );
     fixture.cleanup();

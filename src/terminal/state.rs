@@ -2463,6 +2463,7 @@ impl TerminalState {
                 | ("zynk:opencode", "opencode", Some("select"))
                 | ("zynk:pi", "pi", Some("new" | "resume" | "fork"))
                 | ("zynk:grok", "grok", Some("new"))
+                | ("zynk:letta", "letta", Some("new" | "resume"))
                 | (
                     "zynk:omp",
                     "omp",
@@ -6347,6 +6348,134 @@ mod tests {
             .expect("accepted report");
 
         assert!(mutation.session_ref_changed);
+    }
+
+    #[test]
+    fn a2_letta_session_switch_keeps_same_owner_and_known_binary_argv() {
+        let mut terminal = test_terminal();
+        terminal.set_detected_state(Some(Agent::Letta), AgentState::Idle);
+        terminal
+            .set_agent_session_ref(
+                "zynk:letta".into(),
+                "letta".into(),
+                crate::agent_resume::AgentSessionRef::id("initial"),
+                Some(20),
+            )
+            .unwrap();
+        for (offset, reason, value, argv) in [
+            (
+                1,
+                "new",
+                "conv-new",
+                vec!["letta", "--conversation", "conv-new"],
+            ),
+            (
+                2,
+                "resume",
+                "conv-resumed",
+                vec!["letta", "--conversation", "conv-resumed"],
+            ),
+            (
+                3,
+                "new",
+                "default:agent-one",
+                vec!["letta", "--conversation", "default", "--agent", "agent-one"],
+            ),
+            (
+                4,
+                "resume",
+                "default:agent-two",
+                vec!["letta", "--conversation", "default", "--agent", "agent-two"],
+            ),
+        ] {
+            let session = crate::agent_resume::AgentSessionRef::id(value).unwrap();
+            let mutation = terminal
+                .set_agent_session_ref_for_session_start(
+                    "zynk:letta".into(),
+                    "letta".into(),
+                    Some(session.clone()),
+                    Some(20 + offset),
+                    Some(reason.into()),
+                )
+                .expect("same running Letta owner changed its selector");
+            assert!(mutation.session_ref_changed);
+            assert_eq!(
+                terminal
+                    .persisted_agent_session
+                    .as_ref()
+                    .unwrap()
+                    .session_ref,
+                session
+            );
+            assert_eq!(
+                crate::agent_resume::plan("zynk:letta", "letta", &session, None)
+                    .unwrap()
+                    .argv,
+                argv
+            );
+            assert!(terminal.hook_authority.is_none());
+            assert!(
+                terminal.hook_identity.is_none(),
+                "receipt classification is unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn a2_letta_session_switch_keeps_stale_reason_and_foreign_owner_fences() {
+        for (reason, sequence) in [
+            (None, 21),
+            (Some("startup"), 21),
+            (Some("new"), 19),
+            (Some("resume"), 20),
+        ] {
+            let mut terminal = test_terminal();
+            terminal.set_detected_state(Some(Agent::Letta), AgentState::Idle);
+            terminal
+                .set_agent_session_ref(
+                    "zynk:letta".into(),
+                    "letta".into(),
+                    crate::agent_resume::AgentSessionRef::id("initial"),
+                    Some(20),
+                )
+                .unwrap();
+            let before = terminal.current_session_identity_for_persistence();
+            assert!(
+                terminal
+                    .set_agent_session_ref_for_session_start(
+                        "zynk:letta".into(),
+                        "letta".into(),
+                        crate::agent_resume::AgentSessionRef::id("replacement"),
+                        Some(sequence),
+                        reason.map(str::to_owned),
+                    )
+                    .is_none(),
+                "{reason:?}/{sequence}"
+            );
+            assert_eq!(terminal.current_session_identity_for_persistence(), before);
+            assert_eq!(terminal.hook_report_sequences["zynk:letta"], 20);
+        }
+        for reason in ["new", "resume"] {
+            let mut terminal = test_terminal();
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "zynk:claude".into(),
+                agent: "claude".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("foreign").unwrap(),
+            });
+            terminal.set_detected_state(Some(Agent::Letta), AgentState::Idle);
+            let before = terminal.current_session_identity_for_persistence();
+            assert!(terminal
+                .set_agent_session_ref_for_session_start(
+                    "zynk:letta".into(),
+                    "letta".into(),
+                    crate::agent_resume::AgentSessionRef::id("replacement"),
+                    Some(21),
+                    Some(reason.into()),
+                )
+                .is_none());
+            assert_eq!(terminal.current_session_identity_for_persistence(), before);
+            assert!(!terminal.hook_report_sequences.contains_key("zynk:letta"));
+        }
     }
 
     #[test]

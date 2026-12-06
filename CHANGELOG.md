@@ -79,6 +79,8 @@
   retry. Original bytes and metadata are rechecked, but arbitrary external editors are not atomic
   compare-and-swap participants. The empty lock files remain in place. A crash can leave an orphan
   temporary; no cleanup sweep or multi-file transaction is implied.
+- Repeated Letta SessionStart reports can update that same running owner's new/resumed
+  selector without changing receipt admission, principal fences or known-binary resume argv.
 - OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
   options and comments. An absent `cli.json` stays absent for OpenCode's first-start migration;
   installation reports when a V2 start and reinstall are needed. Uninstall preserves a CLI config

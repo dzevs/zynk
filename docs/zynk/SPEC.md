@@ -1211,6 +1211,9 @@ ignored. Darwin uses only the existing pane-descendant helper with 500/1500 ms p
 reports directly over the Unix socket, without resolving a zynk executable. No shipped receipt is emitted and no new receipt-capable or lifecycle
 class is installed: a fresh session may identify its pane for whoami/who and save/restore, while
 receipt admission remains `receiver_identity_unverified` and stored delivery remains submitted.
+One running Letta owner can report a new or resumed selector again; same-owner replacement
+keeps the existing principal, replay-sequence, foreign-owner and duplicate-session fences,
+and resume still reconstructs only the known Letta binary's argv.
 
 ### Worktree removal retry
 

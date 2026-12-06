@@ -9948,3 +9948,15 @@ a new selection/reconnect starts a fresh context. Sustained failure/recovery,
 both OSes. The overflow case is red on 1bb75cf, with the below-cap tombstone
 control passing. Asset version, helper/transport bounds and receipt classes
 remain unchanged.
+
+A2 Gate-3 R3 / AUD-A2-002 (IMPLEMENTED / PENDING REVIEW): official Letta Code
+f724265d5b902a7ac9ce0f65f716153f62dcf807 calls SessionStart on initial load
+and again when its in-process conversation jump changes the selector
+(AppCoordinator.tsx:1043, use-conversation-switching.ts:414, hooks/index.ts:309).
+Thus the conditional is reachable. The existing same-owner replacement
+allowlist now accepts only Letta new/resume; all principal, sequence, foreign
+owner and duplicate-session fences remain. Classification and the shipped
+version-1 asset do not change. A real installed hook switches both conversation
+and default-agent selectors in the same owned process, then cold restore proves
+the known binary argv. Stale/foreign/duplicate controls remain, and the positive
+unit/real cases are red on 1bb75cf on both OSes.
