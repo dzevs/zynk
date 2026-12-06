@@ -9867,3 +9867,13 @@ rows, within the socket namespace and only for historically anchored rows. No
 label fallback, DB migration/rewrite, receipt or body contract changes. Real
 two-Pi handoff and cold-restore/manual-resume cases are red on 1bb75cf on both
 native targets; complete-session, legacy, peer and namespace controls remain.
+
+A2 Gate-3 R3 / WARDEN-A2-003 (IMPLEMENTED / PENDING REVIEW): persistence returns
+the actual save outcome without changing the A1 replace/history/error order.
+App retains an immutable pre-removal snapshot/history job on failure and uses
+the existing 250 ms writer reschedule interval to retry it, also at shutdown.
+A successful write releases the job, while the preserved-checkpoint fence stays;
+a genuine newer mutation supersedes both. Writer completion is observed before
+another writer can start, and no failed checkpoint is recaptured after removal.
+Real filesystem failures before replacement and in history publication cover
+recovery, shutdown and explicit-newer-mutation precedence. No schema change.

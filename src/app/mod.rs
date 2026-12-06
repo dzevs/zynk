@@ -159,8 +159,9 @@ pub struct App {
     pub(crate) selection_autoscroll_deadline: Option<Instant>,
     pub(crate) selection_highlight_clear_deadline: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
-    pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    pub(crate) session_save_thread: Option<std::thread::JoinHandle<session::SessionSaveCompletion>>,
     pane_exit_checkpoint_pending: bool,
+    pane_exit_checkpoint_job: Option<std::sync::Arc<session::SessionSaveJob>>,
     pub(crate) detached_process_children: Vec<std::process::Child>,
     tab_bar_status_generation: u64,
     tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
@@ -849,6 +850,7 @@ impl App {
             session_save_deadline: None,
             session_save_thread: None,
             pane_exit_checkpoint_pending: false,
+            pane_exit_checkpoint_job: None,
             detached_process_children: Vec::new(),
             tab_bar_status_generation: 0,
             tab_bar_datetimes: Vec::new(),
@@ -6822,6 +6824,10 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         app.session_save_thread = Some(std::thread::spawn(move || {
             let _ = release_rx.recv();
+            session::SessionSaveCompletion {
+                checkpoint: false,
+                saved: true,
+            }
         }));
 
         app.start_background_session_save();
@@ -6843,6 +6849,10 @@ mod tests {
         app.session_save_thread = Some(std::thread::spawn(move || {
             let _ = release_rx.recv();
             done_tx.send(()).unwrap();
+            session::SessionSaveCompletion {
+                checkpoint: false,
+                saved: true,
+            }
         }));
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
@@ -6871,7 +6881,10 @@ mod tests {
         app.no_session = true;
         assert!(app.session_save_thread.is_none());
 
-        app.session_save_thread = Some(std::thread::spawn(|| {}));
+        app.session_save_thread = Some(std::thread::spawn(|| session::SessionSaveCompletion {
+            checkpoint: false,
+            saved: true,
+        }));
         app.save_session_now();
 
         assert!(app.session_save_thread.is_none());

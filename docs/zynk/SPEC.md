@@ -553,7 +553,10 @@ statuses retain ordinary close behavior. An automatic
 replacement, later exit bookkeeping in the same burst, and subsequent saves or shutdown cannot
 overwrite the first checkpoint without a newer user mutation; a later explicit close still wins.
 Background writers remain serialized, and a synchronous save joins the older writer before writing
-the current snapshot. No global signal handler is added.
+the current snapshot. A failed pre-removal checkpoint retains its captured snapshot and history;
+the existing 250 ms writer retry schedule retries that same job, including at shutdown, until it
+succeeds or a genuine newer mutation supersedes it. A durability error after replacement remains
+an error, not a rollback claim. No global signal handler is added.
 New history captures add an optional `layout_fingerprint`, SHA-256 of deterministic structural
 session JSON with sorted object keys and set entries, computed from the same captured snapshot
 paired with that history. Restore ignores a newly tagged mismatch with a diagnostic, without

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::{App, SESSION_SAVE_DEBOUNCE};
 
-enum SessionSaveJob {
+pub(super) enum SessionSaveJob {
     Clear,
     Save {
         snapshot: crate::persist::SessionSnapshot,
@@ -12,10 +12,18 @@ enum SessionSaveJob {
     },
 }
 
+pub(crate) struct SessionSaveCompletion {
+    pub(super) checkpoint: bool,
+    pub(super) saved: bool,
+}
+
+const SESSION_SAVE_RETRY: Duration = Duration::from_millis(250);
+
 impl App {
     pub(super) fn schedule_session_save(&mut self) {
         if !self.no_session {
             self.pane_exit_checkpoint_pending = false;
+            self.pane_exit_checkpoint_job = None;
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
@@ -33,10 +41,42 @@ impl App {
             .as_ref()
             .is_some_and(std::thread::JoinHandle::is_finished)
         {
-            if let Some(thread) = self.session_save_thread.take() {
-                let _ = thread.join();
+            self.join_session_save();
+        }
+    }
+
+    fn join_session_save(&mut self) {
+        if let Some(thread) = self.session_save_thread.take() {
+            match thread.join() {
+                Ok(completion) => self.finish_session_save(completion),
+                Err(_) => {
+                    tracing::warn!("session save worker panicked");
+                    if self.pane_exit_checkpoint_job.is_some() {
+                        self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
+                    }
+                }
             }
         }
+    }
+
+    fn finish_session_save(&mut self, completion: SessionSaveCompletion) {
+        if completion.checkpoint && self.pane_exit_checkpoint_job.is_some() {
+            if completion.saved {
+                self.pane_exit_checkpoint_job = None;
+                self.session_save_deadline = None;
+            } else {
+                self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
+            }
+        }
+    }
+
+    fn next_session_save_job(&mut self) -> Option<(std::sync::Arc<SessionSaveJob>, bool)> {
+        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+            return self.pane_exit_checkpoint_job.clone().map(|job| (job, true));
+        }
+        self.pane_exit_checkpoint_pending = false;
+        self.pane_exit_checkpoint_job = None;
+        Some((std::sync::Arc::new(self.capture_session_save_job()), false))
     }
 
     fn capture_session_save_job(&self) -> SessionSaveJob {
@@ -71,47 +111,51 @@ impl App {
         }
 
         self.reap_finished_session_save();
-        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
-            self.session_save_deadline = None;
-            return;
-        }
         if self.session_save_thread.is_some() {
-            self.session_save_deadline = Some(Instant::now() + Duration::from_millis(250));
+            self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
             return;
         }
 
-        let job = self.capture_session_save_job();
-        self.pane_exit_checkpoint_pending = false;
-        self.session_save_deadline = None;
+        let Some((job, checkpoint)) = self.next_session_save_job() else {
+            self.session_save_deadline = None;
+            return;
+        };
+        let fallback = job.clone();
+        self.session_save_deadline = checkpoint.then(|| Instant::now() + SESSION_SAVE_RETRY);
         match std::thread::Builder::new()
             .name("zynk-session-save".into())
-            .spawn(move || run_session_save_job(job))
-        {
+            .spawn(move || SessionSaveCompletion {
+                checkpoint,
+                saved: run_session_save_job(&job),
+            }) {
             Ok(thread) => self.session_save_thread = Some(thread),
             Err(err) => {
                 tracing::warn!(err = %err, "failed to spawn session save thread; saving inline");
-                run_session_save_job(self.capture_session_save_job());
+                self.finish_session_save(SessionSaveCompletion {
+                    checkpoint,
+                    saved: run_session_save_job(&fallback),
+                });
             }
         }
     }
 
     pub(crate) fn save_session_now(&mut self) {
-        if let Some(thread) = self.session_save_thread.take() {
-            let _ = thread.join();
-        }
+        self.join_session_save();
 
         if self.no_session {
             self.session_save_deadline = None;
             return;
         }
 
-        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+        let Some((job, checkpoint)) = self.next_session_save_job() else {
             self.session_save_deadline = None;
             return;
-        }
-        run_session_save_job(self.capture_session_save_job());
-        self.pane_exit_checkpoint_pending = false;
+        };
         self.session_save_deadline = None;
+        self.finish_session_save(SessionSaveCompletion {
+            checkpoint,
+            saved: run_session_save_job(&job),
+        });
     }
 
     pub(crate) fn checkpoint_internal_pane_exit(
@@ -136,24 +180,32 @@ impl App {
         if self.no_session || (self.pane_exit_checkpoint_pending && !self.state.session_dirty) {
             return;
         }
-        self.save_session_now();
+        self.join_session_save();
+        self.pane_exit_checkpoint_job = Some(std::sync::Arc::new(self.capture_session_save_job()));
         self.pane_exit_checkpoint_pending = true;
         self.state.session_dirty = false;
+        self.save_session_now();
     }
 
     pub(crate) fn finish_checkpointed_pane_exit(&mut self) {
         if self.pane_exit_checkpoint_pending {
             self.state.session_dirty = false;
-            self.session_save_deadline = None;
+            self.session_save_deadline = self
+                .pane_exit_checkpoint_job
+                .as_ref()
+                .map(|_| Instant::now() + SESSION_SAVE_RETRY);
         }
     }
 }
 
-fn run_session_save_job(job: SessionSaveJob) {
+fn run_session_save_job(job: &SessionSaveJob) -> bool {
     match job {
-        SessionSaveJob::Clear => crate::persist::clear(),
+        SessionSaveJob::Clear => {
+            crate::persist::clear();
+            true
+        }
         SessionSaveJob::Save { snapshot, history } => {
-            crate::persist::save(&snapshot, history.as_ref());
+            crate::persist::save(snapshot, history.as_ref()).is_ok()
         }
     }
 }
@@ -258,6 +310,96 @@ mod tests {
     }
 
     #[test]
+    fn a2_failed_exit_checkpoint_retries_the_pre_removal_snapshot() {
+        assert_failed_checkpoint_recovers(false, false);
+    }
+
+    #[test]
+    fn a2_failed_exit_checkpoint_retries_its_captured_history() {
+        assert_failed_checkpoint_recovers(true, false);
+    }
+
+    #[test]
+    fn a2_failed_exit_checkpoint_is_retried_at_shutdown() {
+        assert_failed_checkpoint_recovers(false, true);
+    }
+
+    fn assert_failed_checkpoint_recovers(history_failure: bool, shutdown: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("pre-removal");
+        app.persist_pane_history = true;
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        let SessionSaveJob::Save { snapshot, history } = app.capture_session_save_job() else {
+            panic!("expected a populated session");
+        };
+        let expected = serde_json::to_value(snapshot).unwrap();
+        let expected_history = serde_json::to_value(history.unwrap()).unwrap();
+        let directory = crate::session::data_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let blocked = directory.join(if history_failure {
+            "session-history.json"
+        } else {
+            "session.json"
+        });
+        std::fs::create_dir(&blocked).unwrap();
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        assert_eq!(app.state.workspaces[0].tabs[0].panes.len(), 1);
+        std::fs::remove_dir(blocked).unwrap();
+        if !shutdown {
+            let retry = app
+                .session_save_deadline
+                .expect("failed checkpoint needs a bounded retry deadline");
+            assert!(retry <= Instant::now() + Duration::from_millis(250));
+            app.start_background_session_save();
+        }
+        app.save_session_now();
+        assert_eq!(
+            serde_json::to_value(crate::persist::load().expect("pre-removal checkpoint was lost"))
+                .unwrap(),
+            expected
+        );
+        let history: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("session-history.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            history, expected_history,
+            "retry recaptured history after pane removal"
+        );
+        assert!(app.session_save_deadline.is_none());
+        assert!(app.session_save_thread.is_none());
+    }
+
+    #[test]
+    fn a2_failed_exit_checkpoint_yields_only_to_a_newer_mutation() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("older");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        let directory = crate::session::data_dir();
+        std::fs::create_dir_all(directory.join("session.json")).unwrap();
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        std::fs::remove_dir(directory.join("session.json")).unwrap();
+        app.state.workspaces[0].custom_name = Some("newer".into());
+        app.state.mark_session_dirty();
+        app.sync_session_save_schedule();
+        app.save_session_now();
+        let saved = crate::persist::load().unwrap();
+        assert_eq!(saved.workspaces[0].custom_name.as_deref(), Some("newer"));
+        assert_eq!(saved.workspaces[0].tabs[0].panes.len(), 1);
+    }
+
+    #[test]
     fn a2_checkpoint_keeps_single_agent_resume_intent_before_exit_bookkeeping() {
         assert_agent_exit_checkpoint(false);
     }
@@ -357,8 +499,12 @@ mod tests {
         let (finished, complete) = std::sync::mpsc::channel();
         app.session_save_thread = Some(std::thread::spawn(move || {
             held.recv().unwrap();
-            run_session_save_job(older);
+            let saved = run_session_save_job(&older);
             finished.send(()).unwrap();
+            SessionSaveCompletion {
+                checkpoint: false,
+                saved,
+            }
         }));
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
