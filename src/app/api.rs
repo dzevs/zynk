@@ -273,7 +273,7 @@ impl App {
                 self.emit_terminal_or_system_agent_notifications(std::slice::from_ref(&update));
             }
             if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
-                && self.respawn_shell_for_launch_pane(*pane_id)
+                && self.respawn_shell_for_launch_pane(*pane_id, checkpointed_pane_exit)
             {
                 self.overlay_panes.remove(pane_id);
                 self.render_dirty.request_generic();
@@ -611,7 +611,11 @@ impl App {
         }
     }
 
-    fn respawn_shell_for_launch_pane(&mut self, pane_id: crate::layout::PaneId) -> bool {
+    fn respawn_shell_for_launch_pane(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+        checkpointed: bool,
+    ) -> bool {
         let Some((ws_idx, pane_state)) = self.find_pane(pane_id) else {
             return false;
         };
@@ -662,7 +666,11 @@ impl App {
             terminal.clear_agent_runtime_identity_after_respawn();
         }
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
-        self.schedule_session_save();
+        if checkpointed {
+            self.finish_checkpointed_pane_exit();
+        } else {
+            self.schedule_session_save();
+        }
         true
     }
 

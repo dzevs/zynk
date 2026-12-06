@@ -7913,15 +7913,25 @@ mod tests {
 
     #[test]
     fn a2_headless_checkpoint_keeps_single_agent_resume_intent() {
-        assert_headless_agent_exit_checkpoint(false);
+        assert_headless_agent_exit_checkpoint(false, false);
     }
 
     #[test]
     fn a2_headless_checkpoint_keeps_shell_then_agent_burst() {
-        assert_headless_agent_exit_checkpoint(true);
+        assert_headless_agent_exit_checkpoint(true, false);
     }
 
-    fn assert_headless_agent_exit_checkpoint(burst: bool) {
+    #[tokio::test]
+    async fn a2_headless_launch_respawn_keeps_checkpoint_on_shutdown() {
+        assert_headless_agent_exit_checkpoint(false, true);
+    }
+
+    #[tokio::test]
+    async fn a2_headless_launch_respawn_keeps_checkpoint_after_a_then_b_and_delayed_save() {
+        assert_headless_agent_exit_checkpoint(true, true);
+    }
+
+    fn assert_headless_agent_exit_checkpoint(burst: bool, respawn: bool) {
         let _lock = crate::config::test_config_env_lock().lock().unwrap();
         let root = tempfile::tempdir().unwrap();
         struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -7971,6 +7981,31 @@ mod tests {
             )
             .unwrap(),
         });
+        if respawn {
+            terminal.launch_argv = Some(vec!["codex".into(), "--no-daemon".into()]);
+            terminal.respawn_shell_on_exit = true;
+            if burst {
+                let id = server.app.state.workspaces[0].tabs[0].panes[&first]
+                    .attached_terminal_id
+                    .clone();
+                let first_terminal = server.app.state.terminals.get_mut(&id).unwrap();
+                first_terminal
+                    .restore_managed_agent("kept-first-agent".into(), crate::detect::Agent::Codex);
+                first_terminal.seed_restored_agent_presentation(crate::detect::Agent::Codex);
+                first_terminal.launch_argv = Some(vec!["codex".into(), "--no-daemon".into()]);
+                first_terminal.respawn_shell_on_exit = true;
+                first_terminal.set_persisted_agent_session(
+                    crate::agent_resume::PersistedAgentSession {
+                        source: "zynk:codex".into(),
+                        agent: "codex".into(),
+                        session_ref: crate::agent_resume::AgentSessionRef::id(
+                            "22222222-2222-4222-8222-222222222222",
+                        )
+                        .unwrap(),
+                    },
+                );
+            }
+        }
         if burst {
             server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
                 pane_id: first,
@@ -7981,10 +8016,33 @@ mod tests {
             pane_id: agent_pane,
             exit_reason: crate::platform::ChildExitReason::Interrupted,
         });
+        if respawn && burst {
+            server.app.sync_session_save_schedule();
+            server.app.start_background_session_save();
+        }
         server.app.save_session_now();
         let snapshot = crate::persist::load().unwrap();
+        let no_dead_authority = !respawn
+            || server.app.state.terminals.values().all(|terminal| {
+                terminal.hook_authority.is_none()
+                    && terminal.hook_identity.is_none()
+                    && terminal.persisted_agent_session.is_none()
+            });
+        shutdown_test_runtimes(&mut server);
+        assert!(
+            no_dead_authority,
+            "headless shell respawn retained dead identity"
+        );
         let panes = &snapshot.workspaces[0].tabs[0].panes;
         assert_eq!(panes.len(), if burst { 2 } else { 1 });
+        if respawn && burst {
+            assert!(
+                panes
+                    .values()
+                    .any(|pane| pane.agent_name.as_deref() == Some("kept-first-agent")),
+                "the second respawn replaced the first pre-removal checkpoint"
+            );
+        }
         let agent = panes
             .values()
             .find(|pane| pane.agent_name.as_deref() == Some("kept-agent"))

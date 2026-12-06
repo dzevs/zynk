@@ -9877,3 +9877,12 @@ a genuine newer mutation supersedes both. Writer completion is observed before
 another writer can start, and no failed checkpoint is recaptured after removal.
 Real filesystem failures before replacement and in history publication cover
 recovery, shutdown and explicit-newer-mutation precedence. No schema change.
+
+A2 Gate-3 R3 / WARDEN-A2-004 (IMPLEMENTED / PENDING REVIEW): the interrupted
+launch-pane respawn early-return finishes checkpointed exit bookkeeping rather
+than scheduling a newer user save. Shell spawn and automatic focus still happen,
+and the dead hook/session/managed runtime identity is still cleared. Ordinary
+known Exited handling and explicit mutation/close precedence are unchanged.
+Automatic default-workspace creation also carries a retained failed checkpoint
+job through its save scheduling. App and headless single/burst regressions are
+red on 1bb75cf, covering focus, delayed save, shutdown and no dead live authority.

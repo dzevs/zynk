@@ -549,8 +549,8 @@ Session and history remain separate files, not an atomic multi-file transaction.
 Before exit bookkeeping clears a signal-interrupted pane's managed name or resume intent, save
 its preceding session layout after joining any older writer. Imported PTYs have no child wait
 status, so their exit conservatively receives the same checkpoint treatment. Normal known exit
-statuses retain ordinary close behavior. An automatic
-replacement, later exit bookkeeping in the same burst, and subsequent saves or shutdown cannot
+statuses retain ordinary close behavior. An automatic replacement or interrupted launch-pane
+shell respawn (including its focus bookkeeping), later exit bookkeeping in the same burst, and subsequent saves or shutdown cannot
 overwrite the first checkpoint without a newer user mutation; a later explicit close still wins.
 Background writers remain serialized, and a synchronous save joins the older writer before writing
 the current snapshot. A failed pre-removal checkpoint retains its captured snapshot and history;

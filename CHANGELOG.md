@@ -40,6 +40,8 @@
   a newer user mutation or explicit close still wins. Session writers remain serialized.
   Failed checkpoints retain and retry the exact pre-removal snapshot and history rather than
   marking unsaved state as saved; shutdown retries the retained job too.
+  Automatic shell respawn clears dead live identity without cancelling that checkpoint through
+  its save or focus bookkeeping.
 - Failed session restores keep non-running panes with their saved directory, label and session
   intent instead of substituting HOME or deleting the layout. The pane and `pane.get` expose the
   restore cause; deferred failures stop automatic retries and grant no readiness or receipt authority.

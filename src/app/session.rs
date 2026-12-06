@@ -487,6 +487,129 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a2_launch_respawn_keeps_single_checkpoint_through_focus_and_shutdown() {
+        assert_launch_respawn_checkpoint(false);
+    }
+
+    #[tokio::test]
+    async fn a2_failed_checkpoint_survives_an_automatic_default_workspace() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("failed-before-default");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let path = crate::session::data_dir().join("session.json");
+        std::fs::create_dir_all(&path).unwrap();
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        assert!(app.ensure_default_workspace());
+        std::fs::remove_dir(path).unwrap();
+        app.save_session_now();
+        let saved = crate::persist::load();
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        assert_eq!(
+            saved.unwrap().workspaces[0].custom_name.as_deref(),
+            Some("failed-before-default")
+        );
+    }
+
+    #[tokio::test]
+    async fn a2_launch_respawn_keeps_first_checkpoint_through_a_then_b_and_delayed_save() {
+        assert_launch_respawn_checkpoint(true);
+    }
+
+    fn assert_launch_respawn_checkpoint(burst: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("imported-launch");
+        let first = app.state.workspaces[0].tabs[0].root_pane;
+        let mut launch_panes = vec![first];
+        if burst {
+            launch_panes
+                .push(app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal));
+        }
+        let mut other = crate::workspace::Workspace::test_new("focused-neighbor");
+        other.identity_cwd = env.root.path().canonicalize().unwrap();
+        app.state.workspaces.push(other);
+        app.state.active = Some(1);
+        app.state.ensure_test_terminals();
+        for (index, pane) in launch_panes.iter().enumerate() {
+            let id = app.state.workspaces[0].tabs[0].panes[pane]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&id).unwrap();
+            terminal.restore_managed_agent(format!("launch-{index}"), crate::detect::Agent::Pi);
+            terminal.seed_restored_agent_presentation(crate::detect::Agent::Pi);
+            terminal.launch_argv = Some(vec![
+                "pi".into(),
+                "--session".into(),
+                format!("launch-session-{index}"),
+            ]);
+            terminal.respawn_shell_on_exit = true;
+            let session =
+                crate::agent_resume::AgentSessionRef::id(format!("launch-session-{index}"))
+                    .unwrap();
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "zynk:pi".into(),
+                agent: "pi".into(),
+                session_ref: session.clone(),
+            });
+            terminal.set_hook_authority_with_session_ref(
+                "zynk:pi".into(),
+                "pi".into(),
+                crate::detect::AgentState::Idle,
+                None,
+                Some(session),
+                Some(1),
+            );
+            assert!(terminal.hook_authority.is_some());
+        }
+        let SessionSaveJob::Save { snapshot, .. } = app.capture_session_save_job() else {
+            panic!("expected session");
+        };
+        let expected = serde_json::to_value(snapshot).unwrap();
+        for pane_id in &launch_panes {
+            app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                pane_id: *pane_id,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+            assert!(
+                app.find_pane(*pane_id).is_some(),
+                "launch pane must respawn its shell"
+            );
+        }
+        if burst {
+            app.sync_session_save_schedule();
+            app.start_background_session_save();
+        }
+        app.save_session_now();
+        let actual = crate::persist::load().map(|snapshot| serde_json::to_value(snapshot).unwrap());
+        let no_dead_authority = launch_panes.iter().all(|pane| {
+            let id = &app.state.workspaces[0].tabs[0].panes[pane].attached_terminal_id;
+            let terminal = &app.state.terminals[id];
+            terminal.hook_authority.is_none()
+                && terminal.hook_identity.is_none()
+                && terminal.persisted_agent_session.is_none()
+                && !terminal.respawn_shell_on_exit
+        });
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        assert!(
+            no_dead_authority,
+            "a shell respawn retained dead live identity"
+        );
+        assert_eq!(
+            actual,
+            Some(expected),
+            "automatic focus or respawn superseded the checkpoint"
+        );
+    }
+
     #[test]
     fn newer_session_save_finishes_after_the_held_older_writer() {
         let _lock = crate::config::test_config_env_lock().lock().unwrap();

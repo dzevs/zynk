@@ -1276,12 +1276,15 @@ impl App {
         );
         let cwd = self.resolve_new_terminal_cwd(None);
         let preserve_checkpoint = self.pane_exit_checkpoint_pending && !self.state.session_dirty;
-        match self.create_workspace_with_options(cwd, true) {
+        let checkpoint_job = self.pane_exit_checkpoint_job.clone();
+        let created = self.create_workspace_with_options(cwd, true);
+        if preserve_checkpoint {
+            self.pane_exit_checkpoint_pending = true;
+            self.pane_exit_checkpoint_job = checkpoint_job;
+            self.finish_checkpointed_pane_exit();
+        }
+        match created {
             Ok(_) => {
-                if preserve_checkpoint {
-                    self.pane_exit_checkpoint_pending = true;
-                    self.finish_checkpointed_pane_exit();
-                }
                 if preserve_mode {
                     self.state.mode = previous_mode;
                 }
