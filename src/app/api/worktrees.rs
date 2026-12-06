@@ -724,6 +724,57 @@ mod tests {
     }
 
     #[test]
+    fn a2_worktree_read_ignores_unrelated_workspace_cwd_changes() {
+        let repo = create_committed_repo("a2-read-unrelated-cwd");
+        let unrelated = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unrelated.path().join("before")).unwrap();
+        std::fs::create_dir(unrelated.path().join("after")).unwrap();
+        for list in [false, true] {
+            let mut app = app_with_parent(&repo);
+            let mut other = Workspace::test_new("unrelated");
+            other.identity_cwd = unrelated.path().join("before");
+            let other_terminal = other.tabs[0].panes[&other.tabs[0].root_pane]
+                .attached_terminal_id
+                .clone();
+            app.state.workspaces.push(other);
+            app.state.ensure_test_terminals();
+            let response = if list {
+                let (send, receive) = response_channel();
+                let id = app.state.workspaces[0].id.clone();
+                assert!(app.handle_deferred_worktree_api_request(
+                    Request {
+                        id: "a2-read-unrelated".into(),
+                        method: crate::api::schema::Method::WorktreeList(
+                            crate::api::schema::WorktreeListParams {
+                                workspace_id: Some(id),
+                                ..Default::default()
+                            }
+                        ),
+                    },
+                    send
+                ));
+                receive
+            } else {
+                start_source_checkout_read(&mut app, &repo)
+            };
+            let finished = wait_for_app_event(&mut app);
+            app.state.workspaces[1].identity_cwd = unrelated.path().join("after");
+            app.state.terminals.get_mut(&other_terminal).unwrap().cwd =
+                unrelated.path().join("after");
+            app.handle_internal_event(finished);
+            let response = response.recv().unwrap();
+            let success: SuccessResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|error| panic!("list={list}: {error}: {response}"));
+            assert!(matches!(
+                success.result,
+                ResponseResult::WorktreeList { .. } | ResponseResult::WorktreeOpened { .. }
+            ));
+            assert_eq!(app.worktree_read_slots.available_permits(), 8);
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn a2_worktree_read_rejects_closed_replaced_or_changed_sources() {
         let repo = create_committed_repo("a2-read-stale");
         let facts = |app: &App| {

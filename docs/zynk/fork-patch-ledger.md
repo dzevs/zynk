@@ -9786,3 +9786,10 @@ A2 Gate-2 R2 / D19 loose-ref directory correction (IMPLEMENTED / PENDING
 VERIFICATION): an opened loose-ref directory counts as absent, permitting the
 packed-refs lookup used by Git and the base. Oversized, empty, invalid, denied
 or broken-symlink loose refs still refuse fallback; the exact read cap is kept.
+
+A2 Gate-2 R2 / D16 discovery provenance (IMPLEMENTED / PENDING VERIFICATION):
+compare stable workspace IDs, membership and Git-space inputs at asynchronous
+completion, plus the source workspace's identity cwd only. A shell cd in an
+unrelated workspace no longer invalidates list/open. Source replacement, removal,
+cwd change and membership/cache changes still refuse; stable-ID reordering and
+bounded read admission retain their existing coverage and behavior.

@@ -519,7 +519,16 @@ impl App {
                 let current = self.worktree_read_inputs();
                 if current.len() != result.workspaces.len()
                     || current.iter().any(|input| {
-                        result.workspaces.iter().find(|old| old.id == input.id) != Some(input)
+                        result
+                            .workspaces
+                            .iter()
+                            .find(|old| old.id == input.id)
+                            .is_none_or(|old| {
+                                old.membership != input.membership
+                                    || old.git_space != input.git_space
+                                    || (data.source_workspace_id.as_ref() == Some(&input.id)
+                                        && old.cwd != input.cwd)
+                            })
                     })
                 {
                     encode_error(
