@@ -1495,6 +1495,54 @@ command = ["sh", "-c", "printf started > {}"]
     }
 
     #[test]
+    fn a2_plugin_startup_panic_finishes_and_releases_its_slot() {
+        assert_plugin_worker_panic(true);
+    }
+
+    #[test]
+    fn a2_plugin_action_panic_finishes_and_releases_its_slot() {
+        assert_plugin_worker_panic(false);
+    }
+
+    fn assert_plugin_worker_panic(startup: bool) {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest_content(root.path(), "id = \"example.panic\"\nname = \"Panic\"\nversion = \"0.1.0\"\nmin_zynk_version = \"0.6.10\"\nplatforms = [\"linux\", \"macos\"]\n");
+        let plugin = load_plugin_manifest(root.path().to_str().unwrap(), true).unwrap();
+        let mut app = test_app();
+        let context = app.current_plugin_context("plugin.startup");
+        crate::thread_spawn::test_hook::panic_next_worker(root.path());
+        app.start_plugin_command(
+            &plugin,
+            None,
+            startup.then(|| "startup".into()),
+            ["/bin/sh", "-c", "printf executed > started"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            &context,
+            None,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.state.plugin_commands_in_flight > 0 && std::time::Instant::now() < deadline {
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            app.state.plugin_commands_in_flight, 0,
+            "panicked worker retained its slot"
+        );
+        let log = &app.state.plugin_command_logs[0];
+        assert_eq!(log.status, crate::api::schema::PluginCommandStatus::Failed);
+        assert!(log.error.as_ref().unwrap().contains("panicked"));
+        assert!(log.finished_unix_ms.is_some());
+        assert!(!root.path().join("started").exists());
+    }
+
+    #[test]
     fn a2_plugin_startup_spawn_failure_returns_a_finished_log_without_a_slot() {
         a2_plugin_command_spawn_refusal(true);
     }

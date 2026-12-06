@@ -724,6 +724,125 @@ mod tests {
     }
 
     #[test]
+    fn a2_worktree_add_panic_completes_and_clears_pending() {
+        assert_worktree_worker_panic(true);
+    }
+
+    #[test]
+    fn a2_worktree_remove_panic_completes_and_clears_pending() {
+        assert_worktree_worker_panic(false);
+    }
+
+    fn assert_worktree_worker_panic(create: bool) {
+        let repo = create_committed_repo("a2-worker-panic");
+        let checkout = tempfile::tempdir().unwrap();
+        let mut app = app_with_parent(&repo);
+        let id = app.state.workspaces[0].id.clone();
+        app.state.workspaces[0].worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
+            key: "owned".into(),
+            label: "owned".into(),
+            repo_root: repo.clone(),
+            checkout_path: repo.clone(),
+            is_linked_worktree: !create,
+        });
+        crate::thread_spawn::test_hook::panic_next_worker(&repo);
+        let (send, receive) = response_channel();
+        let method = if create {
+            crate::api::schema::Method::WorktreeCreate(WorktreeCreateParams {
+                workspace_id: Some(id),
+                branch: Some("panic-fixture".into()),
+                path: Some(checkout.path().join("child").display().to_string()),
+                ..Default::default()
+            })
+        } else {
+            crate::api::schema::Method::WorktreeRemove(WorktreeRemoveParams {
+                workspace_id: id,
+                force: false,
+            })
+        };
+        assert!(app.handle_deferred_worktree_api_request(
+            Request {
+                id: "worker-panic".into(),
+                method
+            },
+            send
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let response = receive.try_recv();
+        let pending = !app.pending_api_worktree_creates.is_empty()
+            || !app.pending_api_worktree_removes.is_empty()
+            || !app.pending_api_worktree_remove_paths.is_empty();
+        std::fs::remove_dir_all(repo).unwrap();
+        assert!(
+            !pending,
+            "panic left the worktree operation pending: {response:?}"
+        );
+        let response: ErrorResponse = serde_json::from_str(&response.unwrap()).unwrap();
+        assert_eq!(
+            response.error.code,
+            if create {
+                "worktree_create_failed"
+            } else {
+                "worktree_remove_failed"
+            }
+        );
+        assert!(response.error.message.contains("panicked"));
+    }
+
+    #[tokio::test]
+    async fn a2_forced_worktree_remove_spawn_refusal_keeps_the_terminal() {
+        let repo = create_committed_repo("a2-force-admission");
+        let mut app = app_with_parent(&repo);
+        let id = app.state.workspaces[0].id.clone();
+        app.state.workspaces[0].worktree_space = Some(crate::workspace::WorktreeSpaceMembership {
+            key: "owned".into(),
+            label: "owned".into(),
+            repo_root: repo.clone(),
+            checkout_path: repo.clone(),
+            is_linked_worktree: true,
+        });
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal = app.state.workspaces[0].tabs[0].panes[&pane]
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal.clone(), runtime);
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        let (send, receive) = response_channel();
+        assert!(app.handle_deferred_worktree_api_request(
+            Request {
+                id: "force-admission".into(),
+                method: crate::api::schema::Method::WorktreeRemove(WorktreeRemoveParams {
+                    workspace_id: id,
+                    force: true
+                }),
+            },
+            send
+        ));
+        let kept = app.terminal_runtimes.get(&terminal).is_some();
+        let open = matches!(
+            input.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+        let response: ErrorResponse = serde_json::from_str(&receive.try_recv().unwrap()).unwrap();
+        assert_eq!(response.error.code, "worktree_remove_failed");
+        assert!(kept && open, "a refused worker must not terminate the pane");
+        assert!(app.pending_api_worktree_removes.is_empty());
+        assert!(app.pending_api_worktree_remove_paths.is_empty());
+    }
+
+    #[test]
     fn a2_worktree_read_ignores_unrelated_workspace_cwd_changes() {
         let repo = create_committed_repo("a2-read-unrelated-cwd");
         let unrelated = tempfile::tempdir().unwrap();

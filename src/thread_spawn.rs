@@ -72,6 +72,24 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod test_hook {
     use std::cell::Cell;
+    static PANICS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn panic_next_worker(root: &std::path::Path) {
+        PANICS.lock().unwrap().push(root.canonicalize().unwrap());
+    }
+
+    pub(crate) fn panic_if_requested(root: &std::path::Path) {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let requested = {
+            let mut paths = PANICS.lock().unwrap();
+            paths
+                .iter()
+                .position(|path| path == &root)
+                .map(|index| paths.remove(index))
+                .is_some()
+        };
+        assert!(!requested, "injected owned worker panic");
+    }
     thread_local! { static FAILURES: Cell<usize> = const { Cell::new(0) }; }
     thread_local! { static ALLOWED: Cell<usize> = const { Cell::new(0) }; }
 

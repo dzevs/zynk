@@ -9793,3 +9793,13 @@ completion, plus the source workspace's identity cwd only. A shell cd in an
 unrelated workspace no longer invalidates list/open. Source replacement, removal,
 cwd change and membership/cache changes still refuse; stable-ID reordering and
 bounded read admission retain their existing coverage and behavior.
+
+A2 Gate-2 R2 / D21 worker failure completion (IMPLEMENTED / PENDING
+VERIFICATION): worktree add/remove and plugin-command workers convert unwinds
+into their normal failure completions, so API callers, pending maps, dialogs,
+logs and in-flight slots are released on the app owner. A forced remove waits
+on an owner admission channel; only a successfully spawned worker allows the
+terminal shutdown, and Git runs after that shutdown. A refused spawn leaves
+the terminal untouched. Panic injection is test-only and keyed to an owned
+fixture root; startup group cleanup, pipe collection bounds and ordinary action
+finish-time semantics are unchanged.

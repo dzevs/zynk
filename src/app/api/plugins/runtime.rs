@@ -127,34 +127,46 @@ impl App {
         };
         let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("zynk-plugin-command", move || {
-            let mut command =
-                crate::plugin_command::command_for_argv_in_dir(&program, &args, &plugin_root);
-            if is_startup {
-                use std::os::unix::process::CommandExt as _;
-                command.process_group(0);
-            }
-            let child = command
-                .envs(env)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-            let (status, stdout, stderr, finished_unix_ms) = match child {
-                Ok(mut child) if is_startup => {
-                    let output = crate::platform::wait_for_plugin_startup(
-                        &mut child,
-                        PLUGIN_STARTUP_TIMEOUT,
-                        PLUGIN_COMMAND_OUTPUT_MAX_BYTES,
-                    );
-                    (
-                        output.status,
-                        format_startup_output(&output.stdout),
-                        format_startup_output(&output.stderr),
-                        current_unix_ms(),
-                    )
+            let output = std::panic::catch_unwind(|| {
+                #[cfg(test)]
+                crate::thread_spawn::test_hook::panic_if_requested(&plugin_root);
+                let mut command =
+                    crate::plugin_command::command_for_argv_in_dir(&program, &args, &plugin_root);
+                if is_startup {
+                    use std::os::unix::process::CommandExt as _;
+                    command.process_group(0);
                 }
-                Ok(child) => finish_ordinary_plugin_child(child),
-                Err(err) => (Err(err), String::new(), String::new(), current_unix_ms()),
-            };
+                let child = command
+                    .envs(env)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn();
+                match child {
+                    Ok(mut child) if is_startup => {
+                        let output = crate::platform::wait_for_plugin_startup(
+                            &mut child,
+                            PLUGIN_STARTUP_TIMEOUT,
+                            PLUGIN_COMMAND_OUTPUT_MAX_BYTES,
+                        );
+                        (
+                            output.status,
+                            format_startup_output(&output.stdout),
+                            format_startup_output(&output.stderr),
+                            current_unix_ms(),
+                        )
+                    }
+                    Ok(child) => finish_ordinary_plugin_child(child),
+                    Err(err) => (Err(err), String::new(), String::new(), current_unix_ms()),
+                }
+            });
+            let (status, stdout, stderr, finished_unix_ms) = output.unwrap_or_else(|_| {
+                (
+                    Err(std::io::Error::other("plugin command worker panicked")),
+                    String::new(),
+                    String::new(),
+                    current_unix_ms(),
+                )
+            });
             let finished = crate::events::AppEvent::PluginCommandFinished {
                 log_id,
                 finished_unix_ms,

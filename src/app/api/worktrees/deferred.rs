@@ -220,26 +220,31 @@ impl App {
             "zynk-worktree-add",
             finished,
             move |mut finished| {
-                // Preserve existing-branch checkout, never silently replace it.
-                finished.result = if let Some(parent_dir) = parent_dir {
-                    std::fs::create_dir_all(&parent_dir)
-                        .map_err(|err| err.to_string())
-                        .and_then(|()| {
-                            crate::worktree::run_worktree_add_command(
-                                &source_checkout_path,
-                                &finished.path,
-                                &branch,
-                                &base,
-                            )
-                        })
-                } else {
-                    crate::worktree::run_worktree_add_command(
-                        &source_checkout_path,
-                        &finished.path,
-                        &branch,
-                        &base,
-                    )
-                };
+                finished.result = std::panic::catch_unwind(|| {
+                    #[cfg(test)]
+                    crate::thread_spawn::test_hook::panic_if_requested(&source_checkout_path);
+                    // Preserve existing-branch checkout, never silently replace it.
+                    if let Some(parent_dir) = parent_dir {
+                        std::fs::create_dir_all(&parent_dir)
+                            .map_err(|err| err.to_string())
+                            .and_then(|()| {
+                                crate::worktree::run_worktree_add_command(
+                                    &source_checkout_path,
+                                    &finished.path,
+                                    &branch,
+                                    &base,
+                                )
+                            })
+                    } else {
+                        crate::worktree::run_worktree_add_command(
+                            &source_checkout_path,
+                            &finished.path,
+                            &branch,
+                            &base,
+                        )
+                    }
+                })
+                .unwrap_or_else(|_| Err("worktree creation worker panicked".into()));
                 let _ = event_tx.blocking_send(AppEvent::WorktreeAddFinished(Box::new(finished)));
             },
         );
@@ -318,10 +323,6 @@ impl App {
             return;
         }
 
-        if Self::should_shutdown_workspace_terminal_runtimes_for_worktree_remove(params.force) {
-            self.shutdown_workspace_terminal_runtimes_for_worktree_remove(ws_idx);
-        }
-
         let operation_id = self.next_api_worktree_operation_id();
         self.pending_api_worktree_removes
             .insert(workspace_internal_id.clone(), operation_id);
@@ -349,23 +350,42 @@ impl App {
             api_request: Some(api_request),
             result: Ok(()),
         };
+        let (admit, admitted) = std::sync::mpsc::channel();
         let spawned = crate::thread_spawn::spawn_named_with(
             "zynk-worktree-remove",
             finished,
             move |mut finished| {
-                finished.result = crate::worktree::run_worktree_remove_command_with_recovery(
-                    &command,
-                    &repo_root,
-                    &finished.path,
-                    finished.forced,
-                );
+                finished.result = std::panic::catch_unwind(|| {
+                    admitted
+                        .recv()
+                        .map_err(|_| "worktree removal admission was dropped".to_owned())?;
+                    #[cfg(test)]
+                    crate::thread_spawn::test_hook::panic_if_requested(&repo_root);
+                    crate::worktree::run_worktree_remove_command_with_recovery(
+                        &command,
+                        &repo_root,
+                        &finished.path,
+                        finished.forced,
+                    )
+                })
+                .unwrap_or_else(|_| Err("worktree removal worker panicked".into()));
                 let _ =
                     event_tx.blocking_send(AppEvent::WorktreeRemoveFinished(Box::new(finished)));
             },
         );
-        if let Err((mut finished, err)) = spawned {
-            finished.result = Err(format!("could not start worktree removal: {err}"));
-            self.handle_api_worktree_remove_finished(finished);
+        match spawned {
+            Ok(()) => {
+                if Self::should_shutdown_workspace_terminal_runtimes_for_worktree_remove(
+                    params.force,
+                ) {
+                    self.shutdown_workspace_terminal_runtimes_for_worktree_remove(ws_idx);
+                }
+                let _ = admit.send(());
+            }
+            Err((mut finished, err)) => {
+                finished.result = Err(format!("could not start worktree removal: {err}"));
+                self.handle_api_worktree_remove_finished(finished);
+            }
         }
     }
 
