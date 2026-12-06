@@ -5,6 +5,28 @@ use super::*;
 const PROMPT: &str = "────────────────────────\n❯\n────────────────────────\n";
 
 #[test]
+fn a2_claude_live_turn_ignores_composer_continuation_text() {
+    for composed in ["  * refactor…", "  ✻ Thinking… (2s · esc to interrupt)"] {
+        let screen = format!(
+            "────────────────────────\n❯ keep this literal\n{composed}\n────────────────────────\n"
+        );
+        let result = osc_explain(Agent::Claude, &screen, "✳ project", "");
+        assert_eq!(result.state, AgentState::Idle, "{screen}: {result:#?}");
+        assert!(!result.visible_working);
+    }
+    assert_eq!(
+        osc_explain(
+            Agent::Claude,
+            &format!("* Thinking…\n{PROMPT}"),
+            "✳ project",
+            ""
+        )
+        .state,
+        AgentState::Working
+    );
+}
+
+#[test]
 fn a2_claude_ffc4e263_live_turn_and_waiting_agents_are_working() {
     for screen in [
         format!("{PROMPT}  ⏵⏵ auto mode on · esc to interrupt\n"),
