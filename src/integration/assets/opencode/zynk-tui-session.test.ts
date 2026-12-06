@@ -428,6 +428,75 @@ test("V1 retains replies received between failed hydration and its retry", async
   expect(states()).not.toContain("blocked");
 });
 
+
+test("R3 V1 journal overflow stays unknown across late stale hydration", async () => {
+  const tui = familyApi();
+  tui.permissions.push({ id: "cancelled", sessionID: "child" });
+  let release!: (result: { data: object }) => void;
+  tui.api.client.session.status = () => new Promise((resolve) => { release = resolve; });
+  await (await loadPlugin()).tui(tui.api);
+  await flushReports();
+  tui.emit("session.status", { sessionID: "root", status: { type: "busy" } });
+  tui.emit("permission.replied", { sessionID: "child", requestID: "cancelled" });
+  tui.emit("session.deleted", { info: { id: "child", parentID: "root" } });
+  for (let index = 0; index < 1100; index++) {
+    tui.emit("session.status", { sessionID: "root", status: { type: "busy" } });
+  }
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  const before = states().length;
+  release({ data: { root: { type: "idle" }, child: { type: "busy" } } });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  expect(states().slice(before).every((state) => state === "unknown")).toBe(true);
+});
+
+test("R3 V1 repeated hydration failures retain reply and delete tombstones", async () => {
+  const tui = familyApi();
+  tui.permissions.push({ id: "cancelled", sessionID: "child" });
+  let fail = true;
+  tui.api.client.session.status = async () => {
+    tui.calls.push("status");
+    if (fail) throw new Error("owned diagnostic unavailable");
+    return { data: { root: { type: "idle" }, child: { type: "busy" } } };
+  };
+  await (await loadPlugin()).tui(tui.api);
+  await flushReports();
+  tui.emit("session.status", { sessionID: "root", status: { type: "busy" } });
+  tui.emit("permission.replied", { sessionID: "child", requestID: "cancelled" });
+  tui.emit("session.deleted", { info: { id: "child", parentID: "root" } });
+  for (let round = 0; round < 2; round++) {
+    for (let index = 0; index < 32; index++) {
+      tui.emit("session.status", { sessionID: "root", status: { type: "busy" } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(states().at(-1)).toBe("working");
+  }
+  expect(tui.calls.filter((call) => call === "status").length).toBeGreaterThanOrEqual(3);
+  fail = false;
+  tui.emit("session.idle", { sessionID: "root" });
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  expect(states().at(-1)).toBe("idle");
+  expect(states()).not.toContain("blocked");
+});
+
+test("R3 V1 bounded journal refuses oversized decision facts and ignores missing data", async () => {
+  const tui = familyApi();
+  let release!: (result: { data: object }) => void;
+  tui.api.client.session.status = () => new Promise((resolve) => { release = resolve; });
+  await (await loadPlugin()).tui(tui.api);
+  await flushReports();
+  for (const receive of tui.listeners.get("session.status") ?? []) {
+    expect(() => receive({ type: "session.status" })).not.toThrow();
+  }
+  tui.emit("session.status", { sessionID: "x".repeat(513), status: { type: "busy" } });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  release({ data: {} });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+});
+
 test("V1 deleted sessions cannot return through a late hydration snapshot", async () => {
   const tui = familyApi();
   let resolveStatus!: (result: { data: Record<string, { type: string }> }) => void;

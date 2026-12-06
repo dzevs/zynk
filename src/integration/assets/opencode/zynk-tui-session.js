@@ -116,6 +116,7 @@ async function tui(api) {
   let context;
   let sequence = Date.now() * 1000;
   let chain = Promise.resolve();
+  const MAX_PENDING_EVENTS = 1024;
 
   function routeID() {
     const route = api.route.current;
@@ -179,6 +180,7 @@ async function tui(api) {
 
   function state(ctx) {
     if (ctx.settled) return "idle";
+    if (ctx.eventsOverflow) return "unknown";
     for (const request of ctx.blockers.values()) {
       if (root(ctx, request.sessionID) === ctx.selected) return "blocked";
     }
@@ -270,6 +272,25 @@ async function tui(api) {
     return part?.type === "tool" && ["completed", "error"].includes(part.state?.status);
   }
 
+  function pendingEvent(event) {
+    const data = event.properties;
+    const part = data.part;
+    const fields = [data.sessionID, data.id, data.requestID, data.info?.id, data.info?.parentID,
+      data.status?.type, data.error?.name, data.tool?.messageID, data.tool?.callID,
+      part?.type, part?.sessionID, part?.messageID, part?.callID, part?.state?.status];
+    if (fields.some((value) => value != null && (typeof value !== "string" || value.length > 512))) return;
+    // Retain decision facts, not arbitrary message bodies, tool arguments or output.
+    return { type: event.type, properties: {
+      sessionID: data.sessionID, id: data.id, requestID: data.requestID,
+      info: data.info && { id: data.info.id, parentID: data.info.parentID },
+      status: data.status && { type: data.status.type },
+      error: data.error && { name: data.error.name },
+      tool: data.tool && { messageID: data.tool.messageID, callID: data.tool.callID },
+      part: part && { type: part.type, sessionID: part.sessionID, messageID: part.messageID,
+        callID: part.callID, state: { status: part.state?.status } },
+    } };
+  }
+
   function apply(ctx, event) {
     const data = event.properties;
     if (!data) return;
@@ -324,7 +345,7 @@ async function tui(api) {
   }
 
   async function hydrate(ctx) {
-    if (!current(ctx) || ctx.loading) return;
+    if (!current(ctx) || ctx.loading || ctx.eventsOverflow) return;
     ctx.loading = true;
     try {
       const [statuses, permissions, questions] = await Promise.all([
@@ -361,7 +382,7 @@ async function tui(api) {
           }
           if (!ctx.deleted.has(request.sessionID)) blockers.set(`${kind}:${request.id}`, request);
         })));
-      if (!current(ctx)) return;
+      if (!current(ctx) || ctx.eventsOverflow) return;
       ctx.statuses = new Map(Object.entries(statuses)
         .filter(([id, status]) => !ctx.deleted.has(id) && (status.type === "busy" || status.type === "retry")));
       ctx.blockers = blockers;
@@ -392,7 +413,7 @@ async function tui(api) {
       const ctx = {
         route: id, boundary, controller: new AbortController(), sessions: new Map(), lookups: new Map(),
         statuses: new Map(), blockers: new Map(), errors: new Set(), deleted: new Set(),
-        events: [], hydrated: false, loading: false, resolving: false,
+        events: [], eventsOverflow: false, hydrated: false, loading: false, resolving: false,
         retryAt: Infinity, selectionAt: 0, retryIndex: 0,
       };
       context = ctx;
@@ -421,12 +442,23 @@ async function tui(api) {
     "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected",
     "message.part.updated",
   ].map((type) => api.event.on(type, (event) => {
+    if (!event.properties) return;
     if (type === "message.part.updated" && !terminalTool(event.properties?.part)) return;
     syncSelection();
     const ctx = context;
     if (!ctx || ctx.settled) return;
-    if (ctx.loading || !ctx.hydrated) ctx.events.push(event);
-    apply(ctx, event);
+    if (ctx.eventsOverflow) return;
+    if (ctx.loading || !ctx.hydrated) {
+      const delta = pendingEvent(event);
+      if (!delta || ctx.events.length === MAX_PENDING_EVENTS) {
+        ctx.eventsOverflow = true;
+        ctx.hydrated = false;
+        reconcile(ctx);
+        return;
+      }
+      ctx.events.push(delta);
+      apply(ctx, delta);
+    } else apply(ctx, event);
     reconcile(ctx);
   }));
   for (const type of ["server.connected", "server.instance.disposed", "global.disposed"]) {
