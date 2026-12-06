@@ -9886,3 +9886,12 @@ known Exited handling and explicit mutation/close precedence are unchanged.
 Automatic default-workspace creation also carries a retained failed checkpoint
 job through its save scheduling. App and headless single/burst regressions are
 red on 1bb75cf, covering focus, delayed save, shutdown and no dead live authority.
+
+A2 Gate-3 R3 / WARDEN-A2-002 (IMPLEMENTED / PENDING REVIEW): after a non-source
+cwd changes during async worktree open, one worker phase revalidates the complete
+target candidate set (and cwd-derived source matching when applicable). Leaving
+or newly entering a checkout refuses before membership, focus or label mutation;
+unchanged matches allow genuinely unrelated cwd changes. Canonicalization stays
+off the app loop. The same admission permit and dialog generation travel through
+validation; further concurrent change refuses, and spawn/panic errors complete
+through the owned response path. No wire, timeout, Git policy or schema change.

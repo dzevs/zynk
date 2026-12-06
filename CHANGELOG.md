@@ -56,6 +56,8 @@
   picker. Typing stays responsive during slow Git queries; stale workspace results and cancelled
   dialogs cannot open or relabel a replacement workspace. An unrelated workspace's shell cd does
   not invalidate the source. Worker errors release their admission slot.
+  Worktree open revalidates cwd-derived target matches off the app loop before changing
+  membership, focus or labels, including a workspace newly entering the requested checkout.
 - Refused plugin worker launches return a finished failed log without occupying a command slot.
   Output-reader launch failures close owned pipes and stop/reap only the owned ordinary command;
   startup bounds and successful background-child behavior are unchanged. An unwinding command

@@ -881,7 +881,7 @@ mod tests {
             app.state.terminals.get_mut(&other_terminal).unwrap().cwd =
                 unrelated.path().join("after");
             app.handle_internal_event(finished);
-            let response = response.recv().unwrap();
+            let response = finish_read_response(&mut app, response);
             let success: SuccessResponse = serde_json::from_str(&response)
                 .unwrap_or_else(|error| panic!("list={list}: {error}: {response}"));
             assert!(matches!(
@@ -890,6 +890,171 @@ mod tests {
             ));
             assert_eq!(app.worktree_read_slots.available_permits(), 8);
         }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    fn finish_read_response(app: &mut App, response: std::sync::mpsc::Receiver<String>) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match response.try_recv() {
+                Ok(value) => return value,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("worktree response disconnected")
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if let Ok(event) = app.event_rx.try_recv() {
+                app.handle_internal_event(event);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree response did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a2_worktree_open_rejects_a_target_candidate_that_moved_away() {
+        assert_worktree_open_cwd_match_is_revalidated(false);
+    }
+
+    #[tokio::test]
+    async fn a2_worktree_open_rejects_a_newly_matching_target_candidate() {
+        assert_worktree_open_cwd_match_is_revalidated(true);
+    }
+
+    fn assert_worktree_open_cwd_match_is_revalidated(entering: bool) {
+        let repo = create_committed_repo("a2-open-cwd-dependency");
+        let checkout = unique_temp_path("a2-open-cwd-checkout");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "r3-target",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let other = tempfile::tempdir().unwrap();
+        let target = std::fs::canonicalize(&checkout).unwrap();
+        let unrelated = other.path().canonicalize().unwrap();
+        let (before, after) = if entering {
+            (&unrelated, &target)
+        } else {
+            (&target, &unrelated)
+        };
+        let mut app = app_with_parent(&repo);
+        let mut candidate = Workspace::test_new("do-not-relabel");
+        candidate.identity_cwd = before.clone();
+        let terminal = candidate.tabs[0].panes[&candidate.tabs[0].root_pane]
+            .attached_terminal_id
+            .clone();
+        app.state.workspaces.push(candidate);
+        app.state.ensure_test_terminals();
+        let source_id = app.state.workspaces[0].id.clone();
+        let (send, receive) = response_channel();
+        assert!(app.handle_deferred_worktree_api_request(
+            Request {
+                id: "held-open-cwd".into(),
+                method: crate::api::schema::Method::WorktreeOpen(WorktreeOpenParams {
+                    workspace_id: Some(source_id),
+                    path: Some(checkout.display().to_string()),
+                    label: Some("must-not-apply".into()),
+                    focus: true,
+                    ..Default::default()
+                }),
+            },
+            send
+        ));
+        // Hold the completed discovery before it can mutate membership, focus or labels.
+        let completed = wait_for_app_event(&mut app);
+        app.state.workspaces[1].identity_cwd = after.clone();
+        app.state.terminals.get_mut(&terminal).unwrap().cwd = after.clone();
+        let before_state = app
+            .state
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                (
+                    workspace.id.clone(),
+                    workspace.custom_name.clone(),
+                    workspace.worktree_space().cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let before_focus = (app.state.active, app.state.selected);
+        app.handle_internal_event(completed);
+        let response: serde_json::Value =
+            serde_json::from_str(&finish_read_response(&mut app, receive)).unwrap();
+        let after_state = app
+            .state
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                (
+                    workspace.id.clone(),
+                    workspace.custom_name.clone(),
+                    workspace.worktree_space().cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let after_focus = (app.state.active, app.state.selected);
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        run_git(
+            &repo,
+            &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+        assert_eq!(
+            response["error"]["code"], "stale_worktree_operation",
+            "{response}"
+        );
+        assert_eq!(
+            after_state, before_state,
+            "stale discovery changed membership or label"
+        );
+        assert_eq!(after_focus, before_focus, "stale discovery changed focus");
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
+    }
+
+    #[test]
+    fn a2_worktree_match_validation_spawn_refusal_completes_without_mutation() {
+        let repo = create_committed_repo("a2-read-match-spawn");
+        let unrelated = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unrelated.path().join("before")).unwrap();
+        std::fs::create_dir(unrelated.path().join("after")).unwrap();
+        let mut app = app_with_parent(&repo);
+        let mut other = Workspace::test_new("unrelated");
+        other.identity_cwd = unrelated.path().join("before");
+        let terminal = other.tabs[0].panes[&other.tabs[0].root_pane]
+            .attached_terminal_id
+            .clone();
+        app.state.workspaces.push(other);
+        app.state.ensure_test_terminals();
+        let response = start_source_checkout_read(&mut app, &repo);
+        let completed = wait_for_app_event(&mut app);
+        app.state.workspaces[1].identity_cwd = unrelated.path().join("after");
+        app.state.terminals.get_mut(&terminal).unwrap().cwd = unrelated.path().join("after");
+        crate::thread_spawn::test_hook::fail_next_spawns(1);
+        app.handle_internal_event(completed);
+        let error: ErrorResponse = serde_json::from_str(&response.try_recv().unwrap()).unwrap();
+        assert_eq!(error.error.code, "worktree_list_failed");
+        assert!(error
+            .error
+            .message
+            .contains("could not start worktree match validation"));
+        assert!(app
+            .state
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.worktree_space().is_none()));
+        assert_eq!(app.state.active, Some(0));
+        assert_eq!(app.worktree_read_slots.available_permits(), 8);
         std::fs::remove_dir_all(repo).unwrap();
     }
 

@@ -66,6 +66,7 @@ struct Entry {
 struct ReadData {
     source: WorktreeSource,
     source_workspace_id: Option<String>,
+    source_match_from_cwd: bool,
     source_path: PathBuf,
     repo_root: PathBuf,
     open_paths: Vec<(String, Vec<PathBuf>)>,
@@ -105,6 +106,7 @@ pub(crate) struct WorktreeReadResult {
     result: Result<ReadData, ApiFailure>,
     respond_to: Sender<String>,
     purpose: ReadPurpose,
+    target_cwds_revalidated: bool,
 }
 
 impl WorktreeReadResult {
@@ -208,23 +210,23 @@ fn discover(
         .collect();
     let source_path = crate::worktree::canonical_or_original(&source.source_checkout_path);
     let repo_root = crate::worktree::canonical_or_original(&source.source_repo_root);
-    let source_workspace_id = direct_source
-        .or_else(|| {
-            prefer_parent_key
-                .then(|| {
-                    inputs
-                        .iter()
-                        .find(|input| input.parent_key(&source.repo_key))
-                        .map(|input| input.id.clone())
-                })
-                .flatten()
-        })
-        .or_else(|| {
-            open_paths
-                .iter()
-                .find(|(_, paths)| paths.contains(&source_path))
-                .map(|(id, _)| id.clone())
-        });
+    let source_workspace_id = direct_source.or_else(|| {
+        prefer_parent_key
+            .then(|| {
+                inputs
+                    .iter()
+                    .find(|input| input.parent_key(&source.repo_key))
+                    .map(|input| input.id.clone())
+            })
+            .flatten()
+    });
+    let source_match_from_cwd = source_workspace_id.is_none();
+    let source_workspace_id = source_workspace_id.or_else(|| {
+        open_paths
+            .iter()
+            .find(|(_, paths)| paths.contains(&source_path))
+            .map(|(id, _)| id.clone())
+    });
     let entries = crate::worktree::list_existing_worktrees(&source.source_repo_root)
         .map_err(|message| ApiFailure::new("worktree_list_failed", message))?;
     let entries = if let Method::WorktreeOpen(params) = method {
@@ -263,12 +265,46 @@ fn discover(
     Ok(ReadData {
         source,
         source_workspace_id,
+        source_match_from_cwd,
         source_path,
         repo_root,
         open_paths,
         entries,
         identities,
     })
+}
+
+impl ReadData {
+    fn revalidate_cwd_matches(&mut self, inputs: &[WorkspaceInput]) -> Result<(), ApiFailure> {
+        let target = self
+            .entries
+            .first()
+            .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree path not found"))?;
+        let paths: Vec<_> = inputs
+            .iter()
+            .map(|input| (input.id.clone(), input.checkout_paths()))
+            .collect();
+        let matching = |paths: &[(String, Vec<PathBuf>)], target: &PathBuf| {
+            paths
+                .iter()
+                .filter(|(_, paths)| paths.contains(target))
+                .map(|(id, _)| id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let changed = matching(&self.open_paths, &target.canonical_path)
+            != matching(&paths, &target.canonical_path)
+            || (self.source_match_from_cwd
+                && matching(&self.open_paths, &self.source_path)
+                    != matching(&paths, &self.source_path));
+        if changed {
+            return Err(ApiFailure::new(
+                "stale_worktree_operation",
+                "worktree checkout matches changed during discovery",
+            ));
+        }
+        self.open_paths = paths;
+        Ok(())
+    }
 }
 
 impl App {
@@ -448,6 +484,7 @@ impl App {
             )),
             respond_to,
             purpose,
+            target_cwds_revalidated: false,
         };
         let event_tx = self.event_tx.clone();
         let spawn = crate::thread_spawn::spawn_named_with(
@@ -481,7 +518,41 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_api_worktree_read_finished(&mut self, result: WorktreeReadResult) {
+    fn revalidate_worktree_cwd_matches(&mut self, mut pending: WorktreeReadResult) {
+        pending.target_cwds_revalidated = true;
+        let event_tx = self.event_tx.clone();
+        let spawned = crate::thread_spawn::spawn_named_with(
+            "zynk-worktree-read",
+            pending,
+            move |mut pending| {
+                let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Ok(data) = &mut pending.result {
+                        data.revalidate_cwd_matches(&pending.workspaces)?;
+                    }
+                    Ok::<_, ApiFailure>(())
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ApiFailure::new(
+                        "worktree_list_failed",
+                        "worktree match validation panicked",
+                    ))
+                });
+                if let Err(error) = checked {
+                    pending.result = Err(error);
+                }
+                let _ = event_tx.blocking_send(AppEvent::WorktreeReadFinished(Box::new(pending)));
+            },
+        );
+        if let Err((mut pending, error)) = spawned {
+            pending.result = Err(ApiFailure::new(
+                "worktree_list_failed",
+                format!("could not start worktree match validation: {error}"),
+            ));
+            self.handle_api_worktree_read_finished(pending);
+        }
+    }
+
+    pub(crate) fn handle_api_worktree_read_finished(&mut self, mut result: WorktreeReadResult) {
         if let Some(operation) = result.purpose.operation() {
             let current_dialog = match &result.purpose {
                 ReadPurpose::Api => true,
@@ -517,7 +588,16 @@ impl App {
                 // All path and Git work is already done. Compare provenance by stable ID,
                 // not a captured vector index, before using any worker observation.
                 let current = self.worktree_read_inputs();
+                let changed_cwds = matches!(&result.request.method, Method::WorktreeOpen(_))
+                    && current.iter().any(|input| {
+                        result
+                            .workspaces
+                            .iter()
+                            .find(|old| old.id == input.id)
+                            .is_some_and(|old| old.cwd != input.cwd)
+                    });
                 if current.len() != result.workspaces.len()
+                    || (changed_cwds && result.target_cwds_revalidated)
                     || current.iter().any(|input| {
                         result
                             .workspaces
@@ -536,6 +616,13 @@ impl App {
                         "stale_worktree_operation",
                         "worktree source or workspace provenance changed during discovery",
                     )
+                } else if changed_cwds {
+                    // Canonicalization and cwd-derived matches stay off the app loop.
+                    // One validation phase only; another concurrent change refuses above.
+                    result.result = Ok(data);
+                    result.workspaces = current;
+                    self.revalidate_worktree_cwd_matches(result);
+                    return;
                 } else {
                     data.source.workspace_idx = data.source_workspace_id.as_ref().and_then(|id| {
                         self.state

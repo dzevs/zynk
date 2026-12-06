@@ -568,6 +568,10 @@ or hook/receipt authority, or fabricate a live runtime. The pane displays its ca
 as optional `PaneInfo.restore_error`; healthy responses omit it and older readers ignore it.
 Failed deferred resumes stop automatic retries and retain that intent for a later session restart.
 Imported handoff runtimes are not replaced just because their recorded directory is now unavailable.
+Async worktree open revalidates cwd-derived checkout matches, including new candidates, on a
+worker before mutating membership, focus or labels. An unrelated cwd change with unchanged
+matches succeeds. Validation retains the same admission slot and uses one phase; another
+concurrent input change refuses as stale rather than repeating work without bound.
 An attaching client must have a usable terminal before socket lookup or autostart; explicit headless
 server startup remains valid without one. A real terminal geometry failure detaches only that client,
 without substituting 80x24. A transient zero-sized grid retains the last valid geometry and any pending
