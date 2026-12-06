@@ -9973,3 +9973,15 @@ held-file version, and validate the logical target again. Independent edits
 in that directory may now need retry even for distinct files; SPEC states this.
 The private lease cannot itself become a config target, including through case
 aliases. No non-cooperating CAS claim, timeout, schema or dependency change.
+
+A2 Gate-2 R4 / OpenCode V2 execution settlement (IMPLEMENTED / PENDING VERIFICATION):
+under msg_4aa3c0a944d56c23, non-selected descendant failures now settle that
+member as idle, while the selected root's failure stays blocked until its next
+execution. Red Bun and real-pane lifecycle tests on unchanged f80405d show the
+old stuck state on Linux and Darwin; selected-child/root failure controls stay.
+The official OpenCode V2 context and client implementation at 43469a32 define
+only idle/running and return idle for an absent active entry. Idle and absent
+cache results now clear idle deltas; other values remain unknown. The journal
+cap and unknown-overflow behavior are unchanged. Asset changes remain separate
+from this documentation and the real-pane test. Unreleased marker/constant
+parity, helpers, authority, receipt classes and all retry budgets are unchanged.

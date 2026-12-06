@@ -1137,8 +1137,11 @@ or trust approval. Existing helper transport, retry bounds and receipt classific
 Both OpenCode TUI entrypoints bind a directly selected child to that pane's initial subtree,
 not the absolute parent root. Browsing descendants keeps the boundary; explicitly selecting
 a different root replaces it. Other panes' parent or sibling sessions are not claimed.
-V2 aggregates execution and failures across that subtree, with blockers taking priority;
-a root's completion cannot finish a still-running child. At most 1024 pending per-session
+V2 aggregates execution across that subtree, with blockers taking priority;
+a root's completion cannot finish a still-running child. A failed descendant ends that
+member's execution without blocking the selected root. Only the selected root's failure
+blocks, until its next execution starts. Idle or absent cache entries settle completed
+members; genuinely unrecognized statuses remain unknown. At most 1024 pending per-session
 execution deltas bridge event/cache lag. Overflow cannot fabricate completion: once known
 work and blockers settle it reports unknown until the selection context is replaced.
 V1 retains at most 1024 pending hydration events, containing only decision fields of at most

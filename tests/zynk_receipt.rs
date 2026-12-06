@@ -2842,13 +2842,13 @@ try {
   if (version === 'v1') emit('session.idle', {sessionID:child});
   else {
     emit('session.execution.started', {sessionID:child});
-    emit('session.execution.succeeded', {sessionID:session});
-    await observed('working');
     emit('session.execution.failed', {sessionID:child});
-    await observed('blocked');
-    emit('session.execution.started', {sessionID:child});
     await observed('working');
-    emit('session.execution.succeeded', {sessionID:child});
+    emit('session.execution.succeeded', {sessionID:session});
+    await observed('idle');
+    emit('session.execution.started', {sessionID:session});
+    await observed('working');
+    emit('session.execution.succeeded', {sessionID:session});
   }
   await observed('idle');
   emit('permission.asked', {id:'foreign-permission', sessionID:foreign});
@@ -2884,8 +2884,7 @@ console.log(JSON.stringify(trace));
                 vec!["working", "blocked", "working", "idle", "idle"]
             } else {
                 vec![
-                    "working", "blocked", "working", "working", "blocked", "working", "idle",
-                    "idle",
+                    "working", "blocked", "working", "working", "idle", "working", "idle", "idle",
                 ]
             }
         );

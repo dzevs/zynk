@@ -93,6 +93,9 @@
   do not claim the inherited pane; local `run` and Mini retain server hooks.
   V2 keeps working while any owned descendant runs, including after the root finishes,
   and bounds pending execution deltas without turning overflow into a false completion.
+  Failed descendants settle without stranding the root as blocked; the selected root's
+  own failure still blocks until its next execution. Idle or absent cache entries retire
+  completed deltas instead of accumulating false uncertainty.
   V1 also bounds its failed-hydration journal, preserving reply/delete fences and reporting
   unknown on overflow instead of replaying a snapshot over lost events.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving
