@@ -9917,3 +9917,14 @@ replaces it, matching V1. The asset-only commit keeps the unreleased version
 siblings while reporting their own descendant blockers. Server authority,
 duplicate-session refusal, transport bounds and receipt classification do not
 change. Existing lifecycle/receipt and full Bun suites remain covered.
+
+A2 Gate-3 R3 / ARCH-A2-002 (IMPLEMENTED / PENDING REVIEW): V2 aggregates
+execution deltas for the selected subtree rather than only the root. Running
+descendants prevent idle/completion; child failures and pending blockers still
+block. Cache reconciliation retains event deltas until reflected, and deletion
+clears only that member. The delta map is capped at 1024; lost history latches
+unknown (after known work/blockers), never fabricated idle, until the selection
+changes. Child-only, multiple-child, root-first completion, foreign-root, stale
+cache, deletion and overflow tests cover it. Four focused Bun cases plus the
+real-pane lifecycle are red on 1bb75cf on both targets. Transport, retry bounds,
+asset version 14 and all receipt classes stay unchanged.

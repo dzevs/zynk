@@ -1135,6 +1135,10 @@ or trust approval. Existing helper transport, retry bounds and receipt classific
 Both OpenCode TUI entrypoints bind a directly selected child to that pane's initial subtree,
 not the absolute parent root. Browsing descendants keeps the boundary; explicitly selecting
 a different root replaces it. Other panes' parent or sibling sessions are not claimed.
+V2 aggregates execution and failures across that subtree, with blockers taking priority;
+a root's completion cannot finish a still-running child. At most 1024 pending per-session
+execution deltas bridge event/cache lag. Overflow cannot fabricate completion: once known
+work and blockers settle it reports unknown until the selection context is replaced.
 Claude's session asset ignores Cursor inputs and requires SessionStart. Grok carries its start source
 alongside the session ID, preferring GROK_SESSION_ID to the payload as before; neither asset emits
 lifecycle state or receipts. The server still validates the caller and decides session replacement.

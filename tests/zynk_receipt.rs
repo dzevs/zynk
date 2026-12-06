@@ -2828,7 +2828,7 @@ if (version === 'v1') {
   dispose = mod.default.setup({
     ui:{router:{current:()=>({type:'session',sessionID:session})}},
     data:{session:{get:(id)=>sessions.get(id), family:()=>[session,child,foreign],
-      status:()=> 'running', permission:{list:()=>[]}, form:{list:()=>[]}},
+      status:(id)=> id===session?'running':'idle', permission:{list:()=>[]}, form:{list:()=>[]}},
       listen(handler){receive=handler; return ()=>{receive=undefined;};}}
   });
   emit = (type, data) => receive?.({details:{type,data}});
@@ -2840,7 +2840,16 @@ try {
   emit('permission.replied', {requestID:'permission', sessionID:child});
   await observed('working');
   if (version === 'v1') emit('session.idle', {sessionID:child});
-  else emit('session.execution.succeeded', {sessionID:session});
+  else {
+    emit('session.execution.started', {sessionID:child});
+    emit('session.execution.succeeded', {sessionID:session});
+    await observed('working');
+    emit('session.execution.failed', {sessionID:child});
+    await observed('blocked');
+    emit('session.execution.started', {sessionID:child});
+    await observed('working');
+    emit('session.execution.succeeded', {sessionID:child});
+  }
   await observed('idle');
   emit('permission.asked', {id:'foreign-permission', sessionID:foreign});
   await new Promise(setImmediate);
@@ -2869,7 +2878,17 @@ console.log(JSON.stringify(trace));
             .iter()
             .map(|row| row["state"].as_str().unwrap())
             .collect();
-        assert_eq!(states, ["working", "blocked", "working", "idle", "idle"]);
+        assert_eq!(
+            states,
+            if version == "v1" {
+                vec!["working", "blocked", "working", "idle", "idle"]
+            } else {
+                vec![
+                    "working", "blocked", "working", "working", "blocked", "working", "idle",
+                    "idle",
+                ]
+            }
+        );
         assert_eq!(
             pane_session_value(&fixture.socket_path, &pane),
             Some(session)

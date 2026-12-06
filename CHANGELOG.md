@@ -88,6 +88,8 @@
   its own subtree boundary instead of claiming the absolute parent root. Returning home settles the previous
   selection to idle without overwriting a new selection. Shared servers and remote attachments
   do not claim the inherited pane; local `run` and Mini retain server hooks.
+  V2 keeps working while any owned descendant runs, including after the root finishes,
+  and bounds pending execution deltas without turning overflow into a false completion.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving
   their options without a shadow registration. Install validates both files before writing assets;
   uninstall cleans both, keeps unrelated preferences and reports errors from either file.
