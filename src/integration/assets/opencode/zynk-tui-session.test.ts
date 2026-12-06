@@ -165,7 +165,7 @@ function waitForStateReport(): Promise<void> {
   return new Promise((resolve) => stateWaiters.push(resolve));
 }
 
-test("bundled V2 directory entrypoint loads the actual shared TUI asset", async () => {
+async function loadV2Entrypoint() {
   const root = mkdtempSync(join(tmpdir(), "zynk-opencode-v2-"));
   try {
     const plugin = join(root, "zynk-opencode");
@@ -173,13 +173,17 @@ test("bundled V2 directory entrypoint loads the actual shared TUI asset", async 
     copyFileSync(fileURLToPath(new URL("./zynk-tui-session.js", import.meta.url)), join(root, "zynk-tui-session.js"));
     const wrapper = join(plugin, "tui.js");
     copyFileSync(fileURLToPath(new URL("./tui.js", import.meta.url)), wrapper);
-    const { default: entry } = await import(wrapper);
-    expect(entry.id).toBe("zynk.opencode.session-selection");
-    expect(entry.tui).toBeFunction();
-    expect(entry.setup).toBeFunction();
+    return (await import(wrapper)).default;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+test("bundled V2 directory entrypoint loads the actual shared TUI asset", async () => {
+  const entry = await loadV2Entrypoint();
+  expect(entry.id).toBe("zynk.opencode.session-selection");
+  expect(entry.tui).toBeFunction();
+  expect(entry.setup).toBeFunction();
 });
 
 test("reports a root session when only the local route changes", async () => {
@@ -591,6 +595,41 @@ test("V2 ignores events without data", async () => {
   tui.emit("session.execution.started", { sessionID: "a" });
   await flushReports();
   expect(states()).toEqual(["working"]);
+});
+
+test("V2 shipped entrypoint keeps each directly attached subtree pane-local", async () => {
+  const entry = await loadV2Entrypoint();
+  for (const attached of ["a", "child"]) {
+    requests.length = 0;
+    const tui = v2Api();
+    tui.sessions.set("grandchild", { id: "grandchild", parentID: "child" });
+    tui.sessions.set("sibling", { id: "sibling", parentID: "a" });
+    tui.select(attached);
+    const dispose = entry.setup(tui.api);
+    activeDisposers.push(dispose);
+    await flushReports();
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => requestParam(r, "agent_session_id") === attached)).toBe(true);
+    tui.emit("permission.asked", { sessionID: "sibling", id: "sibling" });
+    await flushReports();
+    expect(states().at(-1)).toBe(attached === "a" ? "blocked" : "idle");
+    tui.emit("permission.replied", { sessionID: "sibling", requestID: "sibling" });
+    tui.emit("permission.asked", { sessionID: "grandchild", id: "descendant" });
+    await flushReports();
+    expect(states().at(-1)).toBe("blocked");
+    tui.select("grandchild");
+    tui.emit("session.updated", { sessionID: "grandchild" });
+    await flushReports();
+    expect(requests.every((r) => requestParam(r, "agent_session_id") === attached)).toBe(true);
+    requests.length = 0;
+    tui.select("b");
+    tui.emit("session.updated", { sessionID: "b" });
+    await flushReports();
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
+    expect(states().at(-1)).toBe("idle");
+    dispose();
+  }
 });
 
 test("V2 completes and interrupts without legacy idle events", async () => {

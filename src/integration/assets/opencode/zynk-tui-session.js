@@ -466,6 +466,7 @@ function setup(api) {
     const seen = new Set();
     while (typeof id === "string" && !seen.has(id)) {
       seen.add(id);
+      if (id === selected) return id;
       const session = api.data.session.get(id) ?? sessions.get(id);
       if (!session) return;
       if (!session.parentID) return id;
@@ -475,7 +476,9 @@ function setup(api) {
 
   function current() {
     const route = api.ui.router.current();
-    return route.type === "session" ? root(route.sessionID) : undefined;
+    if (route.type !== "session") return;
+    const ancestor = root(route.sessionID);
+    if (ancestor) return ancestor === selected ? selected : route.sessionID;
   }
 
   // Selection and lifecycle use one queue. Recheck attribution at dispatch,
