@@ -598,9 +598,10 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
     }
 
     // Labels remain explicit selectors; the default must not combine same-label helpers.
-    let (agent, terminal_id, identity_verification) = match agent {
+    let (agent, terminal_id, session, identity_verification) = match agent {
         Some(a) => (
             a,
+            None,
             None,
             crate::zynk::identity::CodexHintVerification::NotPresent,
         ),
@@ -618,6 +619,7 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
                 Ok(Some(caller)) => (
                     caller.agent,
                     Some(caller.terminal_id),
+                    caller.session,
                     caller.identity_verification,
                 ),
                 Ok(None) => {
@@ -653,7 +655,9 @@ pub(super) fn run_inbox_command(args: &[String]) -> std::io::Result<i32> {
     };
 
     let resp = match terminal_id {
-        Some(terminal) => crate::zynk::inbox::run_terminal_inbox(&agent, &terminal, limit),
+        Some(terminal) => {
+            crate::zynk::inbox::run_terminal_inbox(&agent, &terminal, session.as_ref(), limit)
+        }
         None => crate::zynk::inbox::run_inbox(&agent, limit),
     }
     .with_identity_verification(identity_verification);
@@ -677,6 +681,7 @@ enum CallerAgentLookupError {
 struct InboxCaller {
     agent: String,
     terminal_id: String,
+    session: Option<crate::api::schema::AgentSessionInfo>,
     identity_verification: crate::zynk::identity::CodexHintVerification,
 }
 
@@ -716,6 +721,9 @@ fn caller_inbox(
         .map(|agent| InboxCaller {
             agent: agent.to_string(),
             terminal_id: terminal_id.to_string(),
+            session: pane
+                .get("agent_session")
+                .and_then(|session| serde_json::from_value(session.clone()).ok()),
             identity_verification: verification,
         }))
 }

@@ -9857,3 +9857,13 @@ so its original cause remains unclassified. Trace2 did observe detached auto-
 maintenance requests descending from fixture commits/receive-pack, not the
 read-only status/rev-list roots, supporting the fixture gap without proving that
 specific earlier failure. Production Git commands and policy are unchanged.
+
+A2 Gate-3 R3 / AUD-A2-001 (IMPLEMENTED / PENDING REVIEW): a full-lifecycle
+handoff proof optionally carries the terminal anchor. Import reuses it only
+after the existing exact owner, generation, argv, tree and session checks pass;
+cold restores and failed proof retain newly allocated terminal IDs. The default
+inbox also matches the complete hook-derived session already stored in participant
+rows, within the socket namespace and only for historically anchored rows. No
+label fallback, DB migration/rewrite, receipt or body contract changes. Real
+two-Pi handoff and cold-restore/manual-resume cases are red on 1bb75cf on both
+native targets; complete-session, legacy, peer and namespace controls remain.

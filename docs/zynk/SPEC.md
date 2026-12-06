@@ -587,16 +587,20 @@ Fresh Darwin authority setup waits for an orderly predecessor's namespace lease 
 five-second setup deadline; a lease still held at that deadline degrades authority without stopping panes.
 Darwin live handoff requires `import_exe` to name the directly executed zynk binary; wrappers are refused before authority transfers, with the old server restored on failure.
 
-Live-handoff runtime metadata may carry a full-lifecycle hook's state, message, session and replay
-sequence with its currently selected live process binding. The exporter projects pending exits
+Live-handoff runtime metadata may carry a full-lifecycle hook's state, message, session, replay
+sequence and optional terminal anchor with its currently selected live process binding. The exporter projects pending exits
 before capture. Import activates this state only after revalidating the same process PID/start time,
 parent, argv digest, selected agent and pane-root generation/ancestry, and after checking the restored
 session and retirement fences. Unknown, unreadable, dead, replaced, conflicting or retired owners
-do not activate it. Receipt identity still waits for a fresh native post-import process observation;
+do not activate it or reuse its terminal anchor. Receipt identity still waits for a fresh native post-import process observation;
 restoring presentation is not a new completion. Cold session snapshots never carry this live field.
 Missing/null metadata retains the conservative old behavior, and older readers ignore the optional
 field. The existing 16 MiB handoff line and descriptor bounds, Linux handshake, Mach right/guard
 custody, admission cancellation, commit barrier and rollback are unchanged.
+The default inbox matches that live terminal anchor or the caller's complete hook-derived
+agent/source/kind/value session in the same socket namespace. Cold restores allocate new terminal
+anchors but a resumed session can read its own earlier anchored messages. Legacy participants
+without a terminal anchor remain excluded; explicit `--agent` remains label-wide. No DB rewrite occurs.
 Darwin reads only `CODEX_THREAD_ID` and `CODEX_SESSION_ID` from the verified caller's bounded
 environment, with parent/start-time revalidation around the read, matching Linux hint consistency.
 Handoff loans neither the namespace guard nor the receive right before the exact child's audited,

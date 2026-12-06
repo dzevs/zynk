@@ -582,17 +582,37 @@ pub fn run_inbox(agent: &str, limit: usize) -> InboxResponse {
     run_selected_inbox(agent, InboxRecipient::Agent, limit)
 }
 
-/// Default inbox scope: the live terminal, never every participant sharing its label.
-pub fn run_terminal_inbox(agent: &str, terminal_id: &str, limit: usize) -> InboxResponse {
+/// The live terminal or its complete hook-derived session, never the label alone.
+pub fn run_terminal_inbox(
+    agent: &str,
+    terminal_id: &str,
+    session: Option<&crate::api::schema::AgentSessionInfo>,
+    limit: usize,
+) -> InboxResponse {
     if terminal_id.trim().is_empty() {
         return InboxResponse::unidentified_caller("the caller terminal identity is empty");
     }
-    run_selected_inbox(agent, InboxRecipient::Terminal(terminal_id), limit)
+    let session = session.filter(|session| {
+        session.agent == agent
+            && !session.source.trim().is_empty()
+            && !session.value.trim().is_empty()
+    });
+    run_selected_inbox(
+        agent,
+        InboxRecipient::Terminal {
+            terminal_id,
+            session,
+        },
+        limit,
+    )
 }
 
 enum InboxRecipient<'a> {
     Agent,
-    Terminal(&'a str),
+    Terminal {
+        terminal_id: &'a str,
+        session: Option<&'a crate::api::schema::AgentSessionInfo>,
+    },
 }
 
 fn run_selected_inbox(agent: &str, recipient: InboxRecipient<'_>, limit: usize) -> InboxResponse {
@@ -602,20 +622,40 @@ fn run_selected_inbox(agent: &str, recipient: InboxRecipient<'_>, limit: usize) 
     }
     let socket_namespace = crate::zynk::runtime::socket_namespace();
     let limit = limit.clamp(1, 500) as i64;
-    let (column, recipient) = match recipient {
-        InboxRecipient::Agent => ("tp.agent_label", agent),
-        InboxRecipient::Terminal(terminal) => ("tp.terminal_id", terminal),
-    };
     let result = db::block_on(async {
         let mut conn = db::open_query_readonly().await?;
-        let rows = sqlx::query(&format!(
-            "{MESSAGE_SELECT} WHERE m.socket_namespace = ? AND {column} = ? ORDER BY m.created_at DESC, m.conversation_seq DESC LIMIT ?"
-        ))
-        .bind(&socket_namespace)
-        .bind(recipient)
-        .bind(limit)
-        .fetch_all(&mut conn)
-        .await?;
+        let mut query = sqlx::QueryBuilder::new(MESSAGE_SELECT);
+        query
+            .push(" WHERE m.socket_namespace = ")
+            .push_bind(&socket_namespace)
+            .push(" AND ");
+        match recipient {
+            InboxRecipient::Agent => {
+                query.push("tp.agent_label = ").push_bind(agent);
+            }
+            InboxRecipient::Terminal {
+                terminal_id,
+                session,
+            } => {
+                query.push("(tp.terminal_id = ").push_bind(terminal_id);
+                if let Some(session) = session {
+                    // Legacy unanchored participants stay outside the implicit inbox.
+                    query.push(" OR (tp.terminal_id IS NOT NULL AND tp.terminal_id != '' AND tp.agent_label = ")
+                        .push_bind(agent)
+                        .push(" AND tp.agent_session_source = ").push_bind(&session.source)
+                        .push(" AND tp.agent_session_kind = ").push_bind(match session.kind {
+                            crate::agent_resume::AgentSessionRefKind::Id => "id",
+                            crate::agent_resume::AgentSessionRefKind::Path => "path",
+                        })
+                        .push(" AND tp.agent_session_value = ").push_bind(&session.value).push(")");
+                }
+                query.push(")");
+            }
+        }
+        query
+            .push(" ORDER BY m.created_at DESC, m.conversation_seq DESC LIMIT ")
+            .push_bind(limit);
+        let rows = query.build().fetch_all(&mut conn).await?;
         let mut messages = Vec::with_capacity(rows.len());
         for row in &rows {
             messages.push(row_to_message(row)?);

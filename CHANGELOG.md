@@ -9,7 +9,8 @@
   remains state-only. No automatic installation, lifecycle or receipt authority is added.
 - Updated bundled integrations are reported as outdated until explicitly reinstalled, on Linux too;
   no automatic installation or trust approval is performed.
-- Default `zynk inbox` reads only the caller's stable terminal in its namespace, excluding
+- Default `zynk inbox` reads only the caller's stable terminal or complete hook-derived session
+  in its namespace, retaining that scope through proven live handoff and cold resume, excluding
   unanchored legacy participants. Same-label helpers no longer see each other's messages by
   default; explicit `--agent NAME` retains the label-wide, database-only view.
 - Agent information adds optional `completion_seq` independently of whether a pane was viewed.

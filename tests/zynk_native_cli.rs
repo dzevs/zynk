@@ -845,6 +845,32 @@ fn a2_inbox_default_keeps_same_label_helpers_result_blind() {
     assert_eq!(remapped["messages"][0]["message_id"], messages[0]);
     assert_eq!(remapped["count"], 1, "{remapped}");
 
+    // A resumed session has a new terminal. Match the whole owned session, not a fragment.
+    for (source, kind, value, count) in [
+        ("zynk:pi", "id", "pi-helper-first", 1),
+        ("zynk:other", "id", "pi-helper-first", 0),
+        ("zynk:pi", "path", "pi-helper-first", 0),
+        ("zynk:pi", "id", "pi-helper-second", 0),
+        ("zynk:pi", "id", "pi-helper-first", 1),
+    ] {
+        sqlite_runtime().block_on(async {
+            let mut conn = open_test_db(&fixture).await;
+            sqlx::query("UPDATE conversation_participants SET terminal_id = 'retired-terminal', agent_session_source = ?, agent_session_kind = ?, agent_session_value = ? WHERE id = (SELECT to_participant_id FROM messages WHERE id = ?)")
+                .bind(source).bind(kind).bind(value).bind(&messages[0])
+                .execute(&mut conn).await.unwrap();
+            sqlx::query("UPDATE conversation_participants SET agent_session_source = 'zynk:pi', agent_session_kind = 'id', agent_session_value = 'pi-helper-first' WHERE id = (SELECT to_participant_id FROM messages WHERE id = ?)")
+                .bind(&messages[2]).execute(&mut conn).await.unwrap();
+        });
+        let inbox = parse_outcome(&run_cli(&fixture, Some(&first), &["inbox", "--json"]));
+        assert_eq!(
+            inbox["count"], count,
+            "partial or unanchored session matched: {inbox}"
+        );
+        if count != 0 {
+            assert_eq!(inbox["messages"][0]["message_id"], messages[0]);
+        }
+    }
+
     let label_wide = parse_outcome(&run_cli(
         &fixture,
         None,

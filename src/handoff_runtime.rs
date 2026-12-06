@@ -29,6 +29,8 @@ pub(crate) struct HandoffRuntimeState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HandoffHookState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_id: Option<crate::terminal::TerminalId>,
     owner_pid: u32,
     owner_start_time: u64,
     owner_parent_pid: u32,
@@ -57,10 +59,20 @@ impl HandoffHookState {
         else {
             return false;
         };
-        selected.principal.pid == self.owner_pid
+        let restored = selected.principal.pid == self.owner_pid
             && selected.principal.start_time == self.owner_start_time
             && self.validates_with(root, crate::platform::process_inspection)
-            && terminal.restore_handoff_hook(self.hook.clone(), std::time::Instant::now())
+            && terminal.restore_handoff_hook(self.hook.clone(), std::time::Instant::now());
+        if restored {
+            if let Some(id) = self
+                .terminal_id
+                .as_ref()
+                .filter(|id| !id.as_str().is_empty())
+            {
+                terminal.id = id.clone();
+            }
+        }
+        restored
     }
 
     fn validates_with(
@@ -113,6 +125,7 @@ impl HandoffRuntimeState {
             return;
         };
         let state = HandoffHookState {
+            terminal_id: Some(terminal.id.clone()),
             owner_pid: owner.principal.pid,
             owner_start_time: owner.principal.start_time,
             owner_parent_pid: owner.parent_pid,
@@ -144,6 +157,7 @@ mod tests {
 
     fn hook_state() -> HandoffHookState {
         HandoffHookState {
+            terminal_id: None,
             owner_pid: 20,
             owner_start_time: 2,
             owner_parent_pid: 10,
@@ -274,6 +288,18 @@ mod tests {
         input["hook_state"] = serde_json::to_value(hook_state()).unwrap();
         input["hook_state"]["hook"]["state"] = serde_json::json!("unrecognized");
         assert!(serde_json::from_value::<HandoffRuntimeState>(input).is_err());
+    }
+
+    #[test]
+    fn a2_handoff_terminal_anchor_is_optional_and_typed_inside_the_owner_proof() {
+        let mut value = serde_json::to_value(hook_state()).unwrap();
+        assert!(value.get("terminal_id").is_none());
+        let anchor = crate::terminal::TerminalId::alloc();
+        value["terminal_id"] = serde_json::to_value(&anchor).unwrap();
+        let decoded: HandoffHookState = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.terminal_id, Some(anchor));
+        value["terminal_id"] = serde_json::json!({"invalid":true});
+        assert!(serde_json::from_value::<HandoffHookState>(value).is_err());
     }
 
     #[test]

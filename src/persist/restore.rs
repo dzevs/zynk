@@ -852,6 +852,7 @@ fn restore_tab(
                         );
                     }
                 }
+                let terminal_id = terminal.id.clone();
                 panes.insert(*id, PaneState::new(terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
