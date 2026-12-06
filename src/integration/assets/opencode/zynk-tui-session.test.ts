@@ -647,13 +647,33 @@ test("V2 discards queued reports after selection changes and stops on disposal",
   requests.length = 0;
   tui.emit("session.execution.succeeded", { sessionID: "b" });
   tui.home();
+  tui.emit("session.updated", { sessionID: "b" });
   await flushReports();
-  expect(requests).toHaveLength(0);
+  expect(states()).toEqual(["idle"]);
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
+  requests.length = 0;
   dispose();
   expect(tui.listeners.size).toBe(0);
   tui.select("a");
   await new Promise((resolve) => setTimeout(resolve, 250));
   expect(requests).toHaveLength(0);
+});
+
+test("V2 settles a working selection on the home route", async () => {
+  const plugin = await loadPlugin();
+  const tui = v2Api();
+  const dispose = await plugin.setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  requests.length = 0;
+  tui.home();
+  tui.emit("session.updated", { sessionID: "a" });
+  await flushReports();
+  expect(states()).toEqual(["idle"]);
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "a")).toBe(true);
 });
 
 test("V2 reconciles late blocker hydration without reviving an already-replied request", async () => {

@@ -447,6 +447,7 @@ function setup(api) {
 
   let disposed = false;
   let selected;
+  let settled;
   let controller = new AbortController();
   let generation = 0;
   let sequence = Date.now() * 1000;
@@ -480,10 +481,11 @@ function setup(api) {
   // Selection and lifecycle use one queue. Recheck attribution at dispatch,
   // not just when receiving the event, and reject A -> B -> A stale work too.
   function enqueue(value) {
-    const sessionID = selected;
+    const sessionID = selected ?? settled;
     const revision = generation;
     const signal = controller.signal;
-    const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
+    const isCurrent = () => !disposed && revision === generation && !!sessionID &&
+      (selected ? current() === sessionID : settled === sessionID && current() === undefined);
     chain = chain.then(async () => {
       if (!isCurrent()) return;
       const delivered = await requestOnce(sessionID, value, value === undefined ? undefined : ++sequence, isCurrent, signal);
@@ -553,6 +555,7 @@ function setup(api) {
     if (id !== selected) {
       controller.abort();
       controller = new AbortController();
+      settled = id ? undefined : selected;
       selected = id;
       generation += 1;
       retryIndex = 0;
@@ -561,6 +564,9 @@ function setup(api) {
       blockerChanges.clear();
       if (id) {
         state = api.data.session.status(id) === "running" ? "working" : "idle";
+      } else {
+        state = "idle";
+        if (settled) publish();
       }
     }
     if (!id) return;
