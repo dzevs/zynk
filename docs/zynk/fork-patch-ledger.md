@@ -9985,3 +9985,14 @@ cache results now clear idle deltas; other values remain unknown. The journal
 cap and unknown-overflow behavior are unchanged. Asset changes remain separate
 from this documentation and the real-pane test. Unreleased marker/constant
 parity, helpers, authority, receipt classes and all retry budgets are unchanged.
+
+A2 Gate-2 R4 / failed checkpoint backoff (IMPLEMENTED / PENDING VERIFICATION):
+under msg_4aa3c0a944d56c23 item 3, retained checkpoint failures back off from
+250 ms to a 30 s cap. Reaping a failed completion no longer falls through into
+another write immediately. The first save error and recovery are logged;
+repeated checkpoint failures stay quiet, while ordinary save logging stays.
+Automatic replacement preserves the retry/deadline; shutdown and a genuine
+newer mutation keep their existing precedence. The App scheduler test is red
+on f80405d on both OSes, with the shutdown control passing, then covers repeated
+deadline-driven failures, cap, retained exact snapshot/history and recovery.
+No scheduler call site, hot-path fingerprint, schema or A1 write order changes.

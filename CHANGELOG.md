@@ -39,7 +39,8 @@
   resume intent. Later exits in the same burst cannot overwrite the first checkpoint;
   a newer user mutation or explicit close still wins. Session writers remain serialized.
   Failed checkpoints retain and retry the exact pre-removal snapshot and history rather than
-  marking unsaved state as saved; shutdown retries the retained job too.
+  marking unsaved state as saved; retries back off from 250 ms to 30 s, logging the first
+  failure and recovery without repeated error spam. Shutdown retries the retained job too.
   Automatic shell respawn clears dead live identity without cancelling that checkpoint through
   its save or focus bookkeeping.
 - Failed session restores keep non-running panes with their saved directory, label and session

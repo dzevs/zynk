@@ -554,8 +554,9 @@ shell respawn (including its focus bookkeeping), later exit bookkeeping in the s
 overwrite the first checkpoint without a newer user mutation; a later explicit close still wins.
 Background writers remain serialized, and a synchronous save joins the older writer before writing
 the current snapshot. A failed pre-removal checkpoint retains its captured snapshot and history;
-the existing 250 ms writer retry schedule retries that same job, including at shutdown, until it
-succeeds or a genuine newer mutation supersedes it. A durability error after replacement remains
+retrying that same job uses exponential backoff from 250 ms up to 30 s. The first failure and
+recovery are logged, while repeated failures are quiet. Shutdown also attempts the retained job
+without waiting for its deadline; a genuine newer mutation supersedes it. A durability error after replacement remains
 an error, not a rollback claim. No global signal handler is added.
 New history captures add an optional `layout_fingerprint`, SHA-256 of deterministic structural
 session JSON with sorted object keys and set entries, computed from the same captured snapshot

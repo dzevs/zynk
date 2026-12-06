@@ -18,12 +18,14 @@ pub(crate) struct SessionSaveCompletion {
 }
 
 const SESSION_SAVE_RETRY: Duration = Duration::from_millis(250);
+const SESSION_SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl App {
     pub(super) fn schedule_session_save(&mut self) {
         if !self.no_session {
             self.pane_exit_checkpoint_pending = false;
             self.pane_exit_checkpoint_job = None;
+            self.pane_exit_checkpoint_retry = None;
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
         }
     }
@@ -35,13 +37,16 @@ impl App {
         }
     }
 
-    fn reap_finished_session_save(&mut self) {
+    fn reap_finished_session_save(&mut self) -> bool {
         if self
             .session_save_thread
             .as_ref()
             .is_some_and(std::thread::JoinHandle::is_finished)
         {
             self.join_session_save();
+            true
+        } else {
+            false
         }
     }
 
@@ -50,9 +55,11 @@ impl App {
             match thread.join() {
                 Ok(completion) => self.finish_session_save(completion),
                 Err(_) => {
-                    tracing::warn!("session save worker panicked");
+                    if self.pane_exit_checkpoint_retry.is_none() {
+                        tracing::warn!("session save worker panicked");
+                    }
                     if self.pane_exit_checkpoint_job.is_some() {
-                        self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
+                        self.schedule_checkpoint_retry();
                     }
                 }
             }
@@ -62,12 +69,25 @@ impl App {
     fn finish_session_save(&mut self, completion: SessionSaveCompletion) {
         if completion.checkpoint && self.pane_exit_checkpoint_job.is_some() {
             if completion.saved {
+                if self.pane_exit_checkpoint_retry.take().is_some() {
+                    tracing::info!("session checkpoint save recovered");
+                }
                 self.pane_exit_checkpoint_job = None;
                 self.session_save_deadline = None;
             } else {
-                self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
+                self.schedule_checkpoint_retry();
             }
         }
+    }
+
+    fn schedule_checkpoint_retry(&mut self) {
+        let delay = self
+            .pane_exit_checkpoint_retry
+            .map_or(SESSION_SAVE_RETRY, |delay| {
+                delay.saturating_mul(2).min(SESSION_SAVE_RETRY_MAX)
+            });
+        self.pane_exit_checkpoint_retry = Some(delay);
+        self.session_save_deadline = Some(Instant::now() + delay);
     }
 
     fn next_session_save_job(&mut self) -> Option<(std::sync::Arc<SessionSaveJob>, bool)> {
@@ -76,6 +96,7 @@ impl App {
         }
         self.pane_exit_checkpoint_pending = false;
         self.pane_exit_checkpoint_job = None;
+        self.pane_exit_checkpoint_retry = None;
         Some((std::sync::Arc::new(self.capture_session_save_job()), false))
     }
 
@@ -110,7 +131,12 @@ impl App {
             return;
         }
 
-        self.reap_finished_session_save();
+        if self.reap_finished_session_save()
+            && self.pane_exit_checkpoint_retry.is_some()
+            && self.pane_exit_checkpoint_job.is_some()
+        {
+            return;
+        }
         if self.session_save_thread.is_some() {
             self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_RETRY);
             return;
@@ -121,19 +147,20 @@ impl App {
             return;
         };
         let fallback = job.clone();
+        let report_failure = !checkpoint || self.pane_exit_checkpoint_retry.is_none();
         self.session_save_deadline = checkpoint.then(|| Instant::now() + SESSION_SAVE_RETRY);
         match std::thread::Builder::new()
             .name("zynk-session-save".into())
             .spawn(move || SessionSaveCompletion {
                 checkpoint,
-                saved: run_session_save_job(&job),
+                saved: run_session_save_job(&job, report_failure),
             }) {
             Ok(thread) => self.session_save_thread = Some(thread),
             Err(err) => {
                 tracing::warn!(err = %err, "failed to spawn session save thread; saving inline");
                 self.finish_session_save(SessionSaveCompletion {
                     checkpoint,
-                    saved: run_session_save_job(&fallback),
+                    saved: run_session_save_job(&fallback, report_failure),
                 });
             }
         }
@@ -152,9 +179,10 @@ impl App {
             return;
         };
         self.session_save_deadline = None;
+        let report_failure = !checkpoint || self.pane_exit_checkpoint_retry.is_none();
         self.finish_session_save(SessionSaveCompletion {
             checkpoint,
-            saved: run_session_save_job(&job),
+            saved: run_session_save_job(&job, report_failure),
         });
     }
 
@@ -182,6 +210,7 @@ impl App {
         }
         self.join_session_save();
         self.pane_exit_checkpoint_job = Some(std::sync::Arc::new(self.capture_session_save_job()));
+        self.pane_exit_checkpoint_retry = None;
         self.pane_exit_checkpoint_pending = true;
         self.state.session_dirty = false;
         self.save_session_now();
@@ -190,22 +219,28 @@ impl App {
     pub(crate) fn finish_checkpointed_pane_exit(&mut self) {
         if self.pane_exit_checkpoint_pending {
             self.state.session_dirty = false;
-            self.session_save_deadline = self
-                .pane_exit_checkpoint_job
-                .as_ref()
-                .map(|_| Instant::now() + SESSION_SAVE_RETRY);
+            if self.pane_exit_checkpoint_job.is_some() {
+                self.session_save_deadline.get_or_insert_with(|| {
+                    Instant::now()
+                        + self
+                            .pane_exit_checkpoint_retry
+                            .unwrap_or(SESSION_SAVE_RETRY)
+                });
+            } else {
+                self.session_save_deadline = None;
+            }
         }
     }
 }
 
-fn run_session_save_job(job: &SessionSaveJob) -> bool {
+fn run_session_save_job(job: &SessionSaveJob, report_failure: bool) -> bool {
     match job {
         SessionSaveJob::Clear => {
             crate::persist::clear();
             true
         }
         SessionSaveJob::Save { snapshot, history } => {
-            crate::persist::save(snapshot, history.as_ref()).is_ok()
+            crate::persist::save(snapshot, history.as_ref(), report_failure).is_ok()
         }
     }
 }
@@ -400,6 +435,154 @@ mod tests {
     }
 
     #[test]
+    fn a2_checkpoint_background_retry_backs_off_and_recovers() {
+        #[derive(Clone)]
+        struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let output = LogBuffer(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut app = env.app("retry-original");
+            app.persist_pane_history = true;
+            app.next_auto_update_check = None;
+            app.next_agent_manifest_update_check = None;
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+            app.state.ensure_test_terminals();
+            let SessionSaveJob::Save { snapshot, history } = app.capture_session_save_job() else {
+                panic!("expected a populated session");
+            };
+            let expected = serde_json::to_value(snapshot).unwrap();
+            let expected_history = serde_json::to_value(history.unwrap()).unwrap();
+            let directory = crate::session::data_dir();
+            let blocked = directory.join("session.json");
+            std::fs::create_dir_all(&blocked).unwrap();
+            app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                pane_id,
+                exit_reason: crate::platform::ChildExitReason::Interrupted,
+            });
+            let retained = app.pane_exit_checkpoint_job.clone().unwrap();
+            for expected_ms in [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+                let due = app.session_save_deadline.unwrap();
+                app.handle_scheduled_tasks(due - Duration::from_nanos(1), false);
+                assert!(
+                    app.session_save_thread.is_none(),
+                    "retry ran before its deadline"
+                );
+                app.handle_scheduled_tasks(due, false);
+                assert!(app.session_save_thread.is_some());
+                wait_for_checkpoint_writer(&app);
+                let poll = app.session_save_deadline.unwrap();
+                let before = Instant::now();
+                app.handle_scheduled_tasks(poll, false);
+                let restarted = app.session_save_thread.is_some();
+                if restarted {
+                    app.join_session_save();
+                }
+                assert!(
+                    !restarted,
+                    "a failed completion restarted I/O without its backoff"
+                );
+                let retry = app.session_save_deadline.unwrap();
+                let expected_delay = Duration::from_millis(expected_ms);
+                assert!(
+                    retry >= before + expected_delay,
+                    "backoff was shorter than {expected_ms} ms"
+                );
+                assert!(
+                    retry <= Instant::now() + expected_delay,
+                    "backoff exceeded {expected_ms} ms"
+                );
+                assert!(std::sync::Arc::ptr_eq(
+                    app.pane_exit_checkpoint_job.as_ref().unwrap(),
+                    &retained,
+                ));
+            }
+            std::fs::remove_dir(blocked).unwrap();
+            app.handle_scheduled_tasks(app.session_save_deadline.unwrap(), false);
+            wait_for_checkpoint_writer(&app);
+            app.handle_scheduled_tasks(app.session_save_deadline.unwrap(), false);
+            assert!(app.session_save_thread.is_none());
+            assert!(app.pane_exit_checkpoint_job.is_none());
+            assert!(app.session_save_deadline.is_none());
+            assert_eq!(
+                serde_json::to_value(crate::persist::load().unwrap()).unwrap(),
+                expected
+            );
+            let history: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(directory.join("session-history.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(history, expected_history);
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("failed to save session").count(), 1, "{log}");
+        assert_eq!(
+            log.matches("session checkpoint save recovered").count(),
+            1,
+            "{log}"
+        );
+    }
+
+    fn wait_for_checkpoint_writer(app: &App) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app
+            .session_save_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "owned checkpoint writer did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a2_checkpoint_shutdown_bypasses_backoff() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("shutdown-original");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        let directory = crate::session::data_dir();
+        let blocked = directory.join("session.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        app.session_save_deadline = Some(Instant::now() + Duration::from_secs(30));
+        std::fs::remove_dir(blocked).unwrap();
+        app.save_session_now();
+        let snapshot = crate::persist::load().unwrap();
+        assert_eq!(
+            snapshot.workspaces[0].custom_name.as_deref(),
+            Some("shutdown-original")
+        );
+        assert_eq!(snapshot.workspaces[0].tabs[0].panes.len(), 2);
+        assert!(app.pane_exit_checkpoint_job.is_none());
+        assert!(app.session_save_deadline.is_none());
+    }
+
+    #[test]
     fn a2_checkpoint_keeps_single_agent_resume_intent_before_exit_bookkeeping() {
         assert_agent_exit_checkpoint(false);
     }
@@ -504,13 +687,20 @@ mod tests {
             pane_id,
             exit_reason: crate::platform::ChildExitReason::Interrupted,
         });
+        let retry = (app.pane_exit_checkpoint_retry, app.session_save_deadline);
         assert!(app.ensure_default_workspace());
+        let retained_retry = (app.pane_exit_checkpoint_retry, app.session_save_deadline);
         std::fs::remove_dir(path).unwrap();
         app.save_session_now();
         let saved = crate::persist::load();
         for (_, runtime) in app.terminal_runtimes.drain() {
             runtime.shutdown();
         }
+        assert!(retry.0.is_some() && retry.1.is_some());
+        assert_eq!(
+            retained_retry, retry,
+            "automatic replacement reset the backoff"
+        );
         assert_eq!(
             saved.unwrap().workspaces[0].custom_name.as_deref(),
             Some("failed-before-default")
@@ -622,7 +812,7 @@ mod tests {
         let (finished, complete) = std::sync::mpsc::channel();
         app.session_save_thread = Some(std::thread::spawn(move || {
             held.recv().unwrap();
-            let saved = run_session_save_job(&older);
+            let saved = run_session_save_job(&older, true);
             finished.send(()).unwrap();
             SessionSaveCompletion {
                 checkpoint: false,

@@ -162,6 +162,7 @@ pub struct App {
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<session::SessionSaveCompletion>>,
     pane_exit_checkpoint_pending: bool,
     pane_exit_checkpoint_job: Option<std::sync::Arc<session::SessionSaveJob>>,
+    pane_exit_checkpoint_retry: Option<Duration>,
     pub(crate) detached_process_children: Vec<std::process::Child>,
     tab_bar_status_generation: u64,
     tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
@@ -851,6 +852,7 @@ impl App {
             session_save_thread: None,
             pane_exit_checkpoint_pending: false,
             pane_exit_checkpoint_job: None,
+            pane_exit_checkpoint_retry: None,
             detached_process_children: Vec::new(),
             tab_bar_status_generation: 0,
             tab_bar_datetimes: Vec::new(),
@@ -1277,10 +1279,14 @@ impl App {
         let cwd = self.resolve_new_terminal_cwd(None);
         let preserve_checkpoint = self.pane_exit_checkpoint_pending && !self.state.session_dirty;
         let checkpoint_job = self.pane_exit_checkpoint_job.clone();
+        let checkpoint_retry = self.pane_exit_checkpoint_retry;
+        let checkpoint_deadline = self.session_save_deadline;
         let created = self.create_workspace_with_options(cwd, true);
         if preserve_checkpoint {
             self.pane_exit_checkpoint_pending = true;
             self.pane_exit_checkpoint_job = checkpoint_job;
+            self.pane_exit_checkpoint_retry = checkpoint_retry;
+            self.session_save_deadline = checkpoint_deadline;
             self.finish_checkpointed_pane_exit();
         }
         match created {
