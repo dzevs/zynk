@@ -9847,3 +9847,13 @@ Rust binding. The absolute clock domain, positive-value check and kernel start
 comparison are unchanged. No lint suppression, dependency/lock change or timeout
 change. A focused native nextest is not native lint; exact pre-push verification
 includes all-target Clippy before the full suite.
+
+A2 Gate-2 R2 native-check disposition (IMPLEMENTED / PENDING VERIFICATION):
+the shared test-only Git command scrubber disables automatic GC/maintenance and
+detachment through its own indexed command config after removing inherited Git
+overrides. The unchanged cleanup errors still fail; no cleanup retry is added.
+Thirty isolated native diagnostic iterations did not reproduce DirectoryNotEmpty,
+so its original cause remains unclassified. Trace2 did observe detached auto-
+maintenance requests descending from fixture commits/receive-pack, not the
+read-only status/rev-list roots, supporting the fixture gap without proving that
+specific earlier failure. Production Git commands and policy are unchanged.

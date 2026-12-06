@@ -135,6 +135,14 @@ pub(crate) fn scrub_git_env(command: &mut std::process::Command) -> &mut std::pr
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        // Fixture writes must not leave detached maintenance racing directory cleanup.
+        .env("GIT_CONFIG_COUNT", "3")
+        .env("GIT_CONFIG_KEY_0", "gc.auto")
+        .env("GIT_CONFIG_VALUE_0", "0")
+        .env("GIT_CONFIG_KEY_1", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env("GIT_CONFIG_KEY_2", "gc.autoDetach")
+        .env("GIT_CONFIG_VALUE_2", "false")
 }
 
 /// Seed the fixture repository's commit identity, with the write unable to leave the fixture.
@@ -188,6 +196,28 @@ impl Drop for GitDirEnvGuard {
 }
 
 #[test]
+fn fixture_git_commands_disable_automatic_gc_and_maintenance() {
+    for (key, expected) in [
+        ("gc.auto", "0"),
+        ("maintenance.auto", "false"),
+        ("gc.autoDetach", "false"),
+    ] {
+        let mut command = std::process::Command::new("git");
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", key)
+            .env("GIT_CONFIG_VALUE_0", "true");
+        scrub_git_env(&mut command);
+        let output = command.args(["config", "--get", key]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "fixture does not set {key}: {output:?}"
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
+}
+
+#[test]
 fn fixture_commits_ignore_injected_git_config_and_hooks() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -221,13 +251,7 @@ fn fixture_commits_ignore_injected_git_config_and_hooks() {
         !marker.exists(),
         "an inherited Git config executed an external hook"
     );
-    for key in [
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_KEY_0",
-        "GIT_CONFIG_VALUE_0",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_NAMESPACE",
-    ] {
+    for key in ["GIT_CONFIG_PARAMETERS", "GIT_NAMESPACE"] {
         assert!(
             commit
                 .get_envs()
@@ -235,6 +259,9 @@ fn fixture_commits_ignore_injected_git_config_and_hooks() {
             "{key} was not removed"
         );
     }
+    assert!(commit.get_envs().any(|(name, value)| {
+        name == "GIT_CONFIG_KEY_0" && value == Some(std::ffi::OsStr::new("gc.auto"))
+    }));
     std::fs::remove_dir_all(root).unwrap();
 }
 
