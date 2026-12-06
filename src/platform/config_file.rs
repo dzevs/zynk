@@ -8,6 +8,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +27,18 @@ pub(crate) struct ConfigEditLock {
     _file: File,
 }
 
-pub(crate) fn lock_config_edit(path: &Path) -> io::Result<ConfigEditLock> {
+impl ConfigEditLock {
+    pub(crate) fn is_file(&self, file: &File) -> io::Result<bool> {
+        let held = self._file.metadata()?;
+        let target = file.metadata()?;
+        Ok((held.dev(), held.ino()) == (target.dev(), target.ino()))
+    }
+}
+
+pub(crate) fn lock_config_edit(
+    path: &Path,
+    held: &[Arc<ConfigEditLock>],
+) -> io::Result<Arc<ConfigEditLock>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -45,6 +57,12 @@ pub(crate) fn lock_config_edit(path: &Path) -> io::Result<ConfigEditLock> {
             "config edit lock is not a private owned regular file",
         ));
     }
+    for lease in held {
+        let other = lease._file.metadata()?;
+        if (metadata.dev(), metadata.ino()) == (other.dev(), other.ino()) {
+            return Ok(Arc::clone(lease));
+        }
+    }
     // The stable lock file is never unlinked; each editor owns a fresh open description.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
@@ -53,7 +71,7 @@ pub(crate) fn lock_config_edit(path: &Path) -> io::Result<ConfigEditLock> {
             format!("config edit is already in progress or unavailable; retry: {error}"),
         ));
     }
-    Ok(ConfigEditLock { _file: file })
+    Ok(Arc::new(ConfigEditLock { _file: file }))
 }
 
 pub(crate) fn config_target_identity(file: &File) -> io::Result<ConfigTargetIdentity> {

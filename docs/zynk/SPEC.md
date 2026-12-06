@@ -1117,9 +1117,11 @@ write access, owner/group, mode, ACLs and xattrs must be preserved; inherited st
 removed before content is written. Multiple hard links and unpreservable targets refuse, with
 metadata/staging preflight before managed assets change and another target check before replace.
 The original bytes and identity come from the same held file. A stable, empty, private
-`.zynk-config-<target-hash>.lock` beside the resolved target serializes cooperating read/modify/
-publish/remove operations, including symlink aliases; contention refuses with a retryable error.
-Lock files remain in place and must not be edited or removed. The final check requires the
+`.zynk-config.lock` in the resolved target's directory serializes cooperating read/modify/
+publish/remove operations, including absent names and filesystem case aliases. One multi-file
+edit group shares that directory lease; an independent edit in the same directory refuses with
+a retryable error, even for a different file. Lock files remain in place and must not be edited,
+removed or used as config targets. The final check requires the
 original bytes, device, inode, mode, owner/group, size and change/modification times, or continued
 absence. Observed external changes refuse publication, but a non-cooperating editor can race
 between that check and replace/remove: this is not a generic atomic compare-and-swap guarantee.

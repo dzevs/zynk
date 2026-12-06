@@ -4,6 +4,107 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[test]
+fn a2_config_edit_existing_case_aliases_share_the_lease() {
+    case_alias_lease(true);
+}
+
+#[test]
+fn a2_config_edit_absent_case_aliases_share_the_lease() {
+    case_alias_lease(false);
+}
+
+fn case_alias_lease(existing: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("Preferences");
+    fs::write(&target, b"last-good").unwrap();
+    let spelling = if root.path().join("preferences").exists() {
+        "preferences"
+    } else {
+        "Preferences"
+    };
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(spelling, &alias).unwrap();
+    if !existing {
+        fs::remove_file(&target).unwrap();
+    }
+    let held = ConfigEdit::open(&target).unwrap();
+    let refused = ConfigEdit::open(&alias);
+    assert!(
+        refused.is_err(),
+        "the same filesystem target acquired two edit leases"
+    );
+    assert_eq!(refused.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    drop(held);
+    let mut next = ConfigEdit::open(&alias).unwrap();
+    next.write(b"complete").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"complete");
+}
+
+#[test]
+fn a2_config_edit_group_deduplicates_filesystem_case_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("Preferences");
+    fs::write(&target, b"last-good").unwrap();
+    let spelling = if root.path().join("preferences").exists() {
+        "preferences"
+    } else {
+        "Preferences"
+    };
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::os::unix::fs::symlink("Preferences", &first).unwrap();
+    std::os::unix::fs::symlink(spelling, &second).unwrap();
+    let mut edits = ConfigEdits::open(root.path(), &["first", "second"]).unwrap();
+    edits.write(&first, b"first").unwrap();
+    assert_eq!(edits.read_to_string(&second).unwrap(), "first");
+    edits.write(&second, b"complete").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"complete");
+}
+
+#[test]
+fn a2_config_directory_lease_serializes_edit_groups_not_their_own_siblings() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let mut group = ConfigEdits::open(root.path(), &["first", "second"]).unwrap();
+    assert_eq!(
+        ConfigEdit::open(&first).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        ConfigEdit::open(&second).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    group.write(&first, b"one").unwrap();
+    group.write(&second, b"two").unwrap();
+    assert_eq!(fs::read(&first).unwrap(), b"one");
+    assert_eq!(fs::read(&second).unwrap(), b"two");
+    drop(group);
+    assert!(ConfigEdit::open(&second).is_ok());
+}
+
+#[test]
+fn a2_config_edit_refuses_its_private_lease_as_a_config_target() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("preferences");
+    fs::write(&target, b"last-good").unwrap();
+    drop(ConfigEdit::open(&target).unwrap());
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(".zynk-config.lock", &alias).unwrap();
+    assert!(ConfigEdit::open(&alias).is_err());
+    if root.path().join(".ZYNK-CONFIG.LOCK").exists() {
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(".ZYNK-CONFIG.LOCK", &alias).unwrap();
+        assert!(ConfigEdit::open(&alias).is_err());
+    }
+    assert_eq!(
+        fs::read(root.path().join(".zynk-config.lock")).unwrap(),
+        b""
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"last-good");
+}
+
+#[test]
 fn a2_config_edit_lease_is_shared_by_symlink_aliases_and_stays_private() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("preferences");

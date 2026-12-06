@@ -9960,3 +9960,16 @@ version-1 asset do not change. A real installed hook switches both conversation
 and default-agent selectors in the same owned process, then cold restore proves
 the known binary argv. Stale/foreign/duplicate controls remain, and the positive
 unit/real cases are red on 1bb75cf on both OSes.
+
+A2 Gate-3 R3 / WARDEN-A2-001 alias refinement (IMPLEMENTED / PENDING REVIEW):
+pre-exact native inspection found that realpath preserves spelling on the
+case-insensitive filesystem, so distinct hashes could grant two leases for one
+existing or absent target. Three tests are red on preliminary 228a1f5 on the
+Mac mini, with the case-sensitive Linux controls passing. A single stable
+.zynk-config.lock per resolved directory replaces the preceding per-target
+hash scheme, as the equivalent serialization guard. Multi-file groups share
+only their own held lease by file identity, deduplicate existing aliases by
+held-file version, and validate the logical target again. Independent edits
+in that directory may now need retry even for distinct files; SPEC states this.
+The private lease cannot itself become a config target, including through case
+aliases. No non-cooperating CAS claim, timeout, schema or dependency change.

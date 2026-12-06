@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(test)]
@@ -78,6 +79,11 @@ fn resolved_target(path: &Path) -> io::Result<PathBuf> {
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::other("config target has no file name"))?;
+    if name == ".zynk-config.lock" {
+        return Err(io::Error::other(
+            "the private config edit lease is not a config target",
+        ));
+    }
     match parent(&target).canonicalize() {
         Ok(parent) => Ok(parent.join(name)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
@@ -114,16 +120,32 @@ fn read_source(path: &Path) -> io::Result<Option<ConfigSource>> {
     }))
 }
 
+fn same_target(left: &Path, right: &Path) -> io::Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    Ok(match (read_source(left)?, read_source(right)?) {
+        (Some(left), Some(right)) => left.version == right.version,
+        _ => false,
+    })
+}
+
 pub(super) struct ConfigEdit {
     path: PathBuf,
     target: PathBuf,
     source: Option<ConfigSource>,
-    _lock: Option<crate::platform::ConfigEditLock>,
+    _lock: Option<Arc<crate::platform::ConfigEditLock>>,
 }
 
 impl ConfigEdit {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        use sha2::{Digest, Sha256};
+        Self::open_with_leases(path, &[])
+    }
+
+    fn open_with_leases(
+        path: &Path,
+        held: &[Arc<crate::platform::ConfigEditLock>],
+    ) -> io::Result<Self> {
         let target = resolved_target(path)?;
         match fs::metadata(parent(&target)) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -138,14 +160,17 @@ impl ConfigEdit {
             }
             Err(error) => return Err(error),
         }
-        let key = format!(
-            "{:x}",
-            Sha256::digest(target.as_os_str().as_encoded_bytes())
-        );
-        let lock = crate::platform::lock_config_edit(
-            &parent(&target).join(format!(".zynk-config-{key}.lock")),
-        )?;
+        // A directory lease also covers absent names and case-insensitive aliases.
+        let lock =
+            crate::platform::lock_config_edit(&parent(&target).join(".zynk-config.lock"), held)?;
         let source = read_source(&target)?;
+        if let Some(source) = &source {
+            if lock.is_file(&source.file)? {
+                return Err(io::Error::other(
+                    "the private config edit lease is not a config target",
+                ));
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             target,
@@ -204,7 +229,7 @@ impl ConfigEdit {
 
     pub(super) fn remove(&mut self) -> io::Result<()> {
         if self._lock.is_none()
-            || resolved_target(&self.path)? != self.target
+            || !same_target(&resolved_target(&self.path)?, &self.target)?
             || read_source(&self.target)?
                 .as_ref()
                 .map(|source| &source.version)
@@ -234,10 +259,18 @@ impl ConfigEdits {
         for name in names {
             let path = directory.join(name);
             let target = resolved_target(&path)?;
-            let index = if let Some(index) = edits.iter().position(|edit| edit.target == target) {
+            let mut existing = None;
+            for (index, edit) in edits.iter().enumerate() {
+                if same_target(&edit.target, &target)? {
+                    existing = Some(index);
+                    break;
+                }
+            }
+            let index = if let Some(index) = existing {
                 index
             } else {
-                edits.push(ConfigEdit::open(&path)?);
+                let held: Vec<_> = edits.iter().filter_map(|edit| edit._lock.clone()).collect();
+                edits.push(ConfigEdit::open_with_leases(&path, &held)?);
                 edits.len() - 1
             };
             aliases.push((path, index));
@@ -320,7 +353,7 @@ impl Replacement {
     }
 
     fn publish(self) -> io::Result<fs::File> {
-        if resolved_target(&self.path)? != self.target
+        if !same_target(&resolved_target(&self.path)?, &self.target)?
             || read_source(&self.target)?
                 .as_ref()
                 .map(|source| &source.version)

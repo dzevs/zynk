@@ -75,8 +75,9 @@
   files beside the resolved target, preserving owner, permissions, ACLs, xattrs and supported
   symlinks before atomic replacement. Failed writes keep the last-good file; unsupported targets
   and multiple hard links refuse before managed assets change. Cooperating config edits hold a
-  stable private per-target lock from read through publication/removal; contention refuses for
-  retry. Original bytes and metadata are rechecked, but arbitrary external editors are not atomic
+  stable private directory lease from read through publication/removal, including case aliases;
+  one multi-file operation shares its lease, while independent contention refuses for retry.
+  Original bytes and metadata are rechecked, but arbitrary external editors are not atomic
   compare-and-swap participants. The empty lock files remain in place. A crash can leave an orphan
   temporary; no cleanup sweep or multi-file transaction is implied.
 - Repeated Letta SessionStart reports can update that same running owner's new/resumed

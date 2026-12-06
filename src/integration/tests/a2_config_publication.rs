@@ -5,18 +5,8 @@ use std::io::Read;
 
 const LIMITED_CHILD: &str = "ZYNK_TEST_A2_CONFIG_WRITE_LIMIT";
 
-pub(super) fn expected_config_lock_name(target: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let resolved = target
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap()
-        .join(target.file_name().unwrap());
-    format!(
-        ".zynk-config-{:x}.lock",
-        Sha256::digest(resolved.as_os_str().as_encoded_bytes())
-    )
+pub(super) fn expected_config_lock_name(_target: &Path) -> String {
+    ".zynk-config.lock".into()
 }
 
 pub(super) fn assert_private_empty_config_lock(path: &Path) {
@@ -207,6 +197,7 @@ fn failed_real_opencode_registration_keeps_last_good_configs() {
         expected.push(lock);
     }
     expected.sort();
+    expected.dedup();
     let mut actual: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
