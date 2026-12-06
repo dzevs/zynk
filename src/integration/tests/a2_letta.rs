@@ -296,11 +296,23 @@ fn a2_letta_failed_asset_publication_rolls_back_config_through_supported_symlink
             }
             assert!(hook.is_dir());
             assert_eq!(fs::read_dir(root.join("hooks")).unwrap().count(), 1);
-            assert!(fs::read_dir(&root).unwrap().all(|e| !e
+            let lock = super::a2_config_publication::expected_config_lock_name(&target);
+            super::a2_config_publication::assert_private_empty_config_lock(&root.join(&lock));
+            let mut expected = std::collections::BTreeSet::from(["hooks".to_string(), lock]);
+            if linked {
+                expected.insert("settings.json".to_string());
+            }
+            if existed {
+                expected.insert(target.file_name().unwrap().to_str().unwrap().to_string());
+            }
+            let actual = fs::read_dir(&root)
                 .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".zynk-")));
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                actual, expected,
+                "rollback left unexpected files or staging"
+            );
         }
     }
 }

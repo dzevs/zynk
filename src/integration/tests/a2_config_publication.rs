@@ -5,6 +5,149 @@ use std::io::Read;
 
 const LIMITED_CHILD: &str = "ZYNK_TEST_A2_CONFIG_WRITE_LIMIT";
 
+pub(super) fn expected_config_lock_name(target: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let resolved = target
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join(target.file_name().unwrap());
+    format!(
+        ".zynk-config-{:x}.lock",
+        Sha256::digest(resolved.as_os_str().as_encoded_bytes())
+    )
+}
+
+pub(super) fn assert_private_empty_config_lock(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.nlink(), 1);
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(
+        metadata.uid(),
+        fs::metadata(path.parent().unwrap()).unwrap().uid()
+    );
+    assert_eq!(metadata.len(), 0);
+}
+
+#[test]
+fn a2_config_read_binding_refuses_an_in_place_edit_before_prepare() {
+    assert_edit_between_read_and_prepare_is_preserved(false);
+}
+
+#[test]
+fn a2_config_read_binding_refuses_a_replacement_before_prepare() {
+    assert_edit_between_read_and_prepare_is_preserved(true);
+}
+
+fn assert_edit_between_read_and_prepare_is_preserved(replace: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for linked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir
+            .path()
+            .join(if linked { "real.json" } else { "tui.jsonc" });
+        let entry = dir.path().join("tui.jsonc");
+        fs::write(&target, b"{\"theme\":\"old\"}\n").unwrap();
+        if linked {
+            std::os::unix::fs::symlink("real.json", &entry).unwrap();
+        }
+        let (ready, release) =
+            crate::integration::config_file::test_publish_gate::hold_next(&entry);
+        let path = dir.path().to_path_buf();
+        let a = std::thread::spawn(move || {
+            crate::integration::opencode_config::add_tui_plugin(&path, "./A.js")
+        });
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let newer = b"{\"theme\":\"new-editor-value\"}\n";
+        if replace {
+            let staged = dir.path().join("external-editor");
+            fs::write(&staged, newer).unwrap();
+            fs::rename(staged, &target).unwrap();
+        } else {
+            fs::write(&target, newer).unwrap();
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let metadata = fs::metadata(&target).unwrap();
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+        );
+        release.send(()).unwrap();
+        let result = a.join().unwrap();
+        let actual = fs::read(&target).unwrap();
+        let metadata = fs::metadata(&target).unwrap();
+        assert!(
+            result.is_err(),
+            "an edit after the read was lost: {actual:?}"
+        );
+        assert_eq!(actual, newer, "newer user bytes were overwritten");
+        assert_eq!(
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid()
+            ),
+            identity
+        );
+        if linked {
+            assert_eq!(fs::read_link(&entry).unwrap(), Path::new("real.json"));
+        }
+    }
+}
+
+#[test]
+fn a2_config_cooperating_read_modify_publish_is_serialized() {
+    for linked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir
+            .path()
+            .join(if linked { "real.json" } else { "tui.jsonc" });
+        let entry = dir.path().join("tui.jsonc");
+        fs::write(&target, b"{\"theme\":\"keep\"}\n").unwrap();
+        if linked {
+            std::os::unix::fs::symlink("real.json", &entry).unwrap();
+        }
+        let (ready, release) =
+            crate::integration::config_file::test_publish_gate::hold_next(&entry);
+        let path = dir.path().to_path_buf();
+        let a = std::thread::spawn(move || {
+            crate::integration::opencode_config::add_tui_plugin(&path, "./A.js")
+        });
+        ready
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let b = crate::integration::opencode_config::add_tui_plugin(dir.path(), "./B.js");
+        release.send(()).unwrap();
+        a.join().unwrap().unwrap();
+        assert!(
+            b.is_err(),
+            "a competing edit bypassed the held read/modify/publish lease"
+        );
+        assert_eq!(b.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        // A new operation after the lease is released reads A's committed configuration.
+        crate::integration::opencode_config::add_tui_plugin(dir.path(), "./B.js").unwrap();
+        let current: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(current["theme"], "keep");
+        let plugins = current["plugin"].as_array().unwrap();
+        assert!(plugins.iter().any(|entry| entry == "./A.js"));
+        assert!(plugins.iter().any(|entry| entry == "./B.js"));
+        if linked {
+            assert_eq!(fs::read_link(&entry).unwrap(), Path::new("real.json"));
+        }
+    }
+}
+
 #[test]
 fn failed_real_opencode_registration_keeps_last_good_configs() {
     if let Some(dir) = std::env::var_os(LIMITED_CHILD) {
@@ -57,7 +200,22 @@ fn failed_real_opencode_registration_keeps_last_good_configs() {
         actual.iter().all(|(_, bytes)| bytes == original),
         "last-good bytes lost: {actual:?}"
     );
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    let mut expected = vec!["cli.json".to_string(), "tui.jsonc".to_string()];
+    for name in ["cli.json", "tui.jsonc"] {
+        let lock = expected_config_lock_name(&dir.path().join(name));
+        assert_private_empty_config_lock(&dir.path().join(&lock));
+        expected.push(lock);
+    }
+    expected.sort();
+    let mut actual: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    actual.sort();
+    assert_eq!(
+        actual, expected,
+        "only stable leases may remain, never staging files"
+    );
 }
 
 #[test]

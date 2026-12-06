@@ -4,6 +4,107 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[test]
+fn a2_config_edit_lease_is_shared_by_symlink_aliases_and_stays_private() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("preferences");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    fs::write(&target, b"last-good").unwrap();
+    std::os::unix::fs::symlink("preferences", &first).unwrap();
+    std::os::unix::fs::symlink("preferences", &second).unwrap();
+    let held = ConfigEdit::open(&first).unwrap();
+    let error = match ConfigEdit::open(&second) {
+        Ok(_) => panic!("alias bypassed the lease"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(held.read_to_string().unwrap(), "last-good");
+    drop(held);
+    let mut next = ConfigEdit::open(&second).unwrap();
+    next.write(b"next").unwrap();
+    assert_eq!(fs::read(&first).unwrap(), b"next");
+    let locks: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .collect();
+    assert_eq!(locks.len(), 1);
+    let metadata = fs::symlink_metadata(&locks[0]).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(
+        (metadata.len(), metadata.nlink(), metadata.mode() & 0o7777),
+        (0, 1, 0o600)
+    );
+}
+
+#[test]
+fn a2_config_edit_set_deduplicates_aliases_but_rechecks_the_used_link() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("preferences");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    fs::write(&target, b"before").unwrap();
+    std::os::unix::fs::symlink("preferences", &first).unwrap();
+    std::os::unix::fs::symlink("preferences", &second).unwrap();
+    let mut edits = ConfigEdits::open(root.path(), &["first", "second"]).unwrap();
+    edits.write(&first, b"first-write").unwrap();
+    assert_eq!(edits.read_to_string(&second).unwrap(), "first-write");
+    edits.write(&second, b"second-write").unwrap();
+    let other = root.path().join("unrelated");
+    fs::write(&other, b"do not touch").unwrap();
+    fs::remove_file(&second).unwrap();
+    std::os::unix::fs::symlink("unrelated", &second).unwrap();
+    assert!(edits.write(&second, b"must refuse").is_err());
+    assert_eq!(fs::read(target).unwrap(), b"second-write");
+    assert_eq!(fs::read(other).unwrap(), b"do not touch");
+}
+
+#[test]
+fn a2_config_edit_lock_refuses_symlink_and_hard_link_substitution() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("preferences");
+    fs::write(&target, b"last-good").unwrap();
+    drop(ConfigEdit::open(&target).unwrap());
+    let lock = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .unwrap();
+    let other = root.path().join("unrelated");
+    fs::write(&other, b"do not touch").unwrap();
+    fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(&other, &lock).unwrap();
+    assert!(ConfigEdit::open(&target).is_err());
+    fs::remove_file(&lock).unwrap();
+    fs::hard_link(&other, &lock).unwrap();
+    assert!(ConfigEdit::open(&target).is_err());
+    fs::remove_file(&lock).unwrap();
+    fs::write(&lock, b"not an empty lease").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(ConfigEdit::open(&target).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"last-good");
+    assert_eq!(fs::read(other).unwrap(), b"do not touch");
+}
+
+#[test]
+fn a2_config_edit_missing_parent_cannot_publish_over_a_new_file() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("absent/preferences");
+    let mut edit = ConfigEdit::open(&target).unwrap();
+    assert!(edit.original_bytes().is_none());
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"new owner").unwrap();
+    assert!(edit.write(b"stale absence").is_err());
+    assert_eq!(fs::read(target).unwrap(), b"new owner");
+}
+
+#[test]
 fn a2_config_commit_refuses_a_changed_target_or_newly_appeared_file() {
     for change in ["mode", "replace", "write", "remove", "appear"] {
         let dir = tempfile::tempdir().unwrap();

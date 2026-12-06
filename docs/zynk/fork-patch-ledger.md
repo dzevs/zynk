@@ -9895,3 +9895,15 @@ unchanged matches allow genuinely unrelated cwd changes. Canonicalization stays
 off the app loop. The same admission permit and dialog generation travel through
 validation; further concurrent change refuses, and spawn/panic errors complete
 through the owned response path. No wire, timeout, Git policy or schema change.
+
+A2 Gate-3 R3 / WARDEN-A2-001 (IMPLEMENTED / PENDING REVIEW): user integration
+read/modify/publish/remove operations hold a stable private per-resolved-target
+flock lease, including aliases, multi-file installers and Letta rollback. The
+initial bytes and metadata are captured from the same descriptor; publication
+checks both plus the used symlink and continued absence. A competing operation
+refuses promptly, then a fresh operation can merge the preceding edit. Lock
+files are empty, owned, mode 0600, never unlinked, and named by the full target
+hash. SPEC qualifies non-cooperating editors' final-check/replace race rather
+than promising generic compare-and-swap. Real OpenCode entrypoint barriers are
+red on 1bb75cf for in-place edits, replacements and competing commits on both
+targets. Managed asset contents, markers, schemas and Cargo.lock are unchanged.

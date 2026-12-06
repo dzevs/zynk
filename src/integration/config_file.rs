@@ -3,7 +3,7 @@
 //! Atomic publication of user integration configuration, not managed assets or registry files.
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -68,19 +68,206 @@ fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     )))
 }
 
-pub(super) fn write_config(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    Replacement::prepare(path, contents.as_ref())?.commit()
+#[cfg(test)]
+fn write_config(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    ConfigEdit::open(path)?.write(contents)
 }
 
-// Undo a new configuration publication without removing a supported symbolic link.
-pub(super) fn remove_config_target(path: &Path) -> io::Result<()> {
-    fs::remove_file(resolve_target(path)?)
+fn resolved_target(path: &Path) -> io::Result<PathBuf> {
+    let target = resolve_target(path)?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("config target has no file name"))?;
+    match parent(&target).canonicalize() {
+        Ok(parent) => Ok(parent.join(name)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigVersion {
+    identity: crate::platform::ConfigTargetIdentity,
+    bytes: Vec<u8>,
+}
+
+struct ConfigSource {
+    file: fs::File,
+    version: ConfigVersion,
+}
+
+fn read_source(path: &Path) -> io::Result<Option<ConfigSource>> {
+    let Some(mut file) = crate::platform::open_config_target(path)? else {
+        return Ok(None);
+    };
+    let identity = crate::platform::config_target_identity(&file)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if identity != crate::platform::config_target_identity(&file)? {
+        return Err(io::Error::other(
+            "config changed while it was read; retry with the current file",
+        ));
+    }
+    Ok(Some(ConfigSource {
+        file,
+        version: ConfigVersion { identity, bytes },
+    }))
+}
+
+pub(super) struct ConfigEdit {
+    path: PathBuf,
+    target: PathBuf,
+    source: Option<ConfigSource>,
+    _lock: Option<crate::platform::ConfigEditLock>,
+}
+
+impl ConfigEdit {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let target = resolved_target(path)?;
+        match fs::metadata(parent(&target)) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("config parent is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    target,
+                    source: None,
+                    _lock: None,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        let key = format!(
+            "{:x}",
+            Sha256::digest(target.as_os_str().as_encoded_bytes())
+        );
+        let lock = crate::platform::lock_config_edit(
+            &parent(&target).join(format!(".zynk-config-{key}.lock")),
+        )?;
+        let source = read_source(&target)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            target,
+            source,
+            _lock: Some(lock),
+        })
+    }
+
+    pub(super) fn original_bytes(&self) -> Option<&[u8]> {
+        self.source
+            .as_ref()
+            .map(|source| source.version.bytes.as_slice())
+    }
+
+    pub(super) fn read_to_string(&self) -> io::Result<String> {
+        let bytes = self
+            .original_bytes()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "config does not exist"))?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub(super) fn write(&mut self, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        self.write_at(&self.path.clone(), contents.as_ref())
+    }
+
+    fn write_at(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self._lock.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "config parent was unavailable when editing began; retry",
+            ));
+        }
+        #[cfg(test)]
+        test_publish_gate::before_publish(path);
+        let replacement =
+            Replacement::prepare_from_source(path, &self.target, self.source.as_ref(), |file| {
+                file.write_all(bytes)
+            })?;
+        let file = replacement.publish()?;
+        let identity = crate::platform::config_target_identity(&file).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("config was replaced but its final identity could not be read: {error}"),
+            )
+        })?;
+        self.source = Some(ConfigSource {
+            file,
+            version: ConfigVersion {
+                identity,
+                bytes: bytes.to_vec(),
+            },
+        });
+        Ok(())
+    }
+
+    pub(super) fn remove(&mut self) -> io::Result<()> {
+        if self._lock.is_none()
+            || resolved_target(&self.path)? != self.target
+            || read_source(&self.target)?
+                .as_ref()
+                .map(|source| &source.version)
+                != self.source.as_ref().map(|source| &source.version)
+        {
+            return Err(io::Error::other(
+                "config changed during preparation; retry with the current file",
+            ));
+        }
+        fs::remove_file(&self.target)?;
+        self.source = None;
+        Ok(())
+    }
+}
+
+/// Keep every cooperating read/modify/write in one lease, including multi-file installers.
+pub(super) struct ConfigEdits {
+    aliases: Vec<(PathBuf, usize)>,
+    edits: Vec<ConfigEdit>,
+}
+
+impl ConfigEdits {
+    pub(super) fn open(directory: &Path, names: &[&str]) -> io::Result<Self> {
+        check_config_targets(directory, names)?;
+        let mut aliases = Vec::new();
+        let mut edits: Vec<ConfigEdit> = Vec::new();
+        for name in names {
+            let path = directory.join(name);
+            let target = resolved_target(&path)?;
+            let index = if let Some(index) = edits.iter().position(|edit| edit.target == target) {
+                index
+            } else {
+                edits.push(ConfigEdit::open(&path)?);
+                edits.len() - 1
+            };
+            aliases.push((path, index));
+        }
+        Ok(Self { aliases, edits })
+    }
+
+    fn index(&self, path: &Path) -> io::Result<usize> {
+        self.aliases
+            .iter()
+            .find(|(alias, _)| alias == path)
+            .map(|(_, index)| *index)
+            .ok_or_else(|| io::Error::other("config path was not prepared for editing"))
+    }
+
+    pub(super) fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        self.edits[self.index(path)?].read_to_string()
+    }
+
+    pub(super) fn write(&mut self, path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        let index = self.index(path)?;
+        self.edits[index].write_at(path, contents.as_ref())
+    }
 }
 
 struct Replacement {
+    path: PathBuf,
     target: PathBuf,
     temporary: tempfile::NamedTempFile,
-    original: Option<crate::platform::ConfigTargetIdentity>,
+    original: Option<ConfigVersion>,
 }
 
 impl Replacement {
@@ -92,40 +279,52 @@ impl Replacement {
         path: &Path,
         write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let target = resolve_target(path)?;
-        let source = crate::platform::open_config_target(&target)?;
-        let original = source
-            .as_ref()
-            .map(crate::platform::config_target_identity)
-            .transpose()?;
+        let target = resolved_target(path)?;
+        let source = read_source(&target)?;
+        Self::prepare_from_source(path, &target, source.as_ref(), write)
+    }
+
+    fn prepare_from_source(
+        path: &Path,
+        target: &Path,
+        source: Option<&ConfigSource>,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let original = source.map(|source| source.version.clone());
+        let source = source.map(|source| &source.file);
         let mut temporary = tempfile::Builder::new()
             .prefix(".zynk-config-")
             .suffix(".tmp")
-            .make_in(parent(&target), |path| {
+            .make_in(parent(target), |path| {
                 crate::platform::create_config_temporary(path, source.is_some())
             })?;
-        if let Some(source) = &source {
+        if let Some(source) = source {
             crate::platform::prepare_config_metadata(source, temporary.as_file())?;
         }
         write(temporary.as_file_mut())?;
-        if let Some(source) = &source {
+        if let Some(source) = source {
             crate::platform::finish_config_metadata(source, temporary.as_file())?;
         }
         temporary.as_file().sync_all()?;
         Ok(Self {
-            target,
+            path: path.to_path_buf(),
+            target: target.to_path_buf(),
             temporary,
             original,
         })
     }
 
+    #[cfg(test)]
     fn commit(self) -> io::Result<()> {
-        let current = crate::platform::open_config_target(&self.target)?;
-        if current
-            .as_ref()
-            .map(crate::platform::config_target_identity)
-            .transpose()?
-            != self.original
+        self.publish().map(drop)
+    }
+
+    fn publish(self) -> io::Result<fs::File> {
+        if resolved_target(&self.path)? != self.target
+            || read_source(&self.target)?
+                .as_ref()
+                .map(|source| &source.version)
+                != self.original.as_ref()
         {
             return Err(io::Error::other(format!(
                 "cannot update {}: config changed during preparation; retry with the current file",
@@ -134,7 +333,43 @@ impl Replacement {
         }
         self.temporary
             .persist(&self.target)
-            .map(|_| ())
             .map_err(|error| error.error)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_publish_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{mpsc, Mutex};
+    struct Gate {
+        path: PathBuf,
+        ready: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    pub(crate) fn hold_next(path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (ready, observed) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        GATES.lock().unwrap().push(Gate {
+            path: path.to_path_buf(),
+            ready,
+            release: held,
+        });
+        (observed, release)
+    }
+
+    pub(super) fn before_publish(path: &Path) {
+        let gate = {
+            let mut gates = GATES.lock().unwrap();
+            gates
+                .iter()
+                .position(|gate| gate.path == path)
+                .map(|index| gates.remove(index))
+        };
+        if let Some(gate) = gate {
+            gate.ready.send(()).unwrap();
+            gate.release.recv().unwrap();
+        }
     }
 }

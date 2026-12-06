@@ -74,8 +74,10 @@
 - Integration config updates stage exact bytes in exclusively created `.zynk-config-*.tmp`
   files beside the resolved target, preserving owner, permissions, ACLs, xattrs and supported
   symlinks before atomic replacement. Failed writes keep the last-good file; unsupported targets
-  and multiple hard links refuse before managed assets change. A concurrent target or metadata
-  change refuses publication instead of overwriting the newer state. A crash can leave an orphan
+  and multiple hard links refuse before managed assets change. Cooperating config edits hold a
+  stable private per-target lock from read through publication/removal; contention refuses for
+  retry. Original bytes and metadata are rechecked, but arbitrary external editors are not atomic
+  compare-and-swap participants. The empty lock files remain in place. A crash can leave an orphan
   temporary; no cleanup sweep or multi-file transaction is implied.
 - OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
   options and comments. An absent `cli.json` stays absent for OpenCode's first-start migration;

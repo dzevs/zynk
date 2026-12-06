@@ -1116,8 +1116,13 @@ followed without replacing their links; cycles and nonregular targets refuse. Ex
 write access, owner/group, mode, ACLs and xattrs must be preserved; inherited staging grants are
 removed before content is written. Multiple hard links and unpreservable targets refuse, with
 metadata/staging preflight before managed assets change and another target check before replace.
-That check requires the captured device, inode, mode, owner/group, size and change/modification
-times, or continued absence. Concurrent content or metadata changes refuse publication.
+The original bytes and identity come from the same held file. A stable, empty, private
+`.zynk-config-<target-hash>.lock` beside the resolved target serializes cooperating read/modify/
+publish/remove operations, including symlink aliases; contention refuses with a retryable error.
+Lock files remain in place and must not be edited or removed. The final check requires the
+original bytes, device, inode, mode, owner/group, size and change/modification times, or continued
+absence. Observed external changes refuse publication, but a non-cooperating editor can race
+between that check and replace/remove: this is not a generic atomic compare-and-swap guarantee.
 Fresh config permissions keep ordinary create/umask/ACL defaults. A crash can leave an orphan
 temporary; there is no sweep, parent-directory durability claim or multi-file transaction.
 Managed assets and the plugin registry retain their separate existing write/custody rules.

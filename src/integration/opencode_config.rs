@@ -8,7 +8,7 @@ use jsonc_parser::cst::{CstInputValue, CstNode, CstRootNode};
 use jsonc_parser::ParseOptions;
 use serde_json::Value;
 
-use super::config_file::{check_config_target, check_config_targets, write_config};
+use super::config_file::{check_config_target, check_config_targets, ConfigEdit};
 
 const TUI_CONFIG_NAME: &str = "tui.jsonc";
 
@@ -68,8 +68,9 @@ pub(crate) fn add_cli_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
 }
 
 fn add_plugin(config_path: PathBuf, key: &str, plugin_spec: &str) -> io::Result<PathBuf> {
+    let mut edit = ConfigEdit::open(&config_path)?;
     let content = if config_path.is_file() {
-        fs::read_to_string(&config_path)?
+        edit.read_to_string()?
     } else {
         "{}\n".to_string()
     };
@@ -98,7 +99,7 @@ fn add_plugin(config_path: PathBuf, key: &str, plugin_spec: &str) -> io::Result<
         }
     }
 
-    write_config(&config_path, root.to_string())?;
+    edit.write(root.to_string())?;
     Ok(config_path)
 }
 
@@ -129,7 +130,8 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
         return Ok(false);
     }
 
-    let content = fs::read_to_string(config_path)?;
+    let mut edit = ConfigEdit::open(config_path)?;
+    let content = edit.read_to_string()?;
     let root = parse_root(&content, config_path)?;
     let object = root_object(&root, config_path)?;
     let preserve_comments = root.children().iter().any(contains_comments);
@@ -157,9 +159,9 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
     }
 
     if key == "plugins" && object.properties().is_empty() && !preserve_comments {
-        super::config_file::remove_config_target(config_path)?;
+        edit.remove()?;
     } else {
-        write_config(config_path, root.to_string())?;
+        edit.write(root.to_string())?;
     }
     Ok(true)
 }

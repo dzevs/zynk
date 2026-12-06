@@ -532,8 +532,8 @@ impl PtyInputGuard {
 
 mod config_file;
 pub(crate) use config_file::{
-    config_target_identity, finish_config_metadata, open_config_target, prepare_config_metadata,
-    ConfigTargetIdentity,
+    config_target_identity, finish_config_metadata, lock_config_edit, open_config_target,
+    prepare_config_metadata, ConfigEditLock, ConfigTargetIdentity,
 };
 
 mod linux_image;

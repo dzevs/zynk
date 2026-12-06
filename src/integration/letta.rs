@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::{
     command::hook_command,
     config_edit::{ensure_hooks_object, hooks_object_if_present, remove_hook_commands},
-    config_file::{check_config_targets, remove_config_target, write_config},
+    config_file::{check_config_targets, ConfigEdit},
     file_ops::{make_executable, remove_file_if_exists},
     LETTA_HOOK_ASSET, LETTA_HOOK_INSTALL_NAME,
 };
@@ -51,14 +51,6 @@ fn session_hook(path: &Path) -> Value {
     json!({"hooks":[{"type":"command", "command":hook_command(path, Some("session")), "timeout":10_000, "quiet":true}]})
 }
 
-fn read_settings(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn parse_settings(path: &Path, contents: Option<&[u8]>) -> io::Result<Value> {
     contents.map_or_else(
         || Ok(json!({})),
@@ -80,7 +72,8 @@ pub(super) fn install() -> io::Result<(PathBuf, PathBuf)> {
     }
     let settings_path = dir.join("settings.json");
     check_config_targets(&dir, &["settings.json"])?;
-    let original = read_settings(&settings_path)?;
+    let mut edit = ConfigEdit::open(&settings_path)?;
+    let original = edit.original_bytes().map(<[u8]>::to_vec);
     let mut settings = parse_settings(&settings_path, original.as_deref())?;
     let hook_path = dir.join("hooks").join(LETTA_HOOK_INSTALL_NAME);
     let hooks = ensure_hooks_object(
@@ -107,12 +100,12 @@ pub(super) fn install() -> io::Result<(PathBuf, PathBuf)> {
     temporary.write_all(LETTA_HOOK_ASSET.as_bytes())?;
     make_executable(temporary.path())?;
     temporary.as_file().sync_all()?;
-    write_config(&settings_path, contents)?;
+    edit.write(contents)?;
     if let Err(error) = temporary.persist(&hook_path) {
         // A two-file install is not a crash transaction; rollback errors stay explicit.
         let rollback = match original {
-            Some(bytes) => write_config(&settings_path, bytes),
-            None => remove_config_target(&settings_path),
+            Some(bytes) => edit.write(bytes),
+            None => edit.remove(),
         };
         return Err(match rollback {
             Ok(()) => error.error,
@@ -130,8 +123,9 @@ pub(super) fn uninstall() -> io::Result<Vec<String>> {
     let settings_path = dir.join("settings.json");
     let hook_path = dir.join("hooks").join(LETTA_HOOK_INSTALL_NAME);
     let mut updated = false;
-    if let Some(bytes) = read_settings(&settings_path)? {
-        let mut settings = parse_settings(&settings_path, Some(&bytes))?;
+    let mut edit = ConfigEdit::open(&settings_path)?;
+    if let Some(bytes) = edit.original_bytes() {
+        let mut settings = parse_settings(&settings_path, Some(bytes))?;
         if let Some(hooks) = hooks_object_if_present(
             &mut settings,
             &settings_path,
@@ -139,7 +133,7 @@ pub(super) fn uninstall() -> io::Result<Vec<String>> {
             "letta settings hooks",
         )? {
             if remove_hook_commands(hooks, "SessionStart", &hook_path, Some("session"))? {
-                write_config(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+                edit.write(serde_json::to_vec_pretty(&settings)?)?;
                 updated = true;
             }
         }
