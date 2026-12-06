@@ -4,6 +4,49 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[test]
+fn a2_config_commit_refuses_a_changed_target_or_newly_appeared_file() {
+    for change in ["mode", "replace", "write", "remove", "appear"] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config");
+        if change != "appear" {
+            fs::write(&target, b"last-good").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let staged = Replacement::prepare(&target, b"staged").unwrap();
+        let temporary = staged.temporary.path().to_path_buf();
+        match change {
+            "mode" => fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap(),
+            "replace" => {
+                let replacement = dir.path().join("replacement");
+                fs::write(&replacement, b"new-owner").unwrap();
+                fs::rename(replacement, &target).unwrap();
+            }
+            "write" => fs::write(&target, b"new-owner-in-place").unwrap(),
+            "remove" => fs::remove_file(&target).unwrap(),
+            "appear" => fs::write(&target, b"appeared").unwrap(),
+            _ => unreachable!(),
+        }
+        let contents = fs::read(&target).ok();
+        let metadata = fs::metadata(&target)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.mode(), m.uid(), m.gid()));
+        assert!(staged.commit().is_err(), "must refuse {change}");
+        assert_eq!(fs::read(&target).ok(), contents, "{change}");
+        assert_eq!(
+            fs::metadata(&target)
+                .ok()
+                .map(|m| (m.dev(), m.ino(), m.mode(), m.uid(), m.gid())),
+            metadata,
+            "{change}"
+        );
+        assert!(
+            !temporary.exists(),
+            "only owned staging is removed: {change}"
+        );
+    }
+}
+
+#[test]
 fn staging_is_exact_and_owned_cleanup_never_removes_the_target_or_another_file() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("config");
@@ -82,13 +125,16 @@ fn concurrent_writers_publish_only_complete_bytes_and_clean_only_their_staging()
         assert_eq!(before, b"last-good");
         a_result.unwrap();
         assert_eq!(while_b_is_partial, b"writer-A-complete");
-        assert_eq!(b_result.is_err(), fail_second);
-        let expected = if fail_second {
-            b"writer-A-complete"
-        } else {
-            b"writer-B-complete"
-        };
-        assert_eq!(fs::read(&target).unwrap(), expected);
+        let error = b_result.unwrap_err().to_string();
+        assert!(
+            error.contains(if fail_second {
+                "injected writer B failure"
+            } else {
+                "config changed during preparation"
+            }),
+            "{error}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"writer-A-complete");
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),
             if linked { 2 } else { 1 }

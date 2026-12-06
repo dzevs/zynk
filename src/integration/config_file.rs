@@ -80,6 +80,7 @@ pub(super) fn remove_config_target(path: &Path) -> io::Result<()> {
 struct Replacement {
     target: PathBuf,
     temporary: tempfile::NamedTempFile,
+    original: Option<crate::platform::ConfigTargetIdentity>,
 }
 
 impl Replacement {
@@ -93,6 +94,10 @@ impl Replacement {
     ) -> io::Result<Self> {
         let target = resolve_target(path)?;
         let source = crate::platform::open_config_target(&target)?;
+        let original = source
+            .as_ref()
+            .map(crate::platform::config_target_identity)
+            .transpose()?;
         let mut temporary = tempfile::Builder::new()
             .prefix(".zynk-config-")
             .suffix(".tmp")
@@ -107,12 +112,26 @@ impl Replacement {
             crate::platform::finish_config_metadata(source, temporary.as_file())?;
         }
         temporary.as_file().sync_all()?;
-        Ok(Self { target, temporary })
+        Ok(Self {
+            target,
+            temporary,
+            original,
+        })
     }
 
     fn commit(self) -> io::Result<()> {
-        // Refuse a newly hard-linked/nonregular target instead of silently breaking its contract.
-        drop(crate::platform::open_config_target(&self.target)?);
+        let current = crate::platform::open_config_target(&self.target)?;
+        if current
+            .as_ref()
+            .map(crate::platform::config_target_identity)
+            .transpose()?
+            != self.original
+        {
+            return Err(io::Error::other(format!(
+                "cannot update {}: config changed during preparation; retry with the current file",
+                self.target.display()
+            )));
+        }
         self.temporary
             .persist(&self.target)
             .map(|_| ())

@@ -9771,3 +9771,13 @@ a completed matching effect probe even at that internal effect boundary. Keep
 the caller's overall status-wait deadline strict and unchanged; an expired total
 budget still refuses a late RPC result. A 15 s prompt test holds the first probe
 across the existing 5 s effect boundary, and a queued-event test pins drain order.
+
+A2 Gate-2 R2 / D9 publication revalidation (IMPLEMENTED / PENDING VERIFICATION):
+pin device, inode, mode, owner/group, size and modification/change timestamps
+before preparing an integration config replacement, then require the same
+target (or continued absence) at commit. The platform boundary owns native
+metadata. A concurrent chmod/ACL edit, replacement or content save is refused
+instead of overwritten with stale metadata. Existing hard-link, symlink,
+exclusive-temp, exact-write and owned-cleanup checks remain in force. A second
+prepared writer now refuses if a first writer has committed; it removes only its
+own staging and leaves that first complete publication intact.

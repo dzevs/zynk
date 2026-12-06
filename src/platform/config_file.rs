@@ -10,6 +10,32 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConfigTargetIdentity {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    changed: (i64, i64),
+    modified: (i64, i64),
+    length: u64,
+}
+
+pub(crate) fn config_target_identity(file: &File) -> io::Result<ConfigTargetIdentity> {
+    let metadata = file.metadata()?;
+    Ok(ConfigTargetIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        mode: metadata.mode(),
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        length: metadata.len(),
+    })
+}
+
 pub(crate) fn open_config_target(path: &Path) -> io::Result<Option<File>> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
