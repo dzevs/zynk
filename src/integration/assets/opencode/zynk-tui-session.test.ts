@@ -676,6 +676,46 @@ test("V2 settles a working selection on the home route", async () => {
   expect(requests.every((r) => requestParam(r, "agent_session_id") === "a")).toBe(true);
 });
 
+test("V2 home settlement retries a dropped idle without reselecting the old session", async () => {
+  const tui = v2Api();
+  const dispose = await (await loadPlugin()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  requests.length = 0;
+  failConnections = true;
+  tui.home();
+  tui.emit("session.updated", { sessionID: "a" });
+  await flushReports();
+  failConnections = false;
+  await waitForStateReport();
+  expect(states().at(-1)).toBe("idle");
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "a")).toBe(true);
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session")).toBe(false);
+});
+
+test("V2 home settlement cannot overwrite the next selected session", async () => {
+  const tui = v2Api();
+  const dispose = await (await loadPlugin()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  requests.length = 0;
+  holdConnections = true;
+  tui.home();
+  tui.emit("session.updated", { sessionID: "a" });
+  await flushReports();
+  expect(connections.length).toBeGreaterThan(0);
+  tui.select("b");
+  tui.emit("session.execution.started", { sessionID: "b" });
+  holdConnections = false;
+  for (const connect of connections.splice(0)) connect();
+  await flushReports();
+  expect(requests.length).toBeGreaterThan(0);
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
+  expect(states().at(-1)).toBe("working");
+});
+
 test("V2 reconciles late blocker hydration without reviving an already-replied request", async () => {
   const plugin = await loadPlugin();
   const tui = v2Api();
