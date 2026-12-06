@@ -9564,6 +9564,8 @@ fn m839c_prompt_wait_failures_preserve_one_durable_submission_and_exit_three() {
         }
     }
 
+    // These cases test response validation, not expiry: dispatch and durable submission
+    // now share the wait budget, so leave seconds of headroom on loaded native runners.
     for case in ["sequence_missing", "malformed", "both"] {
         let mut prompts = 0;
         let mut polls = 0;
@@ -9574,7 +9576,7 @@ fn m839c_prompt_wait_failures_preserve_one_durable_submission_and_exit_three() {
                 "worker",
                 "--wait",
                 "--timeout",
-                "150",
+                "5000",
                 "body",
             ],
             |request, base| {

@@ -10015,3 +10015,14 @@ of suggesting retries; contention retains WouldBlock with a wait-for-editor
 message. No auto-repair, unlink, policy fallback or timeout change. Four
 real corrupt-file cases are red on f80405d on both OSes; constructed unsupported
 errno coverage tests only the diagnostic mapping, not a real network mount.
+
+A2 R4 hosted-stop fixture disposition (IMPLEMENTED / PENDING VERIFICATION):
+under msg_e0b0bf4832de0189, one isolated native diagnostic ran twenty copies
+of m839c at check parallelism with in-memory budget/dispatch/wire-read/expiry
+phases. All twenty passed; the hosted timeout-versus-invalid_response cause
+remains unclassified. The approved D10 total budget starts before prompt
+dispatch and includes durable submission, so the three invalid-response-only
+cases now use a five-second fixture budget instead of 150 ms. Their exact
+response, single-submit/poll, durable-row and exit-three assertions remain.
+Every timeout case, production deadline and helper bound stays unchanged.
+No diagnostic module, environment seam or instrumentation enters this candidate.
