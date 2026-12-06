@@ -569,7 +569,7 @@ function setup(api) {
       }
       if (root(member) !== selected) continue;
       const status = api.data.session.status(member);
-      const cached = status === "running" ? "working" : status === "idle" ? "idle" : "unknown";
+      const cached = status === "running" ? "working" : status === "idle" || status == null ? "idle" : "unknown";
       const value = change ?? cached;
       if (change === cached) executionChanges.delete(member);
       if (value === "blocked") return "blocked";
@@ -701,7 +701,7 @@ function setup(api) {
         changeExecution(id, "idle");
         break;
       case "session.execution.failed":
-        changeExecution(id, "blocked");
+        changeExecution(id, id === selected ? "blocked" : "idle");
         break;
       default:
         return;

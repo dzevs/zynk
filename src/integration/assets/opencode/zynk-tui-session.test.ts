@@ -736,7 +736,7 @@ test("R3 V2 root completion waits for every executing descendant", async () => {
   expect(states().at(-1)).toBe("idle");
 });
 
-test("R3 V2 descendant errors and blockers aggregate without foreign-root work", async () => {
+test("R3 V2 descendant completion and blockers aggregate without foreign-root work", async () => {
   const tui = v2Api();
   const dispose = (await loadV2Entrypoint()).setup(tui.api);
   activeDisposers.push(dispose);
@@ -751,7 +751,7 @@ test("R3 V2 descendant errors and blockers aggregate without foreign-root work",
   expect(states().at(-1)).toBe("working");
   tui.emit("session.execution.failed", { sessionID: "child" });
   await flushReports();
-  expect(states().at(-1)).toBe("blocked");
+  expect(states().at(-1)).toBe("idle");
   tui.emit("session.execution.started", { sessionID: "child" });
   tui.emit("session.execution.succeeded", { sessionID: "child" });
   await flushReports();
@@ -798,7 +798,7 @@ test("R3 V2 bounds pending execution deltas without fabricating completion", asy
   expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
 });
 
-test("R3 V2 child deletion keeps other running children and clears its own failure", async () => {
+test("R3 V2 child deletion keeps other running children after its failure", async () => {
   const tui = v2Api();
   tui.sessions.set("sibling", { id: "sibling", parentID: "a" });
   const dispose = (await loadV2Entrypoint()).setup(tui.api);
@@ -807,11 +807,94 @@ test("R3 V2 child deletion keeps other running children and clears its own failu
   tui.emit("session.execution.started", { sessionID: "sibling" });
   tui.emit("session.execution.failed", { sessionID: "child" });
   await flushReports();
-  expect(states().at(-1)).toBe("blocked");
+  expect(states().at(-1)).toBe("working");
   tui.emit("session.deleted", { sessionID: "child" });
   await flushReports();
   expect(states().at(-1)).toBe("working");
   tui.emit("session.execution.succeeded", { sessionID: "sibling" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R4 V2 descendant failure cannot strand the root or its next turn", async () => {
+  const tui = v2Api();
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  tui.emit("session.execution.started", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.failed", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R4 V2 selected child failure still blocks until its next execution", async () => {
+  const tui = v2Api();
+  tui.select("child");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.failed", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.emit("session.execution.started", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test.each([undefined, null])("R4 V2 absent cache statuses settle without exhausting deltas (%s)", async (absent) => {
+  const tui = v2Api();
+  tui.api.data.session.status = (id: string) => id === "a" ? "idle" : absent;
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  for (let index = 0; index < 1025; index++) {
+    const id = `settled-${index}`;
+    tui.sessions.set(id, { id, parentID: "a" });
+    tui.emit("session.execution.started", { sessionID: id });
+    tui.emit("session.execution.succeeded", { sessionID: id });
+  }
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  tui.emit("session.execution.started", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R4 V2 genuinely unknown cache values remain unknown", async () => {
+  const tui = v2Api();
+  let status = "future-state";
+  tui.api.data.session.status = (id: string) => id === "child" ? status : "idle";
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  tui.emit("permission.asked", { sessionID: "child", id: "unknown-permission" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.emit("permission.replied", { sessionID: "child", requestID: "unknown-permission" });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  status = "idle";
+  tui.emit("session.updated", { sessionID: "child" });
   await flushReports();
   expect(states().at(-1)).toBe("idle");
 });
