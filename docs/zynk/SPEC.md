@@ -1139,6 +1139,9 @@ V2 aggregates execution and failures across that subtree, with blockers taking p
 a root's completion cannot finish a still-running child. At most 1024 pending per-session
 execution deltas bridge event/cache lag. Overflow cannot fabricate completion: once known
 work and blockers settle it reports unknown until the selection context is replaced.
+V1 retains at most 1024 pending hydration events, containing only decision fields of at most
+512 characters each, not message/tool payloads. An overflow reports unknown until a new
+selection/reconnect context; no late snapshot is applied over lost reply/delete tombstones.
 Claude's session asset ignores Cursor inputs and requires SessionStart. Grok carries its start source
 alongside the session ID, preferring GROK_SESSION_ID to the payload as before; neither asset emits
 lifecycle state or receipts. The server still validates the caller and decides session replacement.

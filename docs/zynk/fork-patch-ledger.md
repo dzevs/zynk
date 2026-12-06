@@ -9937,3 +9937,14 @@ No reliable legacy ownership record exists, so legacy empty files also stay;
 an absent CLI config still is never created. This supersedes the Gate-2 R2
 ledger's cleanup wording. The three corrected real install/uninstall tests are
 red on 1bb75cf on both targets. Managed asset cleanup remains separately owned.
+
+A2 Gate-3 R3 / ARCH-A2-004 (IMPLEMENTED / PENDING REVIEW): the V1 failed-
+hydration journal retains at most 1024 events and only bounded decision facts,
+not arbitrary tool/message payloads. Reply/delete tombstones remain replayed
+below the cap. Overflow latches unknown and refuses late snapshots/new deltas
+for that context, preventing cancelled blockers from reviving or a false idle;
+a new selection/reconnect starts a fresh context. Sustained failure/recovery,
+1100-event overflow, late stale hydration and oversized facts are covered on
+both OSes. The overflow case is red on 1bb75cf, with the below-cap tombstone
+control passing. Asset version, helper/transport bounds and receipt classes
+remain unchanged.
