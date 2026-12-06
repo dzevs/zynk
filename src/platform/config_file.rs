@@ -39,6 +39,22 @@ pub(crate) fn lock_config_edit(
     path: &Path,
     held: &[Arc<ConfigEditLock>],
 ) -> io::Result<Arc<ConfigEditLock>> {
+    // A transient open/close can release NFS-emulated POSIX locks; reuse before opening.
+    if !held.is_empty() {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                for lease in held {
+                    let other = lease._file.metadata()?;
+                    if (metadata.dev(), metadata.ino()) == (other.dev(), other.ino()) {
+                        validate_config_lock(&metadata)?;
+                        return Ok(Arc::clone(lease));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -46,7 +62,19 @@ pub(crate) fn lock_config_edit(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(path)?;
-    let metadata = file.metadata()?;
+    validate_config_lock(&file.metadata()?)?;
+    // The stable lock file is never unlinked; each editor owns a fresh open description.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("config edit is already in progress or unavailable; retry: {error}"),
+        ));
+    }
+    Ok(Arc::new(ConfigEditLock { _file: file }))
+}
+
+fn validate_config_lock(metadata: &std::fs::Metadata) -> io::Result<()> {
     if !metadata.is_file()
         || metadata.len() != 0
         || metadata.nlink() != 1
@@ -57,21 +85,7 @@ pub(crate) fn lock_config_edit(
             "config edit lock is not a private owned regular file",
         ));
     }
-    for lease in held {
-        let other = lease._file.metadata()?;
-        if (metadata.dev(), metadata.ino()) == (other.dev(), other.ino()) {
-            return Ok(Arc::clone(lease));
-        }
-    }
-    // The stable lock file is never unlinked; each editor owns a fresh open description.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return Err(io::Error::new(
-            error.kind(),
-            format!("config edit is already in progress or unavailable; retry: {error}"),
-        ));
-    }
-    Ok(Arc::new(ConfigEditLock { _file: file }))
+    Ok(())
 }
 
 pub(crate) fn config_target_identity(file: &File) -> io::Result<ConfigTargetIdentity> {
@@ -141,4 +155,74 @@ pub(crate) fn finish_config_metadata(source: &File, destination: &File) -> io::R
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn posix_write_lock(file: &File) -> io::Result<()> {
+        // SAFETY: the zeroed structure contains only integer fields; the owned fd stays open.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[test]
+    fn a2_config_lease_posix_probe() {
+        let Some(path) = std::env::var_os("ZYNK_TEST_CONFIG_LOCK_PROBE") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let error =
+            posix_write_lock(&file).expect_err("the parent lost its process-associated lock");
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)),
+            "{error}"
+        );
+    }
+
+    fn assert_posix_contender_blocked(path: &Path) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::config_file::tests::a2_config_lease_posix_probe",
+                "--nocapture",
+            ])
+            .env("ZYNK_TEST_CONFIG_LOCK_PROBE", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "owned contender failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn a2_config_lease_reuse_preserves_process_associated_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".zynk-config.lock");
+        let lease = lock_config_edit(&path, &[]).unwrap();
+        // Model NFS's POSIX backing lock without requiring a network filesystem.
+        assert_eq!(
+            unsafe { libc::flock(lease._file.as_raw_fd(), libc::LOCK_UN) },
+            0
+        );
+        posix_write_lock(&lease._file).unwrap();
+        assert_posix_contender_blocked(&path);
+        let reused = lock_config_edit(&path, &[Arc::clone(&lease)]).unwrap();
+        assert!(Arc::ptr_eq(&lease, &reused));
+        assert_posix_contender_blocked(&path);
+    }
 }

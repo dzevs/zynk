@@ -9996,3 +9996,12 @@ newer mutation keep their existing precedence. The App scheduler test is red
 on f80405d on both OSes, with the shutdown control passing, then covers repeated
 deadline-driven failures, cap, retained exact snapshot/history and recovery.
 No scheduler call site, hot-path fingerprint, schema or A1 write order changes.
+
+A2 Gate-2 R4 / config lease reuse (IMPLEMENTED / PENDING VERIFICATION):
+under msg_4aa3c0a944d56c23 item 4, matching held file identities is now done
+with no-follow metadata before opening a lock file. A multi-file group no
+longer opens then drops another descriptor for the same lease, which can
+release process-associated locks used by NFS. Ownership and private metadata
+validation, stable lock files and independent contention remain unchanged.
+The subprocess contender regression is red on f80405d on both OSes using a
+real POSIX backing lock; no network mount or claim of an NFS deployment test.

@@ -1120,7 +1120,8 @@ metadata/staging preflight before managed assets change and another target check
 The original bytes and identity come from the same held file. A stable, empty, private
 `.zynk-config.lock` in the resolved target's directory serializes cooperating read/modify/
 publish/remove operations, including absent names and filesystem case aliases. One multi-file
-edit group shares that directory lease; an independent edit in the same directory refuses with
+edit group reuses that directory lease without opening and closing an extra descriptor,
+including on filesystems with process-associated backing locks. An independent edit in the same directory refuses with
 a retryable error, even for a different file. Lock files remain in place and must not be edited,
 removed or used as config targets. The final check requires the
 original bytes, device, inode, mode, owner/group, size and change/modification times, or continued
