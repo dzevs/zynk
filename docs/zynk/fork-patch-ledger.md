@@ -9928,3 +9928,12 @@ changes. Child-only, multiple-child, root-first completion, foreign-root, stale
 cache, deletion and overflow tests cover it. Four focused Bun cases plus the
 real-pane lifecycle are red on 1bb75cf on both targets. Transport, retry bounds,
 asset version 14 and all receipt classes stay unchanged.
+
+A2 Gate-3 R3 / ARCH-A2-003 (IMPLEMENTED / PENDING REVIEW): uninstall always
+publishes the edited CLI object instead of deleting an emptied plugin-only
+target. A pre-existing regular config and a supported symlink/target survive
+an empty-config install/uninstall round trip, preserving mode and the link.
+No reliable legacy ownership record exists, so legacy empty files also stay;
+an absent CLI config still is never created. This supersedes the Gate-2 R2
+ledger's cleanup wording. The three corrected real install/uninstall tests are
+red on 1bb75cf on both targets. Managed asset cleanup remains separately owned.

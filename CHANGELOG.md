@@ -81,8 +81,8 @@
   temporary; no cleanup sweep or multi-file transaction is implied.
 - OpenCode installs and registers its V2 TUI directory through `cli.json`, preserving existing
   options and comments. An absent `cli.json` stays absent for OpenCode's first-start migration;
-  installation reports when a V2 start and reinstall are needed. Uninstall removes a comment-free
-  plugin-only CLI config when it becomes empty, but retains user settings, comments and other plugins.
+  installation reports when a V2 start and reinstall are needed. Uninstall preserves a CLI config
+  and its supported symlink even when empty, plus user settings, comments and other plugins.
 - OpenCode V1/V2 full TUIs report their pane-local root and lifecycle, including child blockers,
   completion/interruption, late hydration and route changes. A directly attached V2 child keeps
   its own subtree boundary instead of claiming the absolute parent root. Returning home settles the previous

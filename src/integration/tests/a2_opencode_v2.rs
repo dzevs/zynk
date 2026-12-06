@@ -56,7 +56,7 @@ fn fresh_v2_install_preserves_absent_cli_and_writes_the_bundled_wrapper() {
 }
 
 #[test]
-fn v2_cleanup_removes_legacy_plugin_only_cli_but_preserves_user_comments() {
+fn v2_cleanup_preserves_legacy_plugin_only_cli_and_user_comments() {
     let _lock = integration_env_lock();
     let _env = a2_config_roots::ConfigRootEnv::save();
     for comment in [false, true] {
@@ -73,12 +73,48 @@ fn v2_cleanup_removes_legacy_plugin_only_cli_but_preserves_user_comments() {
                 .unwrap()
                 .contains("// user note"));
         } else {
-            assert!(
-                !dir.join("cli.json").exists(),
-                "uninstall must not leave an empty install-created cli.json"
-            );
+            assert_eq!(cli(&dir), json!({}), "origin was never recorded");
         }
     }
+}
+
+fn empty_user_cli_round_trip(linked: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let _lock = integration_env_lock();
+    let _env = a2_config_roots::ConfigRootEnv::save();
+    let (_base, dir) = fixture();
+    let path = dir.join("cli.json");
+    let target = if linked {
+        dir.join("preferences")
+    } else {
+        path.clone()
+    };
+    fs::write(&target, "{}\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    if linked {
+        std::os::unix::fs::symlink("preferences", &path).unwrap();
+    }
+    let link_inode = linked.then(|| fs::symlink_metadata(&path).unwrap().ino());
+    install_opencode().unwrap();
+    assert_eq!(cli(&dir), json!({"plugins":[V2_SPEC]}));
+    uninstall_opencode().unwrap();
+    assert!(target.is_file(), "pre-existing target was removed");
+    assert_eq!(cli(&dir), json!({}));
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o640);
+    if let Some(inode) = link_inode {
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(&path).unwrap(), PathBuf::from("preferences"));
+    }
+}
+
+#[test]
+fn v2_empty_user_cli_regular_file_survives_uninstall() {
+    empty_user_cli_round_trip(false);
+}
+
+#[test]
+fn v2_empty_user_cli_symlink_and_target_survive_uninstall() {
+    empty_user_cli_round_trip(true);
 }
 
 #[test]

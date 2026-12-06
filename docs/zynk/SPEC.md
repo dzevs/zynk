@@ -1179,8 +1179,9 @@ does not probe or modify OpenCode's state directory to decide whether import may
 When cli.json exists, current status also requires its registration and current bundled wrapper.
 Uninstall attempts valid siblings even if another config is invalid, removes only the managed
 wrapper and entries, and removes the wrapper directory only if empty. Unrelated files remain.
-A comment-free CLI config containing only the managed plugin entry is removed when uninstall
-empties it; user comments, other settings/plugins and an unowned empty file remain.
+A pre-existing CLI config remains when uninstall leaves it empty, including its supported
+symlink and target. Zynk has no reliable ownership evidence for legacy install-created
+CLI files, so it does not delete those either. User comments, settings and other plugins stay.
 Returning from a V2 session to the home route settles the previous selection to idle under the
 existing bounded retry policy, guarded against stale reports into a new selection.
 

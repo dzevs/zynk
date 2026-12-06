@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use jsonc_parser::cst::{CstInputValue, CstNode, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use jsonc_parser::ParseOptions;
 use serde_json::Value;
 
@@ -134,7 +134,6 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
     let content = edit.read_to_string()?;
     let root = parse_root(&content, config_path)?;
     let object = root_object(&root, config_path)?;
-    let preserve_comments = root.children().iter().any(contains_comments);
     let Some(property) = object.get(key) else {
         return Ok(false);
     };
@@ -158,16 +157,8 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
         property.remove();
     }
 
-    if key == "plugins" && object.properties().is_empty() && !preserve_comments {
-        edit.remove()?;
-    } else {
-        edit.write(root.to_string())?;
-    }
+    edit.write(root.to_string())?;
     Ok(true)
-}
-
-fn contains_comments(node: &CstNode) -> bool {
-    node.as_comment().is_some() || node.children().iter().any(contains_comments)
 }
 
 pub(crate) fn tui_plugin_is_configured(config_dir: &Path, plugin_spec: &str) -> bool {
