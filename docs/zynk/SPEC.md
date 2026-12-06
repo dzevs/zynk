@@ -1122,8 +1122,11 @@ The original bytes and identity come from the same held file. A stable, empty, p
 publish/remove operations, including absent names and filesystem case aliases. One multi-file
 edit group reuses that directory lease without opening and closing an extra descriptor,
 including on filesystems with process-associated backing locks. An independent edit in the same directory refuses with
-a retryable error, even for a different file. Lock files remain in place and must not be edited,
-removed or used as config targets. The final check requires the
+a retryable error, even for a different file. Zynk never automatically repairs or removes
+lock files, and they cannot be config targets. A corrupt lock refusal names the exact path,
+its required metadata and the manual repair action; repair only after confirming no config
+edits are running. Unsupported locking names the path and requires moving the config to a
+filesystem that supports flock, not repeated retries. The final check requires the
 original bytes, device, inode, mode, owner/group, size and change/modification times, or continued
 absence. Observed external changes refuse publication, but a non-cooperating editor can race
 between that check and replace/remove: this is not a generic atomic compare-and-swap guarantee.

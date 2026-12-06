@@ -10005,3 +10005,13 @@ release process-associated locks used by NFS. Ownership and private metadata
 validation, stable lock files and independent contention remain unchanged.
 The subprocess contender regression is red on f80405d on both OSes using a
 real POSIX backing lock; no network mount or claim of an NFS deployment test.
+
+A2 Gate-2 R4 / actionable config lock refusals (IMPLEMENTED / PENDING VERIFICATION):
+under msg_4aa3c0a944d56c23 item 5, corrupt lease metadata reports the exact
+path, observed and required attributes, and manual recovery only after all
+config edits stop. Open/inspection errors retain the OS cause with path and
+access guidance. Unsupported flock names the filesystem requirement instead
+of suggesting retries; contention retains WouldBlock with a wait-for-editor
+message. No auto-repair, unlink, policy fallback or timeout change. Four
+real corrupt-file cases are red on f80405d on both OSes; constructed unsupported
+errno coverage tests only the diagnostic mapping, not a real network mount.

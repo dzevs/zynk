@@ -44,15 +44,18 @@ pub(crate) fn lock_config_edit(
         match std::fs::symlink_metadata(path) {
             Ok(metadata) => {
                 for lease in held {
-                    let other = lease._file.metadata()?;
+                    let other = lease
+                        ._file
+                        .metadata()
+                        .map_err(|error| config_lock_error(path, "inspect", error))?;
                     if (metadata.dev(), metadata.ino()) == (other.dev(), other.ino()) {
-                        validate_config_lock(&metadata)?;
+                        validate_config_lock(path, &metadata)?;
                         return Ok(Arc::clone(lease));
                     }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(config_lock_error(path, "inspect", error)),
         }
     }
     let file = std::fs::OpenOptions::new()
@@ -61,31 +64,57 @@ pub(crate) fn lock_config_edit(
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(path)?;
-    validate_config_lock(&file.metadata()?)?;
+        .open(path)
+        .map_err(|error| config_lock_error(path, "open", error))?;
+    validate_config_lock(
+        path,
+        &file
+            .metadata()
+            .map_err(|error| config_lock_error(path, "inspect", error))?,
+    )?;
     // The stable lock file is never unlinked; each editor owns a fresh open description.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        return Err(io::Error::new(
-            error.kind(),
-            format!("config edit is already in progress or unavailable; retry: {error}"),
-        ));
+        return Err(config_lock_error(path, "lock", io::Error::last_os_error()));
     }
     Ok(Arc::new(ConfigEditLock { _file: file }))
 }
 
-fn validate_config_lock(metadata: &std::fs::Metadata) -> io::Result<()> {
+fn validate_config_lock(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+    let uid = unsafe { libc::geteuid() };
     if !metadata.is_file()
         || metadata.len() != 0
         || metadata.nlink() != 1
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != uid
         || metadata.mode() & 0o7777 != 0o600
     {
-        return Err(io::Error::other(
-            "config edit lock is not a private owned regular file",
-        ));
+        return Err(io::Error::other(format!(
+            "invalid config edit lock {}: regular={}, owner uid={} (required {uid}), mode={:04o} (required 0600), bytes={} (required 0), links={} (required 1). After confirming no config edits are running, manually restore this path as an empty regular file owned by your user with mode 0600 and one link. Zynk does not repair or remove it",
+            path.display(), metadata.is_file(), metadata.uid(), metadata.mode() & 0o7777,
+            metadata.len(), metadata.nlink(),
+        )));
     }
     Ok(())
+}
+
+fn config_lock_error(path: &Path, operation: &str, error: io::Error) -> io::Error {
+    let advice = if error.kind() == io::ErrorKind::WouldBlock {
+        "another config edit is in progress; finish that edit before retrying"
+    } else if error.kind() == io::ErrorKind::Unsupported
+        || error
+            .raw_os_error()
+            .is_some_and(|code| [libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code))
+    {
+        "the filesystem does not support the required flock locking; use a config directory on a filesystem that supports flock; Zynk cannot safely edit configs here"
+    } else {
+        "check access to this path and its parent. The lock must be an empty regular file owned by your user with mode 0600 and one link, not a symlink. After confirming no config edits are running, manually restore that path or choose an accessible config directory with flock support; Zynk does not repair or remove it"
+    };
+    io::Error::new(
+        error.kind(),
+        format!(
+            "cannot {operation} config edit lock {}: {error}; {advice}",
+            path.display()
+        ),
+    )
 }
 
 pub(crate) fn config_target_identity(file: &File) -> io::Result<ConfigTargetIdentity> {
@@ -160,6 +189,91 @@ pub(crate) fn finish_config_metadata(source: &File, destination: &File) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn assert_actionable_metadata_error(case: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".zynk-config.lock");
+        drop(lock_config_edit(&path, &[]).unwrap());
+        match case {
+            "mode" => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap()
+            }
+            "bytes" => std::fs::write(&path, b"do not delete").unwrap(),
+            "links" => std::fs::hard_link(&path, directory.path().join("other-link")).unwrap(),
+            "regular" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        let error = lock_config_edit(&path, &[]).err().unwrap().to_string();
+        let after = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            (before.ino(), before.mode(), before.len(), before.nlink()),
+            (after.ino(), after.mode(), after.len(), after.nlink()),
+            "the refusal changed the lease"
+        );
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains(case), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        assert!(error.contains("no config edits are running"), "{error}");
+        if case == "bytes" {
+            assert_eq!(std::fs::read(path).unwrap(), b"do not delete");
+        }
+    }
+
+    #[test]
+    fn a2_config_lease_mode_error_is_actionable() {
+        assert_actionable_metadata_error("mode");
+    }
+
+    #[test]
+    fn a2_config_lease_size_error_is_actionable() {
+        assert_actionable_metadata_error("bytes");
+    }
+
+    #[test]
+    fn a2_config_lease_link_error_is_actionable() {
+        assert_actionable_metadata_error("links");
+    }
+
+    #[test]
+    fn a2_config_lease_type_error_is_actionable() {
+        assert_actionable_metadata_error("regular");
+    }
+
+    #[test]
+    fn a2_config_lease_unsupported_error_names_the_filesystem_requirement() {
+        let path = Path::new("/owned/config/.zynk-config.lock");
+        for code in [libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP] {
+            let original = io::Error::from_raw_os_error(code);
+            let expected_kind = original.kind();
+            let error = config_lock_error(path, "lock", original);
+            assert_eq!(error.kind(), expected_kind);
+            let message = error.to_string();
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(message.contains("filesystem does not support"), "{message}");
+            assert!(message.contains("supports flock"), "{message}");
+            assert!(!message.contains("retry"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a2_config_lease_contention_names_the_held_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".zynk-config.lock");
+        let _lease = lock_config_edit(&path, &[]).unwrap();
+        let error = lock_config_edit(&path, &[]).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains("finish that edit before retrying"),
+            "{message}"
+        );
+    }
 
     fn posix_write_lock(file: &File) -> io::Result<()> {
         // SAFETY: the zeroed structure contains only integer fields; the owned fd stays open.

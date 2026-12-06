@@ -80,7 +80,9 @@
   one multi-file operation reuses its lease without a transient close that can release NFS
   backing locks, while independent contention refuses for retry.
   Original bytes and metadata are rechecked, but arbitrary external editors are not atomic
-  compare-and-swap participants. The empty lock files remain in place. A crash can leave an orphan
+  compare-and-swap participants. Invalid lock metadata names the file and safe manual repair;
+  unavailable filesystem locking explains the required filesystem support. No lock is automatically
+  repaired or removed. A crash can leave an orphan
   temporary; no cleanup sweep or multi-file transaction is implied.
 - Repeated Letta SessionStart reports can update that same running owner's new/resumed
   selector without changing receipt admission, principal fences or known-binary resume argv.
