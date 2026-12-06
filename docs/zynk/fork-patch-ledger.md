@@ -9781,3 +9781,8 @@ instead of overwritten with stale metadata. Existing hard-link, symlink,
 exclusive-temp, exact-write and owned-cleanup checks remain in force. A second
 prepared writer now refuses if a first writer has committed; it removes only its
 own staging and leaves that first complete publication intact.
+
+A2 Gate-2 R2 / D19 loose-ref directory correction (IMPLEMENTED / PENDING
+VERIFICATION): an opened loose-ref directory counts as absent, permitting the
+packed-refs lookup used by Git and the base. Oversized, empty, invalid, denied
+or broken-symlink loose refs still refuse fallback; the exact read cap is kept.

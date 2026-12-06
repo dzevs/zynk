@@ -157,6 +157,11 @@ fn read_git_ref_file_state(path: &Path) -> RefFileRead {
         }
         Err(_) => return RefFileRead::Unavailable,
     };
+    match file.metadata() {
+        Ok(metadata) if metadata.is_dir() => return RefFileRead::Absent,
+        Ok(_) => {}
+        Err(_) => return RefFileRead::Unavailable,
+    }
     let mut contents = String::new();
     if file
         .take((MAX_GIT_REF_FILE_BYTES + 1) as u64)
@@ -472,6 +477,21 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(denied, Some(std::io::ErrorKind::PermissionDenied));
         assert_eq!(observed, None);
+    }
+
+    #[test]
+    fn a2_git_ref_loose_directory_still_uses_packed_refs() {
+        let root = temp_test_dir("loose-ref-directory");
+        std::fs::create_dir_all(root.join("refs/heads/main")).unwrap();
+        let packed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        std::fs::write(
+            root.join("packed-refs"),
+            format!("{packed} refs/heads/main\n"),
+        )
+        .unwrap();
+        let observed = read_ref_oid(&root, "refs/heads/main");
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, Some(packed.into()));
     }
 
     #[test]
