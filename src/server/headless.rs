@@ -7966,7 +7966,10 @@ mod tests {
         terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
             source: "zynk:codex".into(),
             agent: "codex".into(),
-            session_ref: crate::agent_resume::AgentSessionRef::id("kept-session").unwrap(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(
+                "11111111-1111-4111-8111-111111111111",
+            )
+            .unwrap(),
         });
         if burst {
             server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
@@ -7987,7 +7990,10 @@ mod tests {
             .find(|pane| pane.agent_name.as_deref() == Some("kept-agent"))
             .expect("headless checkpoint must precede managed-name clearing");
         assert_eq!(agent.managed_agent_kind.as_deref(), Some("codex"));
-        assert_eq!(agent.agent_session.as_ref().unwrap().value, "kept-session");
+        assert_eq!(
+            agent.agent_session.as_ref().unwrap().value,
+            "11111111-1111-4111-8111-111111111111"
+        );
     }
 
     fn read_server_message(bytes: Vec<u8>) -> ServerMessage {
