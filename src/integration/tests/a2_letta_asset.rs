@@ -10,8 +10,24 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 const MOCK: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, socket, sys, time
 args = sys.argv[1:]
+if args == ["__socket-fixture"]:
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(os.environ["LETTA_FIXTURE_SOCKET"])
+    listener.listen(1)
+    pathlib.Path(os.environ["LETTA_FIXTURE_READY"]).touch()
+    client, _ = listener.accept()
+    request = json.loads(client.makefile("rb").readline(2 * 1024 * 1024))
+    with open(os.environ["LETTA_FIXTURE_CAPTURE"], "a") as stream:
+        stream.write(json.dumps({"args":[], "request":request, "platform":sys.platform}) + "\n")
+    mode = os.environ.get("LETTA_FIXTURE_MODE", "ok")
+    if mode == "timeout":
+        time.sleep(20)
+    client.sendall((json.dumps({"id":request["id"], "result":{}}) + "\n").encode())
+    client.close()
+    listener.close()
+    sys.exit(0)
 request = json.load(sys.stdin) if args == ["__authority-call"] else None
 with open(os.environ["LETTA_FIXTURE_CAPTURE"], "a") as stream:
     stream.write(json.dumps({"args":args, "request":request, "platform":sys.platform}) + "\n")
@@ -26,6 +42,14 @@ print("helper stderr must stay silent", file=sys.stderr)
 sys.exit(1 if mode == "failure" else 0)
 "#;
 
+struct SocketFixture(std::process::Child);
+impl Drop for SocketFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_asset(root: &Path, payload: &str, mode: &str, missing_image: bool) -> Vec<Value> {
     let asset = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/integration/assets/letta/zynk-agent-session.sh");
@@ -37,6 +61,29 @@ fn run_asset(root: &Path, payload: &str, mode: &str, missing_image: bool) -> Vec
     fs::write(&binary, MOCK).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let capture = root.join("calls.jsonl");
+    let ready = root.join("socket-ready");
+    let mut sink = SocketFixture(
+        Command::new(&binary)
+            .arg("__socket-fixture")
+            .env("LETTA_FIXTURE_SOCKET", root.join("unused.sock"))
+            .env("LETTA_FIXTURE_READY", &ready)
+            .env("LETTA_FIXTURE_CAPTURE", &capture)
+            .env("LETTA_FIXTURE_MODE", mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let startup = Instant::now() + Duration::from_secs(2);
+    while !ready.exists() {
+        assert!(
+            sink.0.try_wait().unwrap().is_none(),
+            "socket sink exited before readiness"
+        );
+        assert!(Instant::now() < startup, "socket sink did not bind");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let mut paths = vec![root.to_path_buf()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let started = Instant::now();
@@ -69,6 +116,7 @@ fn run_asset(root: &Path, payload: &str, mode: &str, missing_image: bool) -> Vec
         .write_all(payload.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
+    drop(sink);
     assert!(output.status.success(), "{output:?}");
     assert!(
         output.stdout.is_empty(),
@@ -94,30 +142,23 @@ fn run_asset(root: &Path, payload: &str, mode: &str, missing_image: bool) -> Vec
 fn assert_session(rows: &[Value], expected: &str, source: &str) {
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
+    let request = &row["request"];
+    assert_eq!(request["method"], "pane.report_agent_session");
+    let params = &request["params"];
+    assert_eq!(params["pane_id"], "w1:p2");
+    assert_eq!(params["source"], "zynk:letta");
+    assert_eq!(params["agent"], "letta");
+    assert_eq!(params["agent_session_id"], expected);
+    assert_eq!(params["session_start_source"], source);
+    assert!(params.get("resume_command").is_none());
     if row["platform"] == "darwin" {
         assert_eq!(row["args"], json!(["__authority-call"]));
-        let request = &row["request"];
-        assert_eq!(request["method"], "pane.report_agent_session");
-        let params = &request["params"];
-        assert_eq!(params["pane_id"], "w1:p2");
-        assert_eq!(params["source"], "zynk:letta");
-        assert_eq!(params["agent"], "letta");
-        assert_eq!(params["agent_session_id"], expected);
-        assert_eq!(params["session_start_source"], source);
-        assert!(params.get("resume_command").is_none());
     } else {
-        let args: Vec<String> = serde_json::from_value(row["args"].clone()).unwrap();
-        assert_eq!(&args[..3], &["pane", "report-agent-session", "w1:p2"]);
-        for (flag, value) in [
-            ("--source", "zynk:letta"),
-            ("--agent", "letta"),
-            ("--agent-session-id", expected),
-            ("--session-start-source", source),
-        ] {
-            let index = args.iter().position(|arg| arg == flag).unwrap();
-            assert_eq!(args[index + 1], value);
-        }
-        assert!(!args.iter().any(|arg| arg.contains("injected-command")));
+        assert_eq!(
+            row["args"],
+            json!([]),
+            "Linux must use Unix without invoking any zynk executable"
+        );
     }
 }
 

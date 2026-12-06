@@ -16,6 +16,7 @@ python3 -c '
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -44,19 +45,19 @@ try:
         session = conversation
     if len(session) > 512:
         raise ValueError
-    candidate = os.environ.get("ZYNK_BIN_PATH")
-    binary = candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else "zynk"
     sequence = time.time_ns()
     start_source = "new" if payload.get("is_new_session") is True else "resume"
-    if sys.platform == "darwin":
-        request = {
+    request = {
             "id": "zynk:letta:" + str(sequence),
             "method": "pane.report_agent_session",
             "params": {
                 "pane_id": os.environ["ZYNK_PANE_ID"], "source": "zynk:letta", "agent": "letta",
                 "agent_session_id": session, "seq": sequence, "session_start_source": start_source,
             },
-        }
+    }
+    if sys.platform == "darwin":
+        candidate = os.environ.get("ZYNK_BIN_PATH")
+        binary = candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else "zynk"
         for timeout in (0.5, 1.5):
             try:
                 result = subprocess.run([binary, "__authority-call"], input=json.dumps(request).encode(),
@@ -67,12 +68,14 @@ try:
             except Exception:
                 pass
     else:
-        subprocess.run([
-            binary, "pane", "report-agent-session", os.environ["ZYNK_PANE_ID"],
-            "--source", "zynk:letta", "--agent", "letta", "--agent-session-id", session,
-            "--seq", str(sequence), "--session-start-source", start_source,
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-           timeout=1, check=False)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.5)
+            client.connect(os.environ["ZYNK_SOCKET_PATH"])
+            client.sendall((json.dumps(request) + "\n").encode())
+            try:
+                client.recv(4096)
+            except Exception:
+                pass
 except Exception:
     pass
 ' >/dev/null 2>&1 || true
