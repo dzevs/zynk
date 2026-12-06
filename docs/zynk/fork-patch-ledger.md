@@ -9803,3 +9803,26 @@ terminal shutdown, and Git runs after that shutdown. A refused spawn leaves
 the terminal untouched. Panic injection is test-only and keyed to an owned
 fixture root; startup group cleanup, pipe collection bounds and ordinary action
 finish-time semantics are unchanged.
+
+A2 Gate-2 R2 / D5 Letta transport (IMPLEMENTED / PENDING VERIFICATION): the
+separate asset increment sends the Linux SessionStart report directly to the
+Unix socket, matching the shipped shell hooks and requiring no zynk executable.
+The Darwin helper choice, payload, retry bounds and marker/constant remain
+unchanged. A socket sink and executable spy cover both paths, selector/input
+limits, failures, silence and the removed-image case without synthetic authority.
+
+A2 Gate-2 R2 / D4 Claude composer (IMPLEMENTED / PENDING VERIFICATION): the
+separate manifest increment limits sparkle/progress text to the last nonempty
+line above the prompt box. The interrupt control keeps its existing bottom-tail
+region, so its footer remains working. Composer continuation text cannot report
+Working; positive progress, background-agent and current-dialog controls remain.
+No manifest version bump (the A2 version is unreleased) or engine change.
+
+A2 Gate-2 R2 / D5 OpenCode config import (IMPLEMENTED / PENDING VERIFICATION):
+always leave an absent cli.json to OpenCode's first-start importer, regardless
+of whether its V1 preference sources already exist. Existing CLI configs still
+receive only the managed plugin. Uninstall removes a comment-free plugin-only
+CLI config after removing that entry, rather than leaving an empty import fence;
+user comments, other settings/plugins and unowned empty files are retained.
+Drop the now-unused migration-source probe; no upstream state file is read or
+changed by installation. Config protection and publication tests remain required.

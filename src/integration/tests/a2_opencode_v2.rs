@@ -29,12 +29,15 @@ fn status(plugin: &Path) -> IntegrationStatusKind {
 }
 
 #[test]
-fn fresh_v2_install_registers_cli_and_writes_the_bundled_wrapper() {
+fn fresh_v2_install_preserves_absent_cli_and_writes_the_bundled_wrapper() {
     let _lock = integration_env_lock();
     let _env = a2_config_roots::ConfigRootEnv::save();
     let (_base, dir) = fixture();
     let installed = install_opencode().unwrap();
-    assert_eq!(cli(&dir), json!({"plugins":[V2_SPEC]}));
+    assert!(
+        !dir.join("cli.json").exists(),
+        "do not suppress V2's first-start import"
+    );
     assert_eq!(
         fs::read_to_string(dir.join("zynk-opencode/tui.js")).unwrap(),
         include_str!("../assets/opencode/tui.js")
@@ -45,12 +48,37 @@ fn fresh_v2_install_registers_cli_and_writes_the_bundled_wrapper() {
     );
     let messages = install_target(crate::api::schema::IntegrationTarget::Opencode).unwrap();
     assert!(
-        messages.iter().any(|line| line.contains("cli.json")),
+        messages
+            .iter()
+            .any(|line| line.contains("start opencode2 once")),
         "{messages:?}"
     );
-    assert!(!messages
-        .iter()
-        .any(|line| line.contains("start opencode2 once")));
+}
+
+#[test]
+fn v2_cleanup_removes_legacy_plugin_only_cli_but_preserves_user_comments() {
+    let _lock = integration_env_lock();
+    let _env = a2_config_roots::ConfigRootEnv::save();
+    for comment in [false, true] {
+        let (_base, dir) = fixture();
+        let text = format!(
+            "{{\n{}\"plugins\":[\"{V2_SPEC}\"]\n}}\n",
+            if comment { "// user note\n" } else { "" }
+        );
+        fs::write(dir.join("cli.json"), text).unwrap();
+        install_opencode().unwrap();
+        uninstall_opencode().unwrap();
+        if comment {
+            assert!(fs::read_to_string(dir.join("cli.json"))
+                .unwrap()
+                .contains("// user note"));
+        } else {
+            assert!(
+                !dir.join("cli.json").exists(),
+                "uninstall must not leave an empty install-created cli.json"
+            );
+        }
+    }
 }
 
 #[test]

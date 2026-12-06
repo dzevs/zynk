@@ -21,7 +21,7 @@ use super::config_file::{check_config_targets, write_config};
 use super::env::{
     antigravity_cli_dir, claude_dir, codex_dir, copilot_dir, cursor_dir, devin_dir, droid_dir,
     grok_dir, hermes_dir, hermes_plugin_dir, kilo_dir, kimi_dir, mastracode_dir, omp_extension_dir,
-    opencode_dir, opencode_state_dir, pi_extension_dir, qodercli_dir, qwen_dir,
+    opencode_dir, pi_extension_dir, qodercli_dir, qwen_dir,
 };
 use super::file_ops::{make_executable, remove_dir_all_if_exists, remove_file_if_exists};
 use super::opencode_config::{
@@ -476,11 +476,7 @@ pub(crate) fn install_opencode() -> io::Result<OpenCodeInstallPaths> {
     let v2_dir = dir.join(super::OPENCODE_V2_TUI_PLUGIN_DIR);
     fs::create_dir_all(&v2_dir)?;
     fs::write(v2_dir.join("tui.js"), super::OPENCODE_V2_TUI_PLUGIN_ASSET)?;
-    let cli_config_path = add_cli_plugin(
-        &dir,
-        &opencode_state_dir()?,
-        super::OPENCODE_V2_TUI_PLUGIN_SPEC,
-    )?;
+    let cli_config_path = add_cli_plugin(&dir, super::OPENCODE_V2_TUI_PLUGIN_SPEC)?;
 
     Ok(OpenCodeInstallPaths {
         plugin_path,

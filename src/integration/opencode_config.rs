@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use jsonc_parser::cst::{CstInputValue, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstNode, CstRootNode};
 use jsonc_parser::ParseOptions;
 use serde_json::Value;
 
@@ -57,17 +57,11 @@ pub(crate) fn add_tui_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result
     add_plugin(config_path, "plugin", plugin_spec)
 }
 
-pub(crate) fn add_cli_plugin(
-    config_dir: &Path,
-    state_dir: &Path,
-    plugin_spec: &str,
-) -> io::Result<Option<PathBuf>> {
+pub(crate) fn add_cli_plugin(config_dir: &Path, plugin_spec: &str) -> io::Result<Option<PathBuf>> {
     let path = config_dir.join("cli.json");
     check_config_target(&path)?;
-    // OpenCode imports these V1 preferences only while cli.json is absent.
-    if !path.is_file()
-        && (config_dir.join("tui.json").is_file() || state_dir.join("kv.json").is_file())
-    {
+    // OpenCode owns first-start import, even if its V1 state does not exist yet.
+    if !path.is_file() {
         return Ok(None);
     }
     add_plugin(path, "plugins", plugin_spec).map(Some)
@@ -138,6 +132,7 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
     let content = fs::read_to_string(config_path)?;
     let root = parse_root(&content, config_path)?;
     let object = root_object(&root, config_path)?;
+    let preserve_comments = root.children().iter().any(contains_comments);
     let Some(property) = object.get(key) else {
         return Ok(false);
     };
@@ -161,8 +156,16 @@ fn remove_plugin_at(config_path: &Path, key: &str, plugin_spec: &str) -> io::Res
         property.remove();
     }
 
-    write_config(config_path, root.to_string())?;
+    if key == "plugins" && object.properties().is_empty() && !preserve_comments {
+        super::config_file::remove_config_target(config_path)?;
+    } else {
+        write_config(config_path, root.to_string())?;
+    }
     Ok(true)
+}
+
+fn contains_comments(node: &CstNode) -> bool {
+    node.as_comment().is_some() || node.children().iter().any(contains_comments)
 }
 
 pub(crate) fn tui_plugin_is_configured(config_dir: &Path, plugin_spec: &str) -> bool {

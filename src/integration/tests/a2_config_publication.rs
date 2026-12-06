@@ -20,7 +20,7 @@ fn failed_real_opencode_registration_keeps_last_good_configs() {
         );
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
         let tui = crate::integration::opencode_config::add_tui_plugin(&dir, "./new-tui.js");
-        let cli = crate::integration::opencode_config::add_cli_plugin(&dir, &dir, "./new-v2");
+        let cli = crate::integration::opencode_config::add_cli_plugin(&dir, "./new-v2");
         for result in [tui.map(|_| ()), cli.map(|_| ())] {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EFBIG));
         }
