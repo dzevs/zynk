@@ -84,7 +84,8 @@
   installation reports when a V2 start and reinstall are needed. Uninstall removes a comment-free
   plugin-only CLI config when it becomes empty, but retains user settings, comments and other plugins.
 - OpenCode V1/V2 full TUIs report their pane-local root and lifecycle, including child blockers,
-  completion/interruption, late hydration and route changes. Returning home settles the previous
+  completion/interruption, late hydration and route changes. A directly attached V2 child keeps
+  its own subtree boundary instead of claiming the absolute parent root. Returning home settles the previous
   selection to idle without overwriting a new selection. Shared servers and remote attachments
   do not claim the inherited pane; local `run` and Mini retain server hooks.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving

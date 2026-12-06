@@ -9907,3 +9907,13 @@ hash. SPEC qualifies non-cooperating editors' final-check/replace race rather
 than promising generic compare-and-swap. Real OpenCode entrypoint barriers are
 red on 1bb75cf for in-place edits, replacements and competing commits on both
 targets. Managed asset contents, markers, schemas and Cargo.lock are unchanged.
+
+A2 Gate-3 R3 / ARCH-A2-001 (IMPLEMENTED / PENDING REVIEW): the V2 root walk
+stops at this pane's selected boundary. Its first directly attached child is
+the boundary; descendant navigation keeps it and a separately selected root
+replaces it, matching V1. The asset-only commit keeps the unreleased version
+14. A shipped-layout entrypoint test and two real pane descendants are red on
+1bb75cf; both OSes then keep distinct root/child anchors and isolate foreign
+siblings while reporting their own descendant blockers. Server authority,
+duplicate-session refusal, transport bounds and receipt classification do not
+change. Existing lifecycle/receipt and full Bun suites remain covered.

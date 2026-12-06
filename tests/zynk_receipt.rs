@@ -2645,6 +2645,127 @@ fn opencode_child_prompt_through_the_real_asset(parent: &str, nested: bool) -> (
 }
 
 #[test]
+fn a2_opencode_v2_direct_child_has_a_pane_local_boundary() {
+    let _guard = test_lock();
+    let fixture = spawn_untrusted_fixture();
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/integration/assets/opencode");
+    let installation = fixture.base.join("opencode");
+    fs::create_dir_all(installation.join("zynk-opencode")).unwrap();
+    fs::copy(
+        assets.join("zynk-tui-session.js"),
+        installation.join("zynk-tui-session.js"),
+    )
+    .unwrap();
+    let entry = installation.join("zynk-opencode/tui.js");
+    fs::copy(assets.join("tui.js"), &entry).unwrap();
+    let script = r#"
+import net from 'node:net';
+const [entry, attached] = process.argv.slice(2);
+const {default: plugin} = await import(entry);
+const sessions = new Map([['root',{id:'root'}], ['child',{id:'child',parentID:'root'}],
+  ['grandchild',{id:'grandchild',parentID:'child'}],
+  ['sibling',{id:'sibling',parentID:'root'}], ['foreign',{id:'foreign'}]]);
+let route = {type:'session',sessionID:attached};
+let receive;
+const dispose = plugin.setup({
+  ui:{router:{current:()=>route}},
+  data:{session:{get:(id)=>sessions.get(id),family:()=>[...sessions.keys()],
+    status:()=> 'idle',permission:{list:()=>[]},form:{list:()=>[]}},
+    listen(fn){receive=fn;return()=>{receive=undefined;};}}
+});
+const trace=[];
+function emit(type,data) {receive?.({details:{type,data}});}
+function pane() {
+  return new Promise((resolve,reject)=>{
+    let bytes='';
+    const client=net.createConnection(process.env.ZYNK_SOCKET_PATH,()=>client.write(JSON.stringify({
+      id:'observe',method:'pane.get',params:{pane_id:process.env.ZYNK_PANE_ID}
+    })+'\n'));
+    client.setTimeout(500,()=>{client.destroy();reject(new Error('observation timed out'));});
+    client.on('error',reject);
+    client.on('data',(chunk)=>{
+      bytes+=chunk;
+      if (!bytes.includes('\n')) return;
+      client.destroy();
+      try {resolve(JSON.parse(bytes).result.pane);} catch(error) {reject(error);}
+    });
+  });
+}
+async function observed(state) {
+  const deadline=Date.now()+2_000;
+  let last;
+  do {
+    last=await pane();
+    if (last.agent_session?.value===attached && last.agent_status===state) {
+      trace.push({session:attached,state});return;
+    }
+    await new Promise(resolve=>setTimeout(resolve,10));
+  } while(Date.now()<deadline);
+  throw new Error('expected '+attached+'/'+state+': '+JSON.stringify(last));
+}
+try {
+  await observed('idle');
+  emit('permission.asked',{sessionID:'sibling',id:'sibling'});
+  await observed(attached==='root'?'blocked':'idle');
+  if (attached==='root') emit('permission.replied',{sessionID:'sibling',requestID:'sibling'});
+  emit('permission.asked',{sessionID:'grandchild',id:'descendant'});
+  await observed('blocked');
+  route={type:'session',sessionID:'grandchild'};
+  emit('session.updated',{sessionID:'grandchild'});
+  emit('permission.replied',{sessionID:'grandchild',requestID:'descendant'});
+  await observed('idle');
+  emit('permission.asked',{sessionID:'foreign',id:'foreign'});
+  emit('permission.asked',{sessionID:'grandchild',id:'barrier'});
+  await observed('blocked');
+  emit('permission.replied',{sessionID:'grandchild',requestID:'barrier'});
+  await observed('idle');
+} finally {dispose();}
+console.log(JSON.stringify(trace));
+"#;
+    for attached in ["root", "child"] {
+        let pane = create_root_pane(&fixture.socket_path, &format!("opencode-{attached}"));
+        support::pane_authority::prepare_integration_driver(
+            &fixture.socket_path,
+            env!("CARGO_BIN_EXE_zynk"),
+            &pane,
+        );
+        let output = support::pane_authority::integration_from_pane(
+            &fixture.socket_path,
+            &pane,
+            "bun",
+            script,
+            &[entry.to_str().unwrap(), attached],
+        );
+        assert_eq!(output.code, 0, "{attached}: {}", output.stderr);
+        let trace: Vec<Value> = serde_json::from_str(&output.stdout).unwrap();
+        let states: Vec<_> = trace
+            .iter()
+            .map(|row| row["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "idle",
+                if attached == "root" {
+                    "blocked"
+                } else {
+                    "idle"
+                },
+                "blocked",
+                "idle",
+                "blocked",
+                "idle"
+            ]
+        );
+        assert_eq!(
+            pane_session_value(&fixture.socket_path, &pane),
+            Some(attached.to_string())
+        );
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn opencode_v1_and_v2_tui_lifecycle_reports_from_a_real_pane() {
     let _guard = test_lock();
     let fixture = spawn_untrusted_fixture();

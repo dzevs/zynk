@@ -1131,6 +1131,10 @@ OMP end events with a scheduled continuation do not settle the root pane. Nested
 with OMPCODE=1 install no reporters; ordinary older end events retain their existing behavior. Bumped
 integration assets show outdated until explicitly reinstalled on either OS, with no automatic install
 or trust approval. Existing helper transport, retry bounds and receipt classifications remain unchanged.
+
+Both OpenCode TUI entrypoints bind a directly selected child to that pane's initial subtree,
+not the absolute parent root. Browsing descendants keeps the boundary; explicitly selecting
+a different root replaces it. Other panes' parent or sibling sessions are not claimed.
 Claude's session asset ignores Cursor inputs and requires SessionStart. Grok carries its start source
 alongside the session ID, preferring GROK_SESSION_ID to the payload as before; neither asset emits
 lifecycle state or receipts. The server still validates the caller and decides session replacement.
