@@ -458,6 +458,9 @@ function setup(api) {
   let retryTimer;
   const sessions = new Map();
   let blockers = new Map();
+  const executionChanges = new Map();
+  const MAX_EXECUTION_CHANGES = 1024;
+  let executionUnknown = false;
   // Event callbacks may precede cache updates. Retain each delta until the
   // cache reflects it, so late hydration cannot undo a reply or lose an ask.
   const blockerChanges = new Map();
@@ -510,6 +513,38 @@ function setup(api) {
 
   function publish() {
     enqueue(blockers.size ? "blocked" : state);
+  }
+
+  function changeExecution(id, value) {
+    if (!executionChanges.has(id) && executionChanges.size >= MAX_EXECUTION_CHANGES) {
+      // Lost deltas cannot be reconstructed from a possibly lagging cache.
+      executionUnknown = true;
+      return;
+    }
+    executionChanges.set(id, value);
+  }
+
+  function executionState() {
+    if (!selected) return "idle";
+    let working = false;
+    let unknown = executionUnknown;
+    const members = new Set([selected, ...api.data.session.family(selected), ...executionChanges.keys()]);
+    for (const member of members) {
+      const change = executionChanges.get(member);
+      if (change === "deleted") {
+        if (!api.data.session.get(member)) executionChanges.delete(member);
+        continue;
+      }
+      if (root(member) !== selected) continue;
+      const status = api.data.session.status(member);
+      const cached = status === "running" ? "working" : status === "idle" ? "idle" : "unknown";
+      const value = change ?? cached;
+      if (change === cached) executionChanges.delete(member);
+      if (value === "blocked") return "blocked";
+      working ||= value === "working";
+      unknown ||= value === "unknown";
+    }
+    return working ? "working" : unknown ? "unknown" : "idle";
   }
 
   function changeBlocker(id, kind, requestID, present) {
@@ -565,8 +600,10 @@ function setup(api) {
       nextSelectionAt = 0;
       blockers.clear();
       blockerChanges.clear();
+      executionChanges.clear();
+      executionUnknown = false;
       if (id) {
-        state = api.data.session.status(id) === "running" ? "working" : "idle";
+        state = executionState();
       } else {
         state = "idle";
         if (settled) publish();
@@ -574,8 +611,10 @@ function setup(api) {
     }
     if (!id) return;
     const blockersChanged = reconcileBlockers();
+    const previousState = state;
+    state = executionState();
     if (Date.now() < nextSelectionAt) {
-      if (blockersChanged) publish();
+      if (blockersChanged || state !== previousState) publish();
       return;
     }
     enqueue(undefined);
@@ -593,6 +632,7 @@ function setup(api) {
     }
     if (event.type === "session.deleted") {
       const affected = data.sessionID === selected || [...blockers.values()].includes(data.sessionID);
+      if (root(data.sessionID) === selected) changeExecution(data.sessionID, "deleted");
       sessions.delete(data.sessionID);
       // Deletion is delivered after the cache can remove the session. Use
       // stored ownership rather than looking up the deleted child's ancestry.
@@ -622,21 +662,19 @@ function setup(api) {
         changeBlocker(id, "form", data.id, false);
         break;
       case "session.execution.started":
-        if (id !== selected) return;
-        state = "working";
+        changeExecution(id, "working");
         break;
       case "session.execution.succeeded":
       case "session.execution.interrupted":
-        if (id !== selected) return;
-        state = "idle";
+        changeExecution(id, "idle");
         break;
       case "session.execution.failed":
-        if (id !== selected) return;
-        state = "blocked";
+        changeExecution(id, "blocked");
         break;
       default:
         return;
     }
+    state = executionState();
     publish();
   }
 
@@ -653,5 +691,6 @@ function setup(api) {
     sessions.clear();
     blockers.clear();
     blockerChanges.clear();
+    executionChanges.clear();
   };
 }

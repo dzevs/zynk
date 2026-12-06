@@ -632,6 +632,121 @@ test("V2 shipped entrypoint keeps each directly attached subtree pane-local", as
   }
 });
 
+
+test("R3 V2 child-only execution keeps the pane working", async () => {
+  const tui = v2Api();
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  requests.length = 0;
+  tui.emit("session.execution.started", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R3 V2 root completion waits for every executing descendant", async () => {
+  const tui = v2Api();
+  tui.sessions.set("grandchild", { id: "grandchild", parentID: "child" });
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "a" });
+  tui.emit("session.execution.started", { sessionID: "child" });
+  tui.emit("session.execution.started", { sessionID: "grandchild" });
+  tui.emit("session.execution.succeeded", { sessionID: "a" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.interrupted", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "grandchild" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R3 V2 descendant errors and blockers aggregate without foreign-root work", async () => {
+  const tui = v2Api();
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "b" });
+  tui.emit("session.execution.started", { sessionID: "child" });
+  tui.emit("permission.asked", { sessionID: "child", id: "permission" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.emit("permission.replied", { sessionID: "child", requestID: "permission" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.failed", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.emit("session.execution.started", { sessionID: "child" });
+  tui.emit("session.execution.succeeded", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R3 V2 hydrates running descendants and reconciles event/cache ordering", async () => {
+  const tui = v2Api();
+  const cache = new Map([["a", "idle"], ["child", "running"], ["b", "running"]]);
+  tui.api.data.session.status = (id: string) => cache.get(id);
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  cache.set("child", "idle");
+  tui.emit("session.updated", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R3 V2 bounds pending execution deltas without fabricating completion", async () => {
+  const tui = v2Api();
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  for (let index = 0; index < 1025; index++) {
+    const id = `worker-${index}`;
+    tui.sessions.set(id, { id, parentID: "a" });
+    tui.emit("session.execution.started", { sessionID: id });
+  }
+  for (let index = 0; index < 1025; index++) {
+    tui.emit("session.execution.succeeded", { sessionID: `worker-${index}` });
+  }
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  requests.length = 0;
+  tui.select("b");
+  tui.emit("session.updated", { sessionID: "b" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
+});
+
+test("R3 V2 child deletion keeps other running children and clears its own failure", async () => {
+  const tui = v2Api();
+  tui.sessions.set("sibling", { id: "sibling", parentID: "a" });
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.execution.started", { sessionID: "sibling" });
+  tui.emit("session.execution.failed", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.emit("session.deleted", { sessionID: "child" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.emit("session.execution.succeeded", { sessionID: "sibling" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
 test("V2 completes and interrupts without legacy idle events", async () => {
   for (const terminal of ["succeeded", "interrupted", "failed"]) {
     const plugin = await loadPlugin();
