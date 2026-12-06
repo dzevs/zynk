@@ -2401,6 +2401,15 @@ mod tests {
 
     #[test]
     fn a2_prompt_effect_deadline_accepts_the_pending_first_observation() {
+        assert_prompt_effect_deadline(15_000, true);
+    }
+
+    #[test]
+    fn a2_prompt_effect_deadline_keeps_the_total_budget_strict() {
+        assert_prompt_effect_deadline(5_500, false);
+    }
+
+    fn assert_prompt_effect_deadline(timeout_ms: u64, success: bool) {
         use crate::api::schema::{AgentPromptParams, AgentPromptWaitOptions, AgentStatus};
         let mut connection = M827InitialConnection::start();
         let request = Request {
@@ -2411,7 +2420,7 @@ mod tests {
                 expected_terminal_id: Some("term-1".into()),
                 wait: Some(AgentPromptWaitOptions {
                     until: vec![AgentStatus::Blocked],
-                    timeout_ms: Some(15_000),
+                    timeout_ms: Some(timeout_ms),
                 }),
             }),
         };
@@ -2445,7 +2454,8 @@ mod tests {
             .push(m840_agent_status_event(AgentStatus::Blocked));
         let probe = recv_api_request_for(&mut connection.requests, Duration::from_secs(2))
             .expect("the first state change must trigger its observation");
-        let after_effect = effect_started + Duration::from_millis(5_100);
+        let after_effect =
+            effect_started + Duration::from_millis(if success { 5_100 } else { 5_600 });
         std::thread::sleep(after_effect.saturating_duration_since(std::time::Instant::now()));
         m840_reply(
             probe,
@@ -2454,8 +2464,12 @@ mod tests {
             },
         );
         let response = connection.response();
-        assert_eq!(response["result"]["type"], "agent_prompted", "{response}");
-        assert_eq!(response["result"]["agent"]["state_change_seq"], 8);
+        if success {
+            assert_eq!(response["result"]["type"], "agent_prompted", "{response}");
+            assert_eq!(response["result"]["agent"]["state_change_seq"], 8);
+        } else {
+            assert_eq!(response["error"]["code"], "timeout", "{response}");
+        }
         assert!(
             connection.requests.try_recv().is_err(),
             "prompt must never be resubmitted"

@@ -275,6 +275,10 @@ pub(super) fn prompt_agent(
             AgentWaitOutcome::Matched(agent) => *agent,
             AgentWaitOutcome::Response(response) => return Ok(Some(response)),
         };
+        if wait_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return agent_wait_timeout(request_id, AgentWaitTimeoutKind::Status, &initial)
+                .map(Some);
+        }
         after_state_change_seq = None;
         if agent_wait_matches(&initial, &until, None) {
             return agent_prompt_success(request_id, initial, prompt_state_change_seq).map(Some);
