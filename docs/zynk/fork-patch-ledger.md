@@ -9839,3 +9839,11 @@ inspection runs only on first acquisition, outside terminal-core locks; the PTY
 collector adds scalar timestamps only on completed relevant OSC messages.
 Real-child, stale/reaped-principal, mixed old/new evidence, replacement and OSC
 stream controls cover both clock domains through the native parity sequence.
+
+A2 Gate-2 R2 native-lint disposition (IMPLEMENTED / PENDING VERIFICATION):
+declare the stable mach_absolute_time symbol directly in the Darwin platform
+module, following the existing Mach FFI pattern, instead of its deprecated libc
+Rust binding. The absolute clock domain, positive-value check and kernel start
+comparison are unchanged. No lint suppression, dependency/lock change or timeout
+change. A focused native nextest is not native lint; exact pre-push verification
+includes all-target Clippy before the full suite.

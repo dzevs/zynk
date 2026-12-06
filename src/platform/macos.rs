@@ -198,9 +198,13 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     started_at(&process_bsdinfo(pid)?)
 }
 
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+}
+
 pub(crate) fn process_evidence_time() -> Option<super::ProcessEvidenceTime> {
     // SAFETY: mach_absolute_time has no pointer arguments.
-    let time = unsafe { libc::mach_absolute_time() };
+    let time = unsafe { mach_absolute_time() };
     (time > 0).then_some(super::ProcessEvidenceTime(time))
 }
 
