@@ -9758,3 +9758,16 @@ Explicit user mutations still supersede that checkpoint through the existing
 dirty/save scheduling contract. No snapshot schema or exit/respawn policy change.
 Four red-first single-agent and shell-then-agent cases cover both entry paths;
 the existing explicit-mutation and explicit-close controls stay mandatory.
+
+A2 Gate-2 R2 / D5 OpenCode V2 settlement (IMPLEMENTED / PENDING VERIFICATION):
+the separate asset-only increment settles the previous selection to idle on the
+home route, like V1 retirement. Its queued report remains generation- and
+route-bound, retries only under the existing policy, and cannot overwrite a new
+selection. Markers/constants stay unchanged and in parity (unreleased A2 assets).
+
+A2 Gate-2 R2 / D10 prompt-effect boundary (IMPLEMENTED / PENDING VERIFICATION):
+drain pending lifecycle observations before declaring PromptStalled and accept
+a completed matching effect probe even at that internal effect boundary. Keep
+the caller's overall status-wait deadline strict and unchanged; an expired total
+budget still refuses a late RPC result. A 15 s prompt test holds the first probe
+across the existing 5 s effect boundary, and a queued-event test pins drain order.

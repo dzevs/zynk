@@ -390,13 +390,14 @@ fn wait_for_resolved_agent(
     let expected_agent = wait.initial.agent.clone();
     let pane_id = wait.initial.pane_id.clone();
     let mut last_event_sequence = wait.initial_sequence;
+    let strict_deadline =
+        !wait.probe_at_deadline && matches!(wait.timeout_kind, AgentWaitTimeoutKind::Status);
 
     loop {
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
-        if !wait.probe_at_deadline
-            && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        if strict_deadline && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
             return agent_wait_timeout(request_id, wait.timeout_kind, &wait.initial)
                 .map(AgentWaitOutcome::Response)
@@ -477,7 +478,7 @@ fn wait_for_resolved_agent(
                         .map(Some)
                 }
             };
-            if !wait.probe_at_deadline
+            if strict_deadline
                 && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 return agent_wait_timeout(request_id, wait.timeout_kind, &current)
@@ -868,6 +869,71 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a2_prompt_effect_drains_queued_activity_before_declaring_stalled() {
+        let (peer, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut stream = LocalStream::UdSocket(socket.into());
+        let (send, mut receive) =
+            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let hub = EventHub::default();
+        hub.push(EventEnvelope {
+            event: EventKind::PaneAgentStatusChanged,
+            data: EventData::PaneAgentStatusChanged {
+                pane_id: "pane-1".into(),
+                workspace_id: "workspace-1".into(),
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                agent: Some("codex".into()),
+                title: None,
+                display_agent: None,
+                state_labels: Default::default(),
+            },
+        });
+        let responder = std::thread::spawn(move || {
+            while let Some(request) = receive.blocking_recv() {
+                request
+                    .respond_to
+                    .send(
+                        serde_json::to_string(&SuccessResponse {
+                            id: request.request.id,
+                            result: ResponseResult::AgentInfo {
+                                agent: agent(crate::api::schema::AgentStatus::Idle, 8),
+                            },
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        });
+        let result = wait_for_resolved_agent(
+            "effect-drain".into(),
+            ResolvedAgentWait {
+                target: "worker".into(),
+                until: all_agent_statuses(),
+                deadline: Some(std::time::Instant::now()),
+                probe_at_deadline: false,
+                initial: agent(crate::api::schema::AgentStatus::Idle, 7),
+                initial_sequence: 0,
+                after_state_change_seq: Some(7),
+                accept_transient_status: false,
+                timeout_kind: AgentWaitTimeoutKind::PromptStalled {
+                    baseline: 7,
+                    timeout_ms: 5_000,
+                },
+            },
+            &mut stream,
+            &send,
+            &hub,
+            &Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        drop(send);
+        responder.join().unwrap();
+        drop(peer);
+        assert!(
+            matches!(result, Some(AgentWaitOutcome::Matched(current)) if current.state_change_seq == 8)
+        );
+    }
 
     fn agent(
         status: crate::api::schema::AgentStatus,

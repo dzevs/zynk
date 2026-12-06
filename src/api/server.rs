@@ -2399,6 +2399,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a2_prompt_effect_deadline_accepts_the_pending_first_observation() {
+        use crate::api::schema::{AgentPromptParams, AgentPromptWaitOptions, AgentStatus};
+        let mut connection = M827InitialConnection::start();
+        let request = Request {
+            id: "prompt-effect-edge".into(),
+            method: Method::AgentPrompt(AgentPromptParams {
+                target: "worker".into(),
+                text: "continue".into(),
+                expected_terminal_id: Some("term-1".into()),
+                wait: Some(AgentPromptWaitOptions {
+                    until: vec![AgentStatus::Blocked],
+                    timeout_ms: Some(15_000),
+                }),
+            }),
+        };
+        writeln!(
+            connection.client.as_mut().unwrap(),
+            "{}",
+            serde_json::to_string(&request).unwrap()
+        )
+        .unwrap();
+        let initial =
+            recv_api_request_for(&mut connection.requests, Duration::from_secs(2)).unwrap();
+        m840_reply(
+            initial,
+            ResponseResult::AgentInfo {
+                agent: m840_agent_info("term-1", AgentStatus::Idle, 6),
+            },
+        );
+        let prompt =
+            recv_api_request_for(&mut connection.requests, Duration::from_secs(2)).unwrap();
+        let effect_started = std::time::Instant::now();
+        m840_reply(
+            prompt,
+            ResponseResult::AgentPrompted {
+                agent: m840_agent_info("term-1", AgentStatus::Idle, 7),
+                baseline_state_change_seq: 7,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(4_900));
+        connection
+            .hub
+            .push(m840_agent_status_event(AgentStatus::Blocked));
+        let probe = recv_api_request_for(&mut connection.requests, Duration::from_secs(2))
+            .expect("the first state change must trigger its observation");
+        let after_effect = effect_started + Duration::from_millis(5_100);
+        std::thread::sleep(after_effect.saturating_duration_since(std::time::Instant::now()));
+        m840_reply(
+            probe,
+            ResponseResult::AgentInfo {
+                agent: m840_agent_info("term-1", AgentStatus::Blocked, 8),
+            },
+        );
+        let response = connection.response();
+        assert_eq!(response["result"]["type"], "agent_prompted", "{response}");
+        assert_eq!(response["result"]["agent"]["state_change_seq"], 8);
+        assert!(
+            connection.requests.try_recv().is_err(),
+            "prompt must never be resubmitted"
+        );
+    }
+
     struct EventWaitConnection {
         client: Option<LocalStream>,
         running: Arc<AtomicBool>,
