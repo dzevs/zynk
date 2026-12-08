@@ -1883,6 +1883,9 @@ fn m840_bounded_cli_timeout_keeps_output_paths_transcript_and_reap_result() {
     fs::create_dir_all(&base).unwrap();
     let socket = base.join("diagnostic.sock");
     let database = base.join("sqlite/zynk.db");
+    let trace = CliRunTrace::new(true);
+    trace.request(&serde_json::json!({"method":"ping"}));
+    trace.request(&serde_json::json!({"method":"session.snapshot"}));
     let panic = std::panic::catch_unwind(|| {
         let mut command = Command::new("/bin/sh");
         command
@@ -1898,7 +1901,7 @@ fn m840_bounded_cli_timeout_keeps_output_paths_transcript_and_reap_result() {
                 args: &["api", "snapshot"],
                 socket: &socket,
                 database: &database,
-                request_transcript: &["ping", "session.snapshot"],
+                trace: &trace,
             },
         );
     })
@@ -1915,6 +1918,118 @@ fn m840_bounded_cli_timeout_keeps_output_paths_transcript_and_reap_result() {
     );
     assert!(error.contains("kill_result=Ok"), "{error}");
     assert!(error.contains("reap_result=Ok"), "{error}");
+    assert!(error.contains("phase_timestamps="), "{error}");
+    assert!(error.contains("child_state_before_kill="), "{error}");
+    assert!(error.contains("spawn_begin"), "{error}");
+    assert!(error.contains("exec_acknowledged"), "{error}");
+    assert!(error.contains("bound_expired"), "{error}");
+    assert!(error.contains("kill_begin"), "{error}");
+    cleanup_test_base(&base);
+}
+
+#[test]
+fn cli_bound_probe_child() {
+    let Some(socket) = std::env::var_os("ZYNK_TEST_CLI_BOUND_SOCKET") else {
+        return;
+    };
+    let mut stream = UnixStream::connect(socket).unwrap();
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"id":"actual-cli-bound-probe", "method":"probe.request", "params":{"marker":"received-not-placeholder"}})
+    )
+    .unwrap();
+    loop {
+        thread::park();
+    }
+}
+
+#[test]
+fn cli_bound_timeout_records_actual_fixture_requests() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let socket = base.join("trace.sock");
+    let database = base.join("sqlite/zynk.db");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let trace = CliRunTrace::new(true);
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        trace.event("fixture_socket_accepted", serde_json::Value::Null);
+                        break stream;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "probe child did not connect");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("probe accept: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream).read_line(&mut line).unwrap();
+            let request = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+            trace.request(&request);
+            request
+        });
+        let panic = std::panic::catch_unwind(|| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "cli_bound_probe_child", "--nocapture"])
+                .env_clear()
+                .env("ZYNK_TEST_CLI_BOUND_SOCKET", &socket);
+            run_cli_child_bounded(
+                command,
+                Duration::from_secs(3),
+                CliChildDiagnostics {
+                    args: &["cli-bound-probe"],
+                    socket: &socket,
+                    database: &database,
+                    trace: &trace,
+                },
+            );
+        })
+        .unwrap_err();
+        let request = server.join().unwrap();
+        assert_eq!(request["id"], "actual-cli-bound-probe");
+        assert_eq!(request["params"]["marker"], "received-not-placeholder");
+        let error = panic_payload_text(panic);
+        assert!(error.contains("actual-cli-bound-probe"), "{error}");
+        assert!(error.contains("received-not-placeholder"), "{error}");
+        assert!(error.contains("fixture_socket_accepted"), "{error}");
+        assert!(error.contains("fixture_request_received"), "{error}");
+        assert!(error.contains("child_state_before_kill="), "{error}");
+        assert!(error.contains("kill_result=Ok"), "{error}");
+        assert!(error.contains("reap_result=Ok"), "{error}");
+        let snapshot = trace.snapshot();
+        let events = snapshot["phase_timestamps"].as_array().unwrap();
+        let position = |phase| {
+            events
+                .iter()
+                .position(|event| event["phase"] == phase)
+                .unwrap()
+        };
+        assert!(position("bound_expired") < position("state_capture_begin"));
+        assert!(position("state_capture_begin") < position("state_capture_end"));
+        assert!(position("state_capture_end") < position("kill_begin"));
+        assert!(position("kill_begin") < position("wait_completed"));
+        let state = serde_json::Deserializer::from_str(
+            error.split_once("child_state_before_kill=").unwrap().1,
+        )
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+        let pid = state["pid"].as_u64().unwrap().to_string();
+        assert!(state["ps"]["stdout"].as_str().unwrap().contains(&pid));
+    });
     cleanup_test_base(&base);
 }
 
@@ -5318,7 +5433,125 @@ struct CliChildDiagnostics<'a> {
     args: &'a [&'a str],
     socket: &'a Path,
     database: &'a Path,
-    request_transcript: &'a [&'a str],
+    trace: &'a CliRunTrace,
+}
+
+struct CliRunTrace {
+    started: Instant,
+    observes_fixture: bool,
+    state: std::sync::Mutex<CliTraceState>,
+}
+
+#[derive(Default)]
+struct CliTraceState {
+    requests: Vec<serde_json::Value>,
+    phases: Vec<serde_json::Value>,
+}
+
+impl CliRunTrace {
+    fn new(observes_fixture: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            observes_fixture,
+            state: Default::default(),
+        }
+    }
+
+    fn event(&self, phase: &str, detail: serde_json::Value) {
+        let mut state = self.state.lock().unwrap();
+        state.phases.push(serde_json::json!({
+            "elapsed_us": self.started.elapsed().as_micros(), "phase": phase, "detail": detail,
+        }));
+    }
+
+    fn request(&self, request: &serde_json::Value) {
+        let mut state = self.state.lock().unwrap();
+        state.requests.push(request.clone());
+        state.phases.push(serde_json::json!({
+            "elapsed_us": self.started.elapsed().as_micros(),
+            "phase": "fixture_request_received", "detail": {"method":request["method"]},
+        }));
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        serde_json::json!({
+            "request_transcript": self.observes_fixture.then_some(&state.requests),
+            "phase_timestamps": state.phases,
+            "phase_observation": "Monotonic parent/fixture/stdio observations, not client syscall timestamps. Exec acknowledgement is not main entry; response-written and child-output observations bound response consumption.",
+        })
+    }
+}
+
+fn cli_observer_output(program: &str, args: &[&str]) -> serde_json::Value {
+    let capture = || -> std::io::Result<serde_json::Value> {
+        let directory = tempfile::Builder::new().prefix("cli-observer-").tempdir()?;
+        let out = directory.path().join("stdout");
+        let err = directory.path().join("stderr");
+        let report = directory.path().join("sample.txt");
+        let started = Instant::now();
+        let mut command = Command::new(program);
+        command.args(args);
+        if program == "/usr/bin/sample" {
+            command.arg("-file").arg(&report);
+        }
+        let mut observer = command
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&out)?)
+            .stderr(fs::File::create(&err)?)
+            .spawn()?;
+        let waited = loop {
+            match observer.try_wait() {
+                Ok(Some(status)) => break format!("Ok({status:?})"),
+                Err(error) => break format!("Err({error})"),
+                Ok(None) if started.elapsed() >= Duration::from_secs(3) => {
+                    break "observer exceeded 3s".to_string();
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let kill = if observer.try_wait().is_ok_and(|status| status.is_some()) {
+            "NotNeeded".to_string()
+        } else {
+            format!("{:?}", observer.kill())
+        };
+        let reap = format!("{:?}", observer.wait());
+        Ok(serde_json::json!({
+            "program":program, "args":args, "elapsed_ms":started.elapsed().as_millis(),
+            "wait":waited, "kill":kill, "reap":reap,
+            "stdout":fs::read_to_string(out)?, "stderr":fs::read_to_string(err)?,
+            "sample_report":fs::read_to_string(report).ok(),
+        }))
+    };
+    capture().unwrap_or_else(
+        |error| serde_json::json!({"program":program, "args":args, "error":error.to_string()}),
+    )
+}
+
+fn cli_child_state_before_kill(pid: u32) -> serde_json::Value {
+    let read = |path: &Path| match fs::read_to_string(path) {
+        Ok(text) => serde_json::json!({"path":path, "text":text}),
+        Err(error) => serde_json::json!({"path":path, "error":error.to_string()}),
+    };
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let tasks = match fs::read_dir(proc.join("task")) {
+        Ok(entries) => entries
+            .map(|entry| match entry {
+                Ok(entry) => read(&entry.path().join("stat")),
+                Err(error) => serde_json::json!({"error":error.to_string()}),
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => vec![serde_json::json!({"error":error.to_string()})],
+    };
+    // Keep unavailable probe errors too; neither OS needs a privileged observer.
+    let pid_text = pid.to_string();
+    serde_json::json!({
+        "pid":pid, "proc_stat":read(&proc.join("stat")),
+        "proc_wchan":read(&proc.join("wchan")), "proc_stack":read(&proc.join("stack")),
+        "thread_stats":tasks,
+        "ps":cli_observer_output("/bin/ps", &["-p", &pid_text, "-o", "pid,ppid,stat,wchan,etime,comm"]),
+        "sample":cli_observer_output("/usr/bin/sample", &[&pid_text, "1", "1", "-mayDie"]),
+    })
 }
 
 fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -5336,34 +5569,76 @@ fn run_cli_child_bounded(
     timeout: Duration,
     diagnostics: CliChildDiagnostics<'_>,
 ) -> std::process::Output {
+    let trace = diagnostics.trace;
+    trace.event("spawn_begin", serde_json::Value::Null);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    trace.event("exec_acknowledged", serde_json::json!({"pid":child.id()}));
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     thread::scope(|scope| {
-        let read = |mut pipe: Box<dyn Read + Send>| {
+        let read = |mut pipe: Box<dyn Read + Send>, first_byte, eof| {
             let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).unwrap();
+            let mut chunk = [0; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if bytes.is_empty() {
+                            trace.event(first_byte, serde_json::Value::Null);
+                        }
+                        bytes.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => panic!("CLI pipe read: {error}"),
+                }
+            }
+            trace.event(eof, serde_json::json!({"bytes":bytes.len()}));
             bytes
         };
-        let stdout = scope.spawn(move || read(Box::new(stdout)));
-        let stderr = scope.spawn(move || read(Box::new(stderr)));
+        let stdout = scope.spawn(move || read(Box::new(stdout), "stdout_first_byte", "stdout_eof"));
+        let stderr = scope.spawn(move || read(Box::new(stderr), "stderr_first_byte", "stderr_eof"));
+        trace.event(
+            "wait_budget_begin",
+            serde_json::json!({"timeout_ms":timeout.as_millis()}),
+        );
         let finished = wait_until(timeout, Duration::from_millis(5), || {
             child.try_wait().unwrap().is_some()
         });
+        trace.event(
+            if finished {
+                "exit_observed"
+            } else {
+                "bound_expired"
+            },
+            serde_json::Value::Null,
+        );
+        let state_before_kill = if finished {
+            serde_json::Value::Null
+        } else {
+            trace.event("state_capture_begin", serde_json::Value::Null);
+            let state = cli_child_state_before_kill(child.id());
+            trace.event("state_capture_end", serde_json::Value::Null);
+            state
+        };
         let kill_result = if finished {
             "NotNeeded".to_string()
         } else {
+            trace.event("kill_begin", serde_json::Value::Null);
             match child.kill() {
                 Ok(()) => "Ok".to_string(),
                 Err(err) => format!("Err({err})"),
             }
         };
         let reap = child.wait();
+        trace.event(
+            "wait_completed",
+            serde_json::json!({"status":format!("{reap:?}")}),
+        );
         let reap_result = match &reap {
             Ok(status) => format!("Ok({status:?})"),
             Err(err) => format!("Err({err})"),
@@ -5376,12 +5651,14 @@ fn run_cli_child_bounded(
         };
         assert!(
             finished,
-            "CLI child exceeded {:?}; args={}; socket={}; database={}; request_transcript={:?}; status={:?}; stdout={:?}; stderr={:?}; kill_result={}; reap_result={}",
+            "CLI child exceeded {:?}; args={}; socket={}; database={}; request_transcript={}; phase_timestamps={}; child_state_before_kill={}; status={:?}; stdout={:?}; stderr={:?}; kill_result={}; reap_result={}",
             timeout,
             diagnostics.args.join(" "),
             diagnostics.socket.display(),
             diagnostics.database.display(),
-            diagnostics.request_transcript,
+            trace.snapshot()["request_transcript"],
+            trace.snapshot(),
+            state_before_kill,
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -5412,6 +5689,18 @@ fn run_snapshot_cli_with_timeout_and_env(
     timeout: Duration,
     extra_env: &[(&str, &str)],
 ) -> std::process::Output {
+    let trace = CliRunTrace::new(false);
+    run_snapshot_cli_with_trace(base, socket, args, timeout, extra_env, &trace)
+}
+
+fn run_snapshot_cli_with_trace(
+    base: &Path,
+    socket: &Path,
+    args: &[&str],
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    trace: &CliRunTrace,
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zynk"));
     command
         .args(args)
@@ -5440,7 +5729,7 @@ fn run_snapshot_cli_with_timeout_and_env(
             args,
             socket,
             database: &database,
-            request_transcript: &[],
+            trace,
         },
     )
 }
@@ -5595,6 +5884,7 @@ fn mock_snapshot_cli(
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let done = AtomicBool::new(false);
+    let trace = CliRunTrace::new(true);
     let result = thread::scope(|scope| {
         let server = scope.spawn(|| {
             let started = Instant::now();
@@ -5603,6 +5893,7 @@ fn mock_snapshot_cli(
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            trace.event("fixture_socket_accepted", serde_json::Value::Null);
                             accepted_connections += 1;
                             break stream;
                         }
@@ -5630,18 +5921,34 @@ fn mock_snapshot_cli(
                     .read_line(&mut line)
                     .unwrap();
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                trace.request(&request);
                 if request["method"] == "ping" {
                     assert_eq!(accepted_connections, 1);
                     m835_reply_compatible_ping(&mut stream, &request);
+                    trace.event(
+                        "fixture_response_written",
+                        serde_json::json!({"method":"ping"}),
+                    );
                     continue;
                 }
                 assert_eq!(accepted_connections, 2);
                 writeln!(stream, "{response}").unwrap();
                 stream.flush().unwrap();
+                trace.event(
+                    "fixture_response_written",
+                    serde_json::json!({"method":request["method"]}),
+                );
                 return Some(request);
             }
         });
-        let output = run_snapshot_cli_bounded(&fixture.base, &socket, args);
+        let output = run_snapshot_cli_with_trace(
+            &fixture.base,
+            &socket,
+            args,
+            Duration::from_secs(3),
+            &[],
+            &trace,
+        );
         done.store(true, Ordering::Release);
         (server.join().unwrap(), output)
     });
@@ -6674,6 +6981,7 @@ fn m835_scripted_cli_with_env(
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let done = AtomicBool::new(false);
+    let trace = CliRunTrace::new(true);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let mut listener = listener;
@@ -6689,12 +6997,14 @@ fn m835_scripted_cli_with_env(
                     }
                     Err(e) => panic!("compat accept: {e}"),
                 };
+                trace.event("fixture_socket_accepted", serde_json::Value::Null);
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                trace.request(&request);
                 if replace_after_first_accept && requests.is_empty() {
                     drop(listener);
                     fs::remove_file(&socket).unwrap();
@@ -6708,15 +7018,17 @@ fn m835_scripted_cli_with_env(
                     response["id"] = request["id"].clone();
                     writeln!(stream, "{response}").unwrap();
                 }
+                trace.event("fixture_response_written_or_closed", serde_json::json!({"method":request["method"], "written":!response.is_null()}));
             }
             requests
         });
-        let output = run_snapshot_cli_with_timeout_and_env(
+        let output = run_snapshot_cli_with_trace(
             &fixture.base,
             &socket,
             args,
             Duration::from_secs(3),
             extra_env,
+            &trace,
         );
         done.store(true, Ordering::Release);
         (worker.join().unwrap(), output)
