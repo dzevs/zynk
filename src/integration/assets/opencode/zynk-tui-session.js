@@ -501,9 +501,9 @@ function setup(api) {
     const seen = new Set();
     while (typeof id === "string" && !seen.has(id)) {
       seen.add(id);
-      if (id === selected) return id;
       const session = api.data.session.get(id) ?? sessions.get(id);
       if (!session) return;
+      if (id === selected) return id;
       if (!session.parentID) return id;
       id = session.parentID;
     }

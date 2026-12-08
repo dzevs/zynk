@@ -1110,6 +1110,44 @@ test("V2 aggregates root and child blockers and ignores other roots and child co
   expect(states().slice(-2)).toEqual(["working", "idle"]);
 });
 
+test.each(["a", "child"])("R5 V2 selected deletion retires a held route and cancels obsolete work (%s)", async (selected) => {
+  const tui = v2Api();
+  tui.select(selected);
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.emit("session.created", { sessionID: selected, parentID: selected === "child" ? "a" : undefined });
+  tui.emit("session.execution.started", { sessionID: selected });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  requests.length = 0;
+  holdConnections = true;
+  tui.emit("permission.asked", { sessionID: selected, id: "obsolete" });
+  await flushReports();
+  expect(connections.length).toBeGreaterThan(0);
+  tui.sessions.delete(selected);
+  expect(tui.api.ui.router.current().sessionID).toBe(selected);
+  tui.emit("session.deleted", { sessionID: selected });
+  holdConnections = false;
+  for (const connect of connections.splice(0)) connect();
+  await flushReports();
+  expect(states()).toEqual(["idle"]);
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === selected)).toBe(true);
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session")).toBe(false);
+  const retired = requests.length;
+  tui.emit("session.execution.started", { sessionID: selected });
+  tui.emit("permission.asked", { sessionID: selected, id: "after-deletion" });
+  await flushReports();
+  expect(requests).toHaveLength(retired);
+  requests.length = 0;
+  tui.select("b");
+  tui.emit("session.execution.started", { sessionID: "b" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  expect(requests.some((r) => isRecord(r) && r.method === "pane.report_agent_session")).toBe(true);
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "b")).toBe(true);
+});
+
 test("V2 discards queued reports after selection changes and stops on disposal", async () => {
   const plugin = await loadPlugin();
   const tui = v2Api();
