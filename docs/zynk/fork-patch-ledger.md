@@ -10089,3 +10089,18 @@ invalidations, with no new scan, allocation or I/O in pane-scaled paths.
 The complete caller inventory is retained privately. Parent-byte Linux and
 Darwin reds cover saved/failed checkpoints on App/headless timers, readiness
 reads, deferred resume and a held writer; explicit-intent controls pass.
+
+A2 Gate-3 R5 / absent config co-targets (IMPLEMENTED / PENDING VERIFICATION):
+under msg_a30cef892eff3650 WARDEN-A2-006, multi-file config groups compare
+absent names under their existing directory leases before publishing assets
+or config. Exclusively created, nonce-prefixed empty files probe that actual
+directory's filename equivalence, including case/normalization aliases,
+without creating either config target. Probes remove only their own files;
+failure refuses with both logical paths. Existing generic alias groups still
+share one captured version. Droid additionally refuses aliases between its
+current settings and legacy hooks even when present, so legacy cleanup never
+removes the new hook through naive role deduplication. Linux parent-byte reds
+pin exact absent/existing aliases; native reds also pin dangling case aliases.
+Case-sensitive names and separate dangling targets keep installing and
+uninstalling successfully. Both links remain unchanged. Lease reuse, metadata,
+non-cooperating-editor limits, markers, schemas and budgets are unchanged.

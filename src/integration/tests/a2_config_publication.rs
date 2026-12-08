@@ -3,6 +3,86 @@
 use super::*;
 use std::io::Read;
 
+#[test]
+fn a2_r5_droid_absent_exact_cotarget_refuses_before_assets() {
+    assert_droid_target_roles("Preferences.json", false, false);
+}
+
+#[test]
+fn a2_r5_droid_dangling_case_aliases_are_fenced_before_assets() {
+    assert_droid_target_roles("preferences.json", false, true);
+}
+
+#[test]
+fn a2_r5_droid_separate_dangling_targets_keep_the_new_hook() {
+    assert_droid_target_roles("Separate.json", false, false);
+}
+
+#[test]
+fn a2_r5_droid_existing_cotarget_refuses_instead_of_removing_the_new_hook() {
+    assert_droid_target_roles("Preferences.json", true, false);
+}
+
+fn assert_droid_target_roles(second_name: &str, existing: bool, case_variant: bool) {
+    let _lock = integration_env_lock();
+    let _env = super::a2_config_roots::ConfigRootEnv::save();
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join(".factory");
+    fs::create_dir(&config).unwrap();
+    std::env::set_var("HOME", root.path());
+    let target = config.join("Preferences.json");
+    fs::write(&target, b"{}").unwrap();
+    let case_insensitive = config.join("preferences.json").exists();
+    if !existing {
+        fs::remove_file(&target).unwrap();
+    }
+    let settings = config.join("settings.json");
+    let legacy = config.join("hooks.json");
+    std::os::unix::fs::symlink("Preferences.json", &settings).unwrap();
+    std::os::unix::fs::symlink(second_name, &legacy).unwrap();
+    let aliases = second_name == "Preferences.json" || (case_variant && case_insensitive);
+    let result = install_droid();
+    if aliases {
+        assert!(
+            !config.join("hooks").exists(),
+            "a co-target reached managed asset publication"
+        );
+        assert!(result.is_err(), "Droid admitted conflicting config roles");
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains("alias")
+                && error.contains("settings.json")
+                && error.contains("hooks.json"),
+            "{error}"
+        );
+        if existing {
+            assert_eq!(fs::read(&target).unwrap(), b"{}");
+        } else {
+            assert!(!target.exists(), "a co-target was published before refusal");
+        }
+    } else {
+        let installed = result.unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert!(value["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(DROID_HOOK_INSTALL_NAME));
+        assert_eq!(
+            fs::read_to_string(&installed.hook_path).unwrap(),
+            DROID_HOOK_ASSET
+        );
+        assert!(!config.join(second_name).exists());
+        uninstall_droid().unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert!(value.get("hooks").is_none() || value["hooks"].as_object().unwrap().is_empty());
+    }
+    assert_eq!(
+        fs::read_link(settings).unwrap(),
+        Path::new("Preferences.json")
+    );
+    assert_eq!(fs::read_link(legacy).unwrap(), Path::new(second_name));
+}
+
 const LIMITED_CHILD: &str = "ZYNK_TEST_A2_CONFIG_WRITE_LIMIT";
 
 pub(super) fn expected_config_lock_name(_target: &Path) -> String {

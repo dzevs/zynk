@@ -1143,7 +1143,13 @@ The original bytes and identity come from the same held file. A stable, empty, p
 publish/remove operations, including absent names and filesystem case aliases. One multi-file
 edit group reuses that directory lease without opening and closing an extra descriptor,
 including on filesystems with process-associated backing locks. An independent edit in the same directory refuses with
-a retryable error, even for a different file. Zynk never automatically repairs or removes
+a retryable error, even for a different file. Before a multi-file edit publishes anything,
+absent co-targets are identified using private, exclusively created filename probes in the
+resolved directory and refused; the filesystem's own case/normalization rules decide aliases.
+If probing cannot establish distinct names, the operation refuses with both config paths.
+Droid's current settings and legacy hooks must have distinct targets even when already present,
+so legacy cleanup cannot remove a newly installed hook. Only owned probe files are removed;
+the real target names are not created by probing. Zynk never automatically repairs or removes
 lock files, and they cannot be config targets. A corrupt lock refusal names the exact path,
 its required metadata and the manual repair action; repair only after confirming no config
 edits are running. Unsupported locking names the path and requires moving the config to a

@@ -130,6 +130,47 @@ fn same_target(left: &Path, right: &Path) -> io::Result<bool> {
     })
 }
 
+fn absent_targets_alias(left: &ConfigEdit, right: &ConfigEdit) -> io::Result<bool> {
+    if left.target == right.target {
+        return Ok(true);
+    }
+    if !matches!((&left._lock, &right._lock), (Some(a), Some(b)) if Arc::ptr_eq(a, b)) {
+        return Ok(false);
+    }
+    // Ask this directory's filesystem, not a Unicode/case heuristic. The nonce
+    // owns a private prefix; neither actual config target is created or removed.
+    let nonce = tempfile::Builder::new()
+        .prefix(".zynk-config-names-")
+        .make_in(parent(&left.target), |path| {
+            crate::platform::create_config_temporary(path, true)
+        })?;
+    let mut prefix = nonce.path().file_name().unwrap().to_os_string();
+    prefix.push("-");
+    let probe = tempfile::Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(0)
+        .suffix(left.target.file_name().unwrap())
+        .make_in(parent(&left.target), |path| {
+            crate::platform::create_config_temporary(path, true)
+        })?;
+    let mut other = prefix;
+    other.push(right.target.file_name().unwrap());
+    let Some(other) = crate::platform::open_config_target(&parent(&left.target).join(other))?
+    else {
+        return Ok(false);
+    };
+    Ok(crate::platform::config_target_identity(probe.as_file())?
+        == crate::platform::config_target_identity(&other)?)
+}
+
+fn config_alias_error(left: &Path, right: &Path) -> io::Error {
+    io::Error::other(format!(
+        "config paths {} and {} alias the same target; use distinct targets for these config roles",
+        left.display(),
+        right.display()
+    ))
+}
+
 pub(super) struct ConfigEdit {
     path: PathBuf,
     target: PathBuf,
@@ -258,10 +299,22 @@ impl ConfigEdits {
         let mut edits: Vec<ConfigEdit> = Vec::new();
         for name in names {
             let path = directory.join(name);
-            let target = resolved_target(&path)?;
+            let held: Vec<_> = edits.iter().filter_map(|edit| edit._lock.clone()).collect();
+            let next = ConfigEdit::open_with_leases(&path, &held)?;
             let mut existing = None;
             for (index, edit) in edits.iter().enumerate() {
-                if same_target(&edit.target, &target)? {
+                if edit.source.is_none() && next.source.is_none() {
+                    let aliases = absent_targets_alias(edit, &next).map_err(|error| {
+                        io::Error::new(error.kind(), format!(
+                            "cannot establish distinct config targets {} and {}: {error}; use accessible, distinct targets before retrying",
+                            edit.path.display(), path.display()
+                        ))
+                    })?;
+                    if aliases {
+                        return Err(config_alias_error(&edit.path, &path));
+                    }
+                }
+                if same_target(&edit.target, &next.target)? {
                     existing = Some(index);
                     break;
                 }
@@ -269,13 +322,25 @@ impl ConfigEdits {
             let index = if let Some(index) = existing {
                 index
             } else {
-                let held: Vec<_> = edits.iter().filter_map(|edit| edit._lock.clone()).collect();
-                edits.push(ConfigEdit::open_with_leases(&path, &held)?);
+                edits.push(next);
                 edits.len() - 1
             };
             aliases.push((path, index));
         }
         Ok(Self { aliases, edits })
+    }
+
+    pub(super) fn open_distinct(directory: &Path, names: &[&str]) -> io::Result<Self> {
+        let group = Self::open(directory, names)?;
+        for (position, (path, index)) in group.aliases.iter().enumerate() {
+            if let Some((other, _)) = group.aliases[..position]
+                .iter()
+                .find(|(_, previous)| previous == index)
+            {
+                return Err(config_alias_error(other, path));
+            }
+        }
+        Ok(group)
     }
 
     fn index(&self, path: &Path) -> io::Result<usize> {

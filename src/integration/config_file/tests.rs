@@ -4,6 +4,67 @@ use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[test]
+fn a2_r5_absent_identical_config_targets_refuse_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["first", "second"] {
+        std::os::unix::fs::symlink("Preferences", root.path().join(name)).unwrap();
+    }
+    let result = ConfigEdits::open(root.path(), &["first", "second"]);
+    assert!(
+        result.is_err(),
+        "two absent roles sharing one target were admitted"
+    );
+    let error = result.err().unwrap().to_string();
+    assert!(
+        error.contains("alias") && error.contains("first") && error.contains("second"),
+        "{error}"
+    );
+    assert!(!root.path().join("Preferences").exists());
+    assert_eq!(
+        fs::read_link(root.path().join("first")).unwrap(),
+        Path::new("Preferences")
+    );
+    assert_eq!(
+        fs::read_link(root.path().join("second")).unwrap(),
+        Path::new("Preferences")
+    );
+}
+
+#[test]
+fn a2_r5_absent_case_config_targets_follow_the_native_filesystem() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("Preferences");
+    fs::write(&target, b"probe").unwrap();
+    let case_insensitive = root.path().join("preferences").exists();
+    fs::remove_file(&target).unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::os::unix::fs::symlink("Preferences", &first).unwrap();
+    std::os::unix::fs::symlink("preferences", &second).unwrap();
+    let result = ConfigEdits::open(root.path(), &["first", "second"]);
+    if case_insensitive {
+        assert!(
+            result.is_err(),
+            "native case aliases were admitted while absent"
+        );
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("alias"), "{error}");
+        assert!(!target.exists());
+    } else {
+        let mut edits = result.unwrap();
+        edits.write(&first, b"first-exact").unwrap();
+        edits.write(&second, b"second-exact").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first-exact");
+        assert_eq!(
+            fs::read(root.path().join("preferences")).unwrap(),
+            b"second-exact"
+        );
+    }
+    assert_eq!(fs::read_link(first).unwrap(), Path::new("Preferences"));
+    assert_eq!(fs::read_link(second).unwrap(), Path::new("preferences"));
+}
+
+#[test]
 fn a2_config_edit_existing_case_aliases_share_the_lease() {
     case_alias_lease(true);
 }
