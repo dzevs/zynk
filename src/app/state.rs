@@ -1660,8 +1660,10 @@ pub struct AppState {
     pub global_menu: MenuListState,
     /// Resolved host terminal default colors for theming embedded panes.
     pub host_terminal_theme: TerminalTheme,
-    /// Set when a persisted session snapshot would change.
+    /// Genuine newer session intent, which may supersede an exit checkpoint.
     pub session_dirty: bool,
+    /// Runtime settlement alone must not replace a captured pre-exit layout.
+    pub(crate) session_bookkeeping_dirty: bool,
     /// Terminal runtimes that should be shut down by the app/runtime layer
     /// after state has detached their terminal metadata.
     pub(crate) terminal_runtime_shutdowns: Vec<crate::terminal::TerminalId>,
@@ -1670,6 +1672,10 @@ pub struct AppState {
 impl AppState {
     pub(crate) fn mark_session_dirty(&mut self) {
         self.session_dirty = true;
+    }
+
+    pub(crate) fn mark_session_bookkeeping_dirty(&mut self) {
+        self.session_bookkeeping_dirty = true;
     }
 
     pub(crate) fn remove_alias_shadowed_by_new_pane(&mut self, pane_id: PaneId) {
@@ -2063,6 +2069,7 @@ impl AppState {
             global_menu: MenuListState::new(0),
             host_terminal_theme: TerminalTheme::default(),
             session_dirty: false,
+            session_bookkeeping_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
         }
     }

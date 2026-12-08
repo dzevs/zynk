@@ -69,7 +69,7 @@ impl App {
         }
 
         if changed {
-            self.schedule_session_save();
+            self.schedule_session_bookkeeping_save();
         }
         if !self.has_pending_agent_resumes() || self.pending_agent_resume_candidates().is_empty() {
             self.pending_agent_resume_deadline = None;
@@ -197,7 +197,7 @@ impl App {
             allow_empty_theme,
         );
         if changed {
-            self.schedule_session_save();
+            self.schedule_session_bookkeeping_save();
         }
         if !self.has_pending_agent_resumes() {
             self.pending_agent_resume_deadline = None;

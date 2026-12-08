@@ -768,6 +768,7 @@ impl App {
             global_menu: state::MenuListState::new(0),
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             session_dirty: false,
+            session_bookkeeping_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
         };
 

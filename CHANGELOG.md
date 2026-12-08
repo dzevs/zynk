@@ -48,7 +48,8 @@
   marking unsaved state as saved; retries back off from 250 ms to 30 s, logging the first
   failure and recovery without repeated error spam. Shutdown retries the retained job too.
   Automatic shell respawn clears dead live identity without cancelling that checkpoint through
-  its save or focus bookkeeping.
+  its save or focus bookkeeping. Managed readiness/timeout settlement, readiness reads and
+  automatic resume fulfillment likewise preserve its retained job, retry and deadline.
 - Failed session restores keep non-running panes with their saved directory, label and session
   intent instead of substituting HOME or deleting the layout. The pane and `pane.get` expose the
   restore cause; deferred failures stop automatic retries and grant no readiness or receipt authority.

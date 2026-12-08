@@ -102,9 +102,9 @@ impl App {
                 terminal.reconcile_managed_agent_at(std::time::Instant::now(), None)
             });
         if changed {
-            self.state.mark_session_dirty();
+            self.state.mark_session_bookkeeping_dirty();
             self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
-            self.schedule_session_save();
+            self.schedule_session_bookkeeping_save();
         }
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return agent_not_found(id, &params.target);

@@ -10072,3 +10072,20 @@ Under msg_88017a3c55443c3c, the new receipt probe runs in the real pane driver
 on both OSes (Linux Unix, Darwin helper), with an authenticated pane.current
 ancestry assertion before the request and the same pinned live root. The
 outside-harness Linux refusal is retained as a fixture stop, not receipt proof.
+
+A2 Gate-3 R5 / checkpoint intent versus runtime bookkeeping (IMPLEMENTED /
+PENDING VERIFICATION): under msg_a30cef892eff3650 WARDEN-A2-005, the common
+AppState dirty boundary distinguishes genuine newer intent from incidental
+managed-agent readiness/timeout, readiness reads, observed process-exit
+bookkeeping and automatic saved-resume fulfillment. Both schedulers keep the
+existing pending checkpoint, captured snapshot/history Arc, retry and exact
+deadline for bookkeeping, including while its writer is held. Explicit
+user/API mutations, new reported session/cwd intent, normal Exited layout
+completion and close retain their precedence. Automatic default-workspace
+and interrupted launch-shell focus preservation stay unchanged. No dead
+live authority is retained. No timeout, backoff, schema or side effect is
+added to scheduling; one scalar bookkeeping flag replaces false intent
+invalidations, with no new scan, allocation or I/O in pane-scaled paths.
+The complete caller inventory is retained privately. Parent-byte Linux and
+Darwin reds cover saved/failed checkpoints on App/headless timers, readiness
+reads, deferred resume and a held writer; explicit-intent controls pass.

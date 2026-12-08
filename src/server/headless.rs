@@ -6517,7 +6517,8 @@ mod tests {
             assert_eq!(terminal.next_managed_agent_deadline(), None);
             assert!(terminal.confirmed_hook_owner().is_none());
             assert!(terminal.persisted_agent_session.is_none());
-            assert!(server.app.state.session_dirty);
+            assert!(server.app.state.session_bookkeeping_dirty);
+            assert!(!server.app.state.session_dirty);
             assert!(server.app.session_save_deadline.is_some());
             let events = server.app.event_hub.events_after(sequence);
             assert_eq!(events.len(), 1);
@@ -6646,7 +6647,8 @@ mod tests {
             assert!(!terminal.managed_agent_interactive_ready());
             assert_eq!(terminal.agent_name.as_deref(), Some("timer-agent"));
             assert_eq!(terminal.next_managed_agent_deadline(), Some(expiry));
-            assert!(server.app.state.session_dirty);
+            assert!(server.app.state.session_bookkeeping_dirty);
+            assert!(!server.app.state.session_dirty);
             assert!(server.app.session_save_deadline.is_some());
             let events = server.app.event_hub.events_after(sequence);
             assert_eq!(events.len(), 1);
@@ -6680,7 +6682,8 @@ mod tests {
             assert_eq!(terminal.manual_label.as_deref(), Some("launch label"));
             assert!(terminal.confirmed_hook_owner().is_none());
             assert!(terminal.persisted_agent_session.is_none());
-            assert!(server.app.state.session_dirty);
+            assert!(server.app.state.session_bookkeeping_dirty);
+            assert!(!server.app.state.session_dirty);
             assert!(server.app.session_save_deadline.is_some());
             let events = server.app.event_hub.events_after(after_settle);
             assert_eq!(events.len(), 1);
@@ -7929,6 +7932,142 @@ mod tests {
     #[tokio::test]
     async fn a2_headless_launch_respawn_keeps_checkpoint_after_a_then_b_and_delayed_save() {
         assert_headless_agent_exit_checkpoint(true, true);
+    }
+
+    #[test]
+    fn a2_r5_headless_timer_bookkeeping_preserves_saved_checkpoints() {
+        assert_headless_bookkeeping_checkpoint(false, false);
+    }
+
+    #[test]
+    fn a2_r5_headless_timer_bookkeeping_preserves_failed_checkpoints() {
+        assert_headless_bookkeeping_checkpoint(true, false);
+    }
+
+    #[test]
+    fn a2_r5_headless_timer_bookkeeping_still_yields_to_explicit_intent() {
+        assert_headless_bookkeeping_checkpoint(true, true);
+    }
+
+    fn assert_headless_bookkeeping_checkpoint(failed: bool, newer_mutation: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            ["XDG_CONFIG_HOME", "ZYNK_CONFIG_PATH", "ZYNK_SESSION"]
+                .map(|key| (key, std::env::var_os(key)))
+                .into(),
+        );
+        std::env::set_var("XDG_CONFIG_HOME", root.path());
+        std::env::remove_var("ZYNK_CONFIG_PATH");
+        std::env::remove_var("ZYNK_SESSION");
+        let _registry =
+            crate::persist::plugin_registry::set_test_registry_dir(root.path().join("registry"));
+        for observed in [false, true] {
+            for shutdown in [false, true] {
+                let tick = Instant::now();
+                let started = tick - Duration::from_secs(if observed { 3 } else { 30 });
+                let (mut fixture, terminal_id) = m839a_managed_headless_fixture(started, observed);
+                let server = fixture.server.as_mut().unwrap();
+                server.app.state.workspaces[0].custom_name =
+                    Some("headless-before-bookkeeping".into());
+                let dying = server.app.state.workspaces[0]
+                    .test_split(ratatui::layout::Direction::Horizontal);
+                server.app.state.ensure_test_terminals();
+                server.app.persist_pane_history = true;
+                server.app.save_session_now();
+                let expected = serde_json::to_value(crate::persist::load().unwrap()).unwrap();
+                let path = crate::session::data_dir().join("session.json");
+                if failed {
+                    fs::remove_file(&path).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+                server.handle_internal_event_with_forwarding(AppEvent::PaneDied {
+                    pane_id: dying,
+                    exit_reason: crate::platform::ChildExitReason::Interrupted,
+                });
+                let retry = (
+                    server.app.a2_r5_checkpoint_state_for_test().1,
+                    server.app.session_save_deadline,
+                );
+                assert!(server.handle_scheduled_tasks_headless(tick, true));
+                assert!(!server.app.state.terminals[&terminal_id].managed_agent_launch_pending());
+                server.app.sync_session_save_schedule();
+                if newer_mutation {
+                    server.app.state.workspaces[0].custom_name =
+                        Some("headless-explicit-intent".into());
+                    server.app.state.mark_session_dirty();
+                    server.app.sync_session_save_schedule();
+                } else {
+                    assert!(
+                        server.app.a2_r5_checkpoint_state_for_test().0,
+                        "headless settlement discarded the checkpoint"
+                    );
+                    assert!(!server.app.state.session_dirty);
+                    assert_eq!(
+                        (
+                            server.app.a2_r5_checkpoint_state_for_test().1,
+                            server.app.session_save_deadline
+                        ),
+                        retry,
+                        "headless settlement reset the captured retry/deadline"
+                    );
+                }
+                if failed {
+                    fs::remove_dir(&path).unwrap();
+                }
+                if failed && !shutdown && !newer_mutation {
+                    server.handle_scheduled_tasks_headless(
+                        server.app.session_save_deadline.unwrap(),
+                        true,
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while server
+                        .app
+                        .session_save_thread
+                        .as_ref()
+                        .is_some_and(|thread| !thread.is_finished())
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "owned checkpoint writer did not finish"
+                        );
+                        std::thread::yield_now();
+                    }
+                    server.handle_scheduled_tasks_headless(
+                        server.app.session_save_deadline.unwrap(),
+                        true,
+                    );
+                } else {
+                    server.app.save_session_now();
+                }
+                let actual = crate::persist::load().unwrap();
+                if newer_mutation {
+                    assert_eq!(
+                        actual.workspaces[0].custom_name.as_deref(),
+                        Some("headless-explicit-intent")
+                    );
+                    assert_eq!(actual.workspaces[0].tabs[0].panes.len(), 1);
+                } else {
+                    assert_eq!(
+                        serde_json::to_value(actual).unwrap(),
+                        expected,
+                        "headless settlement or shutdown saved the reduced layout"
+                    );
+                }
+                assert!(server.app.session_save_thread.is_none());
+            }
+        }
     }
 
     fn assert_headless_agent_exit_checkpoint(burst: bool, respawn: bool) {

@@ -30,10 +30,20 @@ impl App {
         }
     }
 
+    pub(super) fn schedule_session_bookkeeping_save(&mut self) {
+        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+            return;
+        }
+        self.schedule_session_save();
+    }
+
     pub(crate) fn sync_session_save_schedule(&mut self) {
+        let bookkeeping = std::mem::take(&mut self.state.session_bookkeeping_dirty);
         if self.state.session_dirty {
             self.state.session_dirty = false;
             self.schedule_session_save();
+        } else if bookkeeping {
+            self.schedule_session_bookkeeping_save();
         }
     }
 
@@ -213,12 +223,14 @@ impl App {
         self.pane_exit_checkpoint_retry = None;
         self.pane_exit_checkpoint_pending = true;
         self.state.session_dirty = false;
+        self.state.session_bookkeeping_dirty = false;
         self.save_session_now();
     }
 
     pub(crate) fn finish_checkpointed_pane_exit(&mut self) {
         if self.pane_exit_checkpoint_pending {
             self.state.session_dirty = false;
+            self.state.session_bookkeeping_dirty = false;
             if self.pane_exit_checkpoint_job.is_some() {
                 self.session_save_deadline.get_or_insert_with(|| {
                     Instant::now()
@@ -248,6 +260,15 @@ fn run_session_save_job(job: &SessionSaveJob, report_failure: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl App {
+        pub(crate) fn a2_r5_checkpoint_state_for_test(&self) -> (bool, Option<Duration>) {
+            (
+                self.pane_exit_checkpoint_pending,
+                self.pane_exit_checkpoint_retry,
+            )
+        }
+    }
 
     struct SaveEnvironment {
         root: tempfile::TempDir,
@@ -432,6 +453,263 @@ mod tests {
         let saved = crate::persist::load().unwrap();
         assert_eq!(saved.workspaces[0].custom_name.as_deref(), Some("newer"));
         assert_eq!(saved.workspaces[0].tabs[0].panes.len(), 1);
+    }
+
+    #[test]
+    fn a2_r5_app_timer_bookkeeping_preserves_saved_checkpoints() {
+        assert_timer_bookkeeping_checkpoint(false, false);
+    }
+
+    #[test]
+    fn a2_r5_app_timer_bookkeeping_preserves_failed_checkpoints() {
+        assert_timer_bookkeeping_checkpoint(true, false);
+    }
+
+    #[test]
+    fn a2_r5_app_timer_bookkeeping_still_yields_to_explicit_intent() {
+        assert_timer_bookkeeping_checkpoint(true, true);
+    }
+
+    fn assert_timer_bookkeeping_checkpoint(failed: bool, newer_mutation: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        for observed in [false, true] {
+            for shutdown in [false, true] {
+                let env = SaveEnvironment::new();
+                let mut app = env.app("before-runtime-bookkeeping");
+                app.persist_pane_history = true;
+                app.next_auto_update_check = None;
+                app.next_agent_manifest_update_check = None;
+                let first = app.state.workspaces[0].tabs[0].root_pane;
+                let survivor =
+                    app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+                app.state.ensure_test_terminals();
+                let id = app.state.workspaces[0]
+                    .terminal_id(survivor)
+                    .unwrap()
+                    .clone();
+                let tick = Instant::now();
+                let started = tick - Duration::from_secs(if observed { 3 } else { 30 });
+                let terminal = app.state.terminals.get_mut(&id).unwrap();
+                terminal.begin_managed_agent(
+                    "settling-agent".into(),
+                    crate::detect::Agent::Codex,
+                    started,
+                    Duration::from_secs(3),
+                    Duration::from_secs(30),
+                );
+                if observed {
+                    terminal.set_detected_state_with_screen_signals_at(
+                        Some(crate::detect::Agent::Codex),
+                        crate::detect::AgentState::Idle,
+                        false,
+                        false,
+                        false,
+                        false,
+                        started + Duration::from_secs(1),
+                    );
+                }
+                let SessionSaveJob::Save { snapshot, history } = app.capture_session_save_job()
+                else {
+                    panic!("expected a populated checkpoint");
+                };
+                let expected = serde_json::to_value(snapshot).unwrap();
+                let expected_history = serde_json::to_value(history.unwrap()).unwrap();
+                let path = crate::session::data_dir().join("session.json");
+                if failed {
+                    std::fs::create_dir_all(&path).unwrap();
+                }
+                app.handle_internal_event(crate::events::AppEvent::PaneDied {
+                    pane_id: first,
+                    exit_reason: crate::platform::ChildExitReason::Interrupted,
+                });
+                let retained = app.pane_exit_checkpoint_job.clone();
+                let retry = (app.pane_exit_checkpoint_retry, app.session_save_deadline);
+                assert!(app.handle_scheduled_tasks(tick, true));
+                assert!(!app.state.terminals[&id].managed_agent_launch_pending());
+                app.sync_session_save_schedule();
+                if newer_mutation {
+                    app.state.workspaces[0].custom_name = Some("explicit-newer-intent".into());
+                    app.state.mark_session_dirty();
+                    app.sync_session_save_schedule();
+                } else {
+                    assert!(
+                        app.pane_exit_checkpoint_pending,
+                        "timer settlement discarded the exit checkpoint"
+                    );
+                    assert!(
+                        !app.state.session_dirty,
+                        "bookkeeping masqueraded as newer intent"
+                    );
+                    assert_eq!(
+                        (app.pane_exit_checkpoint_retry, app.session_save_deadline),
+                        retry,
+                        "timer settlement changed the retained retry/deadline"
+                    );
+                    if let Some(retained) = retained {
+                        assert!(std::sync::Arc::ptr_eq(
+                            &retained,
+                            app.pane_exit_checkpoint_job.as_ref().unwrap()
+                        ));
+                    }
+                }
+                if failed {
+                    std::fs::remove_dir(&path).unwrap();
+                }
+                if failed && !shutdown && !newer_mutation {
+                    app.handle_scheduled_tasks(app.session_save_deadline.unwrap(), true);
+                    wait_for_checkpoint_writer(&app);
+                    app.handle_scheduled_tasks(app.session_save_deadline.unwrap(), true);
+                } else {
+                    app.save_session_now();
+                }
+                let saved = crate::persist::load().unwrap();
+                if newer_mutation {
+                    assert_eq!(
+                        saved.workspaces[0].custom_name.as_deref(),
+                        Some("explicit-newer-intent")
+                    );
+                    assert_eq!(saved.workspaces[0].tabs[0].panes.len(), 1);
+                } else {
+                    assert_eq!(
+                        serde_json::to_value(saved).unwrap(),
+                        expected,
+                        "settlement or shutdown recaptured the reduced layout"
+                    );
+                    let history: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(path.with_file_name("session-history.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(history, expected_history);
+                }
+                assert!(app.session_save_thread.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a2_r5_timer_settlement_keeps_the_held_checkpoint_writer() {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("held-pre-exit-intent");
+        app.next_auto_update_check = None;
+        app.next_agent_manifest_update_check = None;
+        let dying = app.state.workspaces[0].tabs[0].root_pane;
+        let survivor = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        let id = app.state.workspaces[0]
+            .terminal_id(survivor)
+            .unwrap()
+            .clone();
+        let tick = Instant::now();
+        app.state
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .begin_managed_agent(
+                "settling-agent".into(),
+                crate::detect::Agent::Codex,
+                tick - Duration::from_secs(30),
+                Duration::from_secs(3),
+                Duration::from_secs(30),
+            );
+        let SessionSaveJob::Save { snapshot, .. } = app.capture_session_save_job() else {
+            panic!("session");
+        };
+        let expected = serde_json::to_value(snapshot).unwrap();
+        let path = crate::session::data_dir().join("session.json");
+        std::fs::create_dir_all(&path).unwrap();
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id: dying,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        std::fs::remove_dir(path).unwrap();
+        let job = app.pane_exit_checkpoint_job.clone().unwrap();
+        let held_job = job.clone();
+        let retry = (app.pane_exit_checkpoint_retry, app.session_save_deadline);
+        let (release, held) = std::sync::mpsc::channel();
+        app.session_save_thread = Some(std::thread::spawn(move || {
+            held.recv().unwrap();
+            SessionSaveCompletion {
+                checkpoint: true,
+                saved: run_session_save_job(&held_job, false),
+            }
+        }));
+        app.handle_scheduled_tasks(tick, true);
+        app.sync_session_save_schedule();
+        let preserved = app.pane_exit_checkpoint_pending
+            && app
+                .pane_exit_checkpoint_job
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &job));
+        let after_retry = (app.pane_exit_checkpoint_retry, app.session_save_deadline);
+        release.send(()).unwrap();
+        app.save_session_now();
+        let saved = serde_json::to_value(crate::persist::load().unwrap()).unwrap();
+        assert!(
+            preserved,
+            "settlement discarded the owned in-flight checkpoint"
+        );
+        assert_eq!(after_retry, retry);
+        assert_eq!(saved, expected, "shutdown superseded the held checkpoint");
+        assert!(app.session_save_thread.is_none());
+    }
+
+    #[test]
+    fn a2_r5_readiness_read_does_not_supersede_checkpoint() {
+        assert_readiness_checkpoint(false);
+    }
+
+    #[test]
+    fn a2_r5_deferred_resume_does_not_supersede_checkpoint() {
+        assert_readiness_checkpoint(true);
+    }
+
+    fn assert_readiness_checkpoint(deferred_resume: bool) {
+        let _lock = crate::config::test_config_env_lock().lock().unwrap();
+        let env = SaveEnvironment::new();
+        let mut app = env.app("retained-intent");
+        let first = app.state.workspaces[0].tabs[0].root_pane;
+        let survivor = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        let id = app.state.workspaces[0]
+            .terminal_id(survivor)
+            .unwrap()
+            .clone();
+        let terminal = app.state.terminals.get_mut(&id).unwrap();
+        terminal.begin_managed_agent(
+            "readiness".into(),
+            crate::detect::Agent::Codex,
+            Instant::now() - Duration::from_secs(31),
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+        );
+        if deferred_resume {
+            terminal.cwd = env.root.path().join("unavailable-cwd");
+            terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+                agent: "codex".into(),
+                argv: vec!["codex".into(), "--no-daemon".into()],
+                dedupe_key: "zynk:codex\0codex\0Id\0retained".into(),
+            });
+        }
+        app.handle_internal_event(crate::events::AppEvent::PaneDied {
+            pane_id: first,
+            exit_reason: crate::platform::ChildExitReason::Interrupted,
+        });
+        let expected = serde_json::to_value(crate::persist::load().unwrap()).unwrap();
+        if deferred_resume {
+            assert!(app.start_pending_agent_resume_for_terminal(&id, 24, 80, true));
+        } else {
+            let target = app.public_pane_id(0, survivor).unwrap();
+            let _ = app.agent_info_for_target(&target);
+        }
+        app.sync_session_save_schedule();
+        app.save_session_now();
+        assert_eq!(
+            serde_json::to_value(crate::persist::load().unwrap()).unwrap(),
+            expected,
+            "automatic readiness/resume fulfillment replaced saved pre-exit intent"
+        );
+        assert_eq!(app.terminal_runtimes.len(), 0);
     }
 
     #[test]

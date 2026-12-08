@@ -552,6 +552,9 @@ status, so their exit conservatively receives the same checkpoint treatment. Nor
 statuses retain ordinary close behavior. An automatic replacement or interrupted launch-pane
 shell respawn (including its focus bookkeeping), later exit bookkeeping in the same burst, and subsequent saves or shutdown cannot
 overwrite the first checkpoint without a newer user mutation; a later explicit close still wins.
+Managed-agent readiness or timeout settlement, readiness reads, observed process-exit bookkeeping
+and automatic fulfillment of saved resume intent do not supersede that checkpoint, its retained
+job, retry or deadline. Genuine newer reported session/navigation intent still does.
 Background writers remain serialized, and a synchronous save joins the older writer before writing
 the current snapshot. A failed pre-removal checkpoint retains its captured snapshot and history;
 retrying that same job uses exponential backoff from 250 ms up to 30 s. The first failure and

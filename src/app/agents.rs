@@ -41,9 +41,9 @@ impl App {
             .and_then(|id| self.state.terminals.get_mut(&id))
             .is_some_and(|terminal| terminal.reconcile_managed_agent_at(Instant::now(), None));
         if managed_changed {
-            self.state.mark_session_dirty();
+            self.state.mark_session_bookkeeping_dirty();
             self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
-            self.schedule_session_save();
+            self.schedule_session_bookkeeping_save();
         }
         self.agent_info(resolved.ws_idx, resolved.pane_id)
             .ok_or_else(|| TerminalTargetError::NotFound {

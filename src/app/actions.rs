@@ -3106,8 +3106,10 @@ impl AppState {
             self.pending_agent_notifications.remove(&pane_id);
             self.workspaces[ws_idx].pane_state_mut(pane_id)?.seen = true;
         }
-        if mutation.session_ref_changed || managed_changed {
+        if mutation.session_ref_changed && exit_observed_at.is_none() {
             self.mark_session_dirty();
+        } else if mutation.session_ref_changed || managed_changed {
+            self.mark_session_bookkeeping_dirty();
         }
         let agent_released = mutation.agent_released;
         let change = mutation.effective_state_change.or(unchanged_change)?;
@@ -3161,7 +3163,7 @@ impl AppState {
         if changed.is_empty() {
             return Vec::new();
         }
-        self.mark_session_dirty();
+        self.mark_session_bookkeeping_dirty();
         self.workspaces
             .iter()
             .enumerate()
@@ -3737,7 +3739,8 @@ mod tests {
         );
         assert_eq!(calls, 1);
         assert_eq!(update, None);
-        assert!(state.session_dirty);
+        assert!(state.session_bookkeeping_dirty);
+        assert!(!state.session_dirty);
         assert_eq!(state.next_agent_state_change_seq, 41);
         assert_eq!(state.terminals[&terminal_id].managed_agent_kind(), None);
         assert_eq!(state.terminals[&terminal_id].agent_name, None);
@@ -3788,7 +3791,8 @@ mod tests {
         assert!(update.is_some());
         assert_eq!(state.terminals[&terminal_id].managed_agent_kind(), None);
         assert_eq!(state.terminals[&terminal_id].agent_name, None);
-        assert!(state.session_dirty);
+        assert!(state.session_bookkeeping_dirty);
+        assert!(!state.session_dirty);
         assert_eq!(state.next_agent_state_change_seq, 42);
         assert_eq!(
             state.terminals[&terminal_id].effective_known_agent(),

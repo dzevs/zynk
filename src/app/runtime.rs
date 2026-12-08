@@ -407,7 +407,7 @@ impl App {
         for (ws_idx, pane_id) in panes {
             self.emit_pane_updated(ws_idx, pane_id);
         }
-        self.schedule_session_save();
+        self.schedule_session_bookkeeping_save();
         true
     }
 
