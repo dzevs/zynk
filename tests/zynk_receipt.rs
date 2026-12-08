@@ -2669,7 +2669,7 @@ let route = {type:'session',sessionID:attached};
 let receive;
 const dispose = plugin.setup({
   ui:{router:{current:()=>route}},
-  data:{session:{get:(id)=>sessions.get(id),family:()=>[...sessions.keys()],
+  data:{session:{get:(id)=>sessions.get(id),list:()=>[...sessions.values()],family:()=>[...sessions.keys()],
     status:()=> 'idle',permission:{list:()=>[]},form:{list:()=>[]}},
     listen(fn){receive=fn;return()=>{receive=undefined;};}}
 });
@@ -2827,7 +2827,7 @@ if (version === 'v1') {
   let receive;
   dispose = mod.default.setup({
     ui:{router:{current:()=>({type:'session',sessionID:session})}},
-    data:{session:{get:(id)=>sessions.get(id), family:()=>[session,child,foreign],
+    data:{session:{get:(id)=>sessions.get(id), list:()=>[...sessions.values()], family:()=>[session,child,foreign],
       status:(id)=> id===session?'running':'idle', permission:{list:()=>[]}, form:{list:()=>[]}},
       listen(handler){receive=handler; return ()=>{receive=undefined;};}}
   });
