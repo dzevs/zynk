@@ -561,9 +561,12 @@ where
     };
     let request = Request {
         id: "zynk:resolve:source".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: pane_id.clone(),
-        }),
+        method: Method::PaneGet(
+            PaneTarget {
+                pane_id: pane_id.clone(),
+            }
+            .into(),
+        ),
     };
     let mut party = match send(request) {
         Ok(value) if value.get("error").is_none() => party_from_pane_info(&value["result"]["pane"]),

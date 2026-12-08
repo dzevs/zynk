@@ -595,9 +595,12 @@ fn pane_get(
     let response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
-            method: Method::PaneGet(crate::api::schema::PaneTarget {
-                pane_id: pane_id.to_string(),
-            }),
+            method: Method::PaneGet(
+                crate::api::schema::PaneTarget {
+                    pane_id: pane_id.to_string(),
+                }
+                .into(),
+            ),
         },
         api_tx,
         Some(APP_RESPONSE_TIMEOUT),

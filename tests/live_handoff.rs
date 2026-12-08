@@ -2891,16 +2891,47 @@ fn report_pi_from_pane(
 #[test]
 fn a2_inbox_two_helpers_keep_their_anchors_through_live_handoff() {
     let _lock = test_lock();
-    a2_inbox_survives_server_replacement(true);
+    a2_inbox_survives_server_replacement(true, InboxReplacementProbe::None);
 }
 
 #[test]
 fn a2_inbox_two_helpers_recover_their_own_sessions_after_cold_restore() {
     let _lock = test_lock();
-    a2_inbox_survives_server_replacement(false);
+    a2_inbox_survives_server_replacement(false, InboxReplacementProbe::None);
 }
 
-fn a2_inbox_survives_server_replacement(live: bool) {
+#[test]
+fn a2_r5_inbox_cold_restore_joins_only_a_current_live_hook_session() {
+    let _lock = test_lock();
+    a2_inbox_survives_server_replacement(false, InboxReplacementProbe::NewPi);
+}
+
+#[test]
+fn a2_r5_reserved_native_inbox_is_terminal_only_after_fresh_start_and_resume() {
+    let _lock = test_lock();
+    a2_inbox_survives_server_replacement(false, InboxReplacementProbe::NewClaude);
+}
+
+#[test]
+fn a2_r5_inbox_rejects_intent_retention_but_keeps_reported_live_retention() {
+    let _lock = test_lock();
+    a2_inbox_survives_server_replacement(false, InboxReplacementProbe::RetainedPi);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboxReplacementProbe {
+    None,
+    NewPi,
+    RetainedPi,
+    NewClaude,
+}
+
+fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe) {
+    let label = if probe == InboxReplacementProbe::NewClaude {
+        "claude"
+    } else {
+        "pi"
+    };
     let config = tempfile::NamedTempFile::new_in(support::test_root()).unwrap();
     fs::write(
         config.path(),
@@ -2924,8 +2955,8 @@ fn a2_inbox_survives_server_replacement(live: bool) {
         .unwrap()
         .to_string();
     let panes = [&f.pane_id, &second];
-    let source = f.base.join("pi.c");
-    let agent = f.base.join("pi");
+    let source = f.base.join(format!("{label}.c"));
+    let agent = f.base.join(label);
     fs::write(
         &source,
         "#include <stdio.h>\nint main(void) { while (getchar() != EOF) {} return 0; }\n",
@@ -2950,7 +2981,40 @@ fn a2_inbox_survives_server_replacement(live: bool) {
         )["result"]["pane"]
             .clone()
     };
-    let start_helpers = |sequence: u64| {
+    let report_start = |pane: &str, sequence: u64, session: &str, reason: &str| {
+        let script = format!(
+            "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent-session', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:{label}', '--agent', '{label}', '--agent-session-id', '{session}', '--session-start-source', '{reason}', '--seq', '{sequence}'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n");
+        let output = support::pane_authority::integration_from_pane(
+            &f.api_socket,
+            pane,
+            "python3",
+            &script,
+            &[],
+        );
+        assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+    };
+    let report_session = |pane: &str, sequence: u64, session: &str| {
+        if label == "claude" {
+            report_start(
+                pane,
+                sequence,
+                session,
+                if sequence == 1 { "startup" } else { "resume" },
+            );
+            return;
+        }
+        let script = format!(
+            "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:pi', '--agent', 'pi', '--state', 'idle', '--agent-session-id', '{session}', '--seq', '{sequence}'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n");
+        let output = support::pane_authority::integration_from_pane(
+            &f.api_socket,
+            pane,
+            "python3",
+            &script,
+            &[],
+        );
+        assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+    };
+    let start_helpers = |sequence: u64, report: bool| {
         for (index, pane) in panes.iter().enumerate() {
             support::pane_authority::prepare_integration_driver(
                 &f.api_socket,
@@ -2959,33 +3023,39 @@ fn a2_inbox_survives_server_replacement(live: bool) {
             );
             send_pane_line(&f.api_socket, pane, &format!("'{}'", agent.display()));
             let deadline = Instant::now() + Duration::from_secs(15);
-            while pane_info(pane)["agent"] != "pi" {
+            while pane_info(pane)["agent"] != label {
                 assert!(
                     Instant::now() < deadline,
-                    "owned Pi not detected: {}",
+                    "owned {label} not detected: {}",
                     pane_info(pane)
                 );
                 thread::sleep(Duration::from_millis(25));
             }
-            let script = format!(
-                "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:pi', '--agent', 'pi', '--state', 'idle', '--agent-session-id', 'r3-helper-{index}', '--seq', '{sequence}'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n");
-            let output = support::pane_authority::integration_from_pane(
-                &f.api_socket,
-                pane,
-                "python3",
-                &script,
-                &[],
-            );
-            assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+            if report {
+                report_session(pane, sequence, &format!("r3-helper-{index}"));
+            }
         }
     };
     let inbox = |pane: &str| {
         let output = support::pane_authority::integration_from_pane(&f.api_socket, pane, "python3",
             "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'inbox', '--json'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n", &[]);
         assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
-        serde_json::from_str::<serde_json::Value>(output.stdout.trim()).unwrap()
+        let value = serde_json::from_str::<serde_json::Value>(output.stdout.trim()).unwrap();
+        assert_eq!(
+            value["result"], "ok",
+            "inbox must resolve its caller: {value}"
+        );
+        value
     };
-    start_helpers(1);
+    let message_ids = |value: serde_json::Value| {
+        value["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["message_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    start_helpers(1, true);
     let anchors: Vec<_> = panes
         .iter()
         .map(|pane| pane_info(pane)["terminal_id"].clone())
@@ -3001,8 +3071,32 @@ fn a2_inbox_survives_server_replacement(live: bool) {
         );
         expected[index].push(sent["message_id"].clone());
         assert_eq!(inbox(pane)["messages"][0]["message_id"], expected[index][0]);
+        let recorded = db_block_on(async {
+            let mut conn = open_db(&f.db).await;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM messages m JOIN conversation_participants p \
+                 ON p.id = m.to_participant_id WHERE m.id = ? AND p.terminal_id = ? \
+                 AND p.agent_label = ? AND p.agent_session_source = ? \
+                 AND p.agent_session_kind = 'id' AND p.agent_session_value = ?",
+            )
+            .bind(sent["message_id"].as_str().unwrap())
+            .bind(anchors[index].as_str().unwrap())
+            .bind(label)
+            .bind(format!("zynk:{label}"))
+            .bind(format!("r3-helper-{index}"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+        });
+        assert_eq!(
+            recorded, 1,
+            "probe must retain its old terminal and session"
+        );
     }
+    let probe_ids: Vec<_> = expected.iter().flatten().cloned().collect();
     let mut restarted = None;
+    let mut intent_checks = Vec::new();
+    let mut source_observations = Vec::new();
     if live {
         assert_ok(request(
             &f.api_socket,
@@ -3056,14 +3150,120 @@ fn a2_inbox_survives_server_replacement(live: bool) {
             &env,
         ));
         wait_for_api(&f.api_socket, Duration::from_secs(10));
-        // Cold restore creates new PTYs; the same two sessions resume in them.
-        start_helpers(2);
+        if probe == InboxReplacementProbe::NewPi {
+            let mut terminal_rows = [Vec::new(), Vec::new()];
+            for (index, pane) in panes.iter().enumerate() {
+                support::pane_authority::prepare_integration_driver(
+                    &f.api_socket,
+                    env!("CARGO_BIN_EXE_zynk"),
+                    pane,
+                );
+                intent_checks.push((
+                    "plain shell with saved intent",
+                    index,
+                    message_ids(inbox(pane)),
+                    terminal_rows[index].clone(),
+                ));
+            }
+            start_helpers(2, false);
+            for (index, pane) in panes.iter().enumerate() {
+                let sent = zynk_send(
+                    &f.config_home,
+                    &f.runtime_dir,
+                    &f.api_socket,
+                    pane,
+                    &format!("helper {index} current terminal verdict"),
+                );
+                terminal_rows[index].push(sent["message_id"].clone());
+                intent_checks.push((
+                    "running helper before its hook",
+                    index,
+                    message_ids(inbox(pane)),
+                    terminal_rows[index].clone(),
+                ));
+            }
+            report_session(panes[0], 2, "r3-helper-0");
+            report_start(panes[1], 2, "r5-different-session", "new");
+            report_session(panes[1], 3, "r5-different-session");
+            assert_eq!(pane_info(panes[0])["agent_session"]["value"], "r3-helper-0");
+            assert_eq!(
+                pane_info(panes[1])["agent_session"]["value"],
+                "r5-different-session"
+            );
+            expected[1].clear();
+            for (index, pane) in panes.iter().enumerate() {
+                expected[index].extend(terminal_rows[index].clone());
+                intent_checks.push((
+                    "confirmed current hook session",
+                    index,
+                    message_ids(inbox(pane)),
+                    expected[index].clone(),
+                ));
+            }
+        } else if probe == InboxReplacementProbe::RetainedPi {
+            start_helpers(2, false);
+            report_session(panes[0], 2, "different-unreported-session");
+            report_session(panes[1], 2, "r3-helper-1");
+            report_session(panes[1], 3, "different-live-report");
+            assert_eq!(pane_info(panes[0])["agent_session"]["value"], "r3-helper-0");
+            assert_eq!(pane_info(panes[1])["agent_session"]["value"], "r3-helper-1");
+            expected[0].clear();
+            for (index, pane) in panes.iter().enumerate() {
+                intent_checks.push((
+                    if index == 0 {
+                        "session retained from restored intent"
+                    } else {
+                        "session retained against reported live authority"
+                    },
+                    index,
+                    message_ids(inbox(pane)),
+                    expected[index].clone(),
+                ));
+            }
+        } else if probe == InboxReplacementProbe::NewClaude {
+            start_helpers(2, false);
+            report_start(panes[0], 2, "r5-fresh-claude-session", "startup");
+            report_start(panes[1], 2, "r3-helper-1", "resume");
+            // These are the unchanged native-source retention/display contracts.
+            assert_eq!(pane_info(panes[0])["agent_session"]["value"], "r3-helper-0");
+            assert_eq!(pane_info(panes[1])["agent_session"]["value"], "r3-helper-1");
+            expected[0].clear();
+            expected[1].clear();
+            for (index, pane) in panes.iter().enumerate() {
+                let observed = request(
+                    &f.api_socket,
+                    serde_json::json!({
+                        "id":"native-provenance", "method":"pane.get",
+                        "params":{"pane_id":pane, "include_hook_agent_session":true}
+                    }),
+                );
+                source_observations.push(serde_json::json!({
+                    "helper":index,
+                    "displayed_session":observed["result"]["pane"]["agent_session"],
+                    "hook_agent_session":observed["result"]["hook_agent_session"]
+                }));
+                intent_checks.push((
+                    if index == 0 {
+                        "fresh Claude startup retains only intent"
+                    } else {
+                        "reserved-native resume stays terminal-only"
+                    },
+                    index,
+                    message_ids(inbox(pane)),
+                    expected[index].clone(),
+                ));
+            }
+        } else {
+            // Cold restore creates new PTYs; the same two sessions resume in them.
+            start_helpers(2, true);
+        }
     }
     let after: Vec<_> = panes
         .iter()
         .map(|pane| pane_info(pane)["terminal_id"].clone())
         .collect();
     let mut actual = Vec::new();
+    let mut label_reads = Vec::new();
     for (index, pane) in panes.iter().enumerate() {
         let sent = zynk_send(
             &f.config_home,
@@ -3082,6 +3282,16 @@ fn a2_inbox_survives_server_replacement(live: bool) {
                 .map(|row| row["message_id"].clone())
                 .collect::<Vec<_>>(),
         );
+        if probe == InboxReplacementProbe::NewClaude {
+            let output = support::pane_authority::integration_from_pane(
+                &f.api_socket, pane, "python3",
+                "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'inbox', '--agent', 'claude', '--json'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n", &[],
+            );
+            assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+            let value: serde_json::Value = serde_json::from_str(output.stdout.trim()).unwrap();
+            assert_eq!(value["result"], "ok", "{value}");
+            label_reads.push(message_ids(value));
+        }
     }
     let _ = request(
         &f.api_socket,
@@ -3090,6 +3300,29 @@ fn a2_inbox_survives_server_replacement(live: bool) {
     drop(restarted);
     drop(f.spawned);
     cleanup_test_base(&f.base);
+    for observation in source_observations {
+        eprintln!("native session provenance observation: {observation}");
+    }
+    for ids in label_reads {
+        for probe in &probe_ids {
+            assert!(
+                ids.contains(probe),
+                "explicit label-wide inbox omitted {probe}"
+            );
+        }
+    }
+    for (phase, index, mut actual, mut expected) in intent_checks {
+        for probe in &probe_ids {
+            assert_eq!(
+                actual.contains(probe),
+                expected.contains(probe),
+                "helper {index}: {phase}: historical probe {probe} must be visible only with its current live hook session; actual={actual:?}"
+            );
+        }
+        actual.sort_by_key(|id| id.to_string());
+        expected.sort_by_key(|id| id.to_string());
+        assert_eq!(actual, expected, "helper {index}: {phase}");
+    }
     for index in 0..2 {
         if live {
             assert_eq!(

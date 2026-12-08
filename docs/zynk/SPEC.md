@@ -606,8 +606,20 @@ Missing/null metadata retains the conservative old behavior, and older readers i
 field. The existing 16 MiB handoff line and descriptor bounds, Linux handshake, Mach right/guard
 custody, admission cancellation, commit barrier and rollback are unchanged.
 The default inbox matches that live terminal anchor or the caller's complete hook-derived
-agent/source/kind/value session in the same socket namespace. Cold restores allocate new terminal
-anchors but a resumed session can read its own earlier anchored messages. Legacy participants
+agent/source/kind/value session in the same socket namespace, only under a confirmed hook owner.
+The session must have been reported by that live owner, or retained against a live authority
+whose session was itself reported; retention against restored intent does not qualify.
+This inbox-only provenance survives a proven live handoff, with missing legacy provenance
+defaulting to false, and is never part of a cold session snapshot. Cold restores allocate new terminal
+anchors but a resumed full-lifecycle hook session can read its own earlier anchored messages.
+Reserved-native agents remain terminal-only by default, fresh or resumed. Saved intent remains
+available to existing identity displays and resume policy; neither that policy nor receipt admission
+changes. Historical participant tuples remain as recorded, with no rewrite.
+`pane.get` optionally accepts `include_hook_agent_session`; its optional result-level
+`hook_agent_session` contains only this eligible live session and is omitted otherwise.
+Default pane, pane-list and whoami projections are unchanged. Older servers ignore the request
+option and omit the result, so a new implicit-inbox client stays terminal-only against them.
+Legacy participants
 without a terminal anchor remain excluded; explicit `--agent` remains label-wide. No DB rewrite occurs.
 Darwin reads only `CODEX_THREAD_ID` and `CODEX_SESSION_ID` from the verified caller's bounded
 environment, with parent/start-time revalidation around the read, matching Linux hint consistency.

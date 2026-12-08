@@ -168,6 +168,7 @@ mod tests {
                 state: crate::detect::AgentState::Blocked,
                 message: Some("awaiting approval".into()),
                 session_ref: None,
+                session_ref_reported: false,
                 sequence: None,
                 reported_age_ms: 0,
                 completion_work_started: false,

@@ -100,9 +100,12 @@ fn pane_get(args: &[String]) -> std::io::Result<i32> {
 
     super::print_response(&super::send_request(&Request {
         id: "cli:pane:get".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: super::normalize_pane_id(raw_pane_id),
-        }),
+        method: Method::PaneGet(
+            PaneTarget {
+                pane_id: super::normalize_pane_id(raw_pane_id),
+            }
+            .into(),
+        ),
     })?)
 }
 
@@ -1264,9 +1267,12 @@ fn resolve_pane_target_party(
     use crate::zynk::message::{party_from_pane_info, Party, TargetResolution};
     let request = Request {
         id: "cli:pane:resolve-target".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: pane_id.to_string(),
-        }),
+        method: Method::PaneGet(
+            PaneTarget {
+                pane_id: pane_id.to_string(),
+            }
+            .into(),
+        ),
     };
     match super::send_request(&request) {
         Ok(value) => {

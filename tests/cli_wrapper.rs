@@ -7147,6 +7147,39 @@ fn a2_inbox_default_refuses_missing_or_malformed_terminal_without_label_fallback
 }
 
 #[test]
+fn a2_r5_inbox_requests_live_hook_projection_but_whoami_keeps_its_wire_shape() {
+    let pane = serde_json::json!({
+        "pane_id":"w1:p1", "terminal_id":"term-current", "agent":"pi",
+        "agent_session":{"source":"zynk:pi", "agent":"pi", "kind":"id", "value":"saved"}
+    });
+    for command in ["inbox", "whoami"] {
+        let (requests, output) = m835_scripted_cli_with_env(
+            &[command, "--json"],
+            vec![
+                m839_pong(),
+                serde_json::json!({"result":{"type":"pane_info", "pane":pane}}),
+            ],
+            false,
+            &[("ZYNK_PANE_ID", "w1:p1")],
+        );
+        assert!(output.status.success(), "{command}: {output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["result"], "ok");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["method"], "pane.get");
+        if command == "inbox" {
+            assert_eq!(requests[1]["params"]["include_hook_agent_session"], true);
+            assert_eq!(value["messages"], serde_json::json!([]));
+        } else {
+            assert!(requests[1]["params"]
+                .get("include_hook_agent_session")
+                .is_none());
+            assert_eq!(value["agent_session"], pane["agent_session"]);
+        }
+    }
+}
+
+#[test]
 fn post_dogfood_codex_hint_conflict_stops_implicit_identity_paths_before_effects() {
     let ping = serde_json::json!({
         "result": {"type": "pong", "version": "fixture", "protocol": support::CURRENT_PROTOCOL}

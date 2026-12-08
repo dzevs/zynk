@@ -5,10 +5,10 @@ use bytes::Bytes;
 use crate::api::schema::{
     EventData, EventEnvelope, EventKind, PaneClearAgentAuthorityParams, PaneCurrentParams,
     PaneDirection, PaneEdgesParams, PaneEdgesResult, PaneFocusDirectionParams,
-    PaneFocusDirectionReason, PaneFocusDirectionResult, PaneInfo, PaneInputSetParams,
-    PaneLayoutPane, PaneLayoutParams, PaneLayoutRect, PaneLayoutSnapshot, PaneLayoutSplit,
-    PaneListParams, PaneMoveDestination, PaneMoveParams, PaneMoveReason, PaneMoveResult,
-    PaneNeighborParams, PaneNeighborResult, PaneProcessInfo, PaneProcessInfoParams,
+    PaneFocusDirectionReason, PaneFocusDirectionResult, PaneGetParams, PaneInfo,
+    PaneInputSetParams, PaneLayoutPane, PaneLayoutParams, PaneLayoutRect, PaneLayoutSnapshot,
+    PaneLayoutSplit, PaneListParams, PaneMoveDestination, PaneMoveParams, PaneMoveReason,
+    PaneMoveResult, PaneNeighborParams, PaneNeighborResult, PaneProcessInfo, PaneProcessInfoParams,
     PaneProcessInfoProcess, PaneReadParams, PaneReadResult, PaneReleaseAgentParams,
     PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
     PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
@@ -183,7 +183,13 @@ impl App {
         });
         self.emit_layout_updated_event(ws_idx, target_tab_idx);
 
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        encode_success(
+            id,
+            ResponseResult::PaneInfo {
+                pane,
+                hook_agent_session: None,
+            },
+        )
     }
 
     pub(super) fn handle_pane_list(&mut self, id: String, params: PaneListParams) -> String {
@@ -231,7 +237,7 @@ impl App {
         encode_success(id, ResponseResult::PaneCurrent { pane })
     }
 
-    pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {
+    pub(super) fn handle_pane_get(&mut self, id: String, target: PaneGetParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
@@ -239,7 +245,17 @@ impl App {
             return pane_not_found(id, &target.pane_id);
         };
 
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        let hook_agent_session = target
+            .include_hook_agent_session
+            .filter(|include| *include)
+            .and_then(|_| self.live_hook_agent_session(&target.pane_id));
+        encode_success(
+            id,
+            ResponseResult::PaneInfo {
+                pane,
+                hook_agent_session,
+            },
+        )
     }
 
     pub(super) fn handle_pane_focus(&mut self, id: String, target: PaneTarget) -> String {
@@ -257,7 +273,13 @@ impl App {
         let Some(pane) = self.pane_info(ws_idx, pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        encode_success(
+            id,
+            ResponseResult::PaneInfo {
+                pane,
+                hook_agent_session: None,
+            },
+        )
     }
 
     pub(super) fn handle_pane_layout(&mut self, id: String, params: PaneLayoutParams) -> String {
@@ -1440,7 +1462,13 @@ impl App {
         self.state.mark_session_dirty();
         let pane = self.pane_info(ws_idx, pane_id).unwrap();
 
-        encode_success(id, ResponseResult::PaneInfo { pane })
+        encode_success(
+            id,
+            ResponseResult::PaneInfo {
+                pane,
+                hook_agent_session: None,
+            },
+        )
     }
 
     pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {
@@ -3593,7 +3621,7 @@ mod tests {
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneInfo { pane } = success.result else {
+        let ResponseResult::PaneInfo { pane, .. } = success.result else {
             panic!("expected split: {response}");
         };
         assert_eq!(pane.workspace_id, app.public_workspace_id(1));
@@ -3917,6 +3945,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a2_r5_pane_get_projects_only_confirmed_live_hook_sessions_on_opt_in() {
+        let mut app = app_with_linked_worktree();
+        seed_terminal_states(&mut app);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public = app.public_pane_id(0, pane_id).unwrap();
+        let terminal_id = app.state.workspaces[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let session = crate::agent_resume::AgentSessionRef::id("saved-session").unwrap();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "zynk:pi".into(),
+                agent: "pi".into(),
+                session_ref: session.clone(),
+            });
+        for state in ["intent", "retained", "live", "retained-live", "unconfirmed"] {
+            if matches!(state, "retained" | "live" | "retained-live") {
+                app.state
+                    .terminals
+                    .get_mut(&terminal_id)
+                    .unwrap()
+                    .set_hook_authority_with_session_ref(
+                        "zynk:pi".into(),
+                        "pi".into(),
+                        crate::detect::AgentState::Idle,
+                        None,
+                        if state == "live" {
+                            Some(session.clone())
+                        } else {
+                            crate::agent_resume::AgentSessionRef::id("different-report")
+                        },
+                        Some(match state {
+                            "retained" => 1,
+                            "live" => 2,
+                            _ => 3,
+                        }),
+                    )
+                    .unwrap();
+            } else if state == "unconfirmed" {
+                app.state
+                    .terminals
+                    .get_mut(&terminal_id)
+                    .unwrap()
+                    .hook_authority
+                    .as_mut()
+                    .unwrap()
+                    .unconfirmed_since = Some(std::time::Instant::now());
+            }
+            let ordinary: serde_json::Value = serde_json::from_str(
+                &app.handle_pane_get(
+                    "get".into(),
+                    PaneTarget {
+                        pane_id: public.clone(),
+                    }
+                    .into(),
+                ),
+            )
+            .unwrap();
+            assert!(ordinary["result"].get("hook_agent_session").is_none());
+            assert_eq!(
+                ordinary["result"]["pane"]["agent_session"]["value"],
+                "saved-session"
+            );
+            for include in [false, true] {
+                let value: serde_json::Value = serde_json::from_str(&app.handle_pane_get(
+                    "get".into(),
+                    PaneGetParams {
+                        pane_id: public.clone(),
+                        include_hook_agent_session: Some(include),
+                    },
+                ))
+                .unwrap();
+                assert_eq!(
+                    value["result"]["pane"], ordinary["result"]["pane"],
+                    "{state}"
+                );
+                assert_eq!(
+                    value["result"].get("hook_agent_session").is_some(),
+                    include && matches!(state, "live" | "retained-live"),
+                    "{state}"
+                );
+                if include && matches!(state, "live" | "retained-live") {
+                    assert_eq!(
+                        value["result"]["hook_agent_session"],
+                        ordinary["result"]["pane"]["agent_session"]
+                    );
+                }
+            }
+            let listed: serde_json::Value = serde_json::from_str(
+                &app.handle_pane_list("list".into(), PaneListParams::default()),
+            )
+            .unwrap();
+            assert!(listed["result"].get("hook_agent_session").is_none());
+            let pane = listed["result"]["panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|pane| pane["pane_id"] == public)
+                .unwrap();
+            assert_eq!(pane, &ordinary["result"]["pane"]);
+        }
+    }
+
     #[tokio::test]
     async fn m821_pane_get_exposes_background_scroll_metrics() {
         let mut app = app_with_linked_worktree();
@@ -3946,7 +4081,8 @@ mod tests {
             "scroll-target".into(),
             PaneTarget {
                 pane_id: public.clone(),
-            },
+            }
+            .into(),
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         let pane = &value["result"]["pane"];
@@ -4006,7 +4142,8 @@ mod tests {
             "no-scroll".into(),
             PaneTarget {
                 pane_id: public.clone(),
-            },
+            }
+            .into(),
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["pane"]["pane_id"], public);
@@ -6916,7 +7053,7 @@ mod tests {
         );
 
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneInfo { pane } = success.result else {
+        let ResponseResult::PaneInfo { pane, .. } = success.result else {
             panic!("expected pane info response");
         };
         assert_eq!(pane.pane_id, target_public);
@@ -6967,7 +7104,7 @@ mod tests {
         );
 
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneInfo { pane } = success.result else {
+        let ResponseResult::PaneInfo { pane, .. } = success.result else {
             panic!("expected pane info response");
         };
         assert_eq!(success.id, "req");

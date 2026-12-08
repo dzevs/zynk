@@ -556,9 +556,12 @@ fn wait_for_started_agent(
 fn pane_terminal_id(pane_id: &str) -> std::io::Result<Option<String>> {
     let response = super::send_request(&Request {
         id: "cli:agent:start:pane".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: pane_id.to_owned(),
-        }),
+        method: Method::PaneGet(
+            PaneTarget {
+                pane_id: pane_id.to_owned(),
+            }
+            .into(),
+        ),
     })?;
     Ok(response["result"]["pane"]["terminal_id"]
         .as_str()

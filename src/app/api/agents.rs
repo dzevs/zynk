@@ -1916,7 +1916,9 @@ mod tests {
             ResponseResult::AgentInfo { agent } if agent_focus => {
                 (agent.pane_id, agent.agent_status)
             }
-            ResponseResult::PaneInfo { pane } if !agent_focus => (pane.pane_id, pane.agent_status),
+            ResponseResult::PaneInfo { pane, .. } if !agent_focus => {
+                (pane.pane_id, pane.agent_status)
+            }
             _ => panic!("expected matching focus response"),
         };
         assert_eq!(success.id, "background-focus");

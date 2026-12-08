@@ -165,7 +165,7 @@ pub enum Method {
     #[serde(rename = "pane.current")]
     PaneCurrent(PaneCurrentParams),
     #[serde(rename = "pane.get")]
-    PaneGet(PaneTarget),
+    PaneGet(PaneGetParams),
     #[serde(rename = "pane.focus")]
     PaneFocus(PaneTarget),
     #[serde(rename = "pane.input.set")]
@@ -254,6 +254,22 @@ pub enum Method {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a2_r5_pane_get_live_hook_opt_in_is_wire_additive() {
+        let old = serde_json::json!({
+            "id": "get", "method": "pane.get", "params": {"pane_id": "w1:p1"}
+        });
+        let request: super::Request = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), old);
+        let mut opt_in = old.clone();
+        opt_in["params"]["include_hook_agent_session"] = serde_json::json!(true);
+        let request: super::Request = serde_json::from_value(opt_in.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), opt_in);
+        // A pre-extension server ignores the optional property on its PaneTarget.
+        let legacy: super::PaneTarget = serde_json::from_value(opt_in["params"].clone()).unwrap();
+        assert_eq!(legacy.pane_id, "w1:p1");
+    }
+
     #[test]
     fn m844_agent_view_wire_contract_is_recursive_typed_and_ui_changing() {
         let request = serde_json::json!({

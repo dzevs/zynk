@@ -1427,9 +1427,12 @@ mod tests {
         );
         // Read paths and the retiring/presentation methods stay unbound.
         assert_eq!(
-            pane_bound_target(&Method::PaneGet(PaneTarget {
-                pane_id: "w-1".into()
-            })),
+            pane_bound_target(&Method::PaneGet(
+                PaneTarget {
+                    pane_id: "w-1".into()
+                }
+                .into()
+            )),
             None
         );
     }
@@ -1487,8 +1490,11 @@ mod tests {
                 session_start_source: Some("startup".into()),
             }
         )));
-        assert!(!is_codex_session_report(&Method::PaneGet(PaneTarget {
-            pane_id: "w1:p1".into(),
-        })));
+        assert!(!is_codex_session_report(&Method::PaneGet(
+            PaneTarget {
+                pane_id: "w1:p1".into(),
+            }
+            .into()
+        )));
     }
 }

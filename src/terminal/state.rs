@@ -42,6 +42,8 @@ pub struct HookAuthority {
 
     pub reported_at: Instant,
     pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
+    /// Inbox provenance only; retaining saved intent is not a live session report.
+    pub(crate) session_ref_reported: bool,
     /// The capture instant of an observed process EXIT this owner has not yet been
     /// proven to postdate, or `None` when the detector has confirmed its process since.
     ///
@@ -366,6 +368,8 @@ pub(crate) struct HandoffHookSnapshot {
     pub state: AgentState,
     pub message: Option<String>,
     pub session_ref: Option<AgentSessionRefSnapshot>,
+    #[serde(default)]
+    pub session_ref_reported: bool,
     pub sequence: Option<u64>,
     pub reported_age_ms: u64,
     pub completion_work_started: bool,
@@ -983,6 +987,15 @@ impl TerminalState {
             self.conflicting_same_owner_session_ref(&source, &agent_label, &session_ref, None)
                 .unwrap_or(session_ref)
         });
+        let session_ref_reported = session_ref.as_ref().is_some_and(|session| {
+            retirement_session_ref.as_ref() == Some(session)
+                || self.hook_authority.as_ref().is_some_and(|authority| {
+                    authority.source == source
+                        && authority.agent_label == agent_label
+                        && authority.session_ref.as_ref() == Some(session)
+                        && authority.session_ref_reported
+                })
+        });
         if self.live_full_lifecycle_hook_authority_conflicts_with_session(
             &source,
             &agent_label,
@@ -1034,6 +1047,7 @@ impl TerminalState {
 
             reported_at: now,
             session_ref,
+            session_ref_reported,
             unconfirmed_since,
         });
         self.advance_session_owner_epoch(now);
@@ -1239,6 +1253,7 @@ impl TerminalState {
                 .session_ref
                 .as_ref()
                 .map(AgentSessionRefSnapshot::capture),
+            session_ref_reported: authority.session_ref_reported,
             sequence: self.hook_report_sequences.get(&authority.source).copied(),
             reported_age_ms: age_ms(now, authority.reported_at),
             completion_work_started: self.completion_work_started,
@@ -1294,6 +1309,7 @@ impl TerminalState {
             message: snapshot.message,
             reported_at: instant_from_age_ms(now, snapshot.reported_age_ms),
             session_ref: session,
+            session_ref_reported: snapshot.session_ref_reported,
             unconfirmed_since: None,
         });
         // Preserve the receipt fence: only a fresh native observation can confirm
@@ -3382,6 +3398,17 @@ mod tests {
             session_ref: session.clone(),
         });
         let snapshot = original.export_handoff_hook(now).unwrap();
+        assert!(snapshot.session_ref_reported);
+        let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("session_ref_reported");
+        let legacy: HandoffHookSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(
+            !legacy.session_ref_reported,
+            "old metadata cannot assert live provenance"
+        );
         let mut imported = test_terminal();
         imported.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
             source: "zynk:pi".into(),
@@ -3390,6 +3417,13 @@ mod tests {
         });
         imported.restore_hook_retirement(original.export_hook_retirement(now).unwrap(), now);
         assert!(imported.restore_handoff_hook(snapshot.clone(), now));
+        assert!(
+            imported
+                .hook_authority
+                .as_ref()
+                .unwrap()
+                .session_ref_reported
+        );
         assert_eq!(imported.state, AgentState::Working);
         assert_eq!(
             imported.hook_authority.as_ref().unwrap().message.as_deref(),
@@ -4064,6 +4098,7 @@ mod tests {
 
             reported_at: now,
             session_ref: None,
+            session_ref_reported: false,
             unconfirmed_since: None,
         }
     }
@@ -4621,6 +4656,7 @@ mod tests {
 
                         reported_at: now,
                         session_ref: crate::agent_resume::AgentSessionRef::id("old-session"),
+                        session_ref_reported: false,
                         unconfirmed_since: None,
                     })
                 }

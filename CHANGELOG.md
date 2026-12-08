@@ -9,10 +9,13 @@
   remains state-only. No automatic installation, lifecycle or receipt authority is added.
 - Updated bundled integrations are reported as outdated until explicitly reinstalled, on Linux too;
   no automatic installation or trust approval is performed.
-- Default `zynk inbox` reads only the caller's stable terminal or complete hook-derived session
+- Default `zynk inbox` reads only the caller's stable terminal or complete, confirmed live-hook session
   in its namespace, retaining that scope through proven live handoff and cold resume, excluding
   unanchored legacy participants. Same-label helpers no longer see each other's messages by
   default; explicit `--agent NAME` retains the label-wide, database-only view.
+  Saved intent and a session retained only against saved intent never broaden that default;
+  reserved-native agents remain terminal-only even after cold resume. Identity displays,
+  receipt admission and recorded participants are unchanged.
 - Agent information adds optional `completion_seq` independently of whether a pane was viewed.
   Initial idle, startup permission prompts and session changes no longer appear as finished work;
   genuine completion keeps the existing panel, green +N, attention and notification behavior.

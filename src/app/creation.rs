@@ -454,6 +454,37 @@ impl App {
         })
     }
 
+    pub(super) fn live_hook_agent_session(
+        &self,
+        public_pane_id: &str,
+    ) -> Option<crate::api::schema::AgentSessionInfo> {
+        let (ws_idx, pane_id) = self.parse_pane_id(public_pane_id)?;
+        let pane = self.state.workspaces.get(ws_idx)?.pane_state(pane_id)?;
+        if self
+            .terminal_runtimes
+            .get(&pane.attached_terminal_id)
+            .is_some_and(|runtime| !runtime.pending_process_exits().is_empty())
+        {
+            return None;
+        }
+        let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
+        let authority = terminal.hook_authority.as_ref()?;
+        let (source, agent) = terminal.confirmed_hook_owner()?;
+        if authority.source != source
+            || authority.agent_label != agent
+            || !authority.session_ref_reported
+        {
+            return None;
+        }
+        let session = authority.session_ref.as_ref()?;
+        Some(crate::api::schema::AgentSessionInfo {
+            source: authority.source.clone(),
+            agent: authority.agent_label.clone(),
+            kind: session.kind,
+            value: session.value.clone(),
+        })
+    }
+
     /// Resolve the AUTHORITATIVE (hook-derived, never detection) receiver identity
     /// for a public pane id, for M3a receipt validation. Returns `None` when the
     /// pane does not resolve OR no hook reported an identity for it — a detection-only
@@ -1180,7 +1211,7 @@ pub(super) mod tests {
             focus: false,
             right_click: Default::default(),
         }));
-        let api::ResponseResult::PaneInfo { pane: created } = result else {
+        let api::ResponseResult::PaneInfo { pane: created, .. } = result else {
             panic!("not a split response")
         };
         let (ws_idx, created_pane) = fixture.app.parse_pane_id(&created.pane_id).unwrap();
@@ -1703,6 +1734,7 @@ pub(super) mod tests {
             )
             .expect("hook authority");
         assert!(app.authoritative_receiver_identity(&public_id).is_some());
+        assert!(app.live_hook_agent_session(&public_id).is_some());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         tx.try_send(crate::events::AppEvent::UpdateReady {
@@ -1727,12 +1759,14 @@ pub(super) mod tests {
                 app.authoritative_receiver_identity(&public_id).is_none(),
                 "an exit waiting for queue space must already fence receipt authority"
             );
+            assert!(app.live_hook_agent_session(&public_id).is_none());
             rx.recv().await.unwrap();
             publish.await;
             assert!(
                 app.authoritative_receiver_identity(&public_id).is_none(),
                 "queue acceptance is not application of the exit"
             );
+            assert!(app.live_hook_agent_session(&public_id).is_none());
         }
         // Exercise the receipt fence itself, independent of the debug-only caller seam.
         let response = app.handle_zynk_message_received(

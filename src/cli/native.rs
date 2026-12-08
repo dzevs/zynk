@@ -694,8 +694,9 @@ fn caller_inbox(
     };
     let value = super::send_request(&Request {
         id: "cli:inbox:whoami".into(),
-        method: Method::PaneGet(PaneTarget {
+        method: Method::PaneGet(crate::api::schema::PaneGetParams {
             pane_id: pane_id.clone(),
+            include_hook_agent_session: Some(true),
         }),
     })
     .map_err(CallerAgentLookupError::Transport)?;
@@ -721,8 +722,8 @@ fn caller_inbox(
         .map(|agent| InboxCaller {
             agent: agent.to_string(),
             terminal_id: terminal_id.to_string(),
-            session: pane
-                .get("agent_session")
+            session: value["result"]
+                .get("hook_agent_session")
                 .and_then(|session| serde_json::from_value(session.clone()).ok()),
             identity_verification: verification,
         }))
@@ -771,9 +772,12 @@ pub(super) fn run_whoami_command(args: &[String]) -> std::io::Result<i32> {
 
     let value = super::send_request(&Request {
         id: "cli:whoami".into(),
-        method: Method::PaneGet(PaneTarget {
-            pane_id: pane_id.clone(),
-        }),
+        method: Method::PaneGet(
+            PaneTarget {
+                pane_id: pane_id.clone(),
+            }
+            .into(),
+        ),
     })?;
     if value.get("error").is_some() {
         let resp = serde_json::json!({

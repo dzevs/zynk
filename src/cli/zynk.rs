@@ -234,9 +234,12 @@ fn message_received(args: &[String]) -> std::io::Result<i32> {
     if hints.is_present() {
         let pane_response = super::send_request(&Request {
             id: "cli:zynk:message-received:caller".into(),
-            method: Method::PaneGet(crate::api::schema::PaneTarget {
-                pane_id: pane_id.clone(),
-            }),
+            method: Method::PaneGet(
+                crate::api::schema::PaneTarget {
+                    pane_id: pane_id.clone(),
+                }
+                .into(),
+            ),
         })?;
         if pane_response.get("error").is_none() {
             if let Err(conflict) = hints.validate_pane_info(&pane_response["result"]["pane"]) {

@@ -335,6 +335,22 @@ pub struct PaneCurrentParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneGetParams {
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_hook_agent_session: Option<bool>,
+}
+
+impl From<super::common::PaneTarget> for PaneGetParams {
+    fn from(target: super::common::PaneTarget) -> Self {
+        Self {
+            pane_id: target.pane_id,
+            include_hook_agent_session: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneRenameParams {
     pub pane_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

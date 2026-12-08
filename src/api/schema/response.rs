@@ -2,7 +2,7 @@
 // See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
 use serde::{Deserialize, Serialize};
 
-use super::agents::AgentInfo;
+use super::agents::{AgentInfo, AgentSessionInfo};
 use super::common::{ClientWindowTitleReason, NotificationShowReason};
 use super::events::EventEnvelope;
 use super::integrations::{
@@ -119,6 +119,8 @@ pub enum ResponseResult {
     },
     PaneInfo {
         pane: PaneInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_agent_session: Option<AgentSessionInfo>,
     },
     PaneList {
         panes: Vec<PaneInfo>,

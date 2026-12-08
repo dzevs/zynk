@@ -10026,3 +10026,23 @@ cases now use a five-second fixture budget instead of 150 ms. Their exact
 response, single-submit/poll, durable-row and exit-three assertions remain.
 Every timeout case, production deadline and helper bound stays unchanged.
 No diagnostic module, environment seam or instrumentation enters this candidate.
+
+A2 Gate-3 R5 / live-hook-only default inbox (IMPLEMENTED / PENDING VERIFICATION):
+under msg_a30cef892eff3650 and the corrections in msg_a95e06e89083372c,
+the optional pane.get include_hook_agent_session/result.hook_agent_session
+projection is used only by implicit inbox selection. It requires a confirmed
+HookAuthority session whose internal provenance is a live report, not saved
+intent. Retention against an already-reported live authority preserves that
+provenance; retention against restored intent does not. The optional live-handoff
+hook metadata carries the bit, with missing metadata defaulting to false;
+cold snapshots carry no bit. Every reserved-native agent stays terminal-only
+by default even on explicit resume. Old clients/default requests keep the same
+shape; old servers omit the field, giving the new client terminal-only scope.
+Pane/list/whoami, session retention and its allowlists, receipt admission,
+participant tuples, DB schema, namespace and legacy exclusions are unchanged.
+Parent-byte real-pane red runs cover restored shells, retained Pi and fresh
+Claude on Linux and Darwin. The old projection is independently red on the
+retained-Pi case; the corrected Pi new/resume pair, live handoff, confirmed
+owner/exit fences, reserved-native fresh/resume default and explicit-label
+controls are covered. The wider native display/resume pinning is recorded
+privately as facts only for the operator's separate policy decision, not fixed.
