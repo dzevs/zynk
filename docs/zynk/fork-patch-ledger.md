@@ -10104,3 +10104,32 @@ pin exact absent/existing aliases; native reds also pin dangling case aliases.
 Case-sensitive names and separate dangling targets keep installing and
 uninstalling successfully. Both links remain unchanged. Lease reuse, metadata,
 non-cooperating-editor limits, markers, schemas and budgets are unchanged.
+
+A2 Gate-3 R5 / partial V2 family attribution (IMPLEMENTED / PENDING
+VERIFICATION): under msg_a30cef892eff3650 ARCH-A2-DELTA-001 and the bounded
+correction msg_72cfcee34013a494, the public cached session list fences
+completion when a potentially active member has unresolved ancestry. The
+regression mirrors the pinned 43469a32 host's real registerSession/resolveRoot
+index and reconnect of H without missing ancestor G; resolving ancestry
+restores normal owned work, and a proven foreign root is never claimed.
+Idle/absent statuses and proven foreign roots are skipped before counting;
+only potentially active selected or unresolved members consume the 1024
+catalog bound. Overflow reports unknown regardless of enumeration order.
+Idle catalog history is not retained. The original 1024 delta overflow rule,
+blocker priority, receipt classes, retries, markers and constants are unchanged.
+All 51 existing Bun cases remain, plus forward/reverse/rotated large-idle-cache
+regressions; Linux and native complete Bun are green. Two inline real-pane
+test-local V2 API mocks gained the public list method, with every assertion
+and budget unchanged, under the standing test-scaffolding hygiene authority.
+
+A2 Gate-3 R5 / selected V2 deletion (IMPLEMENTED / PENDING VERIFICATION):
+under msg_a30cef892eff3650 ARCH-A2-DELTA-002, existence is checked before
+accepting the selected-boundary shortcut. A deleted root or directly selected
+child therefore retires even with its route held. Existing generation and
+queue cancellation fence old reports; the retirement settles the old state
+without reselecting it, and a genuinely selected replacement reports normally.
+The shipped V2 entrypoint regressions remove cache info before notification,
+hold an obsolete blocked report, and prove its cancellation plus subsequent
+replacement. Both fail on unchanged 98a8132 production and pass on Linux
+and native with the final 56-case Bun suite. No authority, receipt, retry,
+timeout, marker, constant or transport change.

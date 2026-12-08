@@ -110,6 +110,10 @@
   Failed descendants settle without stranding the root as blocked; the selected root's
   own failure still blocks until its next execution. Idle or absent cache entries retire
   completed deltas instead of accumulating false uncertainty.
+  A partial reconnect family cannot finish while a running orphan's ancestry is unresolved;
+  idle history and proven foreign roots do not consume the bounded activity budget.
+  Deleting the selected root or child retires its boundary and cancels queued reports even
+  when the route still names it, without preventing a newly selected replacement.
   V1 also bounds its failed-hydration journal, preserving reply/delete fences and reporting
   unknown on overflow instead of replaying a snapshot over lost events.
 - OpenCode recognizes existing TUI plugin registrations in `tui.json` or `tui.jsonc`, preserving

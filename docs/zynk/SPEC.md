@@ -1169,6 +1169,9 @@ or trust approval. Existing helper transport, retry bounds and receipt classific
 Both OpenCode TUI entrypoints bind a directly selected child to that pane's initial subtree,
 not the absolute parent root. Browsing descendants keeps the boundary; explicitly selecting
 a different root replaces it. Other panes' parent or sibling sessions are not claimed.
+Deleting the selected root or child retires its boundary and cancels obsolete queued work
+even when the route still names the removed session; a genuinely selected replacement
+acquires its own boundary.
 V2 aggregates execution across that subtree, with blockers taking priority;
 a root's completion cannot finish a still-running child. A failed descendant ends that
 member's execution without blocking the selected root. Only the selected root's failure
@@ -1176,6 +1179,11 @@ blocks, until its next execution starts. Idle or absent cache entries settle com
 members; genuinely unrecognized statuses remain unknown. At most 1024 pending per-session
 execution deltas bridge event/cache lag. Overflow cannot fabricate completion: once known
 work and blockers settle it reports unknown until the selection context is replaced.
+An incomplete reconnect family index cannot fabricate idle: potentially active cached
+sessions with unresolved ancestry keep the result unknown after known work settles.
+Public cached-session enumeration counts at most 1024 potentially active selected or
+unresolved members; idle/absent entries and proven foreign roots neither consume that
+budget nor get retained. Catalog overflow reports unknown independent of list order.
 V1 retains at most 1024 pending hydration events, containing only decision fields of at most
 512 characters each, not message/tool payloads. An overflow reports unknown until a new
 selection/reconnect context; no late snapshot is applied over lost reply/delete tombstones.
