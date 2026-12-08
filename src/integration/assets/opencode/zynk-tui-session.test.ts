@@ -288,8 +288,9 @@ function v2Api() {
       data: {
         session: {
           get: (id: string) => sessions.get(id),
-          family: () => [...sessions.keys()],
-          status: () => "idle",
+          list: () => [...sessions.values()],
+          family: (_id: string) => [...sessions.keys()],
+          status: (_id: string) => "idle",
           permission: { list: (id: string) => permissions.get(id) },
           form: { list: (id: string) => forms.get(id) },
         },
@@ -314,6 +315,177 @@ function v2Api() {
 const flushReports = () => new Promise<void>((resolve) => setImmediate(resolve));
 const states = () => requests.filter((r) => requestParam(r, "state") !== undefined)
   .map((r) => requestParam(r, "state"));
+
+function indexedV2Api() {
+  const tui = v2Api();
+  tui.sessions.clear();
+  const families = new Map<string, string[]>();
+  const statuses = new Map<string, string>();
+  // OpenCode 43469a32 client/data.ts resolveRoot/registerSession: an orphan
+  // is indexed under its missing parent, not under a guessed complete family.
+  function resolveRoot(sessionID: string) {
+    let current = sessionID;
+    let parentID = tui.sessions.get(sessionID)?.parentID;
+    const seen = new Set([sessionID]);
+    while (parentID) {
+      if (seen.has(parentID)) break;
+      seen.add(parentID);
+      current = parentID;
+      parentID = tui.sessions.get(parentID)?.parentID;
+    }
+    return current;
+  }
+  function remember(info: { id: string; parentID?: string }) {
+    tui.sessions.set(info.id, info);
+    const root = resolveRoot(info.id);
+    const members = families.get(root) ?? [];
+    if (info.id !== root && families.has(info.id)) {
+      for (const member of families.get(info.id)!) if (!members.includes(member)) members.push(member);
+      families.delete(info.id);
+    }
+    if (!members.includes(info.id)) members.push(info.id);
+    families.set(root, members);
+  }
+  tui.api.data.session.family = (id: string) => families.get(resolveRoot(id)) ?? [];
+  tui.api.data.session.status = (id: string) => statuses.get(id) ?? "idle";
+  return { ...tui, remember, statuses, resolveRoot };
+}
+
+test("R5 V2 partial host families cannot finish while an orphan is running", async () => {
+  const tui = indexedV2Api();
+  tui.remember({ id: "R" });
+  tui.remember({ id: "C", parentID: "R" });
+  tui.remember({ id: "foreign" });
+  tui.statuses.set("foreign", "running");
+  tui.select("R");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  tui.statuses.set("R", "running");
+  tui.emit("session.execution.started", { sessionID: "R" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  // Reconnect syncs H itself; G's info is still absent in the real host index.
+  tui.remember({ id: "H", parentID: "G" });
+  tui.statuses.set("H", "running");
+  expect(tui.resolveRoot("H")).toBe("G");
+  expect(tui.api.data.session.family("R")).toEqual(["R", "C"]);
+  expect(tui.api.data.session.family("H")).toEqual(["H"]);
+  tui.statuses.set("R", "idle");
+  tui.emit("session.execution.succeeded", { sessionID: "R" });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  tui.permissions.set("C", [{ id: "known-blocker" }]);
+  tui.emit("session.updated", { sessionID: "C" });
+  await flushReports();
+  expect(states().at(-1)).toBe("blocked");
+  tui.permissions.set("C", []);
+  tui.remember({ id: "G", parentID: "C" });
+  expect(tui.resolveRoot("H")).toBe("R");
+  expect(tui.api.data.session.family("R")).toContain("H");
+  tui.emit("session.updated", { sessionID: "G" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.statuses.set("H", "idle");
+  tui.emit("session.execution.succeeded", { sessionID: "H" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "R")).toBe(true);
+});
+
+test("R5 V2 unresolved execution events stay unknown across a lagging cache", async () => {
+  const tui = indexedV2Api();
+  tui.remember({ id: "R" });
+  tui.select("R");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  tui.remember({ id: "H", parentID: "G" });
+  tui.emit("session.execution.started", { sessionID: "H" });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  tui.statuses.set("H", "running");
+  tui.remember({ id: "G", parentID: "R" });
+  tui.emit("session.updated", { sessionID: "G" });
+  await flushReports();
+  expect(states().at(-1)).toBe("working");
+  tui.statuses.set("H", "idle");
+  tui.emit("session.execution.interrupted", { sessionID: "H" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+});
+
+test("R5 V2 resolving an orphan under a foreign root never claims its work", async () => {
+  const tui = indexedV2Api();
+  tui.remember({ id: "R" });
+  tui.remember({ id: "F" });
+  tui.remember({ id: "H", parentID: "G" });
+  tui.statuses.set("H", "running");
+  tui.select("R");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  tui.remember({ id: "G", parentID: "F" });
+  tui.emit("session.updated", { sessionID: "G" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  tui.emit("session.execution.started", { sessionID: "H" });
+  await flushReports();
+  expect(states()).not.toContain("working");
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "R")).toBe(true);
+});
+
+test("R5 V2 partial-family catalog overflow cannot fabricate idle", async () => {
+  const tui = indexedV2Api();
+  tui.remember({ id: "R" });
+  for (let index = 0; index < 1024; index++) tui.remember({ id: `foreign-${index}` });
+  tui.remember({ id: "H", parentID: "missing" });
+  tui.statuses.set("H", "running");
+  tui.select("R");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+});
+
+test.each(["forward", "reverse", "rotated"])("R5 V2 idle history and foreign roots do not consume activity capacity (%s)", async (order) => {
+  const tui = indexedV2Api();
+  tui.remember({ id: "R" });
+  for (let index = 0; index < 1100; index++) {
+    tui.remember({ id: `settled-${index}`, parentID: "R" });
+    tui.remember({ id: `foreign-${index}` });
+  }
+  tui.api.data.session.list = () => {
+    const items = [...tui.sessions.values()];
+    if (order === "reverse") return items.reverse();
+    if (order === "rotated") {
+      const pivot = Math.floor(items.length / 2);
+      return [...items.slice(pivot), ...items.slice(0, pivot)];
+    }
+    return items;
+  };
+  tui.select("R");
+  const dispose = (await loadV2Entrypoint()).setup(tui.api);
+  activeDisposers.push(dispose);
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  tui.remember({ id: "H", parentID: "missing" });
+  tui.statuses.set("H", "running");
+  tui.emit("session.updated", { sessionID: "H" });
+  await flushReports();
+  expect(states().at(-1)).toBe("unknown");
+  tui.statuses.set("H", "idle");
+  tui.emit("session.execution.succeeded", { sessionID: "H" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  for (let index = 0; index < 1100; index++) tui.statuses.set(`foreign-${index}`, "running");
+  tui.emit("session.updated", { sessionID: "foreign-0" });
+  await flushReports();
+  expect(states().at(-1)).toBe("idle");
+  expect(requests.every((r) => requestParam(r, "agent_session_id") === "R")).toBe(true);
+});
 
 function familyApi() {
   const tui = fakeApi();

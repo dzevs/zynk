@@ -561,22 +561,45 @@ function setup(api) {
     let working = false;
     let unknown = executionUnknown;
     const members = new Set([selected, ...api.data.session.family(selected), ...executionChanges.keys()]);
+    // A reconnect can index a running orphan under a missing ancestor rather
+    // than selected's family. Do not infer completion from that partial index.
+    let inspected = 0;
+    let catalogOverflow = false;
+    for (const session of api.data.session.list()) {
+      const status = api.data.session.status(session.id);
+      if (status === "idle" || status == null) continue;
+      const owner = root(session.id);
+      if (owner !== selected && owner !== undefined) continue;
+      if (inspected++ === MAX_EXECUTION_CHANGES) {
+        catalogOverflow = true;
+        break;
+      }
+      members.add(session.id);
+    }
     for (const member of members) {
       const change = executionChanges.get(member);
       if (change === "deleted") {
         if (!api.data.session.get(member)) executionChanges.delete(member);
         continue;
       }
-      if (root(member) !== selected) continue;
+      const owner = root(member);
       const status = api.data.session.status(member);
       const cached = status === "running" ? "working" : status === "idle" || status == null ? "idle" : "unknown";
       const value = change ?? cached;
       if (change === cached) executionChanges.delete(member);
+      if (owner === undefined) {
+        unknown ||= value !== "idle";
+        continue;
+      }
+      if (owner !== selected) {
+        executionChanges.delete(member);
+        continue;
+      }
       if (value === "blocked") return "blocked";
       working ||= value === "working";
       unknown ||= value === "unknown";
     }
-    return working ? "working" : unknown ? "unknown" : "idle";
+    return catalogOverflow ? "unknown" : working ? "working" : unknown ? "unknown" : "idle";
   }
 
   function changeBlocker(id, kind, requestID, present) {
@@ -678,7 +701,17 @@ function setup(api) {
     }
     syncSelection();
     const id = event.type === "form.created" ? data.form.sessionID : data.sessionID;
-    if (!selected || root(id) !== selected) return;
+    if (!selected) return;
+    const owner = root(id);
+    if (owner !== selected) {
+      if (owner !== undefined) return;
+      if (event.type === "session.execution.started") changeExecution(id, "working");
+      else if (["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed"].includes(event.type)) changeExecution(id, "idle");
+      else return;
+      state = executionState();
+      publish();
+      return;
+    }
     switch (event.type) {
       case "permission.asked":
         changeBlocker(id, "permission", data.id, true);
