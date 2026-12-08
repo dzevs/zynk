@@ -718,6 +718,9 @@ fn restore_tab(
         let handoff_hook = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.hook_state.clone());
+        let handoff_terminal_anchor = imported_runtime
+            .as_ref()
+            .and_then(|imported| imported.state.terminal_anchor.clone());
         if !was_imported && !cwd.is_dir() {
             if let Some(key) = startup.reserved_agent_session.as_deref() {
                 resumed_agent_sessions.remove(key);
@@ -841,15 +844,16 @@ fn restore_tab(
                     saved_hook_retirement,
                 );
                 if runtime_context.handoff {
-                    if let (Some(hook), Some(pid), Some(start_time)) = (
-                        handoff_hook,
-                        runtime.child_pid(),
-                        runtime.child_start_time(),
-                    ) {
-                        hook.restore(
-                            &mut terminal,
-                            crate::platform::ProcessPrincipal { pid, start_time },
-                        );
+                    if let Some((pid, start_time)) =
+                        runtime.child_pid().zip(runtime.child_start_time())
+                    {
+                        let root = crate::platform::ProcessPrincipal { pid, start_time };
+                        if let Some(anchor) = handoff_terminal_anchor {
+                            anchor.restore(&mut terminal, root);
+                        }
+                        if let Some(hook) = handoff_hook {
+                            hook.restore(&mut terminal, root);
+                        }
                     }
                 }
                 let terminal_id = terminal.id.clone();

@@ -25,6 +25,52 @@ pub(crate) struct HandoffRuntimeState {
     pub initial_history_ansi: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_state: Option<HandoffHookState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_anchor: Option<HandoffTerminalAnchor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffTerminalAnchor {
+    terminal_id: crate::terminal::TerminalId,
+    root_pid: u32,
+    root_start_time: u64,
+}
+
+impl HandoffTerminalAnchor {
+    fn validated_terminal_id_with(
+        &self,
+        root: crate::platform::ProcessPrincipal,
+        mut inspect: impl FnMut(u32) -> Option<crate::platform::ProcessInspection>,
+    ) -> Option<crate::terminal::TerminalId> {
+        if self.terminal_id.as_str().is_empty()
+            || root.pid <= 1
+            || root.start_time == 0
+            || self.root_pid != root.pid
+            || self.root_start_time != root.start_time
+        {
+            return None;
+        }
+        for _ in 0..2 {
+            if inspect(root.pid)?.principal != root {
+                return None;
+            }
+        }
+        Some(self.terminal_id.clone())
+    }
+
+    pub(crate) fn restore(
+        &self,
+        terminal: &mut crate::terminal::TerminalState,
+        imported_root: crate::platform::ProcessPrincipal,
+    ) -> bool {
+        let Some(id) =
+            self.validated_terminal_id_with(imported_root, crate::platform::process_inspection)
+        else {
+            return false;
+        };
+        terminal.id = id;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +162,15 @@ impl HandoffRuntimeState {
     }
 
     pub(crate) fn capture_hook_state(&mut self, terminal: &crate::terminal::TerminalState) {
+        // The imported PTY's existing root/custody binding does not require a hook.
+        let anchor = HandoffTerminalAnchor {
+            terminal_id: terminal.id.clone(),
+            root_pid: self.child_pid,
+            root_start_time: self.child_start_time,
+        };
+        self.terminal_anchor = anchor
+            .validated_terminal_id_with(self.root_principal(), crate::platform::process_inspection)
+            .map(|_| anchor);
         let Some(hook) = terminal.export_handoff_hook(std::time::Instant::now()) else {
             return;
         };
@@ -357,6 +412,7 @@ mod tests {
         )
         .expect("an older server's pane state must still parse");
         assert_eq!(older.child_pid, 4242);
+        assert!(older.terminal_anchor.is_none());
         assert_eq!(
             older.child_start_time, 0,
             "an absent start time is 'never captured', not a match for any pid"
@@ -379,11 +435,131 @@ mod tests {
             terminal_title: None,
             initial_history_ansi: None,
             hook_state: None,
+            terminal_anchor: None,
         };
         let round_tripped: HandoffRuntimeState =
             serde_json::from_str(&serde_json::to_string(&state).expect("serialize"))
                 .expect("deserialize");
         assert_eq!(round_tripped.child_start_time, 900);
         assert_eq!(round_tripped.child_pid, 4242);
+    }
+
+    #[test]
+    fn a2_r5_hookless_anchor_capture_requires_the_live_root_generation() {
+        let pid = std::process::id();
+        let start = crate::platform::process_start_time(pid).unwrap();
+        let terminal = crate::terminal::TerminalState::new(
+            crate::terminal::TerminalId::alloc(),
+            std::env::current_dir().unwrap(),
+        );
+        let input = serde_json::json!({
+            "pane_id":1, "child_pid":pid, "child_start_time":start,
+            "rows":24, "cols":80, "cell_width_px":0, "cell_height_px":0
+        });
+        let mut state: HandoffRuntimeState = serde_json::from_value(input).unwrap();
+        state.capture_hook_state(&terminal);
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            value["terminal_anchor"]["terminal_id"],
+            terminal.id.to_string(),
+            "a hookless live PTY needs an anchor independent of lifecycle reporting"
+        );
+        assert!(value.get("hook_state").is_none());
+        for invalid_start in [0, start + 1] {
+            state.child_start_time = invalid_start;
+            state.capture_hook_state(&terminal);
+            assert!(
+                serde_json::to_value(&state)
+                    .unwrap()
+                    .get("terminal_anchor")
+                    .is_none(),
+                "an unknown or reused root generation cannot carry an anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn a2_r5_hookless_anchor_refuses_missing_reused_and_changing_roots() {
+        let root = crate::platform::ProcessPrincipal {
+            pid: 10,
+            start_time: 1,
+        };
+        let anchor = HandoffTerminalAnchor {
+            terminal_id: crate::terminal::TerminalId::alloc(),
+            root_pid: 10,
+            root_start_time: 1,
+        };
+        assert_eq!(
+            anchor.validated_terminal_id_with(root, |_| Some(process(10, 1, 1, "shell"))),
+            Some(anchor.terminal_id.clone())
+        );
+        for found in [
+            None,
+            Some(process(10, 2, 1, "shell")),
+            Some(process(11, 1, 1, "shell")),
+        ] {
+            assert!(anchor
+                .validated_terminal_id_with(root, |_| found.clone())
+                .is_none());
+        }
+        for invalid in [
+            crate::platform::ProcessPrincipal {
+                pid: 10,
+                start_time: 0,
+            },
+            crate::platform::ProcessPrincipal {
+                pid: 10,
+                start_time: 2,
+            },
+            crate::platform::ProcessPrincipal {
+                pid: 11,
+                start_time: 1,
+            },
+        ] {
+            assert!(anchor
+                .validated_terminal_id_with(invalid, |_| Some(process(10, 1, 1, "shell")))
+                .is_none());
+        }
+        let mut reads = 0;
+        assert!(
+            anchor
+                .validated_terminal_id_with(root, |_| {
+                    reads += 1;
+                    Some(process(10, if reads == 1 { 1 } else { 2 }, 1, "shell"))
+                })
+                .is_none(),
+            "reuse during validation must not assign an old anchor"
+        );
+    }
+
+    #[test]
+    fn a2_r5_hookless_anchor_restore_changes_only_the_terminal_id() {
+        let root = crate::platform::ProcessPrincipal {
+            pid: std::process::id(),
+            start_time: crate::platform::process_start_time(std::process::id()).unwrap(),
+        };
+        let mut anchor = HandoffTerminalAnchor {
+            terminal_id: crate::terminal::TerminalId::alloc(),
+            root_pid: root.pid,
+            root_start_time: root.start_time,
+        };
+        let mut terminal = crate::terminal::TerminalState::new(
+            crate::terminal::TerminalId::alloc(),
+            std::env::current_dir().unwrap(),
+        );
+        let fresh = terminal.id.clone();
+        anchor.root_start_time += 1;
+        assert!(!anchor.restore(&mut terminal, root));
+        assert_eq!(
+            terminal.id, fresh,
+            "failed root proof must keep the fresh anchor"
+        );
+        anchor.root_start_time = root.start_time;
+        assert!(anchor.restore(&mut terminal, root));
+        assert_eq!(terminal.id, anchor.terminal_id);
+        assert!(terminal.hook_authority.is_none());
+        assert!(terminal.hook_identity.is_none());
+        assert!(terminal.persisted_agent_session.is_none());
+        assert!(terminal.confirmed_hook_owner().is_none());
     }
 }

@@ -10046,3 +10046,29 @@ retained-Pi case; the corrected Pi new/resume pair, live handoff, confirmed
 owner/exit fences, reserved-native fresh/resume default and explicit-label
 controls are covered. The wider native display/resume pinning is recorded
 privately as facts only for the operator's separate policy decision, not fixed.
+
+A2 Gate-3 R5 / hookless handoff terminal anchor (IMPLEMENTED / PENDING VERIFICATION):
+under msg_a30cef892eff3650 AUD-R4-002, optional runtime terminal_anchor is
+independent of HandoffHookState. It binds the saved terminal ID to the existing
+imported PTY's pane-root principal and descriptor custody, with the same live
+PID/start-time revalidated on export and import. Unknown, unreadable, empty,
+dead, reused or changing roots retain a fresh ID. No hook, session or receipt
+authority is installed; the original full-hook proof and legacy path stay.
+Cold snapshot schema and restore anchors, handoff handshake, Mach/Unix custody
+and all timeouts remain unchanged. Parent-byte capture and real two-helper
+hookless handoff regressions are red on Linux and Darwin; actual old/new
+message visibility and peer isolation are tested after owned teardown. An
+initial real-pane attempt addressed the helper before post-import detection;
+that fixture failure is retained separately. Its precondition now waits for
+the actual helper using the existing detection budget, with no identity seed.
+Under msg_fc8d30ff58b5f35a, the exited-hook-owner regression now pins the
+distinct surviving pane-root PID and start time before and after replacement.
+That root keeps its terminal ID while the dead owner's blocked state, live-hook
+session projection and receipt authority remain refused; its default inbox is
+terminal-only. The old hook-owner-gated fresh-ID assertion is superseded by
+AUD-R4-002's PTY-root contract, not relaxed owner proof. Invalid/reused-root
+controls and direct no-HookAuthority/no-HookIdentity assertions remain.
+Under msg_88017a3c55443c3c, the new receipt probe runs in the real pane driver
+on both OSes (Linux Unix, Darwin helper), with an authenticated pane.current
+ancestry assertion before the request and the same pinned live root. The
+outside-harness Linux refusal is retained as a fixture stop, not receipt proof.

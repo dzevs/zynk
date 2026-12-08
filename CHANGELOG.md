@@ -33,6 +33,9 @@
 
 **Fixed**
 
+- Live handoff keeps a hookless pane's terminal-only inbox anchor when the imported PTY's
+  original root process generation is still live. Missing or changed roots keep a fresh anchor;
+  this grants no hook, session or receipt authority and does not reuse cold-restore anchors.
 - Live handoff retains full-lifecycle hook status and its session-bound message when the
   same live process generation and pane tree can be revalidated. Unknown, changed or retired
   owners keep the conservative behavior; imported receipt identity still needs a fresh

@@ -17674,6 +17674,7 @@ next_tab = ""
                     terminal_title: None,
                     initial_history_ansi: None,
                     hook_state: None,
+                    terminal_anchor: None,
                 },
             },
             0,

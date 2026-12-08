@@ -2895,6 +2895,12 @@ fn a2_inbox_two_helpers_keep_their_anchors_through_live_handoff() {
 }
 
 #[test]
+fn a2_r5_hookless_helpers_keep_terminal_only_inboxes_through_live_handoff() {
+    let _lock = test_lock();
+    a2_inbox_survives_server_replacement(true, InboxReplacementProbe::Hookless);
+}
+
+#[test]
 fn a2_inbox_two_helpers_recover_their_own_sessions_after_cold_restore() {
     let _lock = test_lock();
     a2_inbox_survives_server_replacement(false, InboxReplacementProbe::None);
@@ -2921,6 +2927,7 @@ fn a2_r5_inbox_rejects_intent_retention_but_keeps_reported_live_retention() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InboxReplacementProbe {
     None,
+    Hookless,
     NewPi,
     RetainedPi,
     NewClaude,
@@ -3014,6 +3021,17 @@ fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe
         );
         assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
     };
+    let wait_for_helper = |pane: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while pane_info(pane)["agent"] != label {
+            assert!(
+                Instant::now() < deadline,
+                "owned {label} not detected: {}",
+                pane_info(pane)
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
     let start_helpers = |sequence: u64, report: bool| {
         for (index, pane) in panes.iter().enumerate() {
             support::pane_authority::prepare_integration_driver(
@@ -3022,15 +3040,7 @@ fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe
                 pane,
             );
             send_pane_line(&f.api_socket, pane, &format!("'{}'", agent.display()));
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while pane_info(pane)["agent"] != label {
-                assert!(
-                    Instant::now() < deadline,
-                    "owned {label} not detected: {}",
-                    pane_info(pane)
-                );
-                thread::sleep(Duration::from_millis(25));
-            }
+            wait_for_helper(pane);
             if report {
                 report_session(pane, sequence, &format!("r3-helper-{index}"));
             }
@@ -3055,7 +3065,7 @@ fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe
             .map(|row| row["message_id"].clone())
             .collect::<Vec<_>>()
     };
-    start_helpers(1, true);
+    start_helpers(1, probe != InboxReplacementProbe::Hookless);
     let anchors: Vec<_> = panes
         .iter()
         .map(|pane| pane_info(pane)["terminal_id"].clone())
@@ -3073,24 +3083,36 @@ fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe
         assert_eq!(inbox(pane)["messages"][0]["message_id"], expected[index][0]);
         let recorded = db_block_on(async {
             let mut conn = open_db(&f.db).await;
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM messages m JOIN conversation_participants p \
-                 ON p.id = m.to_participant_id WHERE m.id = ? AND p.terminal_id = ? \
-                 AND p.agent_label = ? AND p.agent_session_source = ? \
-                 AND p.agent_session_kind = 'id' AND p.agent_session_value = ?",
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                ),
+            >(
+                "SELECT p.terminal_id, p.agent_label, p.agent_session_source, \
+                 p.agent_session_kind, p.agent_session_value FROM messages m \
+                 JOIN conversation_participants p ON p.id = m.to_participant_id WHERE m.id = ?",
             )
             .bind(sent["message_id"].as_str().unwrap())
-            .bind(anchors[index].as_str().unwrap())
-            .bind(label)
-            .bind(format!("zynk:{label}"))
-            .bind(format!("r3-helper-{index}"))
             .fetch_one(&mut conn)
             .await
             .unwrap()
         });
+        let has_hook = probe != InboxReplacementProbe::Hookless;
         assert_eq!(
-            recorded, 1,
-            "probe must retain its old terminal and session"
+            recorded,
+            (
+                anchors[index].as_str().unwrap().to_string(),
+                label.to_string(),
+                has_hook.then(|| format!("zynk:{label}")),
+                has_hook.then(|| "id".to_string()),
+                has_hook.then(|| format!("r3-helper-{index}")),
+            ),
+            "probe must retain its old terminal and optional session"
         );
     }
     let probe_ids: Vec<_> = expected.iter().flatten().cloned().collect();
@@ -3262,6 +3284,16 @@ fn a2_inbox_survives_server_replacement(live: bool, probe: InboxReplacementProbe
         .iter()
         .map(|pane| pane_info(pane)["terminal_id"].clone())
         .collect();
+    if probe == InboxReplacementProbe::Hookless {
+        for pane in panes {
+            // Unlike a hook import, this path has no seeded agent presentation.
+            wait_for_helper(pane);
+            assert!(
+                pane_info(pane)["agent_session"].is_null(),
+                "hookless import gained a session"
+            );
+        }
+    }
     let mut actual = Vec::new();
     let mut label_reads = Vec::new();
     for (index, pane) in panes.iter().enumerate() {
@@ -3454,6 +3486,49 @@ fn a2_live_handoff_preserves_owned_hook_status() {
 #[test]
 fn a2_live_handoff_does_not_activate_a_hook_whose_owner_exited_after_capture() {
     use std::os::unix::fs::PermissionsExt;
+    let root_principal = |socket: &Path, pane_id: &str| -> (u32, u64) {
+        let info = request(
+            socket,
+            serde_json::json!({"id":"a2-root", "method":"pane.process_info",
+                "params":{"pane_id":pane_id}}),
+        );
+        let pid = u32::try_from(
+            info["result"]["process_info"]["shell_pid"]
+                .as_u64()
+                .unwrap(),
+        )
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        let start = {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let fields: Vec<_> = stat[stat.rfind(')').unwrap() + 2..]
+                .split_whitespace()
+                .collect();
+            assert_ne!(fields[0], "Z", "pane root must still be live");
+            fields[19].parse::<u64>().unwrap()
+        };
+        #[cfg(target_os = "macos")]
+        let start = {
+            let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
+            let len = std::mem::size_of_val(&info) as libc::c_int;
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid as libc::c_int,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    len,
+                )
+            };
+            assert_eq!(read, len);
+            assert_eq!(info.pbi_pid, pid);
+            assert_ne!(info.pbi_status, libc::SZOMB, "pane root must still be live");
+            assert!(info.pbi_start_tvusec < 1_000_000);
+            info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+        };
+        assert!(pid > 1 && start > 0);
+        (pid, start)
+    };
     let _lock = test_lock();
     let hold = unique_test_dir();
     fs::create_dir_all(&hold).unwrap();
@@ -3462,6 +3537,7 @@ fn a2_live_handoff_does_not_activate_a_hook_whose_owner_exited_after_capture() {
         env.push(("ZYNK_TEST_HANDOFF_IMPORT_HOLD", hold.to_str().unwrap()));
     }
     let f = handoff_fixture(&env);
+    let root_before = root_principal(&f.api_socket, &f.pane_id);
     support::pane_authority::prepare_integration_driver(
         &f.api_socket,
         env!("CARGO_BIN_EXE_zynk"),
@@ -3513,6 +3589,7 @@ int main(int argc, char **argv) {
     );
     support::wait_for_file(&pid_file, Duration::from_secs(10));
     let pid: u32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    assert_ne!(root_before.0, pid, "the pane root is not the exiting agent");
     let report = "import os, subprocess\nsubprocess.run([os.environ['ZYNK_BIN_PATH'], 'pane', 'report-agent', os.environ['ZYNK_PANE_ID'], '--source', 'zynk:pi', '--agent', 'pi', '--state', 'blocked', '--agent-session-id', 'a2-live-exit', '--seq', '5'], check=True, timeout=5)\n";
     let output = support::pane_authority::integration_from_pane(
         &f.api_socket,
@@ -3528,6 +3605,13 @@ int main(int argc, char **argv) {
         "id":"a2-old-anchor", "method":"pane.get", "params":{"pane_id":f.pane_id}}),
     )["result"]["pane"]["terminal_id"]
         .clone();
+    let sent = zynk_send(
+        &f.config_home,
+        &f.runtime_dir,
+        &f.api_socket,
+        &f.pane_id,
+        "true",
+    );
     let params = if cfg!(target_os = "macos") {
         serde_json::json!({})
     } else {
@@ -3580,7 +3664,56 @@ int main(int argc, char **argv) {
     let pane = request(
         &f.api_socket,
         serde_json::json!({
-        "id":"a2-after-exit", "method":"pane.get", "params":{"pane_id":f.pane_id}}),
+        "id":"a2-after-exit", "method":"pane.get",
+        "params":{"pane_id":f.pane_id, "include_hook_agent_session":true}}),
+    );
+    let root_after = root_principal(&f.api_socket, &f.pane_id);
+    assert_eq!(
+        root_after, root_before,
+        "pin the live root before the probe"
+    );
+    let receipt_request = serde_json::json!({
+        "id":"test:receipt", "method":"zynk.message_received", "params":{
+            "pane_id":f.pane_id, "message_id":"msg_handoff_probe",
+            "conversation_id":"conv_handoff_probe", "conversation_seq":1,
+            "runtime_session_id":"rt_handoff_probe", "socket_namespace":"ns_handoff_probe"
+        }
+    });
+    let receipt = support::pane_authority::integration_from_pane(
+        &f.api_socket,
+        &f.pane_id,
+        "python3",
+        r#"import json, os, socket, subprocess, sys
+def exchange(value):
+    if sys.platform == 'darwin':
+        output = subprocess.run([os.environ['ZYNK_BIN_PATH'], '__authority-call'],
+            input=json.dumps(value).encode(), capture_output=True, timeout=5)
+        reply = json.loads(output.stdout)
+        assert output.returncode == int('error' in reply), (reply, output.stderr)
+    else:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(5)
+            stream.connect(os.environ['ZYNK_SOCKET_PATH'])
+            stream.sendall(json.dumps(value).encode() + b'\n')
+            with stream.makefile('rb') as reader:
+                reply = json.loads(reader.readline())
+    assert reply['id'] == value['id'], reply
+    return reply
+# This authenticated read proves the caller is in the already-pinned live root's tree.
+current = exchange({'id':'probe:ancestry', 'method':'pane.current',
+    'params':{'caller_pane_id':os.environ['ZYNK_PANE_ID']}})
+assert 'error' not in current, current
+assert current['result']['pane']['pane_id'] == os.environ['ZYNK_PANE_ID'], current
+print(json.dumps(exchange(json.loads(sys.argv[1]))))
+"#,
+        &[&receipt_request.to_string()],
+    );
+    let inbox = support::pane_authority::integration_from_pane(
+        &f.api_socket,
+        &f.pane_id,
+        "python3",
+        "import os, subprocess, sys\np = subprocess.run([os.environ['ZYNK_BIN_PATH'], 'inbox', '--json'], capture_output=True, timeout=5)\nprint(p.stdout.decode())\nprint(p.stderr.decode(), file=sys.stderr)\nsys.exit(p.returncode)\n",
+        &[],
     );
     let _ = request(
         &f.api_socket,
@@ -3593,10 +3726,28 @@ int main(int argc, char **argv) {
         pane["result"]["pane"]["agent_status"], "blocked",
         "dead hook activated: {pane}"
     );
-    assert_ne!(
-        pane["result"]["pane"]["terminal_id"], old_terminal,
-        "an unproven dead owner reused its terminal anchor"
+    assert_eq!(
+        root_after, root_before,
+        "the same live PTY root must survive"
     );
+    assert_eq!(
+        pane["result"]["pane"]["terminal_id"], old_terminal,
+        "the proven live pane root keeps its terminal anchor, not its dead hook"
+    );
+    assert!(pane["result"].get("hook_agent_session").is_none(), "{pane}");
+    assert_eq!(receipt.code, 0, "{} {}", receipt.stdout, receipt.stderr);
+    let receipt: serde_json::Value = serde_json::from_str(receipt.stdout.trim()).unwrap();
+    assert_eq!(receipt["error"]["code"], "receiver_identity_unverified");
+    assert_eq!(inbox.code, 0, "{} {}", inbox.stdout, inbox.stderr);
+    let inbox: serde_json::Value = serde_json::from_str(inbox.stdout.trim()).unwrap();
+    assert_eq!(inbox["result"], "ok", "{inbox}");
+    let ids: Vec<_> = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["message_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![sent["message_id"].clone()], "terminal-only inbox");
 }
 
 fn pi_report_request(pane_id: &str, seq: u64, session: &str) -> serde_json::Value {

@@ -595,12 +595,18 @@ Fresh Darwin authority setup waits for an orderly predecessor's namespace lease 
 five-second setup deadline; a lease still held at that deadline degrades authority without stopping panes.
 Darwin live handoff requires `import_exe` to name the directly executed zynk binary; wrappers are refused before authority transfers, with the old server restored on failure.
 
-Live-handoff runtime metadata may carry a full-lifecycle hook's state, message, session, replay
+Live-handoff runtime metadata may independently carry the terminal anchor for an imported live
+PTY, bound to its existing pane-root PID/start-time principal and descriptor custody. Both export
+and import revalidate that same live root generation; missing, unreadable, dead or reused roots
+keep the new terminal ID. This anchor grants no hook, session or receipt authority and is not
+restored from a cold session snapshot. Missing legacy metadata retains the conservative behavior.
+Live-handoff runtime metadata may also carry a full-lifecycle hook's state, message, session, replay
 sequence and optional terminal anchor with its currently selected live process binding. The exporter projects pending exits
 before capture. Import activates this state only after revalidating the same process PID/start time,
 parent, argv digest, selected agent and pane-root generation/ancestry, and after checking the restored
 session and retirement fences. Unknown, unreadable, dead, replaced, conflicting or retired owners
-do not activate it or reuse its terminal anchor. Receipt identity still waits for a fresh native post-import process observation;
+do not activate this hook payload or reuse its hook-bound terminal anchor. The independent PTY
+anchor does not require that optional hook payload. Receipt identity still waits for a fresh native post-import process observation;
 restoring presentation is not a new completion. Cold session snapshots never carry this live field.
 Missing/null metadata retains the conservative old behavior, and older readers ignore the optional
 field. The existing 16 MiB handoff line and descriptor bounds, Linux handshake, Mach right/guard
