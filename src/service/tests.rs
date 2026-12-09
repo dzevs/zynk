@@ -13,6 +13,7 @@ use crate::{
 use sqlx::Connection;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
+mod gate2;
 mod observations;
 mod peers;
 
@@ -35,6 +36,9 @@ struct FakeAdapter {
     observations: Mutex<Option<observations::Snapshot>>,
     replace_on_status: Mutex<Option<observations::Snapshot>>,
     forward: Mutex<Option<FakeForward>>,
+    hang_status: std::sync::atomic::AtomicBool,
+    hang_validate: std::sync::atomic::AtomicBool,
+    hung: Semaphore,
 }
 
 struct FakeForward {
@@ -52,6 +56,7 @@ fn refusal(code: &str) -> SendError {
 
 impl DeliveryBackend for FakeAdapter {
     async fn revalidate_source(&self, _: &VerifiedSender) -> Result<(), SendError> {
+        self.hang(&self.hang_validate).await;
         if *self.valid.lock().unwrap() {
             Ok(())
         } else {
@@ -70,6 +75,7 @@ impl DeliveryBackend for FakeAdapter {
         source: &VerifiedSender,
         target: &ResolvedTarget,
     ) -> Result<(), SendError> {
+        self.hang(&self.hang_validate).await;
         if !(*self.valid.lock().unwrap()
             && self
                 .observations
@@ -93,6 +99,7 @@ impl DeliveryBackend for FakeAdapter {
         Ok(())
     }
     async fn status(&self, _: &ResolvedTarget) -> Result<Option<ProgramStatus>, SendError> {
+        self.hang(&self.hang_status).await;
         if *self.invalidate_on_status.lock().unwrap() {
             *self.valid.lock().unwrap() = false;
         }
@@ -131,6 +138,15 @@ impl DeliveryBackend for FakeAdapter {
             }
             Behavior::Panic => panic!("owned fake adapter panic"),
             Behavior::Refused => unreachable!(),
+        }
+    }
+}
+
+impl FakeAdapter {
+    async fn hang(&self, flag: &std::sync::atomic::AtomicBool) {
+        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            self.hung.add_permits(1);
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -178,6 +194,9 @@ async fn fixture_for(
         observations: Mutex::new(None),
         replace_on_status: Mutex::new(None),
         forward: Mutex::new(None),
+        hang_status: false.into(),
+        hang_validate: false.into(),
+        hung: Semaphore::new(0),
     });
     let header = HeaderConfig {
         style: HeaderStyle::Compact,
@@ -383,14 +402,12 @@ async fn engine_expired_unstarted_action_never_reaches_the_input_path() {
         adapter.clone(),
         Arc::new(super::peers::Work::Local(input)),
         "not dispatched".into(),
-        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Observation::default())),
         Instant::now() - std::time::Duration::from_secs(1),
         None,
     )
     .await;
-    assert!(
-        matches!(outcome, FinalOutcome::Failed(SendError {ref code,..}) if code == "deadline_exceeded")
-    );
+    assert_eq!(outcome.error_code(), Some("deadline_exceeded"));
     assert!(adapter.writes.lock().unwrap().is_empty());
     drop(engine);
     task.join().await.unwrap();

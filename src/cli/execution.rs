@@ -2,7 +2,7 @@ use super::{Action, UsageError};
 use crate::{
     core::{
         config::Config,
-        message::{new_message_id, Party, SendError, SendOutcome, TargetResolution},
+        message::{Party, SendError, SendOutcome, TargetResolution},
         protocol::Method,
         MAX_REQUEST_BYTES,
     },
@@ -128,22 +128,11 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                 stderr: format!("{message}\n\n{HELP}"),
             }
         }
-        Err(error) => {
-            let (code, message) = match error {
-                UsageError::QueryFilter(message) => ("invalid_filter", message),
-                UsageError::QueryEmpty(message) => ("invalid_query", message),
-                UsageError::Syntax(_) => unreachable!(),
-            };
-            let mut response = crate::store::retrieval::QueryResponse::invalid_filter(
-                message,
-                serde_json::json!({}),
-            );
-            response.code = Some(code.into());
-            return if args.iter().any(|arg| arg == "--json") {
-                json_output(serde_json::to_value(response).unwrap())
-            } else {
-                text(1, format!("{}\n", response.to_human()))
-            };
+        Err(UsageError::QueryFilter(message)) => {
+            return query_usage_failure(args, "invalid_filter", message);
+        }
+        Err(UsageError::QueryEmpty(message)) => {
+            return query_usage_failure(args, "invalid_query", message);
         }
     };
     match action {
@@ -157,11 +146,22 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
             ),
         },
         Action::Completion { shell } => {
-            let shell = shell.parse::<clap_complete::Shell>().unwrap();
+            let shell = match shell.parse::<clap_complete::Shell>() {
+                Ok(shell) => shell,
+                Err(error) => {
+                    return read_failure("zynk completion", DbError::new("invalid_shell", error))
+                }
+            };
             let mut command = super::grammar::surface();
             let mut output = Vec::new();
             clap_complete::generate(shell, &mut command, "zynk", &mut output);
-            text(0, String::from_utf8(output).unwrap())
+            match String::from_utf8(output) {
+                Ok(output) => text(0, output),
+                Err(error) => read_failure(
+                    "zynk completion",
+                    DbError::new("completion_failed", error.to_string()),
+                ),
+            }
         }
         action => {
             let command = match &action {
@@ -185,35 +185,54 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                 }
                 Action::Rpc { mut method, json } => {
                     let error = match super::client::call(&mut method, &config, locations) {
-                        Ok(value) => return render(&method, value, json),
+                        Ok(mut value) => {
+                            if matches!(method, Method::Status) && value["result"] == "failed" {
+                                value["running"] = true.into();
+                                value["ready"] = false.into();
+                            }
+                            return render(&method, value, json);
+                        }
                         Err(error) => error,
                     };
                     if matches!(method, Method::Status) {
-                        if json {
-                            let mut value = read_error_value(method.command(), &error);
+                        let mut value = read_error_value(method.command(), &error);
+                        if error.reached {
+                            value["running"] = true.into();
+                        } else if error.code == "local_zynk_unavailable" {
                             value["running"] = false.into();
-                            value["instance"] = config.instance.into();
-                            value["socket_namespace"] = locations
-                                .socket
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default()
-                                .into();
-                            return json_output(value);
                         }
-                        return text(
-                            1,
-                            format!(
-                                "daemon: not running [{}]\ninstance: {}\n{}\n",
-                                error.code, config.instance, error.message
-                            ),
-                        );
+                        value["ready"] = false.into();
+                        value["instance"] = config.instance.into();
+                        if let Ok(path) = &locations.socket {
+                            value["socket_namespace"] = path.display().to_string().into();
+                        }
+                        return render(&method, value, json);
                     }
                     failure(&Action::Rpc { method, json }, error)
                 }
-                _ => unreachable!(),
+                _ => read_failure(
+                    command,
+                    DbError::new("invalid_command", "unexpected local command"),
+                ),
             }
         }
+    }
+}
+
+fn query_usage_failure(args: &[String], code: &str, message: String) -> Output {
+    let mut response =
+        crate::store::retrieval::QueryResponse::invalid_filter(message, serde_json::json!({}));
+    response.code = Some(code.into());
+    if args.iter().any(|arg| arg == "--json") {
+        match serde_json::to_value(response) {
+            Ok(value) => json_output(value),
+            Err(error) => read_failure(
+                "zynk query",
+                DbError::new("invalid_response", error.to_string()),
+            ),
+        }
+    } else {
+        text(1, format!("{}\n", response.to_human()))
     }
 }
 
@@ -228,11 +247,11 @@ fn json_output(value: serde_json::Value) -> Output {
     let code = if value["result"] == "ok" { 0 } else { 1 };
     text(code, format!("{}\n", value))
 }
-fn read_error_value(command: &str, error: &DbError) -> serde_json::Value {
+fn read_error_value(command: &str, error: &super::client::CallError) -> serde_json::Value {
     serde_json::json!({"result":"failed","command":command,"code":error.code,"message":error.message,"context":{},"next":"check the v4 config/service; no v3 fallback or automatic resend occurs"})
 }
-fn read_failure(command: &str, error: DbError) -> Output {
-    json_output(read_error_value(command, &error))
+fn read_failure(command: &str, error: impl Into<super::client::CallError>) -> Output {
+    json_output(read_error_value(command, &error.into()))
 }
 fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     if json
@@ -269,6 +288,32 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
                 crate::core::header::escape_metadata(string("code")),
                 crate::core::header::escape_metadata(string("message")),
                 crate::core::header::escape_metadata(string("next"))
+            ),
+        );
+    }
+    if !ok && matches!(method, Method::Status) {
+        let state = match value["running"].as_bool() {
+            Some(true) => "running, not ready",
+            Some(false) => "not running",
+            None => "not checked",
+        };
+        return text(
+            1,
+            format!(
+                "daemon: {state} [{}]\ninstance: {}\n{}\n",
+                crate::core::header::escape_metadata(string("code")),
+                crate::core::header::escape_metadata(string("instance")),
+                crate::core::header::escape_metadata(string("message")),
+            ),
+        );
+    }
+    if !ok && value["code"] == "reply_too_large" {
+        return text(
+            1,
+            format!(
+                "[reply_too_large] {}\n{}\n",
+                string("message"),
+                string("next")
             ),
         );
     }
@@ -329,13 +374,17 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
                 ),
             }
         }
-        _ => text(
-            code,
-            format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),
-        ),
+        _ => match serde_json::to_string_pretty(&value) {
+            Ok(value) => text(code, format!("{value}\n")),
+            Err(error) => read_failure(
+                method.command(),
+                DbError::new("invalid_response", error.to_string()),
+            ),
+        },
     }
 }
-fn failure(action: &Action, error: DbError) -> Output {
+fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Output {
+    let error = error.into();
     if let Action::Rpc { method, .. } = action {
         let submit = match method {
             Method::Submit(params) => Some((
@@ -350,23 +399,32 @@ fn failure(action: &Action, error: DbError) -> Output {
             _ => None,
         };
         if let Some((command, message_type, request_id)) = submit {
+            let effect = if request_id.is_some() || error.code == "delivery_unknown" {
+                "unknown"
+            } else {
+                "not_submitted"
+            };
             let mut outcome = SendOutcome::failed(
                 command,
-                new_message_id(),
+                None,
                 Party::default(),
                 Party::default(),
                 TargetResolution::Unknown,
                 message_type,
                 SendError {
-                    code: error.code.into(),
+                    context: Some(serde_json::json!({"effect":effect})),
+                    code: error.code.into_owned(),
                     message: error.message,
-                    context: Some(
-                        serde_json::json!({"effect":if error.code=="delivery_unknown"||matches!(method,Method::Reconcile {..}) {"unknown"} else {"not_submitted"}}),
-                    ),
                 },
             );
             outcome.request_id = request_id;
-            return json_output(serde_json::to_value(outcome).unwrap());
+            return match serde_json::to_value(outcome) {
+                Ok(value) => json_output(value),
+                Err(error) => read_failure(
+                    method.command(),
+                    DbError::new("invalid_response", error.to_string()),
+                ),
+            };
         }
         return read_failure(method.command(), error);
     }

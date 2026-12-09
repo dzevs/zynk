@@ -104,7 +104,10 @@ pub struct SendOutcome {
     pub result: SendResult,
     #[serde(serialize_with = "ser_command")]
     pub command: SendCommand,
-    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,7 +372,8 @@ impl SendOutcome {
         SendOutcome {
             result: SendResult::Ok,
             command,
-            message_id,
+            message_id: Some(message_id),
+            attempt_id: None,
             conversation_id: None,
             conversation_seq: None,
             body_hash: None,
@@ -397,7 +401,7 @@ impl SendOutcome {
 
     pub fn failed(
         command: SendCommand,
-        message_id: String,
+        message_id: Option<String>,
         from: Party,
         to: Party,
         target_resolution: TargetResolution,
@@ -408,6 +412,7 @@ impl SendOutcome {
             result: SendResult::Failed,
             command,
             message_id,
+            attempt_id: None,
             conversation_id: None,
             conversation_seq: None,
             body_hash: None,
@@ -469,7 +474,7 @@ impl SendOutcome {
             self.from.agent.as_deref().unwrap_or("?"),
             self.to.agent.as_deref().unwrap_or("?"),
             status,
-            self.message_id
+            self.message_id.as_deref().unwrap_or("?")
         )
     }
 }
@@ -558,7 +563,7 @@ mod tests {
     fn failed_outcome_claims_no_delivery() {
         let o = SendOutcome::failed(
             SendCommand::ZynkSend,
-            "m2".into(),
+            Some("m2".into()),
             Party::default(),
             Party::default(),
             TargetResolution::NotFound,

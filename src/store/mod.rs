@@ -295,7 +295,7 @@ mod tests {
             .fetch_one(&mut store.connection)
             .await
             .unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
     }
 
     #[tokio::test]
@@ -369,7 +369,7 @@ mod tests {
                 expected
             );
         }
-        for prefix in 0..=7 {
+        for prefix in 0..=8 {
             let temp = private_temp();
             let path = temp.path().join("messages.db");
             bootstrap(&path, &identity()).await;
@@ -389,7 +389,7 @@ mod tests {
             assert_eq!(state.0, db::DbClassification::Native, "prefix {prefix}");
             assert_eq!(
                 state.1,
-                if prefix == 7 {
+                if prefix == 8 {
                     db::MigrationState::Current
                 } else {
                     db::MigrationState::Pending
@@ -400,7 +400,7 @@ mod tests {
                 .fetch_one(&mut store.connection)
                 .await
                 .unwrap();
-            assert_eq!(versions, 7);
+            assert_eq!(versions, 8);
             store.close().await.unwrap();
         }
     }
@@ -416,6 +416,7 @@ mod tests {
             "de3fd532c3b0e82f5337dbed032d0c2d88cc9e9f17d85c20dee13e2b5d957c3c906a4ed1e93fa7514fe0369fe1767c3a",
             "44a1efebeab7787727745b26acd11b81daaab93c9d718b8d3a37a804145a1846161a794c96b7760c61a92a124175b9c9",
             "34c1b56cb0905ecd8150ecda667ce2d05ac8bf4f3b011a29b816dca3d107ceb900f53fedcbdb51c20638f645865c0502",
+            "140ac686e44a56a601405a93da80de3f83f08083bb8bf741be73bde38e3f1b61abdc2d8a5f2a83e6f7d13e6e2d051428",
         ];
         let migrator = sqlx::migrate!("migrations/zynk");
         assert_eq!(migrator.iter().count(), expected.len());
@@ -426,6 +427,81 @@ mod tests {
             assert_eq!(format!("{digest:x}"), expected);
             assert_eq!(migration.checksum.as_ref(), digest.as_slice());
         }
+    }
+
+    #[tokio::test]
+    async fn gate2_minor2_upgrade_keeps_0007_proof_rows_and_constraints() {
+        use crate::core::{endpoint::fixture_key, message::SendCommand};
+        use sqlx::migrate::Migrate;
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        bootstrap(&path, &identity()).await;
+        let mut conn = bare(&path).await;
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
+        for migration in sqlx::migrate!("migrations/zynk").iter().take(7) {
+            conn.apply("_sqlx_migrations", migration).await.unwrap();
+        }
+        let mut tx = conn.begin().await.unwrap();
+        persistence::begin_send_attempt_in_transaction(
+            &mut tx,
+            persistence::SendAttempt {
+                command: SendCommand::ZynkSend,
+                message_id: "old-message",
+                target_arg: "b",
+                from: &fixture_key("a").party(Some("pi".into())),
+                to: &fixture_key("b").party(Some("claude".into())),
+                message_type: None,
+                body: "legacy body",
+                created_at: "2026-12-09T01:00:00Z",
+                trace: None,
+                model_id: None,
+            },
+            "instance".into(),
+            "namespace".into(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO delivery_events VALUES ('old-event','old-message','failed','adapter.refused','event-origin',1,'old-time','{\"old\":true}')")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let event_sql = "SELECT id,message_id,event_type,proof_source,zynk_event_id,seq,timestamp,payload_json FROM delivery_events WHERE id='old-event'";
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            String,
+            String,
+        );
+        let before: Row = sqlx::query_as(event_sql)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let mut store = Store::open(&path, &identity()).await.unwrap();
+        let conn = &mut store.connection;
+        let after: Row = sqlx::query_as(event_sql)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='idx_delivery_events_message_seq'").fetch_one(&mut *conn).await.unwrap(), 1);
+        for (id, proof, seq, message, success) in [
+            ("new-1", "engine.refused", 2, "old-message", true),
+            ("new-2", "engine.unknown", 3, "old-message", true),
+            ("bad-1", "engine.invented", 4, "old-message", false),
+            ("bad-2", "engine.unknown", 3, "old-message", false),
+            ("bad-3", "engine.unknown", 4, "absent-parent", false),
+        ] {
+            let result = sqlx::query("INSERT INTO delivery_events (id,message_id,event_type,proof_source,seq,timestamp) VALUES (?,?,'unknown',?,?,'now')")
+                .bind(id).bind(message).bind(proof).bind(seq).execute(&mut *conn).await;
+            assert_eq!(result.is_ok(), success, "{id}: {result:?}");
+        }
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

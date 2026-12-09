@@ -25,6 +25,8 @@ struct Backend {
     resolves: std::sync::atomic::AtomicUsize,
     effect_log: Mutex<Option<PathBuf>>,
     hold_after_effect: AtomicBool,
+    lose_ack: AtomicBool,
+    resolve_override: Mutex<Option<Result<ResolvedTarget, SendError>>>,
 }
 struct Ingress {
     online: Arc<AtomicBool>,
@@ -52,6 +54,9 @@ impl LocalIngress for Ingress {
 impl LocalBackend for Backend {
     async fn resolve(&self, target: &str) -> Result<ResolvedTarget, SendError> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
+        if let Some(result) = self.resolve_override.lock().unwrap().clone() {
+            return result;
+        }
         if !self.online.load(Ordering::SeqCst) {
             return Err(error("backend_unavailable"));
         }
@@ -113,7 +118,11 @@ impl DeliveryBackend for Backend {
         if self.hold_after_effect.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        InputResult::Accepted(InputProof::fake())
+        if self.lose_ack.load(Ordering::SeqCst) {
+            InputResult::Unknown
+        } else {
+            InputResult::Accepted(InputProof::fake())
+        }
     }
 }
 fn fixture() -> (
@@ -155,6 +164,8 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
         resolves: std::sync::atomic::AtomicUsize::new(0),
         effect_log: Mutex::new(None),
         hold_after_effect: AtomicBool::new(false),
+        lose_ack: AtomicBool::new(false),
+        resolve_override: Mutex::new(None),
     });
     let ingress = Arc::new(Ingress {
         online,
@@ -174,6 +185,7 @@ fn value(output: &Output) -> serde_json::Value {
 }
 
 mod admin;
+mod gate2;
 mod process;
 mod wire;
 

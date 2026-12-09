@@ -9,15 +9,38 @@ use crate::{
     },
     store::db::DbError,
 };
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 const CALL_LIMIT: Duration = Duration::from_secs(35);
+
+#[derive(Debug)]
+pub(crate) struct CallError {
+    pub code: Cow<'static, str>,
+    pub message: String,
+    pub reached: bool,
+    reported: bool,
+}
+impl CallError {
+    fn new(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            reached: false,
+            reported: false,
+        }
+    }
+}
+impl From<DbError> for CallError {
+    fn from(error: DbError) -> Self {
+        Self::new(error.code, error.message)
+    }
+}
 
 pub(super) fn call(
     method: &mut Method,
     config: &Config,
     locations: &Locations,
-) -> Result<serde_json::Value, DbError> {
+) -> Result<serde_json::Value, CallError> {
     let path = locations
         .socket
         .as_ref()
@@ -26,7 +49,7 @@ pub(super) fn call(
         - std::mem::offset_of!(libc::sockaddr_un, sun_path);
     use std::os::unix::ffi::OsStrExt;
     if !path.is_absolute() || path.as_os_str().as_bytes().len() >= capacity {
-        return Err(DbError::new(
+        return Err(CallError::new(
             "config_invalid",
             "ZYNK_V4_SOCKET must be an absolute Unix socket path within the platform length limit",
         ));
@@ -55,8 +78,9 @@ pub(super) fn call(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| DbError::new("local_zynk_unavailable", e.to_string()))?;
+        .map_err(|e| CallError::new("client_unavailable", e.to_string()))?;
     let mut dispatched = false;
+    let mut reached = false;
     let result = runtime.block_on(async {
         tokio::time::timeout(CALL_LIMIT, async {
             let mut socket = tokio::net::UnixStream::connect(path).await.map_err(|e| {
@@ -65,9 +89,10 @@ pub(super) fn call(
                     format!("connect {}: {e}; no daemon was autostarted", path.display()),
                 )
             })?;
+            reached = true;
             let hello = exchange(&mut socket, &request(Method::Hello)).await?;
             if hello["result"] != "ok" {
-                return Err(DbError::new("protocol_mismatch", "v4 handshake refused"));
+                return Err(CallError::new("protocol_mismatch", "v4 handshake refused"));
             }
             if matches!(method,Method::Submit(params) if params.request_id.is_none()) {
                 let issued = exchange(&mut socket, &request(Method::IssueId)).await?;
@@ -77,7 +102,7 @@ pub(super) fn call(
                 let parsed =
                     RequestId::parse(id).map_err(|e| DbError::new("invalid_response", e))?;
                 if issued["request_epoch"] != parsed.epoch_hex() {
-                    return Err(DbError::new(
+                    return Err(CallError::new(
                         "invalid_response",
                         "issued ID and epoch disagree",
                     ));
@@ -94,7 +119,7 @@ pub(super) fn call(
                 .map_err(frame_error)?;
             let value = read_response(&mut socket, &request(method.clone())).await?;
             if !matches!(method, Method::Reconcile { .. }) && value["command"] != method.command() {
-                return Err(DbError::new(
+                return Err(CallError::new(
                     "invalid_response",
                     "daemon replied for a different command",
                 ));
@@ -103,32 +128,38 @@ pub(super) fn call(
         })
         .await
         .map_err(|_| {
-            DbError::new(
-                "local_zynk_unavailable",
+            CallError::new(
+                if reached {
+                    "deadline_exceeded"
+                } else {
+                    "local_zynk_unavailable"
+                },
                 "v4 call deadline exceeded; no automatic retry occurs",
             )
         })?
     });
     runtime.shutdown_timeout(TARGET_SLOT_LIMIT);
-    result.map_err(|error| {
+    result.map_err(|mut error| {
         if dispatched {
-            DbError::new(
+            error = CallError::new(
                 "delivery_unknown",
                 format!(
                     "{}; reconcile the original request ID; no input was retried",
                     error.message
                 ),
-            )
-        } else {
-            error
+            );
+        } else if reached && !error.reported && error.code == "local_zynk_unavailable" {
+            error.code = "daemon_disconnected".into();
         }
+        error.reached = reached;
+        error
     })
 }
 
 async fn exchange(
     socket: &mut tokio::net::UnixStream,
     request: &Request,
-) -> Result<serde_json::Value, DbError> {
+) -> Result<serde_json::Value, CallError> {
     let bytes = encode_json(request, MAX_REQUEST_BYTES).map_err(frame_error)?;
     exchange_frame(socket, request, &bytes).await
 }
@@ -137,7 +168,7 @@ async fn exchange_frame(
     socket: &mut tokio::net::UnixStream,
     request: &Request,
     bytes: &[u8],
-) -> Result<serde_json::Value, DbError> {
+) -> Result<serde_json::Value, CallError> {
     let value = match write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await {
         Ok(()) => read_response(socket, request).await?,
         Err(FrameError::Io(error))
@@ -156,67 +187,64 @@ async fn exchange_frame(
         Err(error) => return Err(frame_error(error)),
     };
     if value["command"] != request.method.command() {
-        return Err(DbError::new(
+        return Err(CallError::new(
             "invalid_response",
             "daemon replied for a different pre-dispatch command",
         ));
     }
     if value["result"] == "failed" {
-        let code = match value["code"].as_str() {
-            Some("overloaded") => "overloaded",
-            Some("shutting_down") => "shutting_down",
-            Some("store_unavailable") => "store_unavailable",
-            Some("random_unavailable") => "random_unavailable",
-            Some("protocol_mismatch") => "protocol_mismatch",
-            Some("invalid_request") => "invalid_request",
-            _ => "invalid_response",
-        };
-        return Err(DbError::new(
-            code,
+        let code = value["code"]
+            .as_str()
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| CallError::new("invalid_response", "v4 refusal has no error code"))?;
+        let mut error = CallError::new(
+            code.to_owned(),
             value["message"]
                 .as_str()
                 .unwrap_or("v4 pre-dispatch request refused"),
-        ));
+        );
+        error.reported = true;
+        return Err(error);
     }
     Ok(value)
 }
 async fn read_response(
     socket: &mut tokio::net::UnixStream,
     request: &Request,
-) -> Result<serde_json::Value, DbError> {
+) -> Result<serde_json::Value, CallError> {
     let bytes = read_frame_async(socket, MAX_REPLY_BYTES)
         .await
         .map_err(|error| match error {
-            FrameError::TooLarge { .. } => DbError::new("reply_too_large", error.to_string()),
+            FrameError::TooLarge { .. } => CallError::new("reply_too_large", error.to_string()),
             error => frame_error(error),
         })?;
     let response: Response = serde_json::from_slice(&bytes)
-        .map_err(|e| DbError::new("invalid_response", e.to_string()))?;
+        .map_err(|e| CallError::new("invalid_response", e.to_string()))?;
     if response.protocol != PROTOCOL
         || response.major != MAJOR
         || response.instance != request.instance
         || response.namespace != request.namespace
     {
-        return Err(DbError::new(
+        return Err(CallError::new(
             "protocol_mismatch",
             "wrong v4 protocol, instance or namespace; no method was authorized by this handshake",
         ));
     }
     if !matches!(response.data["result"].as_str(), Some("ok" | "failed")) {
-        return Err(DbError::new(
+        return Err(CallError::new(
             "invalid_response",
             "response has no complete F4 result",
         ));
     }
     Ok(response.data)
 }
-fn frame_error(error: FrameError) -> DbError {
+fn frame_error(error: FrameError) -> CallError {
     let code = match error {
         FrameError::TooLarge { .. } => "request_too_large",
         FrameError::ProtocolMismatch => "protocol_mismatch",
         _ => "local_zynk_unavailable",
     };
-    DbError::new(code, error.to_string())
+    CallError::new(code, error.to_string())
 }
 
 #[cfg(test)]
@@ -224,13 +252,49 @@ pub(crate) async fn fixture_exchange_frame(
     socket: &mut tokio::net::UnixStream,
     request: &Request,
     bytes: &[u8],
-) -> Result<serde_json::Value, DbError> {
+) -> Result<serde_json::Value, CallError> {
     exchange_frame(socket, request, bytes).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gate2_minor7_preserves_the_daemon_code_without_an_allowlist() {
+        let request = hello();
+        let mut observed = Vec::new();
+        for code in [
+            "writer_unavailable",
+            "request_too_large",
+            "future_explicit_refusal",
+        ] {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+            let mut response = response(&request);
+            response.data["code"] = code.into();
+            let (result, ()) = tokio::join!(exchange(&mut client, &request), async {
+                read_frame_async(&mut server, MAX_REQUEST_BYTES)
+                    .await
+                    .unwrap();
+                write_frame_async(
+                    &mut server,
+                    &encode_json(&response, MAX_REPLY_BYTES).unwrap(),
+                    MAX_REPLY_BYTES,
+                )
+                .await
+                .unwrap();
+            });
+            observed.push(result.unwrap_err().code);
+        }
+        assert_eq!(
+            observed,
+            [
+                "writer_unavailable",
+                "request_too_large",
+                "future_explicit_refusal"
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn overload_response_queued_before_broken_pipe_keeps_the_actual_code() {

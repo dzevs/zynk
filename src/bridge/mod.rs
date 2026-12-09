@@ -68,7 +68,7 @@ pub trait PeerClient: Send + Sync + 'static {
 #[cfg(test)]
 impl PeerReply {
     pub(crate) fn fixture(query: PeerQuery, value: &serde_json::Value) -> Self {
-        use crate::store::writer::FinalOutcome;
+        use crate::store::writer::{AttemptAudit, FinalOutcome};
         assert_eq!(value["request_id"], query.request_id);
         let status_override =
             value
@@ -86,23 +86,23 @@ impl PeerReply {
                 });
         let outcome = if value["delivery_status"] == "submitted" {
             assert_eq!(value["proof"]["proof_source"], "fake.block.event+write");
-            FinalOutcome::Submitted {
-                proof: crate::adapters::InputProof::fake(),
-                submitted_at: value["submitted_at"].as_str().unwrap().into(),
-                status_override,
-            }
+            FinalOutcome::submitted(
+                crate::adapters::InputProof::fake(),
+                value["submitted_at"].as_str().unwrap().into(),
+            )
         } else if value["error"]["code"] == "delivery_unknown" {
-            match status_override {
-                Some(status) => FinalOutcome::UnknownWithOverride(status),
-                None => FinalOutcome::Unknown,
-            }
+            FinalOutcome::unknown()
         } else {
-            FinalOutcome::Failed(crate::core::message::SendError {
+            FinalOutcome::refused(crate::core::message::SendError {
                 code: value["error"]["code"].as_str().unwrap().into(),
                 message: value["error"]["message"].as_str().unwrap().into(),
                 context: value["error"].get("context").cloned(),
             })
-        };
+        }
+        .with_audit(AttemptAudit {
+            status_override,
+            status_unavailable: value["context"]["status_unavailable"] == true,
+        });
         Self { query, outcome }
     }
 }
@@ -129,7 +129,7 @@ impl PeerMessage {
         external_parent: bool,
     ) -> Result<serde_json::Value, crate::store::db::DbError> {
         use crate::core::message::{SendError, SendOutcome, TargetResolution};
-        let outcome = SendOutcome::failed(self.command, self.message_id.clone(), self.from.clone(), self.to.clone(), TargetResolution::Resolved, self.message_type.clone(), SendError {
+        let outcome = SendOutcome::failed(self.command, Some(self.message_id.clone()), self.from.clone(), self.to.clone(), TargetResolution::Resolved, self.message_type.clone(), SendError {
             code: "delivery_unknown".into(), message: "the original peer delivery state cannot be established; input is never replayed".into(),
             context: Some(serde_json::json!({"effect":"unknown","request_id":self.request_id})),
         });

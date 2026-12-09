@@ -96,13 +96,73 @@ pub async fn read_frame_async(
     input: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
 ) -> Result<Vec<u8>, FrameError> {
-    use tokio::io::AsyncReadExt;
-    let mut header = [0; 8];
-    input.read_exact(&mut header).await?;
-    let size = decode_header(header, limit)?;
-    let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes).await?;
-    Ok(bytes)
+    FrameReader::new(limit).receive(input).await
+}
+
+pub(crate) struct FrameReader {
+    limit: usize,
+    header: [u8; 8],
+    header_read: usize,
+    bytes: Vec<u8>,
+    body_read: usize,
+}
+
+impl FrameReader {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            header: [0; 8],
+            header_read: 0,
+            bytes: Vec::new(),
+            body_read: 0,
+        }
+    }
+
+    fn body(&mut self) -> Result<&mut Vec<u8>, FrameError> {
+        if self.bytes.is_empty() {
+            self.bytes
+                .resize(decode_header(self.header, self.limit)?, 0);
+        }
+        Ok(&mut self.bytes)
+    }
+
+    pub(crate) async fn receive(
+        &mut self,
+        input: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> Result<Vec<u8>, FrameError> {
+        use tokio::io::AsyncReadExt;
+        // read (unlike read_exact) is cancel-safe. Keep the cursor across an
+        // interrupted async read so shutdown can finish one buffered frame.
+        while self.header_read < self.header.len() {
+            let count = input.read(&mut self.header[self.header_read..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            self.header_read += count;
+        }
+        loop {
+            let offset = self.body_read;
+            let bytes = self.body()?;
+            if offset == bytes.len() {
+                return Ok(std::mem::take(bytes));
+            }
+            let count = input.read(&mut bytes[offset..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            self.body_read += count;
+        }
+    }
+
+    /// The caller supplies an already nonblocking socket. WouldBlock is an
+    /// incomplete frame, not a reason to wait for the peer.
+    pub(crate) fn buffered(mut self, input: &mut impl Read) -> Result<Vec<u8>, FrameError> {
+        input.read_exact(&mut self.header[self.header_read..])?;
+        let offset = self.body_read;
+        let body = self.body()?;
+        input.read_exact(&mut body[offset..])?;
+        Ok(std::mem::take(body))
+    }
 }
 
 pub async fn write_frame_async(
@@ -126,6 +186,36 @@ pub async fn write_frame_async(
     output.write_all(bytes).await?;
     output.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    #[tokio::test]
+    async fn gate2_minor6_buffered_drain_keeps_partial_header_and_body_cursors() {
+        use tokio::io::AsyncWriteExt;
+        let encoded = b"ZYN4\0\0\0\x04body";
+        for split in [4, 10] {
+            let (mut tx, mut rx) = tokio::io::duplex(64);
+            tx.write_all(&encoded[..split]).await.unwrap();
+            let mut frame = FrameReader::new(64);
+            {
+                let read = frame.receive(&mut rx);
+                tokio::pin!(read);
+                poll_fn(|cx| {
+                    assert!(read.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            assert_eq!(frame.buffered(&mut &encoded[split..]).unwrap(), b"body");
+        }
+    }
 }
 
 pub fn write_frame(output: &mut impl Write, bytes: &[u8], limit: usize) -> Result<(), FrameError> {

@@ -166,50 +166,59 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
         .flatten()
         .copied()
         .unwrap_or(false);
-    let method = match name {
-        "thread" => Method::Thread {
-            selector: required(params, "selector")?,
-        },
-        "inbox" => Method::Inbox {
-            agent: optional(params, "agent"),
-            limit: limit(params)?,
-        },
-        "trace" => Method::Trace {
-            trace_id: valid_trace(&required(params, "trace_id")?)?,
-        },
-        "query" => return parse_query(params),
-        "zynk" => return parse_query(params.subcommand_matches("query").unwrap()),
-        "whoami" => Method::Whoami,
-        "who" => Method::Who,
-        "status" => Method::Status,
-        "request-id" => Method::IssueId,
-        "server" => match params.subcommand().unwrap() {
-            ("run", values) => {
-                return Ok(Action::ServerRun {
-                    instance: optional(values, "instance"),
+    let method =
+        match name {
+            "thread" => Method::Thread {
+                selector: required(params, "selector")?,
+            },
+            "inbox" => Method::Inbox {
+                agent: optional(params, "agent"),
+                limit: limit(params)?,
+            },
+            "trace" => Method::Trace {
+                trace_id: valid_trace(&required(params, "trace_id")?)?,
+            },
+            "query" => return parse_query(params),
+            "zynk" => {
+                return parse_query(params.subcommand_matches("query").ok_or_else(|| {
+                    UsageError::Syntax("a zynk query command is required".into())
+                })?)
+            }
+            "whoami" => Method::Whoami,
+            "who" => Method::Who,
+            "status" => Method::Status,
+            "request-id" => Method::IssueId,
+            "server" => match params.subcommand() {
+                Some(("run", values)) => {
+                    return Ok(Action::ServerRun {
+                        instance: optional(values, "instance"),
+                    })
+                }
+                Some(("stop", _)) => Method::Stop,
+                _ => return Err(UsageError::Syntax("unknown server command".into())),
+            },
+            "config" => return Ok(Action::ConfigCheck),
+            "completion" => {
+                return Ok(Action::Completion {
+                    shell: required(params, "shell")?,
                 })
             }
-            ("stop", _) => Method::Stop,
-            _ => return Err(UsageError::Syntax("unknown server command".into())),
-        },
-        "config" => return Ok(Action::ConfigCheck),
-        "completion" => {
-            return Ok(Action::Completion {
-                shell: required(params, "shell")?,
-            })
-        }
-        "db" => match params.subcommand_name().unwrap() {
-            "status" => Method::DbStatus,
-            "backup" => Method::Backup,
-            "adopt" => Method::Adopt,
-            "import" => Method::Import,
-            "backfill-embeddings" => Method::Backfill,
-            _ => return Err(UsageError::Syntax("unknown DB command".into())),
-        },
-        _ => return Err(UsageError::Syntax("unsupported command".into())),
-    };
+            "db" => match params.subcommand_name() {
+                Some("status") => Method::DbStatus,
+                Some("backup") => Method::Backup,
+                Some("adopt") => Method::Adopt,
+                Some("import") => Method::Import,
+                Some("backfill-embeddings") => Method::Backfill,
+                _ => return Err(UsageError::Syntax("unknown DB command".into())),
+            },
+            _ => return Err(UsageError::Syntax("unsupported command".into())),
+        };
     let json = if name == "db" || name == "server" {
-        params.subcommand().unwrap().1.get_flag("json")
+        params
+            .subcommand()
+            .ok_or_else(|| UsageError::Syntax(format!("{name} command is required")))?
+            .1
+            .get_flag("json")
     } else {
         json || matches!(method, Method::Who | Method::Whoami)
     };
@@ -273,7 +282,7 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
     }
     let text = params
         .get_many::<String>("text")
-        .unwrap()
+        .ok_or_else(|| UsageError::QueryEmpty("query text is empty".into()))?
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");

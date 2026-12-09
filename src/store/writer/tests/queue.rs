@@ -1,5 +1,61 @@
 use super::*;
 
+#[tokio::test]
+async fn gate2_m6_every_completion_survives_saturated_admissions() {
+    let temp = temp();
+    let path = temp.path().join("messages.db");
+    let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+    let mut records = Vec::new();
+    for _ in 0..32 {
+        let Admission::New(record) = writer.admit(Arc::new(bound(&writer))).await.unwrap() else {
+            panic!("fixture request must be new");
+        };
+        records.push((record, writer.reserve_completion().unwrap()));
+    }
+    let release = pause(&writer).await;
+    for _ in 0..QUEUE_CAPACITY {
+        let (reply, receive) = oneshot::channel();
+        assert!(writer
+            .tx
+            .try_send(Write::Admit(Arc::new(bound(&writer)), reply))
+            .is_ok());
+        drop(receive);
+    }
+    let completed: Vec<_> = records
+        .into_iter()
+        .map(|(record, reserved)| {
+            reserved.enqueue(
+                record.attempt_id,
+                FinalOutcome::engine_refused(crate::core::message::SendError {
+                    code: "agent_blocked".into(),
+                    message: "owned blocked fixture".into(),
+                    context: None,
+                }),
+            )
+        })
+        .collect();
+    release.send(()).unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+    for result in completed {
+        let outcome = result
+            .await
+            .expect("admissions cannot consume a completion slot")
+            .unwrap();
+        assert_eq!(outcome["error"]["code"], "agent_blocked");
+    }
+    let mut reader = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    let failed = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM v4_attempts WHERE state='failed' AND error_code='agent_blocked'",
+    )
+    .fetch_one(&mut reader)
+    .await
+    .unwrap();
+    assert_eq!(failed, 32);
+}
+
 async fn pause(writer: &Writer) -> oneshot::Sender<()> {
     let (entered, receive) = oneshot::channel();
     let (release, held) = oneshot::channel();
@@ -116,7 +172,7 @@ async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_de
         panic!()
     };
     let old = writer
-        .complete(record.attempt_id.clone(), FinalOutcome::Unknown)
+        .complete(record.attempt_id.clone(), FinalOutcome::unknown())
         .await
         .unwrap();
     assert!(old.get("status_override").is_none());
@@ -128,7 +184,10 @@ async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_de
     let known = writer
         .complete(
             record.attempt_id.clone(),
-            FinalOutcome::UnknownWithOverride(status.clone()),
+            FinalOutcome::unknown().with_audit(AttemptAudit {
+                status_override: Some(status.clone()),
+                ..AttemptAudit::default()
+            }),
         )
         .await
         .unwrap();
@@ -138,7 +197,13 @@ async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_de
     assert_eq!(known["status_override"]["kind"], "permission");
     assert_eq!(
         writer
-            .complete(record.attempt_id, FinalOutcome::UnknownWithOverride(status))
+            .complete(
+                record.attempt_id,
+                FinalOutcome::unknown().with_audit(AttemptAudit {
+                    status_override: Some(status),
+                    ..AttemptAudit::default()
+                })
+            )
             .await
             .unwrap(),
         known

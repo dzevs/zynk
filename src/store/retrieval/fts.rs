@@ -69,7 +69,7 @@ pub async fn bm25_search(
     };
     let limit = filters.effective_limit();
 
-    let rows = sqlx::query(BM25_SQL)
+    let mut rows = sqlx::query(BM25_SQL)
         .bind(&match_query)
         .bind(&filters.workspace)
         .bind(&filters.workspace)
@@ -89,13 +89,13 @@ pub async fn bm25_search(
         .bind(&filters.trace_id)
         .bind(&filters.trace_id)
         .bind(limit)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(classify_fts_error)?;
+        .fetch(&mut *conn);
 
-    let mut hits = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        hits.push(QueryHit {
+    let mut hits = Vec::new();
+    let mut remaining = crate::core::MAX_REPLY_BYTES;
+    while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let row = row.map_err(classify_fts_error)?;
+        let hit = QueryHit {
             message_id: row.try_get("id")?,
             conversation_id: row.try_get("conversation_id")?,
             conversation_seq: row.try_get("conversation_seq")?,
@@ -110,11 +110,17 @@ pub async fn bm25_search(
             trace_id: row.try_get::<Option<String>, _>("trace_id")?,
             score: row.try_get::<f64, _>("bm25_score")?,
             matched_modes: vec!["bm25".to_string()],
-            bm25_rank: Some((i as i64) + 1),
+            bm25_rank: Some((hits.len() as i64) + 1),
             vector_rank: None,
             snippet: row.try_get::<Option<String>, _>("snippet")?,
             delivery_status: row.try_get::<Option<String>, _>("delivery_status")?,
-        });
+        };
+        // Snippets can include large separators. Bound accumulation without
+        // truncating the body or pretending an incomplete search succeeded.
+        let bytes = crate::core::frame::encode_json(&hit, remaining)
+            .map_err(|error| DbError::new("reply_too_large", error.to_string()))?;
+        remaining -= bytes.len();
+        hits.push(hit);
     }
     Ok(hits)
 }

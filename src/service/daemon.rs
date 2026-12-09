@@ -4,21 +4,21 @@ use crate::{
     authority::LocalIngress,
     core::{
         config::Config,
-        frame::{encode_json, read_frame_async, write_frame_async, FrameError},
-        message::{new_message_id, Party, SendError, SendOutcome, TargetResolution},
-        protocol::{Method, Request, Response, MAJOR, PROTOCOL},
+        frame::{encode_json, write_frame_async, FrameError, FrameReader},
+        message::{Party, SendError, SendOutcome, TargetResolution},
+        protocol::{Method, Request, Response, SubmitParams, MAJOR, PROTOCOL},
         request_id::RequestId,
         submission::{BoundSend, Submission},
         MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
     },
     store::{
         db::DbError,
-        writer::{Writer, WriterTask},
+        writer::{RecordedRequest, Writer, WriterTask},
         StoreIdentity,
     },
 };
 use sqlx::Connection;
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{future::Future, os::fd::AsFd, path::PathBuf, sync::Arc};
 use tokio::{
     net::UnixStream,
     sync::{watch, Semaphore},
@@ -57,6 +57,37 @@ struct Failure {
     code: String,
     message: String,
     context: Option<serde_json::Value>,
+    record_ids: Option<Box<RecordIds>>,
+    effect: Option<&'static str>,
+}
+
+struct RecordIds {
+    message_id: Option<String>,
+    attempt_id: String,
+}
+
+impl Failure {
+    fn uncertain(mut self) -> Self {
+        self.effect = Some("unknown");
+        self
+    }
+
+    fn with_record(mut self, record: &RecordedRequest) -> Self {
+        self.record_ids = Some(Box::new(RecordIds {
+            message_id: record.message_id.clone(),
+            attempt_id: record.id.clone(),
+        }));
+        self.effect = Some(record.effect());
+        self
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Envelope {
+    protocol: String,
+    major: serde_json::Number,
+    instance: String,
+    namespace: String,
 }
 impl From<DbError> for Failure {
     fn from(error: DbError) -> Self {
@@ -64,6 +95,8 @@ impl From<DbError> for Failure {
             code: error.code.into(),
             message: error.message,
             context: None,
+            record_ids: None,
+            effect: None,
         }
     }
 }
@@ -73,6 +106,8 @@ impl From<SendError> for Failure {
             code: error.code,
             message: error.message,
             context: error.context,
+            record_ids: None,
+            effect: None,
         }
     }
 }
@@ -243,14 +278,20 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         stream: &mut UnixStream,
         data: serde_json::Value,
     ) -> Result<(), FrameError> {
-        let response = Response {
+        let mut response = Response {
             protocol: PROTOCOL.into(),
             major: MAJOR,
             instance: self.options.config.instance.clone(),
             namespace: self.options.socket.to_string_lossy().into_owned(),
             data,
         };
-        let bytes = encode_json(&response, MAX_REPLY_BYTES)?;
+        let bytes = match encode_json(&response, MAX_REPLY_BYTES) {
+            Err(FrameError::TooLarge { .. }) => {
+                response.data = oversized_response(&response.data);
+                encode_json(&response, MAX_REPLY_BYTES)?
+            }
+            result => result?,
+        };
         write_frame_async(stream, &bytes, MAX_REPLY_BYTES).await
     }
 
@@ -258,19 +299,79 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         let mut handshake = false;
         let mut stop = self.stop.subscribe();
         loop {
-            let bytes = tokio::select! {
+            let mut frame = FrameReader::new(MAX_REQUEST_BYTES);
+            let read = tokio::select! {
                 biased;
-                _=stop.changed()=>return Ok(()),
-                result=tokio::time::timeout(CALL_LIMIT,read_frame_async(&mut stream,MAX_REQUEST_BYTES))=>match result {
-                    Ok(Ok(bytes))=>bytes,
-                    Ok(Err(FrameError::Io(error))) if matches!(error.kind(),std::io::ErrorKind::UnexpectedEof|std::io::ErrorKind::ConnectionReset)=>return Ok(()),
-                    result=>{
-                        let code=if matches!(result,Ok(Err(FrameError::TooLarge{..}))) {"request_too_large"} else {"protocol_mismatch"};
+                result=tokio::time::timeout(CALL_LIMIT,frame.receive(&mut stream))=>Some(result),
+                _=stop.wait_for(|stopped| *stopped)=>None,
+            };
+            let bytes = match read {
+                Some(result) => match result {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(FrameError::Io(error)))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        return Ok(())
+                    }
+                    result => {
+                        let code = if matches!(result, Ok(Err(FrameError::TooLarge { .. }))) {
+                            "request_too_large"
+                        } else {
+                            "protocol_mismatch"
+                        };
                         self.respond(&mut stream,read_failure("zynk protocol",DbError::new(code,"invalid, oversized or expired v4 frame; no method was dispatched").into())).await?;
                         return Ok(());
                     }
+                },
+                None => {
+                    // Bytes may be queued before the reactor observes them.
+                    // Resume the same cursor with one nonblocking drain.
+                    let mut socket =
+                        std::os::unix::net::UnixStream::from(stream.as_fd().try_clone_to_owned()?);
+                    socket.set_nonblocking(true)?;
+                    match frame.buffered(&mut socket) {
+                        Ok(bytes) => bytes,
+                        Err(_) => return Ok(()),
+                    }
                 }
             };
+            let mismatch = || {
+                DbError::new(
+                "protocol_mismatch",
+                "wrong protocol, instance, namespace or missing v4 handshake; no method was dispatched",
+            ).into()
+            };
+            match serde_json::from_slice::<Envelope>(&bytes) {
+                Ok(header)
+                    if header.protocol == PROTOCOL
+                        && header.major.as_u64() == Some(u64::from(MAJOR))
+                        && header.instance == self.options.config.instance
+                        && header.namespace == self.options.socket.to_string_lossy() => {}
+                Ok(_) => {
+                    // A known method still gets its usual F4 envelope. Strict
+                    // parsing here is for formatting only, after refusal.
+                    let data = match serde_json::from_slice::<Request>(&bytes) {
+                        Ok(request) => failure(&request.method, mismatch()),
+                        Err(_) => read_failure("zynk protocol", mismatch()),
+                    };
+                    self.respond(&mut stream, data).await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.respond(
+                        &mut stream,
+                        read_failure(
+                            "zynk protocol",
+                            DbError::new("invalid_request", error.to_string()).into(),
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
             let request: Request = match serde_json::from_slice(&bytes) {
                 Ok(request) => request,
                 Err(error) => {
@@ -286,13 +387,39 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 }
             };
             let method = &request.method;
-            if request.protocol != PROTOCOL
-                || request.major != MAJOR
-                || request.instance != self.options.config.instance
-                || request.namespace != self.options.socket.to_string_lossy()
-                || (!handshake && !matches!(method, Method::Hello))
-            {
-                self.respond(&mut stream,failure(method,DbError::new("protocol_mismatch","wrong protocol, instance, namespace or missing v4 handshake; no method was dispatched").into())).await?;
+            if !handshake && !matches!(method, Method::Hello) {
+                self.respond(&mut stream, failure(method, mismatch()))
+                    .await?;
+                return Ok(());
+            }
+            if *stop.borrow() {
+                let _ = tokio::time::timeout(TARGET_SLOT_LIMIT, async {
+                    let mut reason = Failure::from(DbError::new(
+                        "shutting_down",
+                        "daemon stopped admission before dispatch",
+                    ));
+                    if let Method::Submit(params) = method {
+                        // No new dispatch took place, but a reused key could
+                        // still name an earlier attempt. Do not prove that
+                        // attempt or disclose its IDs on the shutdown path.
+                        if let Some(id) = params
+                            .request_id
+                            .as_deref()
+                            .and_then(|id| RequestId::parse(id).ok())
+                        {
+                            if !id.belongs_to(self.engine.writer.epoch())
+                                || !matches!(
+                                    self.engine.writer.recorded_request(id).await,
+                                    Ok(None)
+                                )
+                            {
+                                reason = reason.uncertain();
+                            }
+                        }
+                    }
+                    self.respond(&mut stream, failure(method, reason)).await
+                })
+                .await;
                 return Ok(());
             }
             if matches!(method, Method::Hello) {
@@ -338,6 +465,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 | Method::Adopt
                 | Method::Backup
                 | Method::Import
+                | Method::Submit(_)
         ) {
             self.engine.writer.ready().await?;
         }
@@ -349,7 +477,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     .issue()
                     .map_err(|error| DbError::new("random_unavailable", error))?;
                 Ok(
-                    serde_json::json!({"result":"ok","command":method.command(),"request_id":id.as_str(),"request_epoch":epoch.hex(),"next":"use this ID once; a daemon restart makes an absent ID unknown"}),
+                    serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_request_id_result","request_id":id.as_str(),"request_epoch":epoch.hex(),"next":"use this ID once; a daemon restart makes an absent ID unknown"}),
                 )
             }
             Method::Status => {
@@ -361,9 +489,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                         serde_json::json!({"available":false,"code":error.code,"message":error.message})
                     }
                 };
-                Ok(
-                    serde_json::json!({"result":if ready {"ok"}else{"failed"},"code":if ready {None}else{Some("store_unavailable")},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":if ready {"submitted means backend input acceptance, not receipt or comprehension"}else{db["next"].as_str().unwrap_or("store unavailable")},"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()}),
-                )
+                let mut status = serde_json::json!({"result":if ready {"ok"}else{"failed"},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":if ready {"submitted means backend input acceptance, not receipt or comprehension"}else{db["next"].as_str().unwrap_or("store unavailable")},"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()});
+                if !ready {
+                    status["code"] = "store_unavailable".into();
+                }
+                Ok(status)
             }
             Method::DbStatus => Ok(
                 serde_json::json!({"result":"ok","command":method.command(),"path":self.options.db,"db":self.engine.writer.status().await?,"next":"v4 store only; no v3 discovery or content import"}),
@@ -388,60 +518,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 value["next"] = "identity is live; environment hints cannot grant authority".into();
                 Ok(value)
             }
-            Method::Submit(params) => {
-                let request_id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
-                    .map_err(|message| DbError::new("invalid_request_id", message))?;
-                if params.body.is_empty() {
-                    return Err(DbError::new("invalid_params", "a message body is required").into());
-                }
-                if let Some(crate::core::message::TraceSpec::Explicit(trace)) = &params.trace {
-                    crate::core::message::validate_trace_id(trace)
-                        .map_err(|(code, message)| DbError::new(code, message))?;
-                }
-                let source = self.ingress.caller(stream, method).await?;
-                source.validate_policy()?;
-                let source = source.constrain_hints(&params.hints)?;
-                let target = self.backend.resolve(&params.target).await?;
-                #[derive(serde::Serialize)]
-                struct Preview<'a> {
-                    from: &'a Party,
-                    to: &'a Party,
-                    identity: &'a serde_json::Value,
-                    request_id: &'a str,
-                }
-                encode_json(
-                    &Preview {
-                        from: source.party(),
-                        to: target.party(),
-                        identity: source.identity(),
-                        request_id: request_id.as_str(),
-                    },
-                    MAX_REPLY_BYTES / 2,
-                )
-                .map_err(|error| {
-                    DbError::new(
-                        "reply_too_large",
-                        format!("reply metadata exceeds its pre-effect budget: {error}"),
-                    )
-                })?;
-                Ok(self
-                    .engine
-                    .submit(BoundSend {
-                        source,
-                        target,
-                        input: Submission {
-                            command: params.command,
-                            request_id,
-                            body: params.body.clone(),
-                            message_type: params.message_type.clone(),
-                            trace: params.trace.clone(),
-                            force: params.force,
-                            retry_only: false,
-                            hints: params.hints.clone(),
-                        },
-                    })
-                    .await?)
-            }
+            Method::Submit(params) => self.submit(params, method, stream).await,
             Method::Reconcile { request_id, .. } => {
                 let request_id = RequestId::parse(request_id)
                     .map_err(|error| DbError::new("invalid_request_id", error))?;
@@ -489,7 +566,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     != crate::core::embedding::EmbeddingProvider::Off
                     && !matches!(mode, crate::store::retrieval::QueryMode::Fts)
                 {
-                    Some(self.model.compute(vec![text.clone()]).await?.remove(0))
+                    self.model
+                        .compute(vec![text.clone()])
+                        .await
+                        .ok()
+                        .and_then(|vectors| vectors.into_iter().next())
                 } else {
                     None
                 };
@@ -513,6 +594,132 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
         }
     }
+
+    async fn submit(
+        &self,
+        params: &SubmitParams,
+        method: &Method,
+        stream: &UnixStream,
+    ) -> Result<serde_json::Value, Failure> {
+        let id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
+            .map_err(|message| DbError::new("invalid_request_id", message))?;
+        // Lookup before consulting the backend, but release no recorded data
+        // without the same live source proof used for explicit reconciliation.
+        let recorded = self
+            .engine
+            .writer
+            .recorded_request(id.clone())
+            .await
+            .map_err(|e| {
+                if e.code == "store_unavailable" {
+                    e.into()
+                } else {
+                    Failure::from(e).uncertain()
+                }
+            })?;
+        let current_epoch = id.belongs_to(self.engine.writer.epoch());
+        let source = async {
+            let source = self.ingress.caller(stream, method).await?;
+            source.validate_policy()?;
+            source.constrain_hints(&params.hints)
+        }
+        .await
+        .map_err(|error| {
+            let reason = Failure::from(error);
+            if recorded.is_some() || !current_epoch {
+                reason.uncertain()
+            } else {
+                reason
+            }
+        })?;
+        if recorded
+            .as_ref()
+            .is_some_and(|record| !record.is_from(&source))
+        {
+            return Err(Failure::from(request_conflict()).uncertain());
+        }
+        if recorded.is_none() && !current_epoch {
+            return Err(DbError::new(
+                "delivery_unknown",
+                "the issued ID is from a different run; input is never replayed",
+            )
+            .into());
+        }
+
+        let result: Result<_, Failure> = async {
+            if params.body.is_empty() {
+                return Err(DbError::new("invalid_params", "a message body is required").into());
+            }
+            if let Some(crate::core::message::TraceSpec::Explicit(trace)) = &params.trace {
+                crate::core::message::validate_trace_id(trace)
+                    .map_err(|(code, message)| DbError::new(code, message))?;
+            }
+            let target = self.backend.resolve(&params.target).await?;
+            let send = BoundSend {
+                source: source.clone(),
+                target,
+                input: Submission {
+                    command: params.command,
+                    request_id: id.clone(),
+                    body: params.body.clone(),
+                    message_type: params.message_type.clone(),
+                    trace: params.trace.clone(),
+                    force: params.force,
+                    retry_only: false,
+                    hints: params.hints.clone(),
+                },
+            };
+            if let Some(record) = &recorded {
+                if record.fingerprint != send.fingerprint().map_err(json_error)? {
+                    return Err(request_conflict().into());
+                }
+                return Ok(record.value.clone());
+            }
+            #[derive(serde::Serialize)]
+            struct Preview<'a> {
+                from: &'a Party,
+                to: &'a Party,
+                identity: &'a serde_json::Value,
+                request_id: &'a str,
+            }
+            encode_json(
+                &Preview {
+                    from: send.source.party(),
+                    to: send.target.party(),
+                    identity: send.source.identity(),
+                    request_id: id.as_str(),
+                },
+                MAX_REPLY_BYTES / 2,
+            )
+            .map_err(|error| {
+                DbError::new(
+                    "reply_too_large",
+                    format!("reply metadata exceeds its pre-effect budget: {error}"),
+                )
+            })?;
+            Ok(self.engine.submit(send).await?)
+        }
+        .await;
+        let Err(reason) = result else { return result };
+        // Close the race with another admission of the same key while the
+        // backend was resolving this call. The writer still compares keys
+        // again before inserting even when this read found nothing.
+        Err(match self.engine.writer.recorded_request(id).await {
+            Ok(Some(record)) if record.is_from(&source) => reason.with_record(&record),
+            Ok(None) if recorded.is_none() => reason,
+            _ => match &recorded {
+                Some(record) => reason.with_record(record),
+                None => reason.uncertain(),
+            },
+        })
+    }
+}
+
+fn request_conflict() -> DbError {
+    DbError::new(
+        "request_conflict",
+        "request ID is already bound to different immutable intent",
+    )
 }
 
 impl From<sqlx::Error> for Failure {
@@ -525,7 +732,43 @@ fn json_error(error: serde_json::Error) -> DbError {
     DbError::new("json_encode_failed", error.to_string())
 }
 fn read_failure(command: &str, error: Failure) -> serde_json::Value {
+    if error.code == "reply_too_large" {
+        return read_limit(command);
+    }
     serde_json::json!({"result":"failed","command":command,"code":error.code,"message":error.message,"context":error.context.unwrap_or_else(||serde_json::json!({})),"next":"inspect the explicit error; nothing is queued for later delivery"})
+}
+fn read_limit(command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "result":"failed","command":command,"code":"reply_too_large",
+        "message":"encoded reply exceeds the 8 MiB limit",
+        "context":{"max_reply_bytes":MAX_REPLY_BYTES},
+        "next":match command {
+            "zynk inbox" | "zynk query" => "retry with a smaller --limit or narrower filters",
+            "zynk thread" | "zynk trace" => "inspect the relevant message with a narrower inbox or query",
+            _ => "narrow the requested result",
+        },
+    })
+}
+fn oversized_response(data: &serde_json::Value) -> serde_json::Value {
+    let command = data["command"].as_str().unwrap_or("zynk protocol");
+    if matches!(command, "zynk send" | "zynk reply") {
+        // An over-budget reply is not proof of no effect.
+        let mut value = serde_json::json!({"result":"failed","command":command,
+            "error":{"code":"delivery_unknown","message":"delivery reply exceeds the 8 MiB limit",
+                "context":{"effect":"unknown","max_reply_bytes":MAX_REPLY_BYTES}},
+            "from":{},"to":{},"target_resolution":"unknown",
+            "next":"reconcile the original request ID without retyping"});
+        for field in ["request_id", "message_id", "attempt_id"] {
+            if let Some(id) = data[field]
+                .as_str()
+                .filter(|id| id.len() <= 256 && !id.is_empty())
+            {
+                value[field] = id.into();
+            }
+        }
+        return value;
+    }
+    read_limit(command)
 }
 fn failure(method: &Method, error: Failure) -> serde_json::Value {
     let (command, message_type, request_id) = match method {
@@ -545,10 +788,17 @@ fn failure(method: &Method, error: Failure) -> serde_json::Value {
     if !context.is_object() {
         context = serde_json::json!({});
     }
-    context["effect"] = if unknown { "unknown" } else { "not_submitted" }.into();
+    context["effect"] = error
+        .effect
+        .unwrap_or(if unknown { "unknown" } else { "not_submitted" })
+        .into();
+    let (message_id, attempt_id) = error
+        .record_ids
+        .map(|ids| (ids.message_id, Some(ids.attempt_id)))
+        .unwrap_or_default();
     let mut outcome = SendOutcome::failed(
         command,
-        new_message_id(),
+        message_id,
         Party::default(),
         Party::default(),
         TargetResolution::Unknown,
@@ -560,6 +810,7 @@ fn failure(method: &Method, error: Failure) -> serde_json::Value {
         },
     );
     outcome.request_id = request_id;
+    outcome.attempt_id = attempt_id;
     serde_json::to_value(outcome).unwrap_or_else(|_|serde_json::json!({"result":"failed","command":command.as_str(),"error":{"code":"delivery_unknown","message":"response serialization failed","context":{"effect":"unknown"}},"from":{},"to":{},"target_resolution":"unknown","next":"reconcile without retyping"}))
 }
 

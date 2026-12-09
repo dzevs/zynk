@@ -37,7 +37,7 @@ use crate::core::{
 };
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 
-fn request(options: &ServiceOptions, method: Method) -> Request {
+pub(super) fn request(options: &ServiceOptions, method: Method) -> Request {
     Request {
         protocol: PROTOCOL.into(),
         major: MAJOR,
@@ -46,7 +46,10 @@ fn request(options: &ServiceOptions, method: Method) -> Request {
         method,
     }
 }
-async fn exchange(stream: &mut UnixStream, request: &impl serde::Serialize) -> serde_json::Value {
+pub(super) async fn exchange(
+    stream: &mut UnixStream,
+    request: &impl serde::Serialize,
+) -> serde_json::Value {
     write_frame_async(
         stream,
         &encode_json(request, MAX_REQUEST_BYTES).unwrap(),
@@ -58,7 +61,7 @@ async fn exchange(stream: &mut UnixStream, request: &impl serde::Serialize) -> s
         .unwrap()
         .data
 }
-fn submit() -> Method {
+pub(super) fn submit() -> Method {
     Method::Submit(SubmitParams {
         command: SendCommand::ZynkSend,
         target: "host/rex/b".into(),

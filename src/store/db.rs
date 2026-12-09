@@ -1238,8 +1238,11 @@ async fn schema_matches_prefix(
                 .await?;
         let mut claimed = std::collections::HashSet::new();
         for (table, dim) in models {
-            let dim = usize::try_from(dim).ok().filter(|dim| *dim > 0);
-            if dim.is_none()
+            let Ok(dim) = usize::try_from(dim) else {
+                expected.close().await?;
+                return Ok(false);
+            };
+            if dim == 0
                 || !super::embed::vec::is_safe_identifier(&table)
                 || !claimed.insert(table.to_ascii_lowercase())
                 || base_objects
@@ -1260,7 +1263,7 @@ async fn schema_matches_prefix(
                 }
                 // Lazy indexes are native only when SQLite reproduces their
                 // complete catalog (including shadow tables) from model metadata.
-                if super::embed::vec::ensure_vec0_table(&mut expected, &table, dim.unwrap())
+                if super::embed::vec::ensure_vec0_table(&mut expected, &table, dim)
                     .await
                     .is_err()
                 {

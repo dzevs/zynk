@@ -55,7 +55,14 @@ impl ModelExecutor {
     }
 
     pub fn status(&self) -> ModelStatus {
-        let mut status = self.state.lock().unwrap().status.clone();
+        let mut status = match self.state.lock() {
+            Ok(state) => state.status.clone(),
+            Err(error) => ModelStatus {
+                stalled: true,
+                last_error: Some(model_state_error().message),
+                ..error.into_inner().status.clone()
+            },
+        };
         status.busy |= self.gate.available_permits() == 0;
         status
     }
@@ -126,7 +133,7 @@ impl ModelExecutor {
             ));
         }
         let (mut loaded, sequence) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().map_err(|_| model_state_error())?;
             if state.status.provider == "off" {
                 return Err(DbError::new(
                     "embeddings_off",
@@ -150,7 +157,7 @@ impl ModelExecutor {
                 if loaded.is_none() {
                     loaded = Some(load_model(&config)?);
                 }
-                let embedder = loaded.as_mut().unwrap();
+                let embedder = loaded.as_mut().ok_or_else(model_state_error)?;
                 let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
                 let vectors = embedder.embed(&refs).map_err(|error| {
                     let code = match error {
@@ -180,7 +187,10 @@ impl ModelExecutor {
                     "model panicked; no vectors were accepted",
                 ))
             });
-            let mut state = state.lock().unwrap();
+            let Ok(mut state) = state.lock() else {
+                let _ = reply.send(Err(model_state_error()));
+                return;
+            };
             state.loaded = loaded;
             state.status.busy = false;
             state.status.stalled = false;
@@ -200,7 +210,7 @@ impl ModelExecutor {
                 "model worker exited without a result",
             )),
             Err(_) => {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().map_err(|_| model_state_error())?;
                 if state.sequence == sequence {
                     state.status.stalled = state.status.busy;
                     state.status.last_error =
@@ -225,6 +235,13 @@ impl ModelExecutor {
         executor.deadline = deadline;
         executor
     }
+}
+
+fn model_state_error() -> DbError {
+    DbError::new(
+        "embedding_failed",
+        "model state is unavailable; restart the daemon",
+    )
 }
 
 fn load_model(config: &RetrievalConfig) -> Result<Box<dyn Embedder>, DbError> {

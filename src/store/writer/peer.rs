@@ -52,10 +52,11 @@ pub(super) async fn admit(
             .bind(&m.message_id)
             .fetch_one(&mut *tx)
             .await?;
-    let recovery = m.recovery(&record, &context.namespace, external)?;
+    let mut recovery = m.recovery(&record, &context.namespace, external)?;
     let source = anchor(&mut tx, &m.source, &m.created_at).await?;
     let target = anchor(&mut tx, &m.target, &m.created_at).await?;
     let id = new_prefixed_id("attempt");
+    recovery["attempt_id"] = id.clone().into();
     let at = now_rfc3339();
     sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'destination',?,?,?,?,?,'in_flight',?,?,?)")
         .bind(&id).bind(&m.origin_backend_host_id).bind(&m.origin_zynk_instance_id).bind(&m.request_id).bind(request.epoch_hex()).bind(fingerprint).bind(&m.message_id)
@@ -162,17 +163,38 @@ pub(super) async fn reconciliation(
     source
         .validate_policy()
         .map_err(|error| DbError::new("sender_identity_unverified", error.message))?;
-    let row=sqlx::query("SELECT id,state,source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
-        .bind(&context.identity.backend_host_id).bind(&context.identity.zynk_instance_id).bind(request_id.as_str()).fetch_optional(&mut *conn).await?
-        .ok_or_else(||DbError::new("delivery_unknown","the original request is absent; input was not replayed"))?;
-    let recorded: serde_json::Value =
-        serde_json::from_str(&row.try_get::<String, _>("source_json")?).map_err(json_error)?;
-    if recorded.get("identity") != Some(source.identity()) {
+    let record = recorded_request(conn, context, request_id)
+        .await?
+        .ok_or_else(|| {
+            DbError::new(
+                "delivery_unknown",
+                "the original request is absent; input was not replayed",
+            )
+        })?;
+    if !record.is_from(source) {
         return Err(DbError::new(
             "request_conflict",
             "request belongs to a different original identity; input was not replayed",
         ));
     }
+    Ok(Reconciliation {
+        terminal: record.effect() != "unknown",
+        id: record.id,
+        value: record.value,
+        query: record.query,
+    })
+}
+
+pub(super) async fn recorded_request(
+    conn: &mut SqliteConnection,
+    context: &WriterContext,
+    request_id: &crate::core::request_id::RequestId,
+) -> Result<Option<RecordedRequest>, DbError> {
+    let row = sqlx::query("SELECT id,message_id,state,fingerprint,source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=? AND role IN ('local','origin')")
+        .bind(&context.identity.backend_host_id).bind(&context.identity.zynk_instance_id).bind(request_id.as_str()).fetch_optional(&mut *conn).await?;
+    let Some(row) = row else { return Ok(None) };
+    let source =
+        serde_json::from_str(&row.try_get::<String, _>("source_json")?).map_err(json_error)?;
     let target: serde_json::Value =
         serde_json::from_str(&row.try_get::<String, _>("target_json")?).map_err(json_error)?;
     let value = match row.try_get::<Option<String>, _>("result_json")? {
@@ -189,13 +211,15 @@ pub(super) async fn reconciliation(
         .map(serde_json::from_value)
         .transpose()
         .map_err(json_error)?;
-    let state: String = row.try_get("state")?;
-    Ok(Reconciliation {
+    Ok(Some(RecordedRequest {
         id: row.try_get("id")?,
-        terminal: state == "submitted" || state == "failed",
+        message_id: row.try_get("message_id")?,
+        fingerprint: row.try_get("fingerprint")?,
+        state: row.try_get("state")?,
+        source,
         value,
         query,
-    })
+    }))
 }
 
 #[cfg(test)]

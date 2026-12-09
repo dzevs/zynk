@@ -57,21 +57,28 @@ async fn query_with_model(
         return QueryResponse::failed("embeddings_off", "embeddings are off; explicit vector or hybrid retrieval is unavailable",
             serde_json::json!({"provider":"off","mode":mode}), "use auto/fts, or explicitly configure fastembed and provision its model; no automatic backfill occurs");
     }
-    let vector = if !matches!(model, EmbeddingModel::Off) && !matches!(mode, QueryMode::Fts) {
-        Some(vector::knn_search(conn, model.id().unwrap(), query_vector, &filters).await)
-    } else {
-        None
+    let vector = match (model.id(), mode) {
+        (Some(model_id), mode) if !matches!(mode, QueryMode::Fts) => {
+            Some(vector::knn_search(conn, model_id, query_vector, &filters).await)
+        }
+        _ => None,
     };
     if matches!(mode, QueryMode::Vector) {
-        let mut vector = vector.unwrap();
-        if !vector.functional {
-            return QueryResponse::failed(
-                "vector_unavailable",
-                "the configured vector index is not usable",
-                serde_json::json!({"model_id":vector.model_id,"pending_jobs":vector.pending_jobs}),
-                "provision the active model and explicitly backfill, or request --mode fts",
-            );
-        }
+        let mut vector = match vector {
+            Some(vector) if vector.functional => vector,
+            missing => {
+                let mut context = serde_json::json!({"model_id":model.id()});
+                if let Some(index) = missing {
+                    context["pending_jobs"] = index.pending_jobs.into();
+                }
+                return QueryResponse::failed(
+                    "vector_unavailable",
+                    "the configured vector index is not usable",
+                    context,
+                    "provision the active model and explicitly backfill, or request --mode fts",
+                );
+            }
+        };
         vector.hits.truncate(filters.effective_limit() as usize);
         let mut response = QueryResponse::ok(
             text,
@@ -86,6 +93,14 @@ async fn query_with_model(
     }
     let hits = match fts::bm25_search(conn, text, &filters).await {
         Ok(hits) => hits,
+        Err(error) if error.code == "reply_too_large" => {
+            return QueryResponse::failed(
+                "reply_too_large",
+                "encoded query results exceed the 8 MiB limit",
+                serde_json::json!({"max_reply_bytes":crate::core::MAX_REPLY_BYTES}),
+                "retry with a smaller --limit or narrower filters",
+            );
+        }
         Err(error) => {
             let code = if error.code == "fts_query_error" {
                 "invalid_query"

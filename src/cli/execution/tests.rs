@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn gate2_minor1_unrecorded_cli_failure_omits_message_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let locations = Locations {
+        config: temp.path().join("private.toml"),
+        state: temp.path().join("state"),
+        socket: Ok(temp.path().join("not-started.sock")),
+    };
+    let result = run_with(
+        &["send".into(), "host/rex/target".into(), "body".into()],
+        &locations,
+    );
+    assert_eq!(result.code, 1);
+    let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "local_zynk_unavailable");
+    assert!(value.get("message_id").is_none());
+}
+
+#[test]
 fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discovery() {
     let strings = |args: &[&str]| args.iter().map(|s| (*s).into()).collect::<Vec<String>>();
     let output = run(&strings(&["--default-config"]));

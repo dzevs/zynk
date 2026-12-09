@@ -11,15 +11,17 @@ use crate::{
     },
     store::{
         db::DbError,
-        writer::{Admission, AttemptRecord, FinalOutcome, Writer},
+        writer::{Admission, AttemptAudit, AttemptRecord, CompletionSlot, FinalOutcome, Writer},
     },
 };
 use std::{
     collections::HashSet,
+    future::{poll_fn, Future},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
 };
 use tokio::{
-    sync::{oneshot, Semaphore},
+    sync::{oneshot, Semaphore, TryAcquireError},
     task::JoinSet,
     time::{timeout_at, Instant},
 };
@@ -37,6 +39,48 @@ struct Supervisor {
 struct Slot {
     active: Arc<Mutex<HashSet<String>>>,
     key: String,
+}
+
+#[derive(Default)]
+struct Observation {
+    effect_started: bool,
+    audit: AttemptAudit,
+}
+
+struct PendingCompletion {
+    slot: Option<CompletionSlot>,
+    attempt_id: String,
+    observed: Arc<Mutex<Observation>>,
+}
+
+impl PendingCompletion {
+    async fn finish(
+        mut self,
+        recovery: serde_json::Value,
+        outcome: FinalOutcome,
+        deadline: Instant,
+    ) -> serde_json::Value {
+        let fallback = outcome.without_persistence(recovery);
+        let Some(slot) = self.slot.take() else {
+            return fallback;
+        };
+        let completion = slot.enqueue(std::mem::take(&mut self.attempt_id), outcome);
+        match timeout_at(deadline, completion).await {
+            Ok(Ok(Ok(value))) => value,
+            _ => fallback,
+        }
+    }
+}
+
+impl Drop for PendingCompletion {
+    fn drop(&mut self) {
+        // Cancellation still hands the observation to the sole writer,
+        // without relying on a surviving client or ordinary queue capacity.
+        if let Some(slot) = self.slot.take() {
+            let outcome = interrupted(&self.observed, unavailable_before_input());
+            drop(slot.enqueue(std::mem::take(&mut self.attempt_id), outcome));
+        }
+    }
 }
 
 impl Drop for Slot {
@@ -91,6 +135,7 @@ impl<A: DeliveryBackend> Engine<A> {
             ));
         }
         let send = Arc::new(send);
+        let completion = self.writer.reserve_completion()?;
         let record = match self.writer.admit(send.clone()).await? {
             Admission::Existing(value) => return Ok(value),
             Admission::New(record) => record,
@@ -99,21 +144,38 @@ impl<A: DeliveryBackend> Engine<A> {
             Some(copy) => peers::Work::Origin(send, copy),
             None => peers::Work::Local(send),
         };
-        self.execute(work, record).await
+        self.execute(work, record, completion).await
     }
 
     async fn execute(
         &self,
         work: peers::Work,
         record: AttemptRecord,
+        completion: CompletionSlot,
     ) -> Result<serde_json::Value, DbError> {
         let send = Arc::new(work);
         let deadline = Instant::now() + TARGET_SLOT_LIMIT;
-        let permit = self.workers.clone().try_acquire_owned();
+        let observed = Arc::new(Mutex::new(Observation::default()));
+        let pending = PendingCompletion {
+            slot: Some(completion),
+            attempt_id: record.attempt_id.clone(),
+            observed: observed.clone(),
+        };
+        let permit = match self.workers.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => {
+                return Ok(pending
+                    .finish(record.recovery, shutting_down(), deadline)
+                    .await);
+            }
+            Err(TryAcquireError::NoPermits) => {
+                return Ok(pending.finish(record.recovery, busy(), deadline).await);
+            }
+        };
         let key = send.target().key().anchor_id();
         let slot = {
             let mut active = self.active.lock().map_err(|_| internal())?;
-            if permit.is_ok() && active.insert(key.clone()) {
+            if active.insert(key.clone()) {
                 Some(Slot {
                     active: self.active.clone(),
                     key,
@@ -123,21 +185,10 @@ impl<A: DeliveryBackend> Engine<A> {
             }
         };
         let Some(slot) = slot else {
-            return finish(
-                &self.writer,
-                &record,
-                FinalOutcome::Failed(SendError {
-                    code: "overloaded".into(),
-                    message: "target busy or adapter worker limit reached; retry explicitly".into(),
-                    context: Some(serde_json::json!({"target_busy":true})),
-                }),
-                deadline,
-            )
-            .await;
+            drop(permit);
+            return Ok(pending.finish(record.recovery, busy(), deadline).await);
         };
-        let permit = permit.map_err(|_| internal())?;
         let adapter = self.adapter.clone();
-        let writer = self.writer.clone();
         let text = if matches!(&*send, peers::Work::Origin(..)) {
             String::new()
         } else if is_agent_target(send.target().party()) {
@@ -155,34 +206,36 @@ impl<A: DeliveryBackend> Engine<A> {
         };
         let (reply, receive) = oneshot::channel();
         let recovery = record.recovery.clone();
-        let attempt_id = record.attempt_id.clone();
-        let observed = Arc::new(Mutex::new(None));
         let worker_observation = observed.clone();
         let peer = self.peer.clone();
         let stopped = {
             let mut supervisor = self.supervisor.lock().map_err(|_| internal())?;
             if !supervisor.accepting {
-                Some((writer, record, slot, permit))
+                Some((pending, record, slot, permit))
             } else {
                 while supervisor.jobs.try_join_next().is_some() {}
                 supervisor.jobs.spawn(async move {
                     let observed = worker_observation;
-                    let mut action = JoinSet::new();
-                    let observation = observed.clone();
-                    action.spawn(async move {
-                        deliver(adapter, send, text, observation, deadline, peer).await
-                    });
-                    let outcome = match timeout_at(deadline, action.join_next()).await {
-                        Ok(Some(Ok(outcome))) => outcome,
-                        _ => {
-                            action.abort_all();
-                            match observed.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                                Some(status) => FinalOutcome::UnknownWithOverride(status),
-                                None => FinalOutcome::Unknown,
-                            }
-                        }
+                    // Timeout drops the effect future before inspecting its
+                    // phase. A separate task could race the observation.
+                    let outcome = match timeout_at(
+                        deadline,
+                        catch_action(deliver(
+                            adapter,
+                            send,
+                            text,
+                            observed.clone(),
+                            deadline,
+                            peer,
+                        )),
+                    )
+                    .await
+                    {
+                        Ok(Ok(outcome)) => outcome,
+                        Ok(Err(_)) => interrupted(&observed, unavailable_before_input()),
+                        Err(_) => interrupted(&observed, expired()),
                     };
-                    let result = finish(&writer, &record, outcome, deadline).await;
+                    let result = pending.finish(record.recovery, outcome, deadline).await;
                     drop(slot);
                     drop(permit);
                     let _ = reply.send(result);
@@ -190,38 +243,16 @@ impl<A: DeliveryBackend> Engine<A> {
                 None
             }
         };
-        if let Some((writer, record, slot, permit)) = stopped {
+        if let Some((pending, record, slot, permit)) = stopped {
             drop(slot);
             drop(permit);
-            return finish(
-                &writer,
-                &record,
-                FinalOutcome::Failed(SendError {
-                    code: "shutting_down".into(),
-                    message: "daemon stopped admission before input".into(),
-                    context: None,
-                }),
-                deadline,
-            )
-            .await;
+            return Ok(pending
+                .finish(record.recovery, shutting_down(), deadline)
+                .await);
         }
-        match receive.await {
-            Ok(result) => result,
-            Err(_) => {
-                let mut recovery = recovery;
-                let status = observed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let outcome = match status {
-                    Some(status) => {
-                        recovery["status_override"] = serde_json::to_value(&status)
-                            .map_err(|e| DbError::new("json_encode_failed", e.to_string()))?;
-                        FinalOutcome::UnknownWithOverride(status)
-                    }
-                    None => FinalOutcome::Unknown,
-                };
-                let _ = self.writer.enqueue_completion(attempt_id, outcome);
-                Ok(recovery)
-            }
-        }
+        Ok(receive.await.unwrap_or_else(|_| {
+            interrupted(&observed, unavailable_before_input()).without_persistence(recovery)
+        }))
     }
 
     pub async fn shutdown(&self) -> Result<(), DbError> {
@@ -253,7 +284,7 @@ async fn deliver<A: DeliveryBackend>(
     adapter: Arc<A>,
     send: Arc<peers::Work>,
     text: String,
-    observed: Arc<Mutex<Option<ProgramStatus>>>,
+    observed: Arc<Mutex<Observation>>,
     deadline: Instant,
     peer: Option<Arc<dyn crate::bridge::PeerClient>>,
 ) -> FinalOutcome {
@@ -261,11 +292,11 @@ async fn deliver<A: DeliveryBackend>(
         return expired();
     }
     if let Err(error) = send.revalidate(&*adapter).await {
-        return FinalOutcome::Failed(error);
+        return FinalOutcome::engine_refused(error);
     }
     if let peers::Work::Origin(_, copy) = &*send {
         let Some(peer) = peer else {
-            return FinalOutcome::Failed(SendError {
+            return FinalOutcome::engine_refused(SendError {
                 code: "backend_host_unsupported".into(),
                 message: "no backend-host peer capability is configured".into(),
                 context: None,
@@ -273,23 +304,43 @@ async fn deliver<A: DeliveryBackend>(
         };
         let query = match copy.query() {
             Ok(query) => query,
-            Err(_) => return FinalOutcome::Unknown,
+            Err(error) => {
+                return FinalOutcome::engine_refused(SendError {
+                    code: error.code.into(),
+                    message: error.message,
+                    context: None,
+                })
+            }
         };
-        return peers::outcome(peer.deliver((**copy).clone()).await, &query);
+        let copy = (**copy).clone();
+        if !start_effect(&observed, deadline, None) {
+            return expired();
+        }
+        return peers::outcome(peer.deliver(copy).await, &query);
     }
-    let status = adapter.status(send.target()).await.ok().flatten();
+    let status = match adapter.status(send.target()).await {
+        Ok(status) => status,
+        Err(_) => {
+            observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audit
+                .status_unavailable = true;
+            None
+        }
+    };
     // A status read can yield while the owner/root changes. Check that proof
     // again rather than typing under the pre-read snapshot.
     if let Err(error) = send.revalidate(&*adapter).await {
-        return FinalOutcome::Failed(error);
+        return FinalOutcome::engine_refused(error).with_audit(audit(&observed));
     }
     if Instant::now() >= deadline {
-        return expired();
+        return expired().with_audit(audit(&observed));
     }
     let blocked = status.filter(|status| status.state == "blocked");
     if let Some(status) = &blocked {
         if !send.force() {
-            return FinalOutcome::Failed(SendError {
+            return FinalOutcome::engine_refused(SendError {
                 code: "agent_blocked".into(),
                 message: format!(
                     "{} is blocked ({}): {}; retry once the user has answered",
@@ -302,60 +353,87 @@ async fn deliver<A: DeliveryBackend>(
                 ),
             });
         }
-        *observed.lock().unwrap_or_else(|e| e.into_inner()) = blocked.clone();
     }
-    match adapter.input(send.target(), text).await {
-        InputResult::Accepted(proof) => FinalOutcome::Submitted {
-            proof,
-            submitted_at: now_rfc3339(),
-            status_override: blocked,
-        },
+    if !start_effect(&observed, deadline, blocked) {
+        return expired().with_audit(audit(&observed));
+    }
+    let outcome = match adapter.input(send.target(), text).await {
+        InputResult::Accepted(proof) => FinalOutcome::submitted(proof, now_rfc3339()),
         InputResult::Refused(error) if error.code != "delivery_unknown" => {
-            FinalOutcome::Failed(error)
+            FinalOutcome::refused(error)
         }
-        _ => match blocked {
-            Some(status) => FinalOutcome::UnknownWithOverride(status),
-            None => FinalOutcome::Unknown,
-        },
-    }
+        _ => FinalOutcome::unknown(),
+    };
+    outcome.with_audit(audit(&observed))
 }
 
 fn expired() -> FinalOutcome {
-    FinalOutcome::Failed(SendError {
+    FinalOutcome::engine_refused(SendError {
         code: "deadline_exceeded".into(),
         message: "attempt expired before input; nothing was typed".into(),
         context: None,
     })
 }
 
-async fn finish(
-    writer: &Writer,
-    record: &AttemptRecord,
-    outcome: FinalOutcome,
+fn busy() -> FinalOutcome {
+    FinalOutcome::engine_refused(SendError {
+        code: "overloaded".into(),
+        message: "target busy or adapter worker limit reached; retry explicitly".into(),
+        context: Some(serde_json::json!({"target_busy":true})),
+    })
+}
+fn shutting_down() -> FinalOutcome {
+    FinalOutcome::engine_refused(SendError {
+        code: "shutting_down".into(),
+        message: "daemon stopped admission before input".into(),
+        context: None,
+    })
+}
+fn unavailable_before_input() -> FinalOutcome {
+    FinalOutcome::engine_refused(SendError {
+        code: "engine_unavailable".into(),
+        message: "attempt was interrupted before input; nothing was typed".into(),
+        context: None,
+    })
+}
+fn interrupted(observed: &Mutex<Observation>, before_input: FinalOutcome) -> FinalOutcome {
+    let observed = observed.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = if observed.effect_started {
+        FinalOutcome::engine_unknown()
+    } else {
+        before_input
+    };
+    outcome.with_audit(observed.audit.clone())
+}
+fn audit(observed: &Mutex<Observation>) -> AttemptAudit {
+    observed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .audit
+        .clone()
+}
+fn start_effect(
+    observed: &Mutex<Observation>,
     deadline: Instant,
-) -> Result<serde_json::Value, DbError> {
-    let mut unknown = record.recovery.clone();
-    let overridden = match &outcome {
-        FinalOutcome::Submitted {
-            status_override, ..
-        } => status_override.as_ref(),
-        FinalOutcome::UnknownWithOverride(status) => Some(status),
-        _ => None,
-    };
-    if let Some(status) = overridden {
-        unknown["status_override"] = serde_json::to_value(status)
-            .map_err(|e| DbError::new("json_encode_failed", e.to_string()))?;
+    status_override: Option<ProgramStatus>,
+) -> bool {
+    let mut observed = observed.lock().unwrap_or_else(|e| e.into_inner());
+    if Instant::now() >= deadline {
+        return false;
     }
-    // Enqueue independently of the waiting caller. A dropped receiver never
-    // cancels outcome persistence or re-dispatches input.
-    let completion = match writer.enqueue_completion(record.attempt_id.clone(), outcome) {
-        Ok(completion) => completion,
-        Err(_) => return Ok(unknown),
-    };
-    match timeout_at(deadline, completion).await {
-        Ok(Ok(Ok(value))) => Ok(value),
-        _ => Ok(unknown),
-    }
+    observed.audit.status_override = status_override;
+    observed.effect_started = true;
+    true
+}
+async fn catch_action<T>(action: impl Future<Output = T>) -> std::thread::Result<T> {
+    tokio::pin!(action);
+    poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| action.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(error) => std::task::Poll::Ready(Err(error)),
+        },
+    )
+    .await
 }
 
 pub mod embedding;

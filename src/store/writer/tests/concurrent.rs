@@ -24,11 +24,7 @@ async fn writer_concurrent_local_peer_completion_index_and_backfill_share_one_or
     writer
         .complete(
             seed.attempt_id,
-            FinalOutcome::Submitted {
-                proof: crate::adapters::InputProof::fake(),
-                submitted_at: now_rfc3339(),
-                status_override: None,
-            },
+            FinalOutcome::submitted(crate::adapters::InputProof::fake(), now_rfc3339()),
         )
         .await
         .unwrap();
@@ -71,11 +67,7 @@ async fn writer_concurrent_local_peer_completion_index_and_backfill_share_one_or
                 writer
                     .complete(
                         record.attempt_id,
-                        FinalOutcome::Submitted {
-                            proof: crate::adapters::InputProof::fake(),
-                            submitted_at: now_rfc3339(),
-                            status_override: None,
-                        },
+                        FinalOutcome::submitted(crate::adapters::InputProof::fake(), now_rfc3339()),
                     )
                     .await
                     .unwrap();

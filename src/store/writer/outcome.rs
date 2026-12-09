@@ -1,0 +1,177 @@
+use super::DeliveryEventType;
+use crate::{
+    adapters::{InputProof, ProgramStatus},
+    core::message::SendError,
+};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttemptAudit {
+    pub status_unavailable: bool,
+    pub status_override: Option<ProgramStatus>,
+}
+
+impl AttemptAudit {
+    pub(super) fn apply(&self, value: &mut Value) -> bool {
+        let Some(object) = value.as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if self.status_unavailable && !object.contains_key("context") {
+            object.insert("context".into(), json!({"status_unavailable":true}));
+            changed = true;
+        }
+        if let Some(status) = &self.status_override {
+            if !object.contains_key("status_override") {
+                // The bounded audit contains only strings and options. No
+                // fallible serialization between effect and completion.
+                let mut record = serde_json::Map::new();
+                record.insert("state".into(), status.state.clone().into());
+                if let Some(kind) = &status.kind {
+                    record.insert("kind".into(), kind.clone().into());
+                }
+                if let Some(msg) = &status.msg {
+                    record.insert("msg".into(), msg.clone().into());
+                }
+                object.insert("status_override".into(), Value::Object(record));
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Engine,
+    Adapter,
+    Recovery,
+}
+
+#[derive(Clone, Debug)]
+enum Disposition {
+    Submitted(InputProof, String),
+    Failed(SendError),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct FinalOutcome {
+    disposition: Disposition,
+    source: Source,
+    pub(crate) audit: AttemptAudit,
+}
+
+impl FinalOutcome {
+    fn new(disposition: Disposition, source: Source) -> Self {
+        Self {
+            disposition,
+            source,
+            audit: AttemptAudit::default(),
+        }
+    }
+
+    pub fn submitted(proof: InputProof, submitted_at: String) -> Self {
+        Self::new(Disposition::Submitted(proof, submitted_at), Source::Adapter)
+    }
+    pub fn refused(error: SendError) -> Self {
+        Self::new(Disposition::Failed(error), Source::Adapter)
+    }
+    pub fn unknown() -> Self {
+        Self::new(Disposition::Unknown, Source::Adapter)
+    }
+    pub(crate) fn engine_refused(error: SendError) -> Self {
+        Self::new(Disposition::Failed(error), Source::Engine)
+    }
+    pub(crate) fn engine_unknown() -> Self {
+        Self::new(Disposition::Unknown, Source::Engine)
+    }
+    pub(super) fn recovery() -> Self {
+        Self::new(Disposition::Unknown, Source::Recovery)
+    }
+    pub(crate) fn with_audit(mut self, audit: AttemptAudit) -> Self {
+        self.audit = audit;
+        self
+    }
+    pub(super) fn state(&self) -> &'static str {
+        match self.disposition {
+            Disposition::Submitted(..) => "submitted",
+            Disposition::Failed(_) => "failed",
+            Disposition::Unknown => "unknown",
+        }
+    }
+    pub(super) fn event(&self) -> (DeliveryEventType, &str) {
+        match (&self.disposition, self.source) {
+            (Disposition::Submitted(proof, _), _) => {
+                (DeliveryEventType::Submitted, proof.operation())
+            }
+            (Disposition::Failed(_), Source::Adapter) => {
+                (DeliveryEventType::Failed, "adapter.refused")
+            }
+            (Disposition::Failed(_), _) => (DeliveryEventType::Failed, "engine.refused"),
+            (Disposition::Unknown, Source::Adapter) => {
+                (DeliveryEventType::Unknown, "adapter.unknown")
+            }
+            (Disposition::Unknown, Source::Engine) => {
+                (DeliveryEventType::Unknown, "engine.unknown")
+            }
+            (Disposition::Unknown, Source::Recovery) => {
+                (DeliveryEventType::Unknown, "system.recovery")
+            }
+        }
+    }
+    pub(crate) fn error_code(&self) -> Option<&str> {
+        match &self.disposition {
+            Disposition::Submitted(..) => None,
+            Disposition::Failed(error) => Some(&error.code),
+            Disposition::Unknown => Some("delivery_unknown"),
+        }
+    }
+
+    pub(super) fn render(&self, value: &mut Value) {
+        self.audit.apply(value);
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        match &self.disposition {
+            Disposition::Submitted(proof, submitted_at) => {
+                object.insert("result".into(), "ok".into());
+                object.remove("error");
+                object.insert("delivery_status".into(), "submitted".into());
+                object.insert("proof".into(), json!({"proof_source":proof.operation()}));
+                object.insert("submitted_at".into(), submitted_at.clone().into());
+                object.insert("next".into(), "delivered (submitted); agent targets receive a visible Zynk header and can reply via `zynk reply`".into());
+            }
+            Disposition::Failed(error) => {
+                let mut context = error
+                    .context
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                context.insert("effect".into(), "not_submitted".into());
+                object.insert(
+                    "error".into(),
+                    json!({"code":error.code,"message":error.message,"context":context}),
+                );
+                object.insert(
+                    "next".into(),
+                    "resolve the refusal before making an explicit new attempt".into(),
+                );
+            }
+            Disposition::Unknown => {}
+        }
+    }
+
+    pub(crate) fn without_persistence(&self, mut recovery: Value) -> Value {
+        // Definite no-effect stays definite. A submitted result is never
+        // exposed unless the writer actually committed the completion.
+        match self.disposition {
+            Disposition::Failed(_) => self.render(&mut recovery),
+            _ => {
+                self.audit.apply(&mut recovery);
+            }
+        }
+        recovery
+    }
+}

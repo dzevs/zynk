@@ -9,9 +9,9 @@ pub(super) fn outcome(
     match reply {
         Ok(reply) if reply.query == *expected => reply.outcome,
         Err(crate::bridge::PeerFailure::Refused(error)) if error.code != "delivery_unknown" => {
-            FinalOutcome::Failed(error)
+            FinalOutcome::refused(error)
         }
-        _ => FinalOutcome::Unknown,
+        _ => FinalOutcome::unknown(),
     }
 }
 
@@ -108,10 +108,12 @@ impl<A: DeliveryBackend> Engine<A> {
             ));
         }
         let copy = Arc::new(copy);
+        let completion = self.writer.reserve_completion()?;
         let record = match self.writer.import(copy.clone()).await? {
             Admission::New(record) => record,
             Admission::Existing(value) => return Ok(value),
         };
-        self.execute(Work::Destination(copy), record).await
+        self.execute(Work::Destination(copy), record, completion)
+            .await
     }
 }

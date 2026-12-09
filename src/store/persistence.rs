@@ -307,8 +307,13 @@ pub(crate) async fn append_delivery_event_in_transaction(
         DeliveryEventType::Submitted => {
             cfg!(test) && input.proof_source == "fake.block.event+write"
         }
-        DeliveryEventType::Failed => input.proof_source == "adapter.refused",
-        DeliveryEventType::Unknown => input.proof_source == "adapter.unknown",
+        DeliveryEventType::Failed => {
+            matches!(input.proof_source, "adapter.refused" | "engine.refused")
+        }
+        DeliveryEventType::Unknown => matches!(
+            input.proof_source,
+            "adapter.unknown" | "engine.unknown" | "system.recovery"
+        ),
     };
     if !valid_proof {
         return Err(DbError::new(

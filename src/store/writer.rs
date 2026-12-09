@@ -24,9 +24,12 @@ use tokio::{
 
 const QUEUE_CAPACITY: usize = 64;
 mod admin;
+mod outcome;
 pub(crate) mod peer;
 #[cfg(test)]
 use super::Store;
+pub(crate) use outcome::AttemptAudit;
+pub use outcome::FinalOutcome;
 
 struct WriterContext {
     identity: StoreIdentity,
@@ -47,18 +50,6 @@ pub struct AttemptRecord {
 pub enum Admission {
     New(AttemptRecord),
     Existing(serde_json::Value),
-}
-
-#[derive(Clone, Debug)]
-pub enum FinalOutcome {
-    Submitted {
-        proof: crate::adapters::InputProof,
-        submitted_at: String,
-        status_override: Option<crate::adapters::ProgramStatus>,
-    },
-    Failed(SendError),
-    Unknown,
-    UnknownWithOverride(crate::adapters::ProgramStatus),
 }
 
 enum Write {
@@ -92,16 +83,33 @@ enum Write {
         crate::core::request_id::RequestId,
         oneshot::Sender<Result<Reconciliation, DbError>>,
     ),
-    Complete(
-        String,
-        FinalOutcome,
-        oneshot::Sender<Result<serde_json::Value, DbError>>,
+    RecordedRequest(
+        crate::core::request_id::RequestId,
+        oneshot::Sender<Result<Option<RecordedRequest>, DbError>>,
     ),
+}
+
+type CompletionReply = oneshot::Receiver<Result<serde_json::Value, DbError>>;
+struct Completion(
+    String,
+    FinalOutcome,
+    oneshot::Sender<Result<serde_json::Value, DbError>>,
+);
+
+pub(crate) struct CompletionSlot(mpsc::OwnedPermit<Completion>);
+
+impl CompletionSlot {
+    pub fn enqueue(self, id: String, outcome: FinalOutcome) -> CompletionReply {
+        let (reply, receive) = oneshot::channel();
+        self.0.send(Completion(id, outcome, reply));
+        receive
+    }
 }
 
 #[derive(Clone)]
 pub struct Writer {
     tx: mpsc::Sender<Write>,
+    completions: mpsc::Sender<Completion>,
     epoch: Epoch,
 }
 
@@ -112,6 +120,30 @@ pub(crate) struct Reconciliation {
     pub terminal: bool,
     pub value: serde_json::Value,
     pub query: Option<crate::bridge::PeerQuery>,
+}
+
+pub(crate) struct RecordedRequest {
+    pub id: String,
+    pub message_id: Option<String>,
+    pub fingerprint: String,
+    pub value: serde_json::Value,
+    state: String,
+    source: serde_json::Value,
+    query: Option<crate::bridge::PeerQuery>,
+}
+
+impl RecordedRequest {
+    pub fn is_from(&self, source: &crate::authority::VerifiedSender) -> bool {
+        self.source.get("identity") == Some(source.identity())
+    }
+
+    pub fn effect(&self) -> &'static str {
+        match self.state.as_str() {
+            "submitted" => "submitted",
+            "failed" => "not_submitted",
+            _ => "unknown",
+        }
+    }
 }
 
 impl WriterTask {
@@ -169,6 +201,7 @@ impl Writer {
     ) -> Result<(Self, WriterTask), DbError> {
         let epoch = Epoch::random().map_err(|e| DbError::new("random_unavailable", e))?;
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
+        let (completions, mut finish) = mpsc::channel(QUEUE_CAPACITY);
         let context = WriterContext {
             identity,
             namespace,
@@ -180,7 +213,17 @@ impl Writer {
         // to one runtime. No unsafe Send wrapper or second writer is needed.
         let task = tokio::task::spawn_blocking(move || {
             super::db::block_on(async move {
-                while let Some(command) = rx.recv().await {
+                loop {
+                    let command = tokio::select! {
+                        biased;
+                        Some(Completion(id, outcome, reply)) = finish.recv() => {
+                            let result = async { complete_attempt(store.connection()?, &id, outcome).await }.await;
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        Some(command) = rx.recv() => command,
+                        else => break,
+                    };
                     match command {
                         Write::Ready(reply) => {
                             let _ = reply.send(store.ready());
@@ -279,18 +322,33 @@ impl Writer {
                             .await;
                             let _ = reply.send(result);
                         }
-                        Write::Complete(id, outcome, reply) => {
-                            let result =
-                                async { complete_attempt(store.connection()?, &id, outcome).await }
-                                    .await;
-                            let _ = reply.send(result);
+                        Write::RecordedRequest(request_id, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    peer::recorded_request(
+                                        store.connection()?,
+                                        &context,
+                                        &request_id,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
                         }
                     }
                 }
                 store.close().await
             })
         });
-        Ok((Self { tx, epoch }, WriterTask(task)))
+        Ok((
+            Self {
+                tx,
+                completions,
+                epoch,
+            },
+            WriterTask(task),
+        ))
     }
 
     pub async fn ready(&self) -> Result<(), DbError> {
@@ -367,6 +425,19 @@ impl Writer {
         })?
     }
 
+    pub(crate) async fn recorded_request(
+        &self,
+        request_id: crate::core::request_id::RequestId,
+    ) -> Result<Option<RecordedRequest>, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::RecordedRequest(request_id, reply))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "original request lookup was lost"))?
+    }
+
     pub async fn status(&self) -> Result<serde_json::Value, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -416,21 +487,26 @@ impl Writer {
         id: String,
         outcome: FinalOutcome,
     ) -> Result<serde_json::Value, DbError> {
-        self.enqueue_completion(id, outcome)?
+        let permit = self
+            .completions
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "outcome writer has stopped"))?;
+        CompletionSlot(permit)
+            .enqueue(id, outcome)
             .await
             .map_err(|_| DbError::new("writer_unavailable", "outcome completion lost"))?
     }
 
-    pub(crate) fn enqueue_completion(
-        &self,
-        id: String,
-        outcome: FinalOutcome,
-    ) -> Result<oneshot::Receiver<Result<serde_json::Value, DbError>>, DbError> {
-        let (reply, receive) = oneshot::channel();
-        self.tx
-            .try_send(Write::Complete(id, outcome, reply))
-            .map_err(queue_error)?;
-        Ok(receive)
+    pub(crate) fn reserve_completion(&self) -> Result<CompletionSlot, DbError> {
+        // A new attempt must secure its bounded completion capacity before
+        // admission; the ordinary queue can never consume that reservation.
+        self.completions
+            .clone()
+            .try_reserve_owned()
+            .map(CompletionSlot)
+            .map_err(queue_error)
     }
 }
 
@@ -486,7 +562,7 @@ pub(crate) fn unknown_outcome(
 ) -> Result<serde_json::Value, DbError> {
     let mut outcome = SendOutcome::failed(
         send.input.command,
-        record.map(|r| r.message_id.clone()).unwrap_or_default(),
+        record.map(|r| r.message_id.clone()),
         send.source.party().clone(),
         send.target.party().clone(),
         TargetResolution::Resolved,
@@ -597,6 +673,7 @@ async fn admit_new(
     }
     let peer_query = peer.as_ref().map(|copy| copy.query()).transpose()?;
     let attempt_id = new_prefixed_id("attempt");
+    recovery["attempt_id"] = attempt_id.clone().into();
     let source_anchor = anchor(&mut tx, send.source.endpoint(), at).await?;
     let target_anchor = anchor(&mut tx, send.target.key(), at).await?;
     let source = serde_json::json!({"party":send.source.party(),"identity":send.source.identity()});
@@ -627,37 +704,29 @@ async fn complete_attempt(
             .fetch_one(&mut *tx)
             .await?;
     let current: String = row.try_get("state")?;
-    if current == "submitted"
-        || current == "failed"
-        || (current == "unknown"
-            && matches!(
-                outcome,
-                FinalOutcome::Unknown | FinalOutcome::UnknownWithOverride(_)
-            ))
+    let prior = row
+        .try_get::<Option<String>, _>("result_json")?
+        .map(|stored| serde_json::from_str::<serde_json::Value>(&stored))
+        .transpose()
+        .map_err(json_error)?;
+    let state = outcome.state();
+    if current == "submitted" || current == "failed" || (current == "unknown" && state == "unknown")
     {
-        let stored: String = row.try_get("result_json")?;
-        let mut value: serde_json::Value = serde_json::from_str(&stored).map_err(json_error)?;
-        // A peer query can establish the original override observation while
-        // the effect itself stays unknown. Keep the first observation without
-        // appending a second delivery event or changing terminal states.
-        if current == "unknown" && value.get("status_override").is_none() {
-            if let FinalOutcome::UnknownWithOverride(status) = &outcome {
-                value["status_override"] = serde_json::to_value(status).map_err(json_error)?;
-                let bytes = crate::core::frame::encode_json(&value, crate::core::MAX_REPLY_BYTES)
-                    .map_err(|error| DbError::new("reply_too_large", error.to_string()))?;
-                let encoded = std::str::from_utf8(&bytes)
-                    .map_err(|error| DbError::new("json_encode_failed", error.to_string()))?;
-                sqlx::query("UPDATE v4_attempts SET result_json=?,updated_at=? WHERE id=?")
-                    .bind(encoded)
-                    .bind(now_rfc3339())
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                return Ok(value);
-            }
+        let mut value =
+            prior.ok_or_else(|| DbError::new("db_error", "completed attempt has no result"))?;
+        // Fill a missing original observation without replacing an audit or
+        // inventing a second delivery event while the effect stays unknown.
+        if current == "unknown" && outcome.audit.apply(&mut value) {
+            sqlx::query("UPDATE v4_attempts SET result_json=?,updated_at=? WHERE id=?")
+                .bind(encode_outcome(&value)?)
+                .bind(now_rfc3339())
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
         }
-        tx.rollback().await?;
         return Ok(value);
     }
     let target: serde_json::Value =
@@ -669,90 +738,41 @@ async fn complete_attempt(
     let object = value
         .as_object_mut()
         .ok_or_else(|| DbError::new("db_error", "attempt recovery envelope is not an object"))?;
-    for name in ["delivery_status", "proof", "submitted_at"] {
-        object.remove(name);
-    }
-    let status_override = match &outcome {
-        FinalOutcome::Submitted {
-            status_override, ..
-        } => status_override.as_ref(),
-        FinalOutcome::UnknownWithOverride(status) => Some(status),
-        _ => None,
-    };
-    if let Some(status) = status_override {
-        object.insert(
-            "status_override".into(),
-            serde_json::to_value(status).map_err(json_error)?,
-        );
-    }
-    let (state, code, event, proof_source) = match outcome {
-        FinalOutcome::Submitted {
-            proof,
-            submitted_at,
-            ..
-        } => {
-            object.insert("result".into(), serde_json::json!("ok"));
-            object.remove("error");
-            object.insert("delivery_status".into(), serde_json::json!("submitted"));
-            object.insert(
-                "proof".into(),
-                serde_json::json!({"proof_source":proof.operation()}),
-            );
-            object.insert("submitted_at".into(), serde_json::json!(submitted_at));
-            object.insert("next".into(),serde_json::json!("delivered (submitted); agent targets receive a visible Zynk header and can reply via `zynk reply`"));
-            (
-                "submitted",
-                None,
-                DeliveryEventType::Submitted,
-                proof.operation(),
-            )
+    object.entry("attempt_id").or_insert_with(|| id.into());
+    for field in ["status_override", "context"] {
+        if let Some(previous) = prior.as_ref().and_then(|prior| prior.get(field)) {
+            object.insert(field.into(), previous.clone());
         }
-        FinalOutcome::Failed(mut error) => {
-            if error.code == "delivery_unknown" {
-                return Err(DbError::new(
-                    "invalid_delivery_transition",
-                    "unknown is not a definite failure",
-                ));
-            }
-            let mut context = match error.context.take() {
-                Some(serde_json::Value::Object(map)) => map,
-                _ => serde_json::Map::new(),
-            };
-            context.insert("effect".into(), serde_json::json!("not_submitted"));
-            error.context = Some(serde_json::Value::Object(context));
-            object.insert("result".into(), serde_json::json!("failed"));
-            object.insert(
-                "error".into(),
-                serde_json::to_value(&error).map_err(json_error)?,
-            );
-            object.insert(
-                "next".into(),
-                serde_json::json!("resolve the refusal before making an explicit new attempt"),
-            );
-            (
-                "failed",
-                Some(error.code),
-                DeliveryEventType::Failed,
-                "adapter.refused",
-            )
-        }
-        FinalOutcome::Unknown | FinalOutcome::UnknownWithOverride(_) => (
-            "unknown",
-            Some("delivery_unknown".into()),
-            DeliveryEventType::Unknown,
-            "adapter.unknown",
-        ),
-    };
-    let encoded = serde_json::to_string(&value).map_err(json_error)?;
-    if encoded.len() > crate::core::MAX_REPLY_BYTES {
+    }
+    let code = outcome.error_code();
+    if state == "failed" && code == Some("delivery_unknown") {
         return Err(DbError::new(
-            "reply_too_large",
-            "complete outcome exceeds the reply limit",
+            "invalid_delivery_transition",
+            "unknown is not a definite failure",
         ));
     }
+    let (event, proof_source) = outcome.event();
+    outcome.render(&mut value);
+    let encoded = encode_outcome(&value)?;
     let at = now_rfc3339();
     if let Some(message_id) = row.try_get::<Option<String>, _>("message_id")? {
-        append_delivery_event_in_transaction(&mut tx,DeliveryEventInput {message_id:&message_id,event_type:event,proof_source,timestamp:&at,payload:serde_json::json!({"request_id":value.get("request_id"),"error":value.get("error"),"force":value.get("force")})}).await?;
+        let mut payload = serde_json::Map::new();
+        for field in ["request_id", "error", "force", "context", "status_override"] {
+            if let Some(observed) = value.get(field) {
+                payload.insert(field.into(), observed.clone());
+            }
+        }
+        append_delivery_event_in_transaction(
+            &mut tx,
+            DeliveryEventInput {
+                message_id: &message_id,
+                event_type: event,
+                proof_source,
+                timestamp: &at,
+                payload: serde_json::Value::Object(payload),
+            },
+        )
+        .await?;
     }
     sqlx::query(
         "UPDATE v4_attempts SET state=?,error_code=?,result_json=?,updated_at=? WHERE id=?",
@@ -768,6 +788,12 @@ async fn complete_attempt(
     Ok(value)
 }
 
+fn encode_outcome(value: &serde_json::Value) -> Result<String, DbError> {
+    let bytes = crate::core::frame::encode_json(value, crate::core::MAX_REPLY_BYTES)
+        .map_err(|error| DbError::new("reply_too_large", error.to_string()))?;
+    String::from_utf8(bytes).map_err(|error| DbError::new("json_encode_failed", error.to_string()))
+}
+
 async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError> {
     loop {
         let ids: Vec<String> = sqlx::query_scalar(
@@ -779,7 +805,7 @@ async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError>
             return Ok(());
         }
         for id in ids {
-            complete_attempt(conn, &id, FinalOutcome::Unknown).await?;
+            complete_attempt(conn, &id, FinalOutcome::recovery()).await?;
         }
     }
 }
@@ -1037,11 +1063,10 @@ mod tests {
         let result = writer
             .complete(
                 record.attempt_id.clone(),
-                FinalOutcome::Submitted {
-                    proof: crate::adapters::InputProof::fake(),
-                    submitted_at: "2026-12-09T01:00:00Z".into(),
-                    status_override: None,
-                },
+                FinalOutcome::submitted(
+                    crate::adapters::InputProof::fake(),
+                    "2026-12-09T01:00:00Z".into(),
+                ),
             )
             .await
             .expect("accepted input must commit its truthful outcome");
@@ -1054,7 +1079,7 @@ mod tests {
         };
         assert_eq!(replayed, result);
         let unchanged = writer
-            .complete(record.attempt_id, FinalOutcome::Unknown)
+            .complete(record.attempt_id, FinalOutcome::unknown())
             .await
             .unwrap();
         assert_eq!(unchanged, result);
