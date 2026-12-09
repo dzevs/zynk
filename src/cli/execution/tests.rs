@@ -20,6 +20,74 @@ fn gate2_minor1_unrecorded_cli_failure_omits_message_id() {
 }
 
 #[test]
+fn g2_delta_n1_absent_daemon_cannot_reconcile_an_earlier_attempt() {
+    let temp = TestTempDir::new();
+    let locations = Locations {
+        config: temp.path().join("private.toml"),
+        state: temp.path().join("state"),
+        socket: Ok(temp.path().join("not-started.sock")),
+    };
+    let id = crate::core::request_id::Epoch::random()
+        .unwrap()
+        .issue()
+        .unwrap();
+    for command in ["send", "reply"] {
+        let result = run_with(
+            &[command, "--retry-request", id.as_str()].map(str::to_owned),
+            &locations,
+        );
+        let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(result.code, 1);
+        assert_eq!(value["request_id"], id.as_str());
+        assert_eq!(value["error"]["code"], "local_zynk_unavailable");
+        assert_eq!(
+            value["error"]["context"]["effect"], "unknown",
+            "an unavailable daemon did not reconcile anything"
+        );
+    }
+}
+
+#[test]
+fn g2_delta_n1_absent_daemon_distinguishes_explicit_id_from_new_send() {
+    let temp = TestTempDir::new();
+    let locations = Locations {
+        config: temp.path().join("private.toml"),
+        state: temp.path().join("state"),
+        socket: Ok(temp.path().join("not-started.sock")),
+    };
+    let id = crate::core::request_id::Epoch::random()
+        .unwrap()
+        .issue()
+        .unwrap();
+    for command in ["send", "reply"] {
+        for explicit in [true, false] {
+            let mut args = vec![command, "host/rex/target"];
+            if explicit {
+                args.extend(["--request-id", id.as_str()]);
+            }
+            args.extend(["--", "owned body"]);
+            let result = run_with(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                &locations,
+            );
+            let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+            assert_eq!(result.code, 1);
+            assert_eq!(
+                value["request_id"].as_str(),
+                explicit.then_some(id.as_str())
+            );
+            assert_eq!(value["error"]["code"], "local_zynk_unavailable");
+            assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+            assert_eq!(
+                value["error"]["context"]["earlier_attempt_unverified"].as_bool(),
+                explicit.then_some(true),
+                "a caller-supplied ID may name an earlier attempt"
+            );
+        }
+    }
+}
+
+#[test]
 fn m2_mach_approval_refusal_explains_known_no_dispatch_without_asserting_earlier_outcome() {
     let id = crate::core::request_id::Epoch::random()
         .unwrap()
@@ -82,12 +150,20 @@ fn g2_m5_mach_pre_dispatch_overload_with_issued_id_is_not_submitted() {
     let action = crate::cli::parse(&args).unwrap();
     let value =
         serde_json::json!({"command":"zynk protocol","result":"failed","code":"overloaded"});
-    let error = super::super::client::mach_overload(&value).unwrap();
-    let result = failure(&action, error);
-    let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
-    assert_eq!(value["request_id"], id.as_str());
-    assert_eq!(value["error"]["code"], "overloaded");
-    assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+    for just_issued in [false, true] {
+        let mut error = super::super::client::mach_overload(&value).unwrap();
+        // The client can populate Submit's ID before Mach sends its request.
+        error.issued_request_id = just_issued;
+        let result = failure(&action, error);
+        let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(value["request_id"], id.as_str());
+        assert_eq!(value["error"]["code"], "overloaded");
+        assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+        assert_eq!(
+            value["error"]["context"]["earlier_attempt_unverified"].as_bool(),
+            (!just_issued).then_some(true)
+        );
+    }
 }
 
 #[test]

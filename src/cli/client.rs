@@ -19,6 +19,7 @@ pub(crate) struct CallError {
     pub message: String,
     pub reached: bool,
     pub dispatched: bool,
+    pub issued_request_id: bool,
     pub approval_transport: Option<&'static str>,
     reported: bool,
 }
@@ -29,6 +30,7 @@ impl CallError {
             message: message.into(),
             reached: false,
             dispatched: false,
+            issued_request_id: false,
             approval_transport: None,
             reported: false,
         }
@@ -85,6 +87,7 @@ pub(super) fn call(
         .map_err(|e| CallError::new("client_unavailable", e.to_string()))?;
     let mut dispatched = false;
     let mut reached = false;
+    let mut issued_request_id = false;
     let result = runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + CALL_LIMIT;
         tokio::time::timeout_at(deadline, async {
@@ -130,6 +133,7 @@ pub(super) fn call(
                 }
                 if let Method::Submit(params) = method {
                     params.request_id = Some(id.into());
+                    issued_request_id = true;
                 }
             }
             let encoded =
@@ -206,6 +210,7 @@ pub(super) fn call(
         }
         error.reached = reached;
         error.dispatched = dispatched;
+        error.issued_request_id = issued_request_id;
         error
     })
 }

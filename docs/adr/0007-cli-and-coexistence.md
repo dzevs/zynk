@@ -57,8 +57,9 @@ Multi-file edits report any partial state; failures clean up only empty
 directories created by that operation. Uninstall removes an empty managed
 skill directory and does not leave an empty managed SessionStart array.
 Unix permission denial reports an approval/permissions hint without
-claiming the daemon is absent. Invalid non-UTF-8 profile paths fail with
-complete F4 and cannot panic in status rendering.
+claiming the daemon is absent. Invalid profile paths produce an integration
+diagnostic without changing the daemon's status or exit code. Invalid
+non-UTF-8 backup state paths refuse before integration edits.
 
 `integration uninstall AGENT` removes only assets that still match their
 expected bytes or exact group, refuses if another group's trust position would
@@ -74,7 +75,10 @@ existing DB with db_identity_mismatch, never silently relabels history.
 CLI is a client, never a DB writer. Missing local service gives one complete
 nonzero local_zynk_unavailable failure, no input and no possible ledger row.
 Pre-input failures are not_submitted; possible input without conclusive outcome
-is delivery_unknown. A retry reconciles the same ID without retyping. Explicit
+is delivery_unknown. A retry reconciles the same ID without retyping; if the
+client cannot obtain the recorded result, its effect is still unknown. For a
+pre-dispatch submit with an explicit ID, not_submitted describes only this call
+and `earlier_attempt_unverified` marks the unverified earlier outcome. Explicit
 force bypasses only positive blocked, not proof, generation or limits.
 
 V4 uses zynk-v4 config/state/runtime names and only ZYNK_V4_* selectors. Ignore

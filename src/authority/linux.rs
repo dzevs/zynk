@@ -264,3 +264,75 @@ async fn g2_b1_accepted_connection_never_adopts_a_different_process_birth() {
     assert!(peer.current_with(|_| None).is_none());
     assert_eq!(peer.current(), Some(initial));
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn g2_delta_t1_pidfd_refuses_exited_connector_even_while_socket_survives() {
+    use std::{
+        mem::{offset_of, zeroed},
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let temp = crate::test_support::TestTempDir::new();
+    let path = temp.path().join("peer.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "{}", io::Error::last_os_error());
+    let client = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut address: libc::sockaddr_un = unsafe { zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path = path.as_os_str().as_bytes();
+    assert!(path.len() < address.sun_path.len());
+    for (to, &from) in address.sun_path.iter_mut().zip(path) {
+        *to = from as libc::c_char;
+    }
+    let size = (offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
+    let mut child = unsafe {
+        // Only the child connects; the parent retains the same open socket.
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .pre_exec(move || {
+                if libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), size) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            })
+            .spawn()
+    }
+    .unwrap();
+    let captured = async {
+        let (accepted, _) = listener.accept().await?;
+        Ok::<_, io::Error>((PinnedPeer::capture(&accepted)?, accepted))
+    };
+    let pinned = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        captured
+            .await
+            .map(|(peer, stream)| (peer.current(), peer, stream))
+    })
+    .await;
+    let pid = child.id();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let (initial, peer, accepted) = pinned.unwrap().unwrap();
+    let initial = initial.expect("owned live connector pinned at accept");
+    assert_eq!(initial.principal.pid, pid);
+    let mut client = std::os::unix::net::UnixStream::from(client);
+    std::io::Write::write_all(&mut client, b"x").unwrap();
+    let mut byte = [0];
+    use tokio::io::AsyncReadExt;
+    let mut accepted = accepted;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        accepted.read_exact(&mut byte),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(byte, *b"x");
+    assert!(
+        peer.current_with(|_| Some(initial)).is_none(),
+        "dead connector's pidfd must veto a matching numeric observation"
+    );
+}

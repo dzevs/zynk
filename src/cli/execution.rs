@@ -346,16 +346,6 @@ fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations
             human
         }
         Err(error) => {
-            // Paths from an invalid profile cannot be encoded as JSON. Do
-            // not let integration decoration turn status into a panic.
-            if error.code == "integration_conflict" {
-                let mut failure = read_error_value("zynk status", &error.into());
-                if let Some(running) = value.get("running") {
-                    failure["running"] = running.clone();
-                }
-                failure["ready"] = false.into();
-                return render(&Method::Status, failure, json);
-            }
             let human = (!json).then(|| {
                 format!(
                     "integrations: {}\n",
@@ -519,20 +509,25 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
             _ => None,
         };
         if let Some((command, message_type, request_id)) = submit {
+            let reconciliation = matches!(method, Method::Reconcile { .. });
+            let earlier_unverified = !reconciliation
+                && !error.dispatched
+                && !error.issued_request_id
+                && request_id.is_some();
             let approval = error.code == "authority_approval_required";
-            let effect = if error.dispatched || error.code == "delivery_unknown" {
+            let effect = if reconciliation || error.dispatched || error.code == "delivery_unknown" {
                 "unknown"
             } else {
                 "not_submitted"
             };
             let mut context = serde_json::json!({"effect":effect});
+            if earlier_unverified {
+                context["earlier_attempt_unverified"] = true.into();
+            }
             let transport = error.approval_transport.unwrap_or("darwin_mach");
             if approval {
                 context["approval_required"] = true.into();
                 context["transport"] = transport.into();
-                if request_id.is_some() {
-                    context["earlier_attempt_unverified"] = true.into();
-                }
             }
             let mut outcome = SendOutcome::failed(
                 command,
@@ -550,6 +545,16 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
             outcome.request_id = request_id;
             if approval {
                 outcome.next = approval_hint(transport).into();
+            }
+            if reconciliation || earlier_unverified {
+                let reconcile =
+                    "Reconcile the original request ID before making an explicit new attempt.";
+                if approval {
+                    outcome.next.push_str(". ");
+                    outcome.next.push_str(reconcile);
+                } else {
+                    outcome.next = reconcile.into();
+                }
             }
             return match serde_json::to_value(outcome) {
                 Ok(value) => json_output(value),

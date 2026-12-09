@@ -95,6 +95,13 @@ async fn g2_m2_multiline_native_paste_requires_bracketed_mode() {
                     && !effect.has_written(),
                 "multiline mode-off paste reached the native input path"
             );
+            assert!(
+                result
+                    .unwrap_err()
+                    .message
+                    .contains("target program must enable bracketed paste"),
+                "mode-off advice must apply to rendered agent headers"
+            );
             rex.destroy(&route).await;
             let route = rex
                 .new_terminal(

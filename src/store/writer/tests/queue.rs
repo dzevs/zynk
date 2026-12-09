@@ -339,11 +339,11 @@ async fn writer_unknown_reconciliation_keeps_the_pre_input_audit_without_another
         msg: Some("the receiver observed this before input".into()),
     };
     writer
-        .persist_force_status(&record.attempt_id, status.clone())
+        .persist_force_status(&record.attempt_id, status.clone(), Default::default())
         .await
         .unwrap();
     assert!(writer
-        .persist_force_status(&record.attempt_id, status.clone())
+        .persist_force_status(&record.attempt_id, status.clone(), Default::default())
         .await
         .is_err());
     let known = writer
@@ -355,7 +355,7 @@ async fn writer_unknown_reconciliation_keeps_the_pre_input_audit_without_another
     assert_eq!(known["status_override"]["state"], "blocked");
     assert_eq!(known["status_override"]["kind"], "permission");
     assert!(writer
-        .persist_force_status(&record.attempt_id, status.clone())
+        .persist_force_status(&record.attempt_id, status.clone(), Default::default())
         .await
         .is_err());
     assert_eq!(

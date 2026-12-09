@@ -16,7 +16,10 @@ use crate::core::{
     submission::BoundSend,
 };
 use sqlx::{Connection, Row, SqliteConnection};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -122,6 +125,7 @@ enum Write {
     ForceAudit(
         String,
         crate::adapters::ProgramStatus,
+        Arc<OnceLock<crate::adapters::ProgramStatus>>,
         oneshot::Sender<Result<(), DbError>>,
     ),
     ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
@@ -207,6 +211,8 @@ pub struct Writer {
     epoch: Epoch,
     #[cfg(test)]
     admission_barrier: AdmissionBarrier,
+    #[cfg(test)]
+    force_ack_barrier: AdmissionBarrier,
 }
 
 pub struct WriterTask(JoinHandle<Result<(), DbError>>);
@@ -268,6 +274,19 @@ impl WriterTask {
 
 impl Writer {
     #[cfg(test)]
+    pub(crate) fn fixture_hold_force_ack(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (committed, observed) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        assert!(self
+            .force_ack_barrier
+            .lock()
+            .unwrap()
+            .replace((committed, held))
+            .is_none());
+        (observed, release)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn fixture_sql(&self, sql: &'static str) -> Result<(), DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -324,6 +343,10 @@ impl Writer {
         let (embedding_completion, mut finish_embedding) = mpsc::channel(1);
         #[cfg(test)]
         let admission_barrier = AdmissionBarrier::default();
+        #[cfg(test)]
+        let force_ack_barrier = AdmissionBarrier::default();
+        #[cfg(test)]
+        let actor_force_ack_barrier = force_ack_barrier.clone();
         let context = WriterContext {
             identity: identity.clone(),
             namespace,
@@ -377,18 +400,30 @@ impl Writer {
                             let result = store.status().await;
                             let _ = reply.send(result);
                         }
-                        Write::ForceAudit(id, status, reply) => {
+                        Write::ForceAudit(id, status, committed, reply) => {
                             if !reply.is_closed() {
                                 let result = async {
                                     super::force_audit::persist(
                                         store.connection()?,
                                         &id,
                                         &context.epoch.hex(),
-                                        status,
+                                        &status,
+                                        || reply.is_closed() || committed.get().is_some(),
                                     )
-                                    .await
+                                    .await?;
+                                    // Publish even if the attempt stops waiting for its ACK.
+                                    let _ = committed.set(status);
+                                    Ok(())
                                 }
                                 .await;
+                                #[cfg(test)]
+                                if result.is_ok() {
+                                    let barrier = actor_force_ack_barrier.lock().unwrap().take();
+                                    if let Some((committed, release)) = barrier {
+                                        let _ = committed.send(());
+                                        let _ = release.await;
+                                    }
+                                }
                                 let _ = reply.send(result);
                             }
                         }
@@ -527,6 +562,8 @@ impl Writer {
                 epoch,
                 #[cfg(test)]
                 admission_barrier,
+                #[cfg(test)]
+                force_ack_barrier,
             },
             WriterTask(task),
             identity,
@@ -565,10 +602,16 @@ impl Writer {
         &self,
         attempt: &str,
         status: crate::adapters::ProgramStatus,
+        committed: Arc<OnceLock<crate::adapters::ProgramStatus>>,
     ) -> Result<(), DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .try_send(Write::ForceAudit(attempt.to_owned(), status, reply))
+            .try_send(Write::ForceAudit(
+                attempt.to_owned(),
+                status,
+                committed,
+                reply,
+            ))
             .map_err(queue_error)?;
         receive.await.map_err(|_| {
             DbError::new(
@@ -1446,7 +1489,7 @@ mod tests {
             panic!()
         };
         assert!(writer
-            .persist_force_status(&other.attempt_id, status.clone())
+            .persist_force_status(&other.attempt_id, status.clone(), Default::default())
             .await
             .is_err());
         let mut forced = bound(&writer);
@@ -1466,7 +1509,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .persist_force_status(&record.attempt_id, status.clone())
+            .persist_force_status(&record.attempt_id, status.clone(), Default::default())
             .await
             .unwrap();
         assert!(writer
@@ -1475,7 +1518,8 @@ mod tests {
                 ProgramStatus {
                     msg: Some("changed".into()),
                     ..status.clone()
-                }
+                },
+                Default::default(),
             )
             .await
             .is_err());
@@ -1538,7 +1582,7 @@ mod tests {
         assert_eq!(retry.value["error"]["code"], "delivery_unknown");
         assert_eq!(retry.value["status_override"], projected);
         assert!(writer
-            .persist_force_status(&record.attempt_id, status)
+            .persist_force_status(&record.attempt_id, status, Default::default())
             .await
             .is_err());
         drop(writer);

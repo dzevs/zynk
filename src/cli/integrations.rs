@@ -312,6 +312,11 @@ impl<'a> Assets<'a> {
             Action::Uninstall { agent } => (agent, false, true),
             Action::Status { .. } => return Err(conflict("status does not edit integrations")),
         };
+        if self.locations.state.to_str().is_none() {
+            return Err(conflict(
+                "ZYNK_V4_STATE or XDG_STATE_HOME must resolve to a UTF-8 path before editing integrations",
+            ));
+        }
         let path = self.skill(agent);
         let file = files::read(&path)?;
         let skill = self.skill_state(file.as_ref());

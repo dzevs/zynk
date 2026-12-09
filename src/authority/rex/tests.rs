@@ -23,8 +23,11 @@ struct Facts {
     routes: Vec<Route>,
     snapshots: Vec<Snapshot>,
     unproven_root: Option<u32>,
+    inventory_reads: usize,
     inventory_failures: usize,
     pause_inventory: Option<(Arc<Notify>, Arc<Notify>)>,
+    status_failures: usize,
+    pause_after_status_error: Option<(Arc<Notify>, Arc<Notify>)>,
     next_server: Option<LiveServer>,
     statuses: VecDeque<Value>,
     resumes: VecDeque<Value>,
@@ -78,6 +81,7 @@ impl Observations for Fake {
     async fn inventory(&self, _: Instant) -> Result<(LiveServer, Catalog), SendError> {
         let (server, catalog, pause) = {
             let mut facts = self.0.lock().unwrap();
+            facts.inventory_reads += 1;
             if facts.inventory_failures > 0 {
                 facts.inventory_failures -= 1;
                 return Err(unverified());
@@ -108,7 +112,13 @@ impl Observations for Fake {
         }
     }
     async fn program_status(&self, _: &Route, _: Instant) -> Result<Value, SendError> {
-        Ok(value(&mut self.0.lock().unwrap().statuses))
+        let mut facts = self.0.lock().unwrap();
+        if facts.status_failures > 0 {
+            facts.status_failures -= 1;
+            facts.pause_inventory = facts.pause_after_status_error.take();
+            return Err(unverified());
+        }
+        Ok(value(&mut facts.statuses))
     }
     async fn resume_records(&self, _: &Route, _: Instant) -> Result<Value, SendError> {
         Ok(value(&mut self.0.lock().unwrap().resumes))
@@ -162,8 +172,11 @@ impl IngressState<Fake> {
                 }],
                 snapshots: vec![server, root, owner, caller],
                 unproven_root: None,
+                inventory_reads: 0,
                 inventory_failures: 0,
                 pause_inventory: None,
+                status_failures: 0,
+                pause_after_status_error: None,
                 next_server: None,
                 statuses,
                 resumes,
@@ -266,6 +279,56 @@ async fn g2_m3_unconfirmed_binding_is_suspended_and_retry_failure_revokes_it() {
     service.reconcile_bindings(RexChange::Inventory).await;
     assert!(!witness.current());
     assert!(service.admit(&send()).await.is_err());
+}
+
+#[tokio::test]
+async fn g2_delta_t2_positive_change_revokes_without_another_sweep() {
+    let service = IngressState::fixture(Some("codex"));
+    service.start().await;
+    let reads_before = service.backend.0.lock().unwrap().inventory_reads;
+    service.edit(|s| s.statuses = VecDeque::from([json!({"records":[]})]));
+    service.reconcile_bindings(RexChange::Inventory).await;
+    assert_eq!(
+        service.backend.0.lock().unwrap().inventory_reads,
+        reads_before + 1,
+        "positive change must revoke on the first sweep"
+    );
+    assert!(
+        service.bindings.active(None).is_empty(),
+        "a revoked witness must not remain suspended for retry"
+    );
+}
+
+#[tokio::test]
+async fn g2_delta_t2_per_binding_read_failure_suspends_then_restores_or_revokes() {
+    for failures in [1, 3] {
+        let service = Arc::new(IngressState::fixture(Some("codex")));
+        service.start().await;
+        let witness = service.bindings.active(None).pop().unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        service.edit(|s| {
+            s.status_failures = failures;
+            s.pause_after_status_error = Some((entered.clone(), release.clone()));
+        });
+        let reconcile = tokio::spawn({
+            let service = service.clone();
+            async move { service.reconcile_bindings(RexChange::Inventory).await }
+        });
+        let retry = tokio::time::timeout(Duration::from_secs(2), entered.notified()).await;
+        let suspended = !witness.current() && service.bindings.active(None).len() == 1;
+        release.notify_one();
+        reconcile.await.unwrap();
+        assert!(
+            retry.is_ok() && suspended,
+            "a per-binding read failure must suspend before retry"
+        );
+        assert_eq!(witness.current(), failures == 1);
+        assert_eq!(
+            service.bindings.active(None).len(),
+            usize::from(failures == 1)
+        );
+    }
 }
 
 #[tokio::test]

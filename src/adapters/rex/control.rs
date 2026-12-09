@@ -530,7 +530,10 @@ impl FencedInput for Attempt<'_> {
         self.control.validate(self.target, None, None).await?;
         let modes = self.control.block(&self.target.route, "modes").await?;
         if !wire::paste_mode(&modes)? && text.contains(['\n', '\r']) {
-            return Err(target_error("target_bracketed_paste_required", "Rex bracketed paste is disabled; use a single-line message (including any header) or enable bracketed paste in the target program"));
+            return Err(target_error(
+                "target_bracketed_paste_required",
+                "the target program must enable bracketed paste before receiving this message",
+            ));
         }
         self.control
             .event(

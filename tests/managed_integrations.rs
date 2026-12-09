@@ -2,8 +2,9 @@ use serde_json::{json, Value};
 use std::{
     fs,
     os::unix::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{symlink, PermissionsExt},
+        net::UnixListener,
     },
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -215,22 +216,126 @@ fn g2_m11_partial_install_discloses_the_committed_hook_and_preserves_the_failed_
     f.ok(&["integration", "uninstall", "codex"]);
 }
 
+fn non_utf8_path(f: &Fixture) -> std::ffi::OsString {
+    let mut bytes = f.path("").as_os_str().as_bytes().to_vec();
+    bytes.extend_from_slice(b"/\xff");
+    std::ffi::OsString::from_vec(bytes)
+}
+
 #[test]
 fn g2_m12_non_utf8_home_returns_complete_status_error() {
     let f = Fixture::new();
-    use std::os::unix::ffi::OsStrExt;
-    let mut bytes = f.path("").as_os_str().as_bytes().to_vec();
-    bytes.extend_from_slice(b"/\xff");
     let result = f
         .command()
-        .env("HOME", std::ffi::OsString::from_vec(bytes))
+        .env("HOME", non_utf8_path(&f))
         .args(["status", "--json"])
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(1), "non-UTF-8 home panicked");
     let value: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(value["result"], "failed");
-    assert_eq!(value["code"], "integration_conflict");
+    assert_eq!(value["code"], "local_zynk_unavailable");
+    assert_eq!(value["integration_error"]["code"], "integration_conflict");
+}
+
+#[test]
+fn g2_delta_n3_bad_agent_profiles_do_not_hide_running_ready_status() {
+    use zynk::core::{
+        frame::{read_frame, write_frame},
+        protocol::{Method, Request, Response, MAJOR, PROTOCOL},
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    };
+    let f = Fixture::new();
+    let path = f.path("v4/api.sock");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
+    let profiles = [
+        ("HOME", None),
+        ("HOME", Some("relative".into())),
+        ("CODEX_HOME", Some(non_utf8_path(&f))),
+        ("CLAUDE_CONFIG_DIR", Some("relative".into())),
+        ("PI_CODING_AGENT_DIR", Some(non_utf8_path(&f))),
+    ];
+    let n = profiles.len();
+    let fixture = std::thread::spawn(move || {
+        for _ in 0..n {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for outcome in [
+                json!({"result":"ok","command":"zynk protocol"}),
+                json!({"result":"ok","command":"zynk status","running":true,"ready":true,"instance":"default"}),
+            ] {
+                let request: Request =
+                    serde_json::from_slice(&read_frame(&mut stream, MAX_REQUEST_BYTES).unwrap())
+                        .unwrap();
+                assert!(matches!(request.method, Method::Hello | Method::Status));
+                let reply = Response {
+                    protocol: PROTOCOL.into(),
+                    major: MAJOR,
+                    namespace: request.namespace,
+                    instance: request.instance,
+                    data: outcome,
+                };
+                let reply = serde_json::to_vec(&reply).unwrap();
+                write_frame(&mut stream, &reply, MAX_REPLY_BYTES).unwrap();
+            }
+        }
+    });
+    let results = profiles.map(|(key, path)| {
+        let mut command = f.command();
+        if let Some(path) = path {
+            command.env(key, path);
+        } else {
+            command.env_remove(key);
+        }
+        command.args(["status", "--json"]).output().unwrap()
+    });
+    fixture.join().unwrap();
+    for result in results {
+        let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "invalid profile hid healthy daemon status: {value}"
+        );
+        assert_eq!(value["result"], "ok");
+        assert_eq!(value["running"], true);
+        assert_eq!(value["ready"], true);
+        assert_eq!(value["integration_error"]["code"], "integration_conflict");
+    }
+}
+
+#[test]
+fn g2_delta_n4_invalid_state_path_refuses_before_any_integration_write() {
+    let f = Fixture::new();
+    let path = ".codex/hooks.json";
+    let before = b"{\"hooks\":{\"SessionStart\":[]},\"unrelated\":42}";
+    f.write(path, before);
+    for key in ["ZYNK_V4_STATE", "XDG_STATE_HOME"] {
+        let output = f
+            .command()
+            .env_remove("ZYNK_V4_STATE")
+            .env(key, non_utf8_path(&f))
+            .args(["integration", "install", "codex"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            fs::read(f.path(path)).unwrap(),
+            before,
+            "invalid state path changed hooks.json before refusing"
+        );
+        assert!(!f.path(".agents").exists());
+        assert_eq!(output.status.code(), Some(1));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["result"], "failed");
+        assert_eq!(value["command"], "zynk integration install");
+        assert_eq!(
+            value["code"], "integration_conflict",
+            "invalid state path needs a typed refusal"
+        );
+    }
 }
 
 #[test]

@@ -663,6 +663,49 @@ async fn g2_m7_forced_status_is_committed_before_input_and_reconciles_consistent
 }
 
 #[tokio::test]
+async fn g2_delta_n2_committed_force_audit_survives_deadline_before_ack() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
+        state: "blocked".into(),
+        kind: Some("permission".into()),
+        msg: Some("owned dialog".into()),
+    }));
+    let mut bound = send(&engine);
+    bound.input.force = true;
+    let source = bound.source.clone();
+    let id = bound.input.request_id.clone();
+    let (committed, release) = engine.writer.fixture_hold_force_ack();
+    let job = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.submit(bound).await.unwrap() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), committed)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(TARGET_SLOT_LIMIT).await;
+    let expired = tokio::time::timeout(std::time::Duration::from_secs(1), job)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::resume();
+    release.send(()).unwrap();
+
+    assert!(adapter.writes.lock().unwrap().is_empty());
+    assert_eq!(expired["error"]["code"], "deadline_exceeded");
+    assert_eq!(expired["error"]["context"]["effect"], "not_submitted");
+    assert_eq!(
+        expired["status_override"]["kind"], "permission",
+        "committed audit missing from deadline F4"
+    );
+    let known = engine.reconcile(source, id).await.unwrap();
+    assert_eq!(known["status_override"], expired["status_override"]);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn engine_lost_ack_releases_the_target_slot_by_five_seconds_without_retyping() {
     let (_temp, engine, adapter, task) = fixture().await;
     *adapter.behavior.lock().unwrap() = Behavior::LostAck;

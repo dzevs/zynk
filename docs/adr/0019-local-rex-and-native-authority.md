@@ -95,6 +95,9 @@ does not require that mode.
 
 On explicit force, the sole writer conditionally commits the bounded
 `v4_force_status` key in the attempt's linked message metadata before paste.
+It publishes the committed value before acknowledging the write, so the
+deadline refusal still includes it if the attempt stops waiting for the ACK.
+Cancellation observed before commit rolls back the update.
 The full foreground/root/instance/mode gate runs again after the commit.
 Force never bypasses that gate. Local completion, crash recovery, dedup,
 thread and query use the same committed status, independent of the body,

@@ -18,7 +18,7 @@ use std::{
     collections::HashSet,
     future::{poll_fn, Future},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{
     sync::{oneshot, Semaphore, TryAcquireError},
@@ -44,7 +44,17 @@ struct Slot {
 #[derive(Default)]
 struct Observation {
     effect: InputEffect,
-    audit: AttemptAudit,
+    status_unavailable: bool,
+    force_committed: Arc<OnceLock<ProgramStatus>>,
+}
+
+impl Observation {
+    fn audit(&self) -> AttemptAudit {
+        AttemptAudit {
+            status_unavailable: self.status_unavailable,
+            status_override: self.force_committed.get().cloned(),
+        }
+    }
 }
 
 struct PendingCompletion {
@@ -321,7 +331,7 @@ async fn deliver<A: DeliveryBackend>(
             }
         };
         let copy = (**copy).clone();
-        if !start_effect(observed, deadline, None) {
+        if !start_effect(observed, deadline) {
             return expired();
         }
         return peers::outcome(peer.deliver(copy).await, &query);
@@ -354,7 +364,6 @@ impl InputPolicy for EffectGate<'_> {
         self.observed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .audit
             .status_unavailable = true;
     }
 
@@ -364,8 +373,7 @@ impl InputPolicy for EffectGate<'_> {
         if Instant::now() >= self.deadline {
             return Err(deadline_error());
         }
-        let mut blocked = status.filter(|status| status.state == "blocked");
-        if let Some(status) = &blocked {
+        if let Some(status) = status.filter(|status| status.state == "blocked") {
             const STATUS_AUDIT_BYTES: usize = 4096;
             const STATUS_KIND_BYTES: usize = 128;
             let kind = status
@@ -423,21 +431,25 @@ impl InputPolicy for EffectGate<'_> {
                     ),
                 });
             }
+            let committed = self
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .force_committed
+                .clone();
             self.writer
-                .persist_force_status(&record.attempt_id, safe.clone())
+                .persist_force_status(&record.attempt_id, safe, committed)
                 .await
                 .map_err(|error| SendError {
                     code: error.code.into(),
                     message: error.message,
                     context: None,
                 })?;
-            blocked = Some(safe);
         }
-        let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        let observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
         if Instant::now() >= self.deadline {
             return Err(deadline_error());
         }
-        observed.audit.status_override = blocked;
         Ok(observed.effect.clone())
     }
 }
@@ -482,25 +494,16 @@ fn interrupted(observed: &Mutex<Observation>, before_input: FinalOutcome) -> Fin
     } else {
         before_input
     };
-    outcome.with_audit(observed.audit.clone())
+    outcome.with_audit(observed.audit())
 }
 fn audit(observed: &Mutex<Observation>) -> AttemptAudit {
-    observed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .audit
-        .clone()
+    observed.lock().unwrap_or_else(|e| e.into_inner()).audit()
 }
-fn start_effect(
-    observed: &Mutex<Observation>,
-    deadline: Instant,
-    status_override: Option<ProgramStatus>,
-) -> bool {
-    let mut observed = observed.lock().unwrap_or_else(|e| e.into_inner());
+fn start_effect(observed: &Mutex<Observation>, deadline: Instant) -> bool {
+    let observed = observed.lock().unwrap_or_else(|e| e.into_inner());
     if Instant::now() >= deadline {
         return false;
     }
-    observed.audit.status_override = status_override;
     observed.effect.mark_written();
     true
 }
