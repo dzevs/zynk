@@ -6,8 +6,22 @@ pub struct InputProof {
 }
 
 impl InputProof {
+    pub(crate) const MAX_OPERATION_BYTES: usize = 128;
     pub fn operation(&self) -> &'static str {
         self.operation
+    }
+
+    pub(crate) fn accepts_operation(_operation: &str) -> bool {
+        // M1 has no production adapter or approved real operation name.
+        // M2 adds only its measured operations here and in the proof DDL.
+        #[cfg(test)]
+        {
+            _operation == Self::fake().operation() && _operation.len() <= Self::MAX_OPERATION_BYTES
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
     #[cfg(test)]
     pub(crate) fn fake() -> Self {

@@ -28,6 +28,16 @@ impl Drop for Socket {
     }
 }
 fn socket(locations: &Locations, wrong_instance: bool, lost_ack: bool) -> Socket {
+    socket_with_success_change(locations, wrong_instance, lost_ack, None)
+}
+type SuccessChange = (&'static str, Option<serde_json::Value>);
+
+fn socket_with_success_change(
+    locations: &Locations,
+    wrong_instance: bool,
+    lost_ack: bool,
+    change: Option<SuccessChange>,
+) -> Socket {
     let listener = UnixListener::bind(locations.socket.as_ref().unwrap()).unwrap();
     listener.set_nonblocking(true).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -71,7 +81,19 @@ fn socket(locations: &Locations, wrong_instance: bool, lost_ack: bool) -> Socket
                         serde_json::json!({"result":"ok","command":"zynk status","running":true,"model":{"stalled":true},"instance":"default"})
                     }
                     Method::Submit(params) => {
-                        serde_json::json!({"result":"ok","command":params.command.as_str(),"message_id":"msg_fixture","request_id":params.request_id,"delivery_status":"submitted","proof":{"proof_source":"fake.input"}})
+                        let mut value = serde_json::json!({"result":"ok","command":params.command.as_str(),"message_id":crate::core::message::new_message_id(),"request_id":params.request_id,"delivery_status":"submitted","submitted_at":"2026-12-09T10:00:00Z","proof":{"proof_source":crate::adapters::InputProof::fake().operation()}});
+                        if let Some((key, replacement)) = &change {
+                            let object = value.as_object_mut().unwrap();
+                            match replacement {
+                                Some(other) => {
+                                    object.insert((*key).into(), other.clone());
+                                }
+                                None => {
+                                    object.remove(*key);
+                                }
+                            }
+                        }
+                        value
                     }
                     method => serde_json::json!({"result":"ok","command":method.command()}),
                 };
@@ -113,6 +135,56 @@ fn fixture() -> (tempfile::TempDir, Locations) {
 }
 fn args(input: &[&str]) -> Vec<String> {
     input.iter().map(|v| (*v).into()).collect()
+}
+
+#[test]
+fn gate3_01_send_and_reply_reject_incomplete_or_mismatched_success_after_one_dispatch() {
+    let mut false_successes = Vec::new();
+    for command in ["send", "reply"] {
+        let mut changes: Vec<_> = [
+            "delivery_status",
+            "proof",
+            "message_id",
+            "submitted_at",
+            "request_id",
+            "command",
+        ]
+        .into_iter()
+        .map(|key| (key, None))
+        .collect();
+        use serde_json::json;
+        changes.extend([
+            ("proof", Some(json!({"proof_source":"operator"}))),
+            ("message_id", Some(json!(""))),
+            ("submitted_at", Some(json!("not-a-time"))),
+            (
+                "request_id",
+                Some(json!(Epoch::random().unwrap().issue().unwrap().as_str())),
+            ),
+            ("command", Some(json!("zynk who"))),
+        ]);
+        for (key, mutation) in changes {
+            let (_temp, locations) = fixture();
+            let server =
+                socket_with_success_change(&locations, false, false, Some((key, mutation)));
+            let output = run_with(&args(&[command, "host/rex/block", "body"]), &locations);
+            let calls = server.calls.clone();
+            drop(server);
+            let calls = calls.lock().unwrap();
+            let [Method::Hello, Method::IssueId, Method::Submit(sent)] = calls.as_slice() else {
+                panic!("expected one dispatch; got {calls:?}");
+            };
+            let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+            if output.code != 1 || value["error"]["code"] != "delivery_unknown" {
+                false_successes.push((command, key, value.clone()));
+            } else {
+                assert_eq!(value["error"]["context"]["effect"], "unknown");
+                assert_eq!(value["request_id"].as_str(), sent.request_id.as_deref());
+                assert!(value.get("proof").is_none());
+            }
+        }
+    }
+    assert!(false_successes.is_empty(), "{false_successes:?}");
 }
 
 #[test]

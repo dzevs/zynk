@@ -305,7 +305,7 @@ pub(crate) async fn append_delivery_event_in_transaction(
 ) -> Result<(), DbError> {
     let valid_proof = match input.event_type {
         DeliveryEventType::Submitted => {
-            cfg!(test) && input.proof_source == "fake.block.event+write"
+            crate::adapters::InputProof::accepts_operation(input.proof_source)
         }
         DeliveryEventType::Failed => {
             matches!(input.proof_source, "adapter.refused" | "engine.refused")
@@ -392,22 +392,12 @@ async fn ensure_active_conversation(
     tab_id: &str,
     at: &str,
 ) -> Result<String, DbError> {
-    sqlx::query(
-        "UPDATE conversations SET status = 'closed', last_message_at = ? WHERE status = 'active' AND socket_namespace = ? AND workspace_id = ? AND tab_id = ? AND runtime_session_id <> ?",
-    )
-    .bind(at)
-    .bind(socket_namespace)
-    .bind(workspace_id)
-    .bind(tab_id)
-    .bind(runtime_session_id)
-    .execute(&mut *conn)
-    .await?;
-
+    // The verified store/instance and the unordered endpoint pair are stable
+    // across socket moves. Prior paths stay recorded on each message.
     if let Some(row) = sqlx::query(
-        "SELECT id FROM conversations WHERE status = 'active' AND runtime_session_id = ? AND socket_namespace = ? AND workspace_id = ? AND tab_id = ? LIMIT 1",
+        "SELECT c.id FROM conversations c WHERE c.status='active' AND c.runtime_session_id=? AND c.workspace_id=? AND c.tab_id=? ORDER BY (SELECT max(a.local_order) FROM messages m JOIN v4_attempts a ON a.message_id=m.id WHERE m.conversation_id=c.id) DESC,c.last_message_at DESC,c.id DESC LIMIT 1",
     )
     .bind(runtime_session_id)
-    .bind(socket_namespace)
     .bind(workspace_id)
     .bind(tab_id)
     .fetch_optional(&mut *conn)

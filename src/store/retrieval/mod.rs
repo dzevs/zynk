@@ -80,15 +80,14 @@ async fn query_with_model(
             }
         };
         vector.hits.truncate(filters.effective_limit() as usize);
-        let mut response = QueryResponse::ok(
-            text,
-            &filters,
-            vector.hits,
-            "vector",
-            serde_json::json!({"ready":vector.pending_jobs==0,"pending_jobs":vector.pending_jobs,"model_id":vector.model_id}),
-        );
+        let index_status = vector.index_status();
+        let mut response = QueryResponse::ok(text, &filters, vector.hits, "vector", index_status);
         response.provider = Some(model.provider_name().into());
-        response.next = "vector-only results; scores are cosine distances (lower is closer)".into();
+        response.next = if vector.candidate_limit.is_some() {
+            "vector results are incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+        } else {
+            "vector-only results; scores are cosine distances (lower is closer)"
+        }.into();
         return response;
     }
     let hits = match fts::bm25_search(conn, text, &filters).await {
@@ -125,7 +124,9 @@ async fn query_with_model(
     };
     let mut response = QueryResponse::ok(text, &filters, hits, ranking, vector_index);
     response.provider = Some(model.provider_name().into());
-    response.next = if ranking == "rrf" {
+    response.next = if response.vector_index.as_ref().is_some_and(|index| index["complete"] == false) {
+        "the vector leg is incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+    } else if ranking == "rrf" {
         "hybrid results fused from lexical and vector ranks"
     } else {
         "lexical FTS/BM25 results; no vector ranking was used"
@@ -257,11 +258,7 @@ fn fuse_results(
     filters: &QueryFilters,
 ) -> (Vec<QueryHit>, &'static str, serde_json::Value) {
     let limit = filters.effective_limit() as usize;
-    let vector_index = serde_json::json!({
-        "ready": vec.functional && vec.pending_jobs == 0,
-        "pending_jobs": vec.pending_jobs,
-        "model_id": vec.model_id,
-    });
+    let vector_index = vec.index_status();
 
     // Degrade to BM25-only: vector not functional, OR functional-but-empty.
     if !vec.functional || vec.hits.is_empty() {
@@ -481,9 +478,30 @@ impl QueryResponse {
             );
         }
         let hits = self.results.as_deref().unwrap_or(&[]);
+        let provider = self.provider.as_deref().unwrap_or("unknown");
+        let ranking = self.ranking.as_deref().unwrap_or("unknown");
+        let mut summary = format!("provider: {provider}; ranking: {ranking}");
+        if let Some(index) = &self.vector_index {
+            let state = if provider == "off" {
+                "off"
+            } else if index["complete"] == false {
+                "incomplete"
+            } else if index["ready"] == true {
+                "ready"
+            } else {
+                "not ready"
+            };
+            summary.push_str(&format!("; vector index: {state}"));
+            if let Some(limit) = index["candidate_limit"].as_i64() {
+                summary.push_str(&format!(" (candidate limit: {limit})"));
+            }
+            if let Some(pending) = index["pending_jobs"].as_i64().filter(|number| *number > 0) {
+                summary.push_str(&format!(" ({pending} pending)"));
+            }
+        }
         if hits.is_empty() {
             return format!(
-                "0 results for {:?}\n{}",
+                "0 results for {:?}\n{summary}\n{}",
                 self.query.as_deref().unwrap_or(""),
                 self.next
             );
@@ -521,7 +539,11 @@ impl QueryResponse {
                 h.created_at,
             ));
         }
-        out.push_str(&format!("{} result(s)", hits.len()));
+        out.push_str(&format!(
+            "{} result(s)\n{summary}\n{}",
+            hits.len(),
+            self.next
+        ));
         out
     }
 }
@@ -762,6 +784,7 @@ mod tests {
             functional: true,
             pending_jobs: 0,
             model_id: Some("fake@1".into()),
+            candidate_limit: None,
         };
         let (results, ranking, vector_index) = fuse_results(bm25, vec, &QueryFilters::default());
 
@@ -812,6 +835,7 @@ mod tests {
             functional: false,
             pending_jobs: 3,
             model_id: Some("fake@1".into()),
+            candidate_limit: None,
         };
         let (results, ranking, vector_index) = fuse_results(bm25, vec, &QueryFilters::default());
 
@@ -837,6 +861,7 @@ mod tests {
             functional: true,
             pending_jobs: 0,
             model_id: Some("fake@1".into()),
+            candidate_limit: None,
         };
         let (results, ranking, vector_index) = fuse_results(bm25, vec, &QueryFilters::default());
         assert_eq!(
@@ -857,6 +882,7 @@ mod tests {
             functional: true,
             pending_jobs: 5,
             model_id: Some("fake@1".into()),
+            candidate_limit: None,
         };
         let (_results, ranking, vector_index) = fuse_results(bm25, vec, &QueryFilters::default());
         // It still fuses (ranking="rrf" — vectors that DID land are usable)...

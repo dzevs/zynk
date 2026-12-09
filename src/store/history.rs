@@ -2,6 +2,11 @@
 use crate::store::db::DbError;
 use sqlx::{Row, SqliteConnection};
 
+// These reads run on the v4 store validated for the service's stable host
+// and instance. The live socket name is response provenance, not a row key.
+const STORE_SCOPE: &str =
+    "m.runtime_session_id=(SELECT zynk_instance_id FROM v4_store_identity WHERE singleton=1)";
+
 pub async fn thread(
     conn: &mut SqliteConnection,
     namespace: &str,
@@ -11,15 +16,13 @@ pub async fn thread(
     if selector.is_empty() {
         return Ok(ThreadResponse::missing_selector());
     }
-    let Some(conversation) = resolve_conversation_id(conn, selector, namespace).await? else {
+    let Some(conversation) = resolve_conversation_id(conn, selector).await? else {
         return Ok(ThreadResponse::not_found(selector));
     };
-    let sql = format!("{MESSAGE_SELECT} WHERE m.conversation_id=? AND m.socket_namespace=? ORDER BY m.conversation_seq ASC");
+    let sql = format!("{MESSAGE_SELECT} WHERE m.conversation_id=? AND {STORE_SCOPE} ORDER BY m.conversation_seq ASC");
     let messages = collect(
         conn,
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&conversation)
-            .bind(namespace),
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&conversation),
     )
     .await?;
     checked(ThreadResponse::ok(conversation, namespace.into(), messages))
@@ -52,13 +55,12 @@ pub async fn inbox(
     let predicate = if agent.is_some() {
         "tp.agent_label=?"
     } else {
-        "tp.terminal_id=?"
+        "EXISTS(SELECT 1 FROM v4_endpoint_anchors ea WHERE ea.id=? AND ea.id=tp.terminal_id AND ea.backend_host_id=(SELECT backend_host_id FROM v4_store_identity WHERE singleton=1))"
     };
-    let sql = format!("{MESSAGE_SELECT} WHERE m.socket_namespace=? AND {predicate} ORDER BY m.created_at DESC,m.conversation_seq DESC,m.id DESC LIMIT ?");
+    let sql = format!("{MESSAGE_SELECT} WHERE {STORE_SCOPE} AND {predicate} ORDER BY a.local_order DESC,m.created_at DESC,m.conversation_seq DESC,m.id DESC LIMIT ?");
     let messages = collect(
         conn,
         sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(namespace)
             .bind(agent.or(anchor.as_deref()))
             .bind(limit.clamp(1, 500) as i64),
     )
@@ -98,14 +100,8 @@ pub async fn trace(
             ))
         }
     };
-    let sql = format!("{MESSAGE_SELECT} WHERE m.socket_namespace=? AND json_extract(m.meta_json,'$.trace_id')=? ORDER BY m.created_at ASC,m.conversation_seq ASC,m.id ASC");
-    let messages = collect(
-        conn,
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(namespace)
-            .bind(&trace),
-    )
-    .await?;
+    let sql = format!("{MESSAGE_SELECT} WHERE {STORE_SCOPE} AND json_extract(m.meta_json,'$.trace_id')=? ORDER BY a.local_order ASC,m.created_at ASC,m.conversation_seq ASC,m.id ASC");
+    let messages = collect(conn, sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&trace)).await?;
     checked(TraceResponse::ok(trace, namespace.into(), messages))
 }
 
@@ -294,7 +290,7 @@ SELECT \
   (SELECT de.event_type FROM delivery_events de WHERE de.message_id = m.id ORDER BY de.seq DESC LIMIT 1) AS delivery_status \
 FROM messages m \
 JOIN conversation_participants fp ON fp.id = m.from_participant_id \
-JOIN conversation_participants tp ON tp.id = m.to_participant_id ";
+JOIN conversation_participants tp ON tp.id = m.to_participant_id LEFT JOIN v4_attempts a ON a.message_id = m.id ";
 
 fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbError> {
     Ok(ThreadMessage {
@@ -335,22 +331,19 @@ fn append_external_parent(out: &mut String, message: &ThreadMessage) {
 async fn resolve_conversation_id(
     conn: &mut SqliteConnection,
     selector: &str,
-    socket_namespace: &str,
 ) -> Result<Option<String>, DbError> {
     if let Some(row) =
-        sqlx::query("SELECT id FROM conversations WHERE id = ? AND socket_namespace = ? LIMIT 1")
+        sqlx::query("SELECT id FROM conversations WHERE id=? AND runtime_session_id=(SELECT zynk_instance_id FROM v4_store_identity WHERE singleton=1) LIMIT 1")
             .bind(selector)
-            .bind(socket_namespace)
             .fetch_optional(&mut *conn)
             .await?
     {
         return Ok(Some(row.try_get::<String, _>("id")?));
     }
     if let Some(row) = sqlx::query(
-        "SELECT conversation_id FROM messages WHERE id = ? AND socket_namespace = ? LIMIT 1",
+        "SELECT conversation_id FROM messages WHERE id=? AND runtime_session_id=(SELECT zynk_instance_id FROM v4_store_identity WHERE singleton=1) LIMIT 1",
     )
     .bind(selector)
-    .bind(socket_namespace)
     .fetch_optional(&mut *conn)
     .await?
     {
@@ -569,7 +562,8 @@ impl TraceResponse {
         let next = if count == 0 {
             "no messages with this trace id in the active runtime scope".to_string()
         } else {
-            "messages sharing this trace id across conversations (oldest first)".to_string()
+            "messages sharing this trace id across conversations (local admission order)"
+                .to_string()
         };
         TraceResponse {
             result: ReadStatus::Ok,

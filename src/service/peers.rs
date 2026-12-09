@@ -108,12 +108,10 @@ impl<A: DeliveryBackend> Engine<A> {
             ));
         }
         let copy = Arc::new(copy);
-        let completion = self.writer.reserve_completion()?;
         let record = match self.writer.import(copy.clone()).await? {
             Admission::New(record) => record,
             Admission::Existing(value) => return Ok(value),
         };
-        self.execute(Work::Destination(copy), record, completion)
-            .await
+        self.execute(Work::Destination(copy), record).await
     }
 }

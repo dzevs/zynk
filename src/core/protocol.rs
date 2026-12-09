@@ -25,6 +25,18 @@ pub struct Response {
     pub data: serde_json::Value,
 }
 
+impl Response {
+    pub(crate) fn for_exchange(instance: &str, namespace: &str, data: serde_json::Value) -> Self {
+        Self {
+            protocol: PROTOCOL.into(),
+            major: MAJOR,
+            instance: instance.into(),
+            namespace: namespace.into(),
+            data,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitParams {

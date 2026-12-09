@@ -139,7 +139,11 @@ async fn gate2_minor2_an_engine_refusal_names_the_engine() {
 async fn gate2_minor2_interrupted_attempt_names_startup_recovery() {
     let (_temp, engine, adapter, task) = fixture().await;
     assert!(matches!(
-        engine.writer.admit(Arc::new(send(&engine))).await.unwrap(),
+        engine
+            .writer
+            .fixture_admit(Arc::new(send(&engine)))
+            .await
+            .unwrap(),
         Admission::New(_)
     ));
     drop(engine);
@@ -208,9 +212,8 @@ async fn gate2_minor5_shutdown_after_admission_is_not_target_overload() {
         panic!("fixture request must be newly admitted");
     };
     engine.shutdown().await.unwrap();
-    let completion = engine.writer.reserve_completion().unwrap();
     let result = engine
-        .execute(super::super::peers::Work::Local(input), record, completion)
+        .execute(super::super::peers::Work::Local(input), record)
         .await
         .unwrap();
     assert!(adapter.writes.lock().unwrap().is_empty());

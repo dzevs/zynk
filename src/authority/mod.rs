@@ -69,15 +69,13 @@ pub(crate) fn validate_party(
         }
     };
     endpoint.validate().map_err(|_| fail())?;
-    let canonical = endpoint.anchor_id();
-    if party.terminal_id.as_deref() != Some(canonical.as_str())
-        || party.host.as_deref() != Some(endpoint.backend_host_id.as_str())
-        || party.backend.as_deref() != Some(endpoint.backend.as_str())
-        || party.endpoint.as_deref() != Some(endpoint.endpoint_id.as_str())
-        || party.generation.as_deref() != Some(endpoint.generation.as_str())
-    {
-        return Err(fail());
-    }
+    endpoint
+        .validate_party(party)
+        .map_err(|message| crate::core::message::SendError {
+            code: "sender_identity_unverified".into(),
+            message: message.into(),
+            context: None,
+        })?;
     match party.agent.as_deref() {
         None if party.identity_tier.as_deref() == Some("endpoint_verified")
             && party.agent_session.is_none()

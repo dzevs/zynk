@@ -1,5 +1,157 @@
 use super::*;
 
+async fn abandoned_admission(destination: bool, before_commit: bool) {
+    let temp = temp();
+    let path = temp.path().join("messages.db");
+    let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+    let (entered, staged) = oneshot::channel();
+    let (release, hold) = oneshot::channel();
+    if before_commit {
+        *writer.admission_barrier.lock().unwrap() = Some((entered, hold));
+    }
+    let (reply, receive) = oneshot::channel();
+    let reply = AdmissionReply {
+        reply,
+        slot: Some(writer.reserve_completion().unwrap()),
+    };
+    let cmd = if destination {
+        Write::Import(
+            Arc::new(crate::bridge::AdmittedPeer::fixture(
+                crate::store::writer::peer::tests::message(),
+            )),
+            reply,
+        )
+    } else {
+        Write::Admit(Arc::new(bound(&writer)), reply)
+    };
+    assert!(writer.tx.try_send(cmd).is_ok());
+    if before_commit {
+        tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, staged)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(receive);
+        release.send(()).unwrap();
+    } else {
+        // The actor completed the transaction and put the result in the
+        // channel. The receiver has never polled or taken that result.
+        writer.ready().await.unwrap();
+        let mut conn = crate::store::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT state FROM v4_attempts")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            "in_flight"
+        );
+        conn.close().await.unwrap();
+        drop(receive);
+    }
+    drop(writer);
+    task.join().await.unwrap();
+    let mut conn = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT state,error_code FROM v4_attempts")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    if before_commit {
+        assert!(
+            rows.is_empty(),
+            "known cancellation must roll back before commit: {rows:?}"
+        );
+        assert_eq!(messages, 0);
+    } else {
+        assert_eq!(rows, [("failed".into(), Some("request_cancelled".into()))]);
+        assert_eq!(messages, 1);
+        let event: (String, String) =
+            sqlx::query_as("SELECT event_type,proof_source FROM delivery_events")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(event, ("failed".into(), "engine.refused".into()));
+    }
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn gate3_07_local_cancel_known_before_commit_rolls_back() {
+    abandoned_admission(false, true).await;
+}
+#[tokio::test]
+async fn gate3_07_peer_cancel_known_before_commit_rolls_back() {
+    abandoned_admission(true, true).await;
+}
+#[tokio::test]
+async fn gate3_07_unconsumed_local_admission_finalizes_without_effect() {
+    abandoned_admission(false, false).await;
+}
+#[tokio::test]
+async fn gate3_07_unconsumed_destination_admission_finalizes_without_effect() {
+    abandoned_admission(true, false).await;
+}
+
+#[tokio::test]
+async fn gate3_08_embedding_completion_survives_a_full_ordinary_queue() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let temp = temp();
+    let path = temp.path().join("messages.db");
+    let (writer, task) =
+        Writer::start_with_model(&path, identity(), "ns".into(), EmbeddingModel::Fake)
+            .await
+            .unwrap();
+    assert!(matches!(
+        writer
+            .fixture_admit(Arc::new(bound(&writer)))
+            .await
+            .unwrap(),
+        Admission::New(_)
+    ));
+    let batch = writer.claim_embeddings().await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let release = pause(&writer).await;
+    for _ in 0..QUEUE_CAPACITY {
+        let (reply, receive) = oneshot::channel();
+        assert!(writer.tx.try_send(Write::Ready(reply)).is_ok());
+        drop(receive);
+    }
+    let result = {
+        let future = writer.complete_embeddings(batch, Err("owned fixture model failure".into()));
+        tokio::pin!(future);
+        let initial = poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
+        release.send(()).unwrap();
+        match initial {
+            Poll::Ready(result) => result,
+            Poll::Pending => future.await,
+        }
+    };
+    let mut conn = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM embedding_jobs")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+        "failed"
+    );
+    conn.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
 #[tokio::test]
 async fn gate2_m6_every_completion_survives_saturated_admissions() {
     let temp = temp();
@@ -7,7 +159,11 @@ async fn gate2_m6_every_completion_survives_saturated_admissions() {
     let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
     let mut records = Vec::new();
     for _ in 0..32 {
-        let Admission::New(record) = writer.admit(Arc::new(bound(&writer))).await.unwrap() else {
+        let Admission::New(record) = writer
+            .fixture_admit(Arc::new(bound(&writer)))
+            .await
+            .unwrap()
+        else {
             panic!("fixture request must be new");
         };
         records.push((record, writer.reserve_completion().unwrap()));
@@ -17,7 +173,10 @@ async fn gate2_m6_every_completion_survives_saturated_admissions() {
         let (reply, receive) = oneshot::channel();
         assert!(writer
             .tx
-            .try_send(Write::Admit(Arc::new(bound(&writer)), reply))
+            .try_send(Write::Admit(
+                Arc::new(bound(&writer)),
+                AdmissionReply::fixture(reply)
+            ))
             .is_ok());
         drop(receive);
     }
@@ -80,13 +239,16 @@ async fn writer_fault_surface_queue_cancellation_and_overload_never_mutate() {
         let (reply, receive) = oneshot::channel();
         assert!(writer
             .tx
-            .try_send(Write::Admit(Arc::new(bound(&writer)), reply))
+            .try_send(Write::Admit(
+                Arc::new(bound(&writer)),
+                AdmissionReply::fixture(reply)
+            ))
             .is_ok());
         drop(receive);
     }
     assert_eq!(
         writer
-            .admit(Arc::new(bound(&writer)))
+            .fixture_admit(Arc::new(bound(&writer)))
             .await
             .unwrap_err()
             .code,
@@ -143,7 +305,7 @@ async fn writer_fault_surface_panic_completes_waiters_and_closed_is_not_queue_ov
     assert_eq!(task.join().await.unwrap_err().code, "writer_panicked");
     assert_eq!(
         writer
-            .admit(Arc::new(bound(&writer)))
+            .fixture_admit(Arc::new(bound(&writer)))
             .await
             .unwrap_err()
             .code,
@@ -168,7 +330,7 @@ async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_de
     let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
     let mut input = bound(&writer);
     input.input.force = true;
-    let Admission::New(record) = writer.admit(Arc::new(input)).await.unwrap() else {
+    let Admission::New(record) = writer.fixture_admit(Arc::new(input)).await.unwrap() else {
         panic!()
     };
     let old = writer

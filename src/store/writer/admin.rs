@@ -162,6 +162,7 @@ mod tests {
             namespace: "namespace".into(),
             epoch: Epoch::random().unwrap(),
             model: EmbeddingModel::Off,
+            admission_barrier: Default::default(),
         };
         let mut store = ActorStore::open(&path, &context).await.unwrap();
         let error = store

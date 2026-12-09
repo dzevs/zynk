@@ -18,7 +18,11 @@ async fn writer_concurrent_local_peer_completion_index_and_backfill_share_one_or
     let temp = temp();
     let path = temp.path().join("messages.db");
     let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
-    let Admission::New(seed) = writer.admit(Arc::new(bound(&writer))).await.unwrap() else {
+    let Admission::New(seed) = writer
+        .fixture_admit(Arc::new(bound(&writer)))
+        .await
+        .unwrap()
+    else {
         panic!()
     };
     writer
@@ -56,9 +60,9 @@ async fn writer_concurrent_local_peer_completion_index_and_backfill_share_one_or
                 );
                 barrier.wait().await;
                 let result = if imported {
-                    writer.import(Arc::new(copy)).await
+                    writer.fixture_import(Arc::new(copy)).await
                 } else {
-                    writer.admit(Arc::new(send)).await
+                    writer.fixture_admit(Arc::new(send)).await
                 }
                 .unwrap();
                 let Admission::New(record) = result else {

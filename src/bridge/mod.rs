@@ -173,6 +173,8 @@ impl AdmittedPeer {
         crate::core::request_id::RequestId::parse(&m.request_id).map_err(invalid)?;
         m.source.validate().map_err(invalid)?;
         m.target.validate().map_err(invalid)?;
+        m.target.validate_party(&m.to).map_err(invalid)?;
+        self.target.validate().map_err(invalid)?;
         crate::authority::validate_party(&m.source, &m.from)
             .map_err(|error| invalid(error.message))?;
         let target_party = serde_json::to_value(self.target.party())

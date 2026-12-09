@@ -5,6 +5,7 @@ pub(super) async fn admit(
     conn: &mut SqliteConnection,
     context: &WriterContext,
     copy: &AdmittedPeer,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Admission, DbError> {
     let fingerprint = copy.validate(&context.identity)?;
     if let Some(value) = lookup(conn, copy, &fingerprint).await? {
@@ -62,12 +63,15 @@ pub(super) async fn admit(
         .bind(&id).bind(&m.origin_backend_host_id).bind(&m.origin_zynk_instance_id).bind(&m.request_id).bind(request.epoch_hex()).bind(fingerprint).bind(&m.message_id)
         .bind(source).bind(target).bind(serde_json::json!({"party":m.from,"identity":m.source_identity,"assertion":"origin_host_not_remote_kernel"}).to_string())
         .bind(serde_json::json!({"party":m.to,"endpoint":m.target,"recovery":recovery}).to_string()).bind(m.force).bind(context.epoch.hex()).bind(&at).bind(&at).execute(&mut *tx).await?;
-    tx.commit().await?;
+    #[cfg(test)]
+    context.fixture_before_commit().await;
+    super::commit_admission(tx, cancelled).await?;
     Ok(Admission::New(AttemptRecord {
         attempt_id: id,
         persisted: record,
         recovery,
         peer: None,
+        custody: None,
     }))
 }
 
@@ -218,6 +222,9 @@ pub(super) async fn recorded_request(
         state: row.try_get("state")?,
         source,
         value,
+        unresolved: target
+            .get("unresolved_selector")
+            .is_some_and(serde_json::Value::is_string),
         query,
     }))
 }

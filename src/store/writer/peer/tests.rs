@@ -45,7 +45,7 @@ async fn peer_copy_commits_original_identity_origin_epoch_and_external_parent_be
     frame.parent_id = Some("origin-parent-not-local".into());
     let copy = Arc::new(AdmittedPeer::fixture(frame.clone()));
     let Admission::New(record) = writer
-        .import(copy.clone())
+        .fixture_import(copy.clone())
         .await
         .expect("destination must accept an origin-scoped copy with an absent parent")
     else {
@@ -97,7 +97,7 @@ async fn peer_copy_commits_original_identity_origin_epoch_and_external_parent_be
         0
     );
     assert!(matches!(
-        writer.import(copy).await.unwrap(),
+        writer.fixture_import(copy).await.unwrap(),
         Admission::Existing(_)
     ));
     let mut conflict = frame.clone();
@@ -105,7 +105,7 @@ async fn peer_copy_commits_original_identity_origin_epoch_and_external_parent_be
     conflict.body_hash = body_hash(&conflict.body);
     assert_eq!(
         writer
-            .import(Arc::new(AdmittedPeer::fixture(conflict)))
+            .fixture_import(Arc::new(AdmittedPeer::fixture(conflict)))
             .await
             .unwrap_err()
             .code,
@@ -126,7 +126,7 @@ async fn peer_copy_parent_reads_distinguish_origin_only_and_local_without_fetchi
     let mut m = message();
     m.parent_id = Some("missing-original-parent".into());
     let Admission::New(first) = writer
-        .import(Arc::new(AdmittedPeer::fixture(m.clone())))
+        .fixture_import(Arc::new(AdmittedPeer::fixture(m.clone())))
         .await
         .unwrap()
     else {
@@ -150,7 +150,7 @@ async fn peer_copy_parent_reads_distinguish_origin_only_and_local_without_fetchi
     let mut child = message();
     child.parent_id = Some(m.message_id.clone());
     let Admission::New(second) = writer
-        .import(Arc::new(AdmittedPeer::fixture(child.clone())))
+        .fixture_import(Arc::new(AdmittedPeer::fixture(child.clone())))
         .await
         .unwrap()
     else {
@@ -197,7 +197,11 @@ async fn peer_copy_invalid_hash_scope_bounds_and_collision_never_partially_write
             _ => unreachable!(),
         }
         assert_eq!(
-            writer.import(Arc::new(copy)).await.unwrap_err().code,
+            writer
+                .fixture_import(Arc::new(copy))
+                .await
+                .unwrap_err()
+                .code,
             "peer_record_invalid",
             "{change}"
         );
@@ -214,14 +218,14 @@ async fn peer_copy_invalid_hash_scope_bounds_and_collision_never_partially_write
     );
     let m = message();
     writer
-        .import(Arc::new(AdmittedPeer::fixture(m.clone())))
+        .fixture_import(Arc::new(AdmittedPeer::fixture(m.clone())))
         .await
         .unwrap();
     let mut collision = message();
     collision.message_id = m.message_id;
     assert_eq!(
         writer
-            .import(Arc::new(AdmittedPeer::fixture(collision)))
+            .fixture_import(Arc::new(AdmittedPeer::fixture(collision)))
             .await
             .unwrap_err()
             .code,
@@ -253,7 +257,7 @@ async fn peer_copy_transaction_failure_rolls_back_parent_fts_and_dedup_mapping()
     let mut m = message();
     m.parent_id = Some("missing-parent".into());
     assert!(writer
-        .import(Arc::new(AdmittedPeer::fixture(m)))
+        .fixture_import(Arc::new(AdmittedPeer::fixture(m)))
         .await
         .is_err());
     for table in [

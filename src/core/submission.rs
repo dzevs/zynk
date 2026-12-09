@@ -26,14 +26,33 @@ pub struct BoundSend {
 
 impl BoundSend {
     pub fn fingerprint(&self) -> Result<String, serde_json::Error> {
+        self.input
+            .fingerprint(&self.source, serde_json::json!(self.target.key()))
+    }
+}
+
+impl Submission {
+    pub(crate) fn unresolved_fingerprint(
+        &self,
+        source: &VerifiedSender,
+        selector: &str,
+    ) -> Result<String, serde_json::Error> {
+        self.fingerprint(source, serde_json::json!({"unresolved_selector":selector}))
+    }
+
+    fn fingerprint(
+        &self,
+        source: &VerifiedSender,
+        target: serde_json::Value,
+    ) -> Result<String, serde_json::Error> {
         let bytes = serde_json::to_vec(&serde_json::json!({
-            "source":self.source.identity(),
-            "target":self.target.key(),
-            "body_hash":body_hash(&self.input.body),
-            "command":self.input.command.as_str(),
-            "type":self.input.message_type,
-            "trace":self.input.trace,
-            "force":self.input.force,
+            "source":source.identity(),
+            "target":target,
+            "body_hash":body_hash(&self.body),
+            "command":self.command.as_str(),
+            "type":self.message_type,
+            "trace":self.trace,
+            "force":self.force,
         }))?;
         Ok(lowercase_hex_sha256(&bytes))
     }

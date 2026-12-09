@@ -51,6 +51,20 @@ impl EndpointKey {
         format!("ep_{}", lowercase_hex_sha256(&encoded))
     }
 
+    pub(crate) fn validate_party(&self, party: &Party) -> Result<(), &'static str> {
+        let address = self.address();
+        if party.pane.as_deref() != Some(address.as_str())
+            || party.terminal_id.as_deref() != Some(self.anchor_id().as_str())
+            || party.host.as_deref() != Some(self.backend_host_id.as_str())
+            || party.backend.as_deref() != Some(self.backend.as_str())
+            || party.endpoint.as_deref() != Some(self.endpoint_id.as_str())
+            || party.generation.as_deref() != Some(self.generation.as_str())
+        {
+            return Err("endpoint key and party address or anchor differ");
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn party(&self, agent: Option<String>) -> Party {
         Party {
@@ -75,9 +89,17 @@ pub struct ResolvedTarget {
 
 impl ResolvedTarget {
     #[cfg(test)]
-    pub(crate) fn from_backend(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
-        key.validate()?;
-        Ok(Self { key, party })
+    pub(crate) fn from_backend(key: EndpointKey, mut party: Party) -> Result<Self, &'static str> {
+        if party.pane.is_none() {
+            party.pane = Some(key.address());
+        }
+        let resolved = Self { key, party };
+        resolved.validate()?;
+        Ok(resolved)
+    }
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        self.key.validate()?;
+        self.key.validate_party(&self.party)
     }
     pub fn key(&self) -> &EndpointKey {
         &self.key

@@ -2,6 +2,7 @@ use super::db::DbError;
 use crate::core::embedding::{EmbeddingModel, MODEL_BATCH_BYTES, MODEL_BATCH_LIMIT};
 use crate::core::message::{body_hash, new_prefixed_id, now_rfc3339};
 use sqlx::{Connection, Row, SqliteConnection};
+use std::sync::{Arc, Weak};
 
 const AUTOMATIC_ATTEMPTS: i64 = 3;
 
@@ -20,9 +21,20 @@ pub struct ModelBatch {
     table: String,
     dim: usize,
     jobs: Vec<Job>,
+    custody: Arc<()>,
 }
 
 impl ModelBatch {
+    pub(crate) fn empty() -> Self {
+        Self {
+            model_id: String::new(),
+            table: String::new(),
+            dim: 384,
+            jobs: vec![],
+            custody: Arc::new(()),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
     }
@@ -31,6 +43,61 @@ impl ModelBatch {
     }
     pub fn texts(&self) -> Vec<String> {
         self.jobs.iter().map(|job| job.body.clone()).collect()
+    }
+}
+
+/// The actor keeps only the claim fence, not the input texts or a strong
+/// reference to a cancelled consumer.
+pub(crate) struct RunningClaim {
+    owner: Weak<()>,
+    jobs: Vec<(String, i64)>,
+}
+
+impl RunningClaim {
+    pub(crate) fn of(batch: &ModelBatch) -> Option<Self> {
+        (!batch.is_empty()).then(|| Self {
+            owner: Arc::downgrade(&batch.custody),
+            jobs: batch
+                .jobs
+                .iter()
+                .map(|job| (job.id.clone(), job.attempt))
+                .collect(),
+        })
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        self.owner.strong_count() != 0
+    }
+    pub(crate) fn owns(&self, batch: &ModelBatch) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(&batch.custody))
+    }
+    pub(crate) fn abandon(&mut self) {
+        self.owner = Weak::new();
+    }
+
+    pub(crate) async fn recover(
+        conn: &mut SqliteConnection,
+        claims: &mut Vec<Self>,
+    ) -> Result<(), DbError> {
+        let stale: Vec<_> = claims
+            .iter()
+            .enumerate()
+            .filter_map(|(index, claim)| (!claim.is_live()).then_some(index))
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        for &index in &stale {
+            for (id, attempt) in &claims[index].jobs {
+                sqlx::query("UPDATE embedding_jobs SET status='failed',last_error='model claim ended without a durable result',finished_at=? WHERE id=? AND status='running' AND attempts=?")
+                    .bind(now_rfc3339()).bind(id).bind(attempt).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        for index in stale.into_iter().rev() {
+            claims.remove(index);
+        }
+        Ok(())
     }
 }
 
@@ -56,12 +123,7 @@ pub(crate) async fn claim(
     model: EmbeddingModel,
 ) -> Result<ModelBatch, DbError> {
     if matches!(model, EmbeddingModel::Off) {
-        return Ok(ModelBatch {
-            model_id: String::new(),
-            table: String::new(),
-            dim: 384,
-            jobs: vec![],
-        });
+        return Ok(ModelBatch::empty());
     }
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let mut batch = ensure_model(&mut tx, model).await?;
@@ -222,6 +284,7 @@ async fn ensure_model(
         table,
         dim,
         jobs: vec![],
+        custody: Arc::new(()),
     })
 }
 

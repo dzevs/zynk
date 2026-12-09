@@ -2,16 +2,16 @@ use super::*;
 use crate::bridge::{PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerQuery, PeerReply};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-struct FakePeer {
+pub(super) struct FakePeer {
     destination: Arc<Engine<FakeAdapter>>,
-    delivered: AtomicUsize,
+    pub(super) delivered: AtomicUsize,
     queries: AtomicUsize,
     lose_reply: AtomicBool,
     refusal: Mutex<Option<&'static str>>,
     query_behavior: Mutex<Option<&'static str>>,
 }
 impl FakePeer {
-    fn new(destination: Arc<Engine<FakeAdapter>>) -> Self {
+    pub(super) fn new(destination: Arc<Engine<FakeAdapter>>) -> Self {
         Self {
             destination,
             delivered: AtomicUsize::new(0),

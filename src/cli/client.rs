@@ -124,6 +124,7 @@ pub(super) fn call(
                     "daemon replied for a different command",
                 ));
             }
+            validate_submission_success(method, &value)?;
             Ok(value)
         })
         .await
@@ -154,6 +155,93 @@ pub(super) fn call(
         error.reached = reached;
         error
     })
+}
+
+fn validate_submission_success(
+    method: &Method,
+    value: &serde_json::Value,
+) -> Result<(), CallError> {
+    if value["result"] != "ok" {
+        return Ok(());
+    }
+    let (requested_id, command_matches) = match method {
+        Method::Submit(params) => (
+            params.request_id.as_deref(),
+            value["command"] == params.command.as_str(),
+        ),
+        // Reconciliation returns the original command, which can differ from
+        // the spelling used to request the read.
+        Method::Reconcile { request_id, .. } => (
+            Some(request_id.as_str()),
+            matches!(value["command"].as_str(), Some("zynk send" | "zynk reply")),
+        ),
+        _ => return Ok(()),
+    };
+    let message_id = value["message_id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("msg_"));
+    let valid_id = message_id.is_some_and(|id| {
+        id.len() == 16
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    if !command_matches
+        || requested_id.is_none()
+        || value["request_id"].as_str() != requested_id
+        || !valid_id
+        || value["delivery_status"] != "submitted"
+        || value.get("error").is_some()
+        || !value["proof"]["proof_source"]
+            .as_str()
+            .is_some_and(crate::adapters::InputProof::accepts_operation)
+        || !value["submitted_at"]
+            .as_str()
+            .is_some_and(valid_submission_time)
+    {
+        return Err(CallError::new(
+            "invalid_response",
+            "message reply did not establish the requested submission",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_submission_time(value: &str) -> bool {
+    // Both local and peer writers use the canonical UTC second format.
+    let b = value.as_bytes();
+    if b.len() != 20
+        || !b.is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let numeric = |from, to| {
+        value
+            .get(from..to)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+    };
+    let (Some(year), Some(month), Some(day)) = (numeric(0, 4), numeric(5, 7), numeric(8, 10))
+    else {
+        return false;
+    };
+    let days = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+        && numeric(11, 13).is_some_and(|h| h < 24)
+        && numeric(14, 16).is_some_and(|m| m < 60)
+        && numeric(17, 19).is_some_and(|s| s < 60)
 }
 
 async fn exchange(

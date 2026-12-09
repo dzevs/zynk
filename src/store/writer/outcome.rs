@@ -39,6 +39,31 @@ impl AttemptAudit {
         }
         changed
     }
+
+    pub(crate) fn fits_forced_reply(
+        &self,
+        recovery: &Value,
+        instance: &str,
+        namespace: &str,
+    ) -> bool {
+        use crate::core::{frame::encode_json, protocol::Response, MAX_REPLY_BYTES};
+        let mut projected = recovery.clone();
+        self.apply(&mut projected);
+        let mut response = Response::for_exchange(instance, namespace, projected);
+        if encode_json(&response, MAX_REPLY_BYTES).is_err() {
+            return false;
+        }
+        let Some(object) = response.data.as_object_mut() else {
+            return false;
+        };
+        // Budget the complete success and unknown envelopes before input.
+        render_submitted(
+            object,
+            &"x".repeat(crate::adapters::InputProof::MAX_OPERATION_BYTES),
+            "9999-12-31T23:59:59Z",
+        );
+        encode_json(&response, MAX_REPLY_BYTES).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,12 +160,7 @@ impl FinalOutcome {
         };
         match &self.disposition {
             Disposition::Submitted(proof, submitted_at) => {
-                object.insert("result".into(), "ok".into());
-                object.remove("error");
-                object.insert("delivery_status".into(), "submitted".into());
-                object.insert("proof".into(), json!({"proof_source":proof.operation()}));
-                object.insert("submitted_at".into(), submitted_at.clone().into());
-                object.insert("next".into(), "delivered (submitted); agent targets receive a visible Zynk header and can reply via `zynk reply`".into());
+                render_submitted(object, proof.operation(), submitted_at);
             }
             Disposition::Failed(error) => {
                 let mut context = error
@@ -150,10 +170,19 @@ impl FinalOutcome {
                     .cloned()
                     .unwrap_or_default();
                 context.insert("effect".into(), "not_submitted".into());
-                object.insert(
-                    "error".into(),
-                    json!({"code":error.code,"message":error.message,"context":context}),
-                );
+                let full = json!({"code":error.code,"message":error.message,"context":context});
+                let error = if crate::core::frame::encode_json(&full, 16 * 1024).is_err() {
+                    let code = if error.code.len() <= 128 {
+                        error.code.as_str()
+                    } else {
+                        "reply_too_large"
+                    };
+                    json!({"code":code,"message":"refusal detail exceeds its reply budget",
+                        "context":{"effect":"not_submitted","details_omitted":true}})
+                } else {
+                    full
+                };
+                object.insert("error".into(), error);
                 object.insert(
                     "next".into(),
                     "resolve the refusal before making an explicit new attempt".into(),
@@ -174,4 +203,13 @@ impl FinalOutcome {
         }
         recovery
     }
+}
+
+fn render_submitted(object: &mut serde_json::Map<String, Value>, operation: &str, at: &str) {
+    object.insert("result".into(), "ok".into());
+    object.remove("error");
+    object.insert("delivery_status".into(), "submitted".into());
+    object.insert("proof".into(), json!({"proof_source":operation}));
+    object.insert("submitted_at".into(), at.into());
+    object.insert("next".into(), "delivered (submitted); agent targets receive a visible Zynk header and can reply via `zynk reply`".into());
 }

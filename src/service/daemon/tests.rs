@@ -27,6 +27,8 @@ struct Backend {
     hold_after_effect: AtomicBool,
     lose_ack: AtomicBool,
     resolve_override: Mutex<Option<Result<ResolvedTarget, SendError>>>,
+    topology_bytes: std::sync::atomic::AtomicUsize,
+    topology_calls: Semaphore,
 }
 struct Ingress {
     online: Arc<AtomicBool>,
@@ -66,7 +68,13 @@ impl LocalBackend for Backend {
         Ok(fixture_target("b"))
     }
     async fn topology(&self) -> Result<Vec<Party>, SendError> {
-        Ok(vec![fixture_target("b").party().clone()])
+        let mut party = fixture_target("b").party().clone();
+        let bytes = self.topology_bytes.load(Ordering::SeqCst);
+        if bytes > 0 {
+            party.cwd = Some("x".repeat(bytes));
+            self.topology_calls.add_permits(1);
+        }
+        Ok(vec![party])
     }
     async fn health(&self) -> Result<serde_json::Value, SendError> {
         if !self.online.load(Ordering::SeqCst) {
@@ -166,6 +174,8 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
         hold_after_effect: AtomicBool::new(false),
         lose_ack: AtomicBool::new(false),
         resolve_override: Mutex::new(None),
+        topology_bytes: 0.into(),
+        topology_calls: Semaphore::new(0),
     });
     let ingress = Arc::new(Ingress {
         online,
@@ -186,6 +196,7 @@ fn value(output: &Output) -> serde_json::Value {
 
 mod admin;
 mod gate2;
+mod gate3;
 mod process;
 mod wire;
 

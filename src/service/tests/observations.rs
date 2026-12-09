@@ -24,21 +24,30 @@ impl Snapshot {
     }
 
     pub(super) fn accepts(&self, source: &VerifiedSender, target: &ResolvedTarget) -> bool {
-        let sources: Vec<_> = self
+        self.accepts_source(source) && self.accepts_target(target)
+    }
+
+    pub(super) fn accepts_source(&self, source: &VerifiedSender) -> bool {
+        let address = source.endpoint().address();
+        let mut matches = self
             .sources
             .iter()
-            .filter(|entry| entry.endpoint().address() == source.endpoint().address())
-            .collect();
-        let targets: Vec<_> = self
+            .filter(|entry| entry.endpoint().address() == address);
+        matches.next().is_some_and(|entry| {
+            entry.endpoint() == source.endpoint() && entry.identity() == source.identity()
+        }) && matches.next().is_none()
+    }
+
+    pub(super) fn accepts_target(&self, target: &ResolvedTarget) -> bool {
+        let address = target.key().address();
+        let mut matches = self
             .targets
             .iter()
-            .filter(|entry| entry.key().address() == target.key().address())
-            .collect();
-        sources.len() == 1
-            && targets.len() == 1
-            && sources[0].endpoint() == source.endpoint()
-            && sources[0].identity() == source.identity()
-            && targets[0].key() == target.key()
+            .filter(|entry| entry.key().address() == address);
+        matches
+            .next()
+            .is_some_and(|entry| entry.key() == target.key())
+            && matches.next().is_none()
     }
 
     fn bind(&self, engine: &Engine<FakeAdapter>) -> BoundSend {
@@ -47,6 +56,114 @@ impl Snapshot {
         input.target = self.targets[0].clone();
         input
     }
+}
+
+#[tokio::test]
+async fn gate3_03_origin_revalidates_source_owner_session_and_root_before_contact() {
+    use std::sync::atomic::Ordering;
+    let (_ot, origin, adapter, ow) = fixture().await;
+    let (_dt, destination, receiver, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(super::peers::FakePeer::new(destination.clone()));
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let before = Snapshot::reported(Some("S"));
+    let mut results = Vec::new();
+    for (name, session, owner, generation) in [
+        ("owner", "S", "owner-2", "root-a-birth-1"),
+        ("session", "changed", "owner-1", "root-a-birth-1"),
+        ("root", "S", "owner-1", "root-a-birth-2"),
+        ("missing", "S", "owner-1", "root-a-birth-1"),
+        ("duplicate", "S", "owner-1", "root-a-birth-1"),
+        ("unchanged", "S", "owner-1", "root-a-birth-1"),
+    ] {
+        let expected_contacts = if name == "unchanged" { 1 } else { 0 };
+        let mut current = before.clone();
+        let mut key = fixture_key("a");
+        key.generation = generation.into();
+        current.sources[0] = fixture_owner_observation(key, "pi", Some(session), owner);
+        if name == "missing" {
+            current.sources.clear();
+        }
+        if name == "duplicate" {
+            current.sources.push(current.sources[0].clone());
+        }
+        *adapter.observations.lock().unwrap() = Some(current);
+        let mut input = before.bind(&origin);
+        let mut target = fixture_key("b");
+        target.backend_host_id = "remote-host".into();
+        input.target =
+            ResolvedTarget::from_backend(target.clone(), target.party(Some("pi".into()))).unwrap();
+        input.input.force = true;
+        let result = origin.submit(input).await.unwrap();
+        results.push((
+            name,
+            result,
+            expected_contacts,
+            peer.delivered.load(Ordering::SeqCst),
+        ));
+    }
+    for (case, result, expected, count) in results {
+        assert_eq!(count, expected, "{case}: {result}");
+        if expected == 0 {
+            assert_eq!(
+                result["error"]["code"], "sender_identity_unverified",
+                "{case}"
+            );
+        } else {
+            assert_eq!(result["delivery_status"], "submitted");
+        }
+    }
+    assert_eq!(receiver.writes.lock().unwrap().len(), 1);
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn gate3_03_destination_revalidates_generation_after_status_even_with_force() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    let before = Snapshot::reported(Some("S"));
+    let mut changed = before.clone();
+    let mut key = fixture_key("b");
+    key.generation = "new-generation".into();
+    changed.targets[0] =
+        ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+    for force in [false, true] {
+        *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
+            state: if force { "blocked" } else { "working" }.into(),
+            kind: Some("question".into()),
+            msg: Some("fixture".into()),
+        }));
+        *adapter.observations.lock().unwrap() = Some(before.clone());
+        *adapter.replace_on_status.lock().unwrap() = Some(changed.clone());
+        let mut message = crate::store::writer::peer::tests::message();
+        message.force = force;
+        let result = engine
+            .receive_peer(crate::bridge::AdmittedPeer::fixture(message))
+            .await
+            .unwrap();
+        assert_eq!(result["error"]["code"], "target_identity_unverified");
+        assert!(result.get("status_override").is_none());
+        assert!(adapter.writes.lock().unwrap().is_empty());
+    }
+    *adapter.observations.lock().unwrap() = Some(before);
+    let mut message = crate::store::writer::peer::tests::message();
+    message.force = true;
+    let result = engine
+        .receive_peer(crate::bridge::AdmittedPeer::fixture(message))
+        .await
+        .unwrap();
+    assert_eq!(result["delivery_status"], "submitted");
+    assert_eq!(result["status_override"]["state"], "blocked");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
 }
 
 #[tokio::test]

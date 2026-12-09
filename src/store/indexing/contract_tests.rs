@@ -52,7 +52,7 @@ async fn seed(writer: &Writer, body: &str) -> String {
             hints: CallerHints::default(),
         },
     };
-    let Admission::New(record) = writer.admit(Arc::new(send)).await.unwrap() else {
+    let Admission::New(record) = writer.fixture_admit(Arc::new(send)).await.unwrap() else {
         panic!("seed")
     };
     record.persisted.message_id
@@ -62,6 +62,59 @@ async fn reader(temp: &tempfile::TempDir) -> SqliteConnection {
     crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn gate3_08_failed_completion_recovers_same_run_without_accepting_a_late_vector() {
+    let (temp, writer, task) = fixture(EmbeddingModel::Fake).await;
+    seed(&writer, "pending until durable").await;
+    let first = writer.claim_embeddings().await.unwrap();
+    assert_eq!(first.len(), 1);
+    writer.fixture_sql("CREATE TEMP TRIGGER fixture_terminal_failure BEFORE UPDATE OF status ON main.embedding_jobs WHEN NEW.status IN ('done','failed') BEGIN SELECT RAISE(ABORT,'fixture can reject both final transitions'); END").await.unwrap();
+    let vectors = vec![vec![1.0 / 384_f32.sqrt(); 384]];
+    let error = writer
+        .complete_embeddings(first.clone(), Ok(vectors.clone()))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("fixture"));
+    writer
+        .fixture_sql("DROP TRIGGER fixture_terminal_failure")
+        .await
+        .unwrap();
+    let retried = writer.claim_embeddings().await.unwrap();
+    assert_eq!(
+        retried.len(),
+        1,
+        "removed SQL fault must not require a restart"
+    );
+    assert_eq!(
+        writer
+            .complete_embeddings(first, Ok(vectors.clone()))
+            .await
+            .unwrap(),
+        0
+    );
+    let mut conn = reader(&temp).await;
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM message_embeddings")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    assert_eq!(
+        writer
+            .complete_embeddings(retried, Ok(vectors))
+            .await
+            .unwrap(),
+        1
+    );
+    let row: (String, i64) = sqlx::query_as("SELECT status,attempts FROM embedding_jobs")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(row, ("done".into(), 2));
+    conn.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
 }
 
 #[tokio::test]

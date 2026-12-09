@@ -23,33 +23,91 @@ use tokio::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
+const MAX_TRACKED_MODEL_CLAIMS: usize = 2;
 mod admin;
 mod outcome;
 pub(crate) mod peer;
+mod unresolved;
 #[cfg(test)]
 use super::Store;
 pub(crate) use outcome::AttemptAudit;
 pub use outcome::FinalOutcome;
+pub(crate) use unresolved::UnresolvedAttempt;
 
 struct WriterContext {
     identity: StoreIdentity,
     namespace: String,
     epoch: Epoch,
     model: EmbeddingModel,
+    #[cfg(test)]
+    admission_barrier: AdmissionBarrier,
 }
 
-#[derive(Clone, Debug)]
+#[cfg(test)]
+type AdmissionBarrier = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+#[cfg(test)]
+impl WriterContext {
+    async fn fixture_before_commit(&self) {
+        let barrier = self.admission_barrier.lock().unwrap().take();
+        if let Some((entered, release)) = barrier {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct AttemptRecord {
     pub attempt_id: String,
     pub persisted: PersistedSend,
     pub recovery: serde_json::Value,
     pub(crate) peer: Option<Arc<crate::bridge::PeerMessage>>,
+    custody: Option<Box<AdmissionCustody>>,
 }
 
-#[derive(Clone, Debug)]
+impl AttemptRecord {
+    pub(crate) fn take_completion(&mut self) -> Result<CompletionSlot, DbError> {
+        self.custody
+            .as_mut()
+            .and_then(|guard| guard.slot.take())
+            .ok_or_else(|| {
+                DbError::new(
+                    "writer_unavailable",
+                    "admitted attempt has no completion custody; no input started",
+                )
+            })
+    }
+}
+
+#[derive(Debug)]
 pub enum Admission {
     New(AttemptRecord),
     Existing(serde_json::Value),
+}
+
+struct AdmissionReply {
+    reply: oneshot::Sender<Result<Admission, DbError>>,
+    slot: Option<CompletionSlot>,
+}
+
+impl AdmissionReply {
+    fn finish(self, mut result: Result<Admission, DbError>) {
+        if let (Ok(Admission::New(record)), Some(slot)) = (&mut result, self.slot) {
+            record.custody = Some(Box::new(AdmissionCustody {
+                id: record.attempt_id.clone(),
+                slot: Some(slot),
+            }));
+        }
+        // If the channel already closed, its returned value drops the same
+        // guard as an unread committed result still in the channel.
+        let _ = self.reply.send(result);
+    }
+
+    #[cfg(test)]
+    fn fixture(reply: oneshot::Sender<Result<Admission, DbError>>) -> Self {
+        Self { reply, slot: None }
+    }
 }
 
 enum Write {
@@ -57,11 +115,6 @@ enum Write {
     Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
     ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
-    CompleteEmbeddings(
-        super::indexing::ModelBatch,
-        Result<Vec<Vec<f32>>, String>,
-        oneshot::Sender<Result<u64, DbError>>,
-    ),
     BackfillEmbeddings(oneshot::Sender<Result<super::indexing::BackfillCounts, DbError>>),
     #[cfg(test)]
     FixtureSql(&'static str, oneshot::Sender<Result<(), DbError>>),
@@ -69,11 +122,8 @@ enum Write {
     FixturePause(oneshot::Sender<()>, oneshot::Receiver<()>),
     #[cfg(test)]
     FixturePanic,
-    Admit(Arc<BoundSend>, oneshot::Sender<Result<Admission, DbError>>),
-    Import(
-        Arc<crate::bridge::AdmittedPeer>,
-        oneshot::Sender<Result<Admission, DbError>>,
-    ),
+    Admit(Arc<BoundSend>, AdmissionReply),
+    Import(Arc<crate::bridge::AdmittedPeer>, AdmissionReply),
     PeerResult(
         crate::bridge::PeerQuery,
         oneshot::Sender<Result<Option<serde_json::Value>, DbError>>,
@@ -87,6 +137,10 @@ enum Write {
         crate::core::request_id::RequestId,
         oneshot::Sender<Result<Option<RecordedRequest>, DbError>>,
     ),
+    Unresolved(
+        Box<UnresolvedAttempt>,
+        oneshot::Sender<Result<Option<serde_json::Value>, DbError>>,
+    ),
 }
 
 type CompletionReply = oneshot::Receiver<Result<serde_json::Value, DbError>>;
@@ -96,7 +150,36 @@ struct Completion(
     oneshot::Sender<Result<serde_json::Value, DbError>>,
 );
 
+struct EmbeddingCompletion(
+    super::indexing::ModelBatch,
+    Result<Vec<Vec<f32>>, String>,
+    oneshot::Sender<Result<u64, DbError>>,
+);
+
+#[derive(Debug)]
 pub(crate) struct CompletionSlot(mpsc::OwnedPermit<Completion>);
+
+#[derive(Debug)]
+struct AdmissionCustody {
+    id: String,
+    slot: Option<CompletionSlot>,
+}
+
+impl Drop for AdmissionCustody {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let error = admission_cancelled();
+            drop(slot.enqueue(
+                std::mem::take(&mut self.id),
+                FinalOutcome::engine_refused(SendError {
+                    code: error.code.into(),
+                    message: error.message,
+                    context: None,
+                }),
+            ));
+        }
+    }
+}
 
 impl CompletionSlot {
     pub fn enqueue(self, id: String, outcome: FinalOutcome) -> CompletionReply {
@@ -110,7 +193,10 @@ impl CompletionSlot {
 pub struct Writer {
     tx: mpsc::Sender<Write>,
     completions: mpsc::Sender<Completion>,
+    embedding_completion: mpsc::Sender<EmbeddingCompletion>,
     epoch: Epoch,
+    #[cfg(test)]
+    admission_barrier: AdmissionBarrier,
 }
 
 pub struct WriterTask(JoinHandle<Result<(), DbError>>);
@@ -127,6 +213,7 @@ pub(crate) struct RecordedRequest {
     pub message_id: Option<String>,
     pub fingerprint: String,
     pub value: serde_json::Value,
+    pub unresolved: bool,
     state: String,
     source: serde_json::Value,
     query: Option<crate::bridge::PeerQuery>,
@@ -202,22 +289,45 @@ impl Writer {
         let epoch = Epoch::random().map_err(|e| DbError::new("random_unavailable", e))?;
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let (completions, mut finish) = mpsc::channel(QUEUE_CAPACITY);
+        // Dedicated to model claims; admissions and delivery
+        // completions cannot take its capacity.
+        let (embedding_completion, mut finish_embedding) = mpsc::channel(1);
+        #[cfg(test)]
+        let admission_barrier = AdmissionBarrier::default();
         let context = WriterContext {
             identity,
             namespace,
             epoch: epoch.clone(),
             model,
+            #[cfg(test)]
+            admission_barrier: admission_barrier.clone(),
         };
         let mut store = admin::ActorStore::open(path, &context).await?;
         // The sole actor keeps the carried non-Send inspection callbacks local
         // to one runtime. No unsafe Send wrapper or second writer is needed.
         let task = tokio::task::spawn_blocking(move || {
             super::db::block_on(async move {
+                let mut model_claims = Vec::<super::indexing::RunningClaim>::new();
                 loop {
                     let command = tokio::select! {
                         biased;
                         Some(Completion(id, outcome, reply)) = finish.recv() => {
                             let result = async { complete_attempt(store.connection()?, &id, outcome).await }.await;
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        Some(EmbeddingCompletion(batch, result, reply)) = finish_embedding.recv() => {
+                            let result = if let Some(index) = model_claims.iter().position(|claim| claim.owns(&batch)) {
+                                let result = async { super::indexing::complete(store.connection()?, batch, result).await }.await;
+                                if result.is_ok() {
+                                    model_claims.remove(index);
+                                } else {
+                                    // Invalidate even if the caller retained a batch clone.
+                                    // A subsequent claim/backfill repairs just these attempts.
+                                    model_claims[index].abandon();
+                                }
+                                result
+                            } else { Ok(0) };
                             let _ = reply.send(result);
                             continue;
                         }
@@ -241,24 +351,27 @@ impl Writer {
                         Write::ClaimEmbeddings(reply) => {
                             if !reply.is_closed() {
                                 let result = async {
-                                    super::indexing::claim(store.connection()?, context.model).await
+                                    let conn = store.connection()?;
+                                    super::indexing::RunningClaim::recover(conn, &mut model_claims)
+                                        .await?;
+                                    if model_claims.len() >= MAX_TRACKED_MODEL_CLAIMS {
+                                        return Ok(super::indexing::ModelBatch::empty());
+                                    }
+                                    let batch = super::indexing::claim(conn, context.model).await?;
+                                    model_claims.extend(super::indexing::RunningClaim::of(&batch));
+                                    Ok(batch)
                                 }
                                 .await;
                                 let _ = reply.send(result);
                             }
                         }
-                        Write::CompleteEmbeddings(batch, result, reply) => {
-                            let result = async {
-                                super::indexing::complete(store.connection()?, batch, result).await
-                            }
-                            .await;
-                            let _ = reply.send(result);
-                        }
                         Write::BackfillEmbeddings(reply) => {
                             if !reply.is_closed() {
                                 let result = async {
-                                    super::indexing::backfill(store.connection()?, context.model)
-                                        .await
+                                    let conn = store.connection()?;
+                                    super::indexing::RunningClaim::recover(conn, &mut model_claims)
+                                        .await?;
+                                    super::indexing::backfill(conn, context.model).await
                                 }
                                 .await;
                                 let _ = reply.send(result);
@@ -284,23 +397,32 @@ impl Writer {
                             let _ = reply.send(result);
                         }
                         Write::Admit(send, reply) => {
-                            if reply.is_closed() {
+                            if reply.reply.is_closed() {
                                 continue;
                             }
                             let result = async {
-                                admit_new(store.connection()?, &context, &send, &now_rfc3339())
-                                    .await
+                                admit_new(
+                                    store.connection()?,
+                                    &context,
+                                    &send,
+                                    &now_rfc3339(),
+                                    || reply.reply.is_closed(),
+                                )
+                                .await
                             }
                             .await;
-                            let _ = reply.send(result);
+                            reply.finish(result);
                         }
                         Write::Import(copy, reply) => {
-                            if !reply.is_closed() {
+                            if !reply.reply.is_closed() {
                                 let result = async {
-                                    peer::admit(store.connection()?, &context, &copy).await
+                                    peer::admit(store.connection()?, &context, &copy, || {
+                                        reply.reply.is_closed()
+                                    })
+                                    .await
                                 }
                                 .await;
-                                let _ = reply.send(result);
+                                reply.finish(result);
                             }
                         }
                         Write::PeerResult(query, reply) => {
@@ -336,6 +458,18 @@ impl Writer {
                                 let _ = reply.send(result);
                             }
                         }
+                        Write::Unresolved(input, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    unresolved::record(store.connection()?, &context, input, || {
+                                        reply.is_closed()
+                                    })
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
                     }
                 }
                 store.close().await
@@ -345,7 +479,10 @@ impl Writer {
             Self {
                 tx,
                 completions,
+                embedding_completion,
                 epoch,
+                #[cfg(test)]
+                admission_barrier,
             },
             WriterTask(task),
         ))
@@ -373,26 +510,49 @@ impl Writer {
     }
 
     pub async fn admit(&self, send: Arc<BoundSend>) -> Result<Admission, DbError> {
-        let (reply, receive) = oneshot::channel();
-        self.tx
-            .try_send(Write::Admit(send, reply))
-            .map_err(queue_error)?;
-        receive
-            .await
-            .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
+        self.request_admission(Some(self.reserve_completion()?), |reply| {
+            Write::Admit(send, reply)
+        })
+        .await
     }
 
     pub async fn import(
         &self,
         copy: Arc<crate::bridge::AdmittedPeer>,
     ) -> Result<Admission, DbError> {
+        self.request_admission(Some(self.reserve_completion()?), |reply| {
+            Write::Import(copy, reply)
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_admit(&self, send: Arc<BoundSend>) -> Result<Admission, DbError> {
+        self.request_admission(None, |reply| Write::Admit(send, reply))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture_import(
+        &self,
+        copy: Arc<crate::bridge::AdmittedPeer>,
+    ) -> Result<Admission, DbError> {
+        self.request_admission(None, |reply| Write::Import(copy, reply))
+            .await
+    }
+
+    async fn request_admission(
+        &self,
+        slot: Option<CompletionSlot>,
+        command: impl FnOnce(AdmissionReply) -> Write,
+    ) -> Result<Admission, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .try_send(Write::Import(copy, reply))
+            .try_send(command(AdmissionReply { reply, slot }))
             .map_err(queue_error)?;
         receive
             .await
-            .map_err(|_| DbError::new("writer_unavailable", "destination admission outcome lost"))?
+            .map_err(|_| DbError::new("writer_unavailable", "admission outcome lost"))?
     }
 
     pub async fn peer_result(
@@ -438,6 +598,19 @@ impl Writer {
             .map_err(|_| DbError::new("writer_unavailable", "original request lookup was lost"))?
     }
 
+    pub(crate) async fn record_unresolved(
+        &self,
+        attempt: UnresolvedAttempt,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Unresolved(Box::new(attempt), reply))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "resolution refusal outcome lost"))?
+    }
+
     pub async fn status(&self) -> Result<serde_json::Value, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -464,9 +637,15 @@ impl Writer {
         result: Result<Vec<Vec<f32>>, String>,
     ) -> Result<u64, DbError> {
         let (reply, receive) = oneshot::channel();
-        self.tx
-            .try_send(Write::CompleteEmbeddings(batch, result, reply))
-            .map_err(queue_error)?;
+        self.embedding_completion
+            .send(EmbeddingCompletion(batch, result, reply))
+            .await
+            .map_err(|_| {
+                DbError::new(
+                    "writer_unavailable",
+                    "writer stopped before embedding completion",
+                )
+            })?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "embedding completion lost"))?
@@ -591,12 +770,17 @@ async fn admit_new(
     context: &WriterContext,
     send: &BoundSend,
     at: &str,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Admission, DbError> {
+    send.target
+        .validate()
+        .map_err(|message| DbError::new("target_identity_unverified", message))?;
     let WriterContext {
         identity,
         namespace,
         epoch,
         model,
+        ..
     } = context;
     let fingerprint = send.fingerprint().map_err(json_error)?;
     if send.source.endpoint().backend_host_id != identity.backend_host_id {
@@ -683,13 +867,35 @@ async fn admit_new(
         .bind(if peer.is_some(){"origin"}else{"local"})
         .bind(source_anchor).bind(target_anchor).bind(source.to_string()).bind(target.to_string()).bind(send.input.force).bind(epoch.hex()).bind(at).bind(at)
         .execute(&mut *tx).await?;
-    tx.commit().await?;
+    #[cfg(test)]
+    context.fixture_before_commit().await;
+    commit_admission(tx, cancelled).await?;
     Ok(Admission::New(AttemptRecord {
         attempt_id,
         persisted,
         recovery,
         peer,
+        custody: None,
     }))
+}
+
+fn admission_cancelled() -> DbError {
+    DbError::new(
+        "request_cancelled",
+        "admission was abandoned before input; nothing was typed",
+    )
+}
+
+async fn commit_admission(
+    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), DbError> {
+    if cancelled() {
+        tx.rollback().await?;
+        return Err(admission_cancelled());
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn complete_attempt(
@@ -894,7 +1100,7 @@ mod tests {
         .unwrap();
         let send = bound(&writer);
         let result = writer
-            .admit(Arc::new(send.clone()))
+            .fixture_admit(Arc::new(send.clone()))
             .await
             .expect("persisted admission must precede any adapter I/O");
         let Admission::New(record) = result else {
@@ -953,23 +1159,31 @@ mod tests {
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let send = bound(&writer);
         assert!(matches!(
-            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            writer.fixture_admit(Arc::new(send.clone())).await.unwrap(),
             Admission::New(_)
         ));
         assert!(matches!(
-            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            writer.fixture_admit(Arc::new(send.clone())).await.unwrap(),
             Admission::Existing(_)
         ));
         let mut changed = send.clone();
         changed.input.force = true;
         assert_eq!(
-            writer.admit(Arc::new(changed)).await.unwrap_err().code,
+            writer
+                .fixture_admit(Arc::new(changed))
+                .await
+                .unwrap_err()
+                .code,
             "request_conflict"
         );
         let mut changed = send.clone();
         changed.input.body.push('!');
         assert_eq!(
-            writer.admit(Arc::new(changed)).await.unwrap_err().code,
+            writer
+                .fixture_admit(Arc::new(changed))
+                .await
+                .unwrap_err()
+                .code,
             "request_conflict"
         );
         drop(writer);
@@ -984,7 +1198,7 @@ mod tests {
         let mut send = bound(&writer);
         send.input.request_id = Epoch::random().unwrap().issue().unwrap();
         let Admission::Existing(value) = writer
-            .admit(Arc::new(send))
+            .fixture_admit(Arc::new(send))
             .await
             .expect("old absent ID must be unknown, not a new insert")
         else {
@@ -1011,7 +1225,7 @@ mod tests {
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let mut send = bound(&writer);
         send.input.retry_only = true;
-        let Admission::Existing(value) = writer.admit(Arc::new(send)).await.unwrap() else {
+        let Admission::Existing(value) = writer.fixture_admit(Arc::new(send)).await.unwrap() else {
             panic!("absent --retry-request obtained a new effect owner")
         };
         assert_eq!(value["error"]["code"], "delivery_unknown");
@@ -1035,7 +1249,7 @@ mod tests {
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let send = bound(&writer);
         assert!(matches!(
-            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            writer.fixture_admit(Arc::new(send.clone())).await.unwrap(),
             Admission::New(_)
         ));
         let old_epoch = writer.epoch().clone();
@@ -1043,7 +1257,7 @@ mod tests {
         task.join().await.unwrap();
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         assert_ne!(writer.epoch(), &old_epoch);
-        let Admission::Existing(value) = writer.admit(Arc::new(send)).await.unwrap() else {
+        let Admission::Existing(value) = writer.fixture_admit(Arc::new(send)).await.unwrap() else {
             panic!("recorded request was re-admitted after restart")
         };
         assert_eq!(value["error"]["code"], "delivery_unknown");
@@ -1057,7 +1271,8 @@ mod tests {
         let path = temp.path().join("messages.db");
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let send = bound(&writer);
-        let Admission::New(record) = writer.admit(Arc::new(send.clone())).await.unwrap() else {
+        let Admission::New(record) = writer.fixture_admit(Arc::new(send.clone())).await.unwrap()
+        else {
             panic!("new request")
         };
         let result = writer
@@ -1074,7 +1289,8 @@ mod tests {
         assert_eq!(result["delivery_status"], "submitted");
         assert_eq!(result["proof"]["proof_source"], "fake.block.event+write");
         assert!(result.get("error").is_none());
-        let Admission::Existing(replayed) = writer.admit(Arc::new(send)).await.unwrap() else {
+        let Admission::Existing(replayed) = writer.fixture_admit(Arc::new(send)).await.unwrap()
+        else {
             panic!("retyped completed request")
         };
         assert_eq!(replayed, result);
@@ -1105,7 +1321,7 @@ mod tests {
         let send = bound(&writer);
         let request_id = send.input.request_id.as_str().to_string();
         assert!(matches!(
-            writer.admit(Arc::new(send)).await.unwrap(),
+            writer.fixture_admit(Arc::new(send)).await.unwrap(),
             Admission::New(_)
         ));
         drop(writer);
@@ -1160,13 +1376,14 @@ mod tests {
             namespace: "ns".into(),
             epoch,
             model: EmbeddingModel::Off,
+            admission_barrier: Default::default(),
         };
         for (send, at) in [
             (&first, "2000-01-01T00:00:00Z"),
             (&second, "2099-01-01T00:00:00Z"),
         ] {
             assert!(matches!(
-                admit_new(&mut store.connection, &context, send, at)
+                admit_new(&mut store.connection, &context, send, at, || false)
                     .await
                     .unwrap(),
                 Admission::New(_)
@@ -1206,7 +1423,7 @@ mod tests {
                 0
             );
             assert!(
-                matches!(writer.admit(Arc::new(first.clone())).await.unwrap(),Admission::Existing(value) if value["error"]["code"]=="delivery_unknown")
+                matches!(writer.fixture_admit(Arc::new(first.clone())).await.unwrap(),Admission::Existing(value) if value["error"]["code"]=="delivery_unknown")
             );
             reader.close().await.unwrap();
             drop(writer);
@@ -1220,13 +1437,15 @@ mod tests {
         let path = temp.path().join("messages.db");
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let first = bound(&writer);
-        let Admission::New(first_record) = writer.admit(Arc::new(first)).await.unwrap() else {
+        let Admission::New(first_record) = writer.fixture_admit(Arc::new(first)).await.unwrap()
+        else {
             panic!("first request")
         };
         let mut unrelated = bound(&writer);
         unrelated.source = fixture_sender("c", Some("pi"), Some("C"));
         unrelated.input.trace = Some(TraceSpec::Explicit("trace-C".into()));
-        let Admission::New(unrelated_record) = writer.admit(Arc::new(unrelated)).await.unwrap()
+        let Admission::New(unrelated_record) =
+            writer.fixture_admit(Arc::new(unrelated)).await.unwrap()
         else {
             panic!("unrelated request")
         };
@@ -1235,7 +1454,8 @@ mod tests {
         reply.target = fixture_target("a");
         reply.input.command = SendCommand::ZynkReply;
         reply.input.trace = Some(TraceSpec::Inherit);
-        let Admission::New(reply_record) = writer.admit(Arc::new(reply)).await.unwrap() else {
+        let Admission::New(reply_record) = writer.fixture_admit(Arc::new(reply)).await.unwrap()
+        else {
             panic!("reply request")
         };
         let mut reader = super::super::db::open_query_readonly_at(&path)
@@ -1263,7 +1483,8 @@ mod tests {
         );
         let mut next = bound(&writer);
         next.input.trace = Some(TraceSpec::Inherit);
-        let Admission::New(next_record) = writer.admit(Arc::new(next)).await.unwrap() else {
+        let Admission::New(next_record) = writer.fixture_admit(Arc::new(next)).await.unwrap()
+        else {
             panic!("next request")
         };
         let parent: Option<String> =
@@ -1288,12 +1509,12 @@ mod tests {
         let path = temp.path().join("messages.db");
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let first = bound(&writer);
-        writer.admit(Arc::new(first)).await.unwrap();
+        writer.fixture_admit(Arc::new(first)).await.unwrap();
         let mut other = bound(&writer);
         other.source = fixture_sender("c", Some("pi"), Some("C"));
         other.target = fixture_target("d");
         other.input.trace = Some(TraceSpec::Inherit);
-        let Admission::New(record) = writer.admit(Arc::new(other)).await.unwrap() else {
+        let Admission::New(record) = writer.fixture_admit(Arc::new(other)).await.unwrap() else {
             panic!("unrelated request")
         };
         let mut reader = super::super::db::open_query_readonly_at(&path)
@@ -1322,7 +1543,7 @@ mod tests {
         let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
         let send = bound(&writer);
         assert!(matches!(
-            writer.admit(Arc::new(send)).await.unwrap(),
+            writer.fixture_admit(Arc::new(send)).await.unwrap(),
             Admission::New(_)
         ));
         let mut reader = super::super::db::open_query_readonly_at(&path)

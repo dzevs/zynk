@@ -135,7 +135,6 @@ impl<A: DeliveryBackend> Engine<A> {
             ));
         }
         let send = Arc::new(send);
-        let completion = self.writer.reserve_completion()?;
         let record = match self.writer.admit(send.clone()).await? {
             Admission::Existing(value) => return Ok(value),
             Admission::New(record) => record,
@@ -144,20 +143,19 @@ impl<A: DeliveryBackend> Engine<A> {
             Some(copy) => peers::Work::Origin(send, copy),
             None => peers::Work::Local(send),
         };
-        self.execute(work, record, completion).await
+        self.execute(work, record).await
     }
 
     async fn execute(
         &self,
         work: peers::Work,
-        record: AttemptRecord,
-        completion: CompletionSlot,
+        mut record: AttemptRecord,
     ) -> Result<serde_json::Value, DbError> {
         let send = Arc::new(work);
         let deadline = Instant::now() + TARGET_SLOT_LIMIT;
         let observed = Arc::new(Mutex::new(Observation::default()));
         let pending = PendingCompletion {
-            slot: Some(completion),
+            slot: Some(record.take_completion()?),
             attempt_id: record.attempt_id.clone(),
             observed: observed.clone(),
         };
@@ -227,6 +225,7 @@ impl<A: DeliveryBackend> Engine<A> {
                             observed.clone(),
                             deadline,
                             peer,
+                            &record,
                         )),
                     )
                     .await
@@ -287,6 +286,7 @@ async fn deliver<A: DeliveryBackend>(
     observed: Arc<Mutex<Observation>>,
     deadline: Instant,
     peer: Option<Arc<dyn crate::bridge::PeerClient>>,
+    record: &AttemptRecord,
 ) -> FinalOutcome {
     if Instant::now() >= deadline {
         return expired();
@@ -339,17 +339,49 @@ async fn deliver<A: DeliveryBackend>(
     }
     let blocked = status.filter(|status| status.state == "blocked");
     if let Some(status) = &blocked {
+        const STATUS_AUDIT_BYTES: usize = 4096;
+        let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
         if !send.force() {
+            let kind = if bounded {
+                status.kind.as_deref()
+            } else {
+                None
+            };
+            let detail = if bounded {
+                status.msg.as_deref().unwrap_or("waiting for the user")
+            } else {
+                "waiting for the user; status detail exceeded its budget"
+            };
             return FinalOutcome::engine_refused(SendError {
                 code: "agent_blocked".into(),
                 message: format!(
                     "{} is blocked ({}): {}; retry once the user has answered",
                     send.target().key().address(),
-                    escape_metadata(status.kind.as_deref().unwrap_or("unspecified")),
-                    escape_metadata(status.msg.as_deref().unwrap_or("waiting for the user"))
+                    escape_metadata(kind.unwrap_or("unspecified")),
+                    escape_metadata(detail)
                 ),
                 context: Some(
-                    serde_json::json!({"target":send.target().key().address(),"kind":status.kind}),
+                    serde_json::json!({"target":send.target().key().address(),"kind":kind}),
+                ),
+            });
+        }
+        let audit = AttemptAudit {
+            status_override: bounded.then(|| status.clone()),
+            ..audit(&observed)
+        };
+        if !bounded
+            || !audit.fits_forced_reply(
+                &record.recovery,
+                &record.persisted.runtime_session_id,
+                &record.persisted.socket_namespace,
+            )
+        {
+            return FinalOutcome::engine_refused(SendError {
+                code: "reply_too_large".into(),
+                message: "blocked status audit cannot fit the submission reply; nothing was typed"
+                    .into(),
+                context: Some(
+                    serde_json::json!({"status_metadata_exceeded":true,"status_limit_bytes":STATUS_AUDIT_BYTES}),
                 ),
             });
         }

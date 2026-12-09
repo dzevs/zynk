@@ -77,10 +77,8 @@ pub enum TargetResolution {
     Resolved,
     NotFound,
     Ambiguous,
-    /// Resolution could NOT be determined because the transport never reached the
-    /// server (a dead/missing socket, an IO error). This is NOT a `not_found` (we
-    /// never asked the server) and NOT a `resolved` (we proved nothing). It maps to
-    /// the F4 `transport_failed` error code and MUST send nothing.
+    /// No target resolution was established, for example when the caller or
+    /// the backend could not be reached. This is not evidence of a missing target.
     Unknown,
 }
 

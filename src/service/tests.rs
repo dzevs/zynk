@@ -14,6 +14,7 @@ use sqlx::Connection;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
 mod gate2;
+mod gate3;
 mod observations;
 mod peers;
 
@@ -55,16 +56,30 @@ fn refusal(code: &str) -> SendError {
 }
 
 impl DeliveryBackend for FakeAdapter {
-    async fn revalidate_source(&self, _: &VerifiedSender) -> Result<(), SendError> {
+    async fn revalidate_source(&self, source: &VerifiedSender) -> Result<(), SendError> {
         self.hang(&self.hang_validate).await;
-        if *self.valid.lock().unwrap() {
+        if *self.valid.lock().unwrap()
+            && self
+                .observations
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.accepts_source(source))
+        {
             Ok(())
         } else {
             Err(refusal("sender_identity_unverified"))
         }
     }
-    async fn revalidate_target(&self, _: &ResolvedTarget) -> Result<(), SendError> {
-        if *self.valid.lock().unwrap() {
+    async fn revalidate_target(&self, target: &ResolvedTarget) -> Result<(), SendError> {
+        if *self.valid.lock().unwrap()
+            && self
+                .observations
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.accepts_target(target))
+        {
             Ok(())
         } else {
             Err(refusal("target_identity_unverified"))
@@ -394,10 +409,9 @@ async fn engine_outcome_storage_failure_is_unknown_and_releases_the_target() {
 async fn engine_expired_unstarted_action_never_reaches_the_input_path() {
     let (_temp, engine, adapter, task) = fixture().await;
     let input = Arc::new(send(&engine));
-    assert!(matches!(
-        engine.writer.admit(input.clone()).await.unwrap(),
-        Admission::New(_)
-    ));
+    let Admission::New(record) = engine.writer.fixture_admit(input.clone()).await.unwrap() else {
+        panic!("fixture request must be new");
+    };
     let outcome = deliver(
         adapter.clone(),
         Arc::new(super::peers::Work::Local(input)),
@@ -405,6 +419,7 @@ async fn engine_expired_unstarted_action_never_reaches_the_input_path() {
         Arc::new(Mutex::new(Observation::default())),
         Instant::now() - std::time::Duration::from_secs(1),
         None,
+        &record,
     )
     .await;
     assert_eq!(outcome.error_code(), Some("deadline_exceeded"));

@@ -37,7 +37,7 @@ async fn fixture() -> (tempfile::TempDir, Writer, WriterTask, SqliteConnection) 
 }
 async fn seed(writer: &Writer, target: ResolvedTarget, body: &str) -> String {
     let Admission::New(record) = writer
-        .admit(Arc::new(BoundSend {
+        .fixture_admit(Arc::new(BoundSend {
             source: fixture_sender("a", Some("pi"), Some("S")),
             target,
             input: Submission {
@@ -66,6 +66,63 @@ fn ids(response: &InboxResponse) -> Vec<&str> {
         .iter()
         .map(|m| m.message_id.as_str())
         .collect()
+}
+
+#[tokio::test]
+async fn gate3_n02_equal_second_history_uses_ledger_order_not_cross_conversation_sequence() {
+    let (_temp, writer, task, mut reader) = fixture().await;
+    let first = seed(&writer, fixture_target("b"), "first").await;
+    let second = seed(&writer, fixture_target("b"), "second").await;
+    let third = seed(&writer, fixture_target("c"), "third").await;
+    writer
+        .fixture_sql("UPDATE messages SET created_at='2026-12-09T00:00:00Z'")
+        .await
+        .unwrap();
+    let recent = inbox(&mut reader, "ns", Some("pi"), None, 1).await.unwrap();
+    let trace = trace(&mut reader, "ns", "trace-H").await.unwrap();
+    assert_eq!(ids(&recent), [third.as_str()]);
+    let ordered: Vec<String> = trace
+        .messages
+        .unwrap()
+        .into_iter()
+        .map(|m| m.message_id)
+        .collect();
+    assert_eq!(ordered, [first, second, third]);
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn gate3_n02_peer_clock_does_not_control_local_inbox_or_trace_order() {
+    let (_temp, writer, task, mut reader) = fixture().await;
+    let first = seed(&writer, fixture_target("b"), "local").await;
+    let mut copy = crate::store::writer::peer::tests::message();
+    copy.created_at = "2000-01-01T00:00:00Z".into();
+    copy.trace_id = Some("trace-H".into());
+    let later = copy.message_id.clone();
+    assert!(matches!(
+        writer
+            .fixture_import(Arc::new(crate::bridge::AdmittedPeer::fixture(copy)))
+            .await
+            .unwrap(),
+        Admission::New(_)
+    ));
+    let recent = inbox(&mut reader, "ns", Some("pi"), None, 1).await.unwrap();
+    let traced = trace(&mut reader, "ns", "trace-H").await.unwrap();
+    assert_eq!(ids(&recent), [later.as_str()]);
+    assert_eq!(
+        traced
+            .messages
+            .unwrap()
+            .into_iter()
+            .map(|m| m.message_id)
+            .collect::<Vec<_>>(),
+        [first, later]
+    );
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
 }
 
 #[tokio::test]
@@ -170,10 +227,9 @@ async fn history_thread_trace_keep_order_pure_body_namespace_and_legacy_envelope
     assert_eq!(value["command"], "zynk thread");
     assert_eq!(value["count"], 2);
     assert!(value["next"].is_string());
-    assert!(thread(&mut reader, "foreign", &first)
-        .await
-        .unwrap()
-        .is_failed());
+    let relocated = thread(&mut reader, "moved-socket", &first).await.unwrap();
+    assert_eq!(relocated.socket_namespace.as_deref(), Some("moved-socket"));
+    assert_eq!(relocated.count, Some(2));
     assert!(thread(&mut reader, "ns", " ").await.unwrap().is_failed());
     let response = trace(&mut reader, "ns", "trace-H").await.unwrap();
     assert_eq!(
@@ -186,12 +242,13 @@ async fn history_thread_trace_keep_order_pure_body_namespace_and_legacy_envelope
             .collect::<Vec<_>>(),
         [&first, &second]
     );
-    assert!(trace(&mut reader, "foreign", "trace-H")
-        .await
-        .unwrap()
-        .messages
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        trace(&mut reader, "moved-socket", "trace-H")
+            .await
+            .unwrap()
+            .count,
+        Some(2)
+    );
     assert!(trace(&mut reader, "ns", "bad\ntrace")
         .await
         .unwrap()
