@@ -25,6 +25,10 @@ The label-less side's origin host ID is announced rather than independently auth
 
 Embedding is off by default: no model download, jobs or lazy vec table. Explicit
 fastembed/backfill is opt-in; vector/hybrid while off refuses embeddings_off.
+Query adds --mode auto|fts|vector|hybrid (default auto); --exact remains a lexical
+phrase option and cannot be combined with vector-only. The receiving daemon
+owns model computation and all indexing writes. See docs/EMBEDDINGS.md for
+explicit provisioning; enabling the provider never silently backfills history.
 Headers are receiving-host config, full/compact with selectable fields, mandatory
 sender/non-agent marking and both hosts on a cross-host message. A positive
 blocked report refuses loudly unless the caller explicitly uses audited force;

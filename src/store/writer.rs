@@ -57,6 +57,13 @@ pub enum FinalOutcome {
 }
 
 enum Write {
+    ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
+    CompleteEmbeddings(
+        super::indexing::ModelBatch,
+        Result<Vec<Vec<f32>>, String>,
+        oneshot::Sender<Result<u64, DbError>>,
+    ),
+    BackfillEmbeddings(oneshot::Sender<Result<super::indexing::BackfillCounts, DbError>>),
     #[cfg(test)]
     FixtureSql(&'static str, oneshot::Sender<Result<(), DbError>>),
     Admit(Arc<BoundSend>, oneshot::Sender<Result<Admission, DbError>>),
@@ -121,6 +128,7 @@ impl Writer {
             .execute(&mut store.connection)
             .await?;
         recover_interrupted(&mut store.connection).await?;
+        super::indexing::recover(&mut store.connection).await?;
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let context = WriterContext {
             identity,
@@ -131,6 +139,26 @@ impl Writer {
         let task = tokio::spawn(async move {
             while let Some(command) = rx.recv().await {
                 match command {
+                    Write::ClaimEmbeddings(reply) => {
+                        if !reply.is_closed() {
+                            let result =
+                                super::indexing::claim(&mut store.connection, context.model).await;
+                            let _ = reply.send(result);
+                        }
+                    }
+                    Write::CompleteEmbeddings(batch, result, reply) => {
+                        let result =
+                            super::indexing::complete(&mut store.connection, batch, result).await;
+                        let _ = reply.send(result);
+                    }
+                    Write::BackfillEmbeddings(reply) => {
+                        if !reply.is_closed() {
+                            let result =
+                                super::indexing::backfill(&mut store.connection, context.model)
+                                    .await;
+                            let _ = reply.send(result);
+                        }
+                    }
                     #[cfg(test)]
                     Write::FixtureSql(sql, reply) => {
                         let result = sqlx::query(sql)
@@ -167,6 +195,40 @@ impl Writer {
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
+    }
+
+    pub async fn claim_embeddings(&self) -> Result<super::indexing::ModelBatch, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::ClaimEmbeddings(reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "embedding claim lost"))?
+    }
+
+    pub async fn complete_embeddings(
+        &self,
+        batch: super::indexing::ModelBatch,
+        result: Result<Vec<Vec<f32>>, String>,
+    ) -> Result<u64, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::CompleteEmbeddings(batch, result, reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "embedding completion lost"))?
+    }
+
+    pub async fn backfill_embeddings(&self) -> Result<super::indexing::BackfillCounts, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::BackfillEmbeddings(reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "embedding backfill lost"))?
     }
 
     pub async fn complete(

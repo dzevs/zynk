@@ -16,6 +16,15 @@ pub(crate) enum EmbeddingModel {
 }
 
 impl EmbeddingModel {
+    pub(crate) fn provider_name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fastembed => "fastembed",
+            #[cfg(test)]
+            Self::Fake => "fake",
+        }
+    }
+
     pub(crate) fn id(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
@@ -34,3 +43,5 @@ impl From<EmbeddingProvider> for EmbeddingModel {
         }
     }
 }
+pub const MODEL_BATCH_LIMIT: usize = 32;
+pub const MODEL_BATCH_BYTES: usize = super::MAX_REQUEST_BYTES;

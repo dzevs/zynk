@@ -1,6 +1,9 @@
 pub mod db;
+pub mod embed;
+pub mod indexing;
 mod lease;
 pub mod persistence;
+pub mod retrieval;
 pub mod writer;
 
 use std::path::Path;
@@ -75,6 +78,113 @@ mod tests {
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lazy_registered_vec_index_survives_reopen_with_embedding_off() {
+        embed::vec::register_sqlite_vec();
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        let mut store = Store::open(&path, &identity()).await.unwrap();
+        sqlx::query("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','2026-12-09T00:00:00Z')")
+            .execute(&mut store.connection).await.unwrap();
+        embed::vec::ensure_vec0_table(&mut store.connection, "message_vec_fake_1", 4)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO message_vec_fake_1(message_rowid,embedding) VALUES (1,'[1,0,0,0]')",
+        )
+        .execute(&mut store.connection)
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+        let mut reopened = Store::open(&path, &identity())
+            .await
+            .expect("an owned lazy index is native even when embedding is off");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM message_vec_fake_1")
+            .fetch_one(&mut reopened.connection)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "off/reopen must not delete existing vectors");
+        reopened.close().await.unwrap();
+        let mut reader = db::open_query_readonly_at(&path).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM message_vec_fake_1")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        reader.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lazy_unregistered_or_mismatched_vec_schema_remains_foreign_and_unchanged() {
+        embed::vec::register_sqlite_vec();
+        for registered in [false, true] {
+            let temp = private_temp();
+            let path = temp.path().join("messages.db");
+            let mut store = Store::open(&path, &identity()).await.unwrap();
+            if registered {
+                sqlx::query("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','2026-12-09T00:00:00Z')")
+                    .execute(&mut store.connection).await.unwrap();
+            }
+            embed::vec::ensure_vec0_table(&mut store.connection, "message_vec_fake_1", 8)
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(
+                matches!(
+                    Store::open(&path, &identity()).await,
+                    Err(db::DbError {
+                        code: "db_foreign_conflict",
+                        ..
+                    })
+                ),
+                "an unregistered table or wrong dimension must not be accepted"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_model_catalog_cannot_alias_base_tables_or_another_indexes_shadow_tables() {
+        for bad_table in ["messages", "MESSAGE_VEC_A", "message_vec_a_chunks"] {
+            let temp = private_temp();
+            let path = temp.path().join("messages.db");
+            let mut store = Store::open(&path, &identity()).await.unwrap();
+            sqlx::query("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('a','fake','a',4,1,'message_vec_a','now')").execute(&mut store.connection).await.unwrap();
+            embed::vec::ensure_vec0_table(&mut store.connection, "message_vec_a", 4)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('b','fake','b',4,1,?,'now')").bind(bad_table).execute(&mut store.connection).await.unwrap();
+            store.close().await.unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(matches!(
+                Store::open(&path, &identity()).await,
+                Err(db::DbError {
+                    code: "db_foreign_conflict",
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_model_metadata_without_an_index_is_native_but_does_not_create_one() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        let mut store = Store::open(&path, &identity()).await.unwrap();
+        sqlx::query("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('a','fastembed','a',384,1,'message_vec_a','now')").execute(&mut store.connection).await.unwrap();
+        store.close().await.unwrap();
+        let mut store = Store::open(&path, &identity()).await.unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name='message_vec_a'")
+                .fetch_one(&mut store.connection)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        store.close().await.unwrap();
     }
 
     #[tokio::test]

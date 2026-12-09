@@ -322,5 +322,6 @@ async fn finish(
     }
 }
 
+pub mod embedding;
 #[cfg(test)]
 mod tests;

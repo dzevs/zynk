@@ -34,3 +34,7 @@ type/id regardless of the list. Unknown or duplicate fields refuse config.
 The carried full-box drawing helpers keep their internal width budget; this is
 not a user setting or environment override. Instance identifiers are 1-64 ASCII
 letters/digits/underscore/dot/hyphen (not . or ..), never a filesystem path.
+
+Review precision msg_a876ddd35b12d2db: backend.name accepts rex only in the
+current milestone. Future adapter names fail config check with config_invalid;
+their variants and capability claims enter only in their own milestones.

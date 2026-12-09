@@ -14,6 +14,10 @@ The accepted V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f),
 msg_eab0e98d1220a999, adds config-only instance, full/compact fields and explicit
 off/fastembed. Fake embedding/input providers are test-only. Default off neither
 enqueues work nor creates vec tables; vector/hybrid while off refuses explicitly.
+Retrieval refinement msg_2f0d8d6089ed73ee adds explicit query modes, model_dir
+and writer-only backfill. Model work is in-process, one bounded call; a deadline
+discards late results without starting another call, and runtime shutdown is
+bounded before process exit. No hidden model-child CLI/protocol is authorized.
 M1 authority: operator "mulai M1 sekarang", msg_44ac201e75517f3f. M0 closed;
 its source/archive/evidence remain immutable. Main's WORKFLOW is not changed.
 

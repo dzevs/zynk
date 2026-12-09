@@ -361,6 +361,7 @@ async fn connect_pinned(
     path: &Path,
     create: bool,
 ) -> Result<(SqliteConnection, Option<(u64, u64)>), DbError> {
+    super::embed::vec::register_sqlite_vec();
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(create)
@@ -687,7 +688,7 @@ async fn classify_snapshot(
         ));
     }
     if (!ledger_present || ledger_rows(conn).await?.is_empty())
-        && schema_matches_prefix(&objects, 0).await?
+        && schema_matches_prefix(conn, &objects, 0).await?
     {
         return Ok((DbClassification::Native, MigrationState::Pending));
     }
@@ -767,7 +768,7 @@ async fn native_lineage(
         newer.sort_unstable();
         return Ok(Some(MigrationState::Newer(newer)));
     }
-    if !schema_matches_prefix(objects, known.len()).await? {
+    if !schema_matches_prefix(conn, objects, known.len()).await? {
         return Ok(None);
     }
     Ok(Some(if known.len() < ours.len() {
@@ -1063,6 +1064,7 @@ pub async fn classify_db_at_with_state(
 /// for Absent/Empty; meaningful for Native). Read-only like `classify_db_at` (ADR 0011: existing data
 /// bytes are never modified).
 async fn inspect_db_at(path: &Path) -> Result<(DbClassification, MigrationState), DbError> {
+    super::embed::vec::register_sqlite_vec();
     let resolved = sqlite_effective_path(path)?;
     let path = resolved.as_path();
     refuse_orphan_sidecars(path)?;
@@ -1215,11 +1217,55 @@ async fn valid_marker(
 
 // Compare schema through SQLite itself, not a home-grown SQL parser. The
 // checksum ledger and catalog must describe exactly the same committed prefix.
-async fn schema_matches_prefix(actual: &[SchemaObject], count: usize) -> Result<bool, DbError> {
+async fn schema_matches_prefix(
+    conn: &mut SqliteConnection,
+    actual: &[SchemaObject],
+    count: usize,
+) -> Result<bool, DbError> {
     let mut expected = SqliteConnection::connect(":memory:").await?;
     sqlx::raw_sql(BOOTSTRAP).execute(&mut expected).await?;
     for migration in MIGRATOR.iter().take(count) {
         sqlx::raw_sql(&migration.sql).execute(&mut expected).await?;
+    }
+    if count >= 2 {
+        let base_objects = schema_objects(&mut expected).await?;
+        let models: Vec<(String, i64)> =
+            sqlx::query_as("SELECT vec_table, dim FROM embedding_models")
+                .fetch_all(&mut *conn)
+                .await?;
+        let mut claimed = std::collections::HashSet::new();
+        for (table, dim) in models {
+            let dim = usize::try_from(dim).ok().filter(|dim| *dim > 0);
+            if dim.is_none()
+                || !super::embed::vec::is_safe_identifier(&table)
+                || !claimed.insert(table.to_ascii_lowercase())
+                || base_objects
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(table.as_bytes()))
+            {
+                expected.close().await?;
+                return Ok(false);
+            }
+            if actual.iter().any(|o| o.name == table.as_bytes()) {
+                if schema_objects(&mut expected)
+                    .await?
+                    .iter()
+                    .any(|o| o.name.eq_ignore_ascii_case(table.as_bytes()))
+                {
+                    expected.close().await?;
+                    return Ok(false);
+                }
+                // Lazy indexes are native only when SQLite reproduces their
+                // complete catalog (including shadow tables) from model metadata.
+                if super::embed::vec::ensure_vec0_table(&mut expected, &table, dim.unwrap())
+                    .await
+                    .is_err()
+                {
+                    expected.close().await?;
+                    return Ok(false);
+                }
+            }
+        }
     }
     let expected_objects = schema_objects(&mut expected).await?;
     expected.close().await?;

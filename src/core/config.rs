@@ -14,6 +14,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct RetrievalConfig {
     pub embedding: EmbeddingProvider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -27,9 +29,6 @@ pub struct BackendConfig {
 pub enum BackendName {
     #[default]
     Rex,
-    HerdrCore,
-    Orca,
-    T3Code,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +78,17 @@ impl Config {
                 });
             }
         }
+        if config
+            .retrieval
+            .model_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.is_absolute())
+        {
+            return Err(ConfigError {
+                code: "config_invalid",
+                message: "retrieval.model_dir must be an absolute provisioned local path".into(),
+            });
+        }
         Ok(config)
     }
 
@@ -106,6 +116,28 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_model_directory_is_explicit_and_absolute_without_loading_a_model() {
+        let config =
+            Config::parse("[retrieval]\nembedding='fastembed'\nmodel_dir='/models/e5-small'\n")
+                .expect("explicit local model directory is a zynk config setting");
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["retrieval"]["model_dir"],
+            "/models/e5-small"
+        );
+        assert!(Config::parse("[retrieval]\nmodel_dir='relative/model'\n").is_err());
+    }
+
+    #[test]
+    fn config_accepts_only_the_current_rex_backend() {
+        for name in ["herdr-core", "orca", "t3-code", "not-a-backend"] {
+            let error = Config::parse(&format!("[backend]\nname='{name}'\n"))
+                .expect_err("later adapters must not be advertised by config check");
+            assert_eq!(error.code, "config_invalid");
+        }
+        Config::parse("[backend]\nname='rex'\n").unwrap();
+    }
 
     #[test]
     fn config_defaults_are_explicit_and_round_trip_without_random_vectors() {
