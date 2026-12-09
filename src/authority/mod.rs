@@ -1,5 +1,15 @@
 pub(crate) mod hints;
 
+/// M1 supplies only a cfg(test) producer. M2 binds native per-request authority;
+/// a Darwin Unix convenience connection cannot manufacture Mach agent proof.
+pub trait LocalIngress: Send + Sync + 'static {
+    fn caller(
+        &self,
+        stream: &tokio::net::UnixStream,
+        method: &crate::core::protocol::Method,
+    ) -> impl std::future::Future<Output = Result<VerifiedSender, crate::core::message::SendError>> + Send;
+}
+
 use crate::core::{endpoint::EndpointKey, message::Party};
 
 // Not Deserialize and no release constructor in M1. M2 supplies the real native
@@ -165,5 +175,12 @@ pub(crate) fn fixture_intent_sender(id: &str) -> VerifiedSender {
     let mut sender = fixture_sender(id, Some("pi"), Some("saved-S"));
     sender.party.session_provenance = Some("restored_intent".into());
     sender.identity["provenance"] = serde_json::json!("restored_intent");
+    sender
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_large_display_sender() -> VerifiedSender {
+    let mut sender = fixture_sender("a", Some("pi"), Some("S"));
+    sender.party.cwd = Some("x".repeat(crate::core::MAX_REPLY_BYTES));
     sender
 }

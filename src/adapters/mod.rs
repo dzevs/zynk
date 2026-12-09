@@ -51,3 +51,16 @@ pub trait DeliveryBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<ProgramStatus>, SendError>> + Send;
     fn input(&self, send: &BoundSend, text: String) -> impl Future<Output = InputResult> + Send;
 }
+
+/// Provided inventory/identity/health operations, not a second transport.
+/// Only compiled adapters resolve typed targets; IPC cannot provide a proof.
+pub trait LocalBackend: DeliveryBackend {
+    fn resolve(
+        &self,
+        target: &str,
+    ) -> impl Future<Output = Result<ResolvedTarget, SendError>> + Send;
+    fn topology(
+        &self,
+    ) -> impl Future<Output = Result<Vec<crate::core::message::Party>, SendError>> + Send;
+    fn health(&self) -> impl Future<Output = Result<serde_json::Value, SendError>> + Send;
+}

@@ -1,0 +1,50 @@
+# ADR 0011: Bounded Foreground IO Tasks
+
+Status: M1 implementation, pending Gate-2/Gate-3. G15/G18, AC29/AC30.
+Date: 2026-12-09.
+
+One foreground Tokio current-thread runtime drives a LocalSet of at most 32
+accepted message connections. SQLx owns its SQLite worker; one admitted writer
+serializes all mutations. The optional model has its already-reviewed single
+blocking call and retained permit. This is IO concurrency, not one OS thread
+per client, and does not block the event loop on model computation.
+
+The carried schema classifier includes snapshot-interleaving callbacks and
+SQLx futures that are not all Send. Requiring thread migration at the generic
+request boundary produced both a concrete non-Send callback error and nested
+opaque-future lifetime errors. A safe boxed request boundary did not resolve
+them. Keep the complete classifier and its fences unchanged, instead of adding
+unsafe Send wrappers or weakening native recognition. LocalSet is the provided
+Tokio 1.50 API for such tasks (task/local.rs:55-87,686-723). No new dependency,
+authority mechanism or hidden process is introduced.
+
+Every connection still has a bounded frame/call lifetime, 1 MiB request and
+8 MiB reply caps, version/instance/namespace handshake, and caller-bound native
+authority boundary. In M1 only a cfg(test) authority/adapter can produce agent
+or input proof. Release server run refuses backend_unsupported until M2.
+Worker saturation emits an explicit overload before dispatch; feedback itself
+is bounded and never spawns an unbounded set of rejection tasks.
+
+The foreground wrapper handles its own interrupt/terminate, stops admission,
+signals connections and cancels indexing waits. The engine and writer have a
+bounded shutdown. Runtime::shutdown_timeout ends waiting for a still-running
+model; the CLI then exits the process. No model child, pipe protocol or forced
+native cancellation is added. Process exit, not thread cancellation, ends a
+native model call that never returns.
+
+Namespace directories are owned 0700 and the socket is 0600. An owned lease is
+matched before another descriptor is opened. A stale socket is reclaimed only
+after an exclusive namespace lease, a failed liveness check and matching inode;
+cleanup removes only the bound socket's owned inode, never a replacement.
+The lease file is not deleted or automatically repaired. No v3 namespace,
+foreign path, backend terminal or persistent service is discovered or stopped.
+Liveness errors distinguish successful connect, unexpected error and timeout;
+only connection-refused or missing socket allows the inode recheck. Stale-close
+fixture assertions run in their own test process: another libtest thread's
+child can retain a CLOEXEC listener until exec. This is test isolation, not a
+relaxation of the production liveness gate.
+
+The service obtains SQLite pragma readback through its writer, never reports a
+reader connection's defaults as writer durability, and keeps explicit history
+independent of backend availability. The implicit inbox and live effects still
+require live authority; loss of proof cannot be cured by historical intent.

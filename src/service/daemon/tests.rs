@@ -1,0 +1,363 @@
+use super::*;
+use crate::{
+    adapters::{DeliveryBackend, InputProof, InputResult, ProgramStatus},
+    authority::{fixture_sender, VerifiedSender},
+    cli::execution::{run_with, Locations, Output},
+    core::{
+        endpoint::{fixture_target, ResolvedTarget},
+        message::{Party, SendError},
+        protocol::Method,
+        submission::BoundSend,
+    },
+};
+use sqlx::Connection;
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+
+struct Backend {
+    db: PathBuf,
+    online: Arc<AtomicBool>,
+    writes: Mutex<Vec<String>>,
+    resolves: std::sync::atomic::AtomicUsize,
+}
+struct Ingress {
+    online: Arc<AtomicBool>,
+    source: Mutex<Result<VerifiedSender, SendError>>,
+}
+fn error(code: &str) -> SendError {
+    SendError {
+        code: code.into(),
+        message: code.into(),
+        context: None,
+    }
+}
+impl LocalIngress for Ingress {
+    async fn caller(
+        &self,
+        _: &tokio::net::UnixStream,
+        _: &Method,
+    ) -> Result<VerifiedSender, SendError> {
+        if !self.online.load(Ordering::SeqCst) {
+            return Err(error("backend_unavailable"));
+        }
+        self.source.lock().unwrap().clone()
+    }
+}
+impl LocalBackend for Backend {
+    async fn resolve(&self, target: &str) -> Result<ResolvedTarget, SendError> {
+        self.resolves.fetch_add(1, Ordering::SeqCst);
+        if !self.online.load(Ordering::SeqCst) {
+            return Err(error("backend_unavailable"));
+        }
+        if target != "host/rex/b" {
+            return Err(error("target_not_found"));
+        }
+        Ok(fixture_target("b"))
+    }
+    async fn topology(&self) -> Result<Vec<Party>, SendError> {
+        Ok(vec![fixture_target("b").party().clone()])
+    }
+    async fn health(&self) -> Result<serde_json::Value, SendError> {
+        if !self.online.load(Ordering::SeqCst) {
+            return Err(error("backend_unavailable"));
+        }
+        Ok(
+            serde_json::json!({"name":"fake","available":true,"backend_host_id":"host","backend_instance_id":"backend-run"}),
+        )
+    }
+}
+impl DeliveryBackend for Backend {
+    async fn revalidate(&self, _: &VerifiedSender, _: &ResolvedTarget) -> Result<(), SendError> {
+        if self.online.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(error("backend_unavailable"))
+        }
+    }
+    async fn status(&self, _: &ResolvedTarget) -> Result<Option<ProgramStatus>, SendError> {
+        Ok(None)
+    }
+    async fn input(&self, _: &BoundSend, text: String) -> InputResult {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&self.db)
+            .read_only(true)
+            .pragma("query_only", "ON");
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM v4_attempts WHERE state='in_flight'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert!(count > 0, "IPC reached input before the writer committed");
+        conn.close().await.unwrap();
+        self.writes.lock().unwrap().push(text);
+        InputResult::Accepted(InputProof::fake())
+    }
+}
+fn fixture() -> (
+    tempfile::TempDir,
+    ServiceOptions,
+    Locations,
+    Arc<Backend>,
+    Arc<Ingress>,
+) {
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let db = temp.path().join("state/messages.db");
+    let online = Arc::new(AtomicBool::new(true));
+    let options = ServiceOptions {
+        socket: temp.path().join("run/api.sock"),
+        db: db.clone(),
+        config: Config::default(),
+        identity: StoreIdentity {
+            backend_host_id: "host".into(),
+            zynk_instance_id: "default".into(),
+        },
+    };
+    let locations = Locations {
+        config: temp.path().join("config.toml"),
+        state: temp.path().join("state"),
+        socket: Ok(options.socket.clone()),
+    };
+    let backend = Arc::new(Backend {
+        db,
+        online: online.clone(),
+        writes: Mutex::new(Vec::new()),
+        resolves: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let ingress = Arc::new(Ingress {
+        online,
+        source: Mutex::new(Ok(fixture_sender("a", Some("pi"), Some("S")))),
+    });
+    (temp, options, locations, backend, ingress)
+}
+async fn cli(locations: &Locations, args: &[&str]) -> Output {
+    let locations = locations.clone();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    tokio::task::spawn_blocking(move || run_with(&args, &locations))
+        .await
+        .unwrap()
+}
+fn value(output: &Output) -> serde_json::Value {
+    serde_json::from_str(&output.stdout).unwrap()
+}
+
+mod wire;
+
+#[tokio::test]
+async fn daemon_connection_capacity_is_loud_before_dispatch_and_releases_without_a_retry_loop() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use crate::core::{
+                frame::{encode_json, read_frame_async, write_frame_async},
+                protocol::{Request, Response, MAJOR, PROTOCOL},
+                MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+            };
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let permits = daemon.service.connections.clone();
+            let task = tokio::task::spawn_local(daemon.run());
+            let mut held = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let mut stream = tokio::net::UnixStream::connect(&options.socket)
+                    .await
+                    .unwrap();
+                let request = Request {
+                    protocol: PROTOCOL.into(),
+                    major: MAJOR,
+                    instance: "default".into(),
+                    namespace: options.socket.to_string_lossy().into_owned(),
+                    method: Method::Hello,
+                };
+                write_frame_async(
+                    &mut stream,
+                    &encode_json(&request, MAX_REQUEST_BYTES).unwrap(),
+                    MAX_REQUEST_BYTES,
+                )
+                .await
+                .unwrap();
+                let response: Response = serde_json::from_slice(
+                    &read_frame_async(&mut stream, MAX_REPLY_BYTES)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(response.data["result"], "ok");
+                held.push(stream);
+            }
+            assert_eq!(permits.available_permits(), 0);
+            let output = cli(&locations, &["send", "host/rex/b", "must not be queued"]).await;
+            drop(held);
+            let all = tokio::time::timeout(
+                crate::core::TARGET_SLOT_LIMIT,
+                permits.acquire_many_owned(MAX_CONNECTIONS as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(all);
+            let status = cli(&locations, &["status", "--json"]).await;
+            let stop = cli(&locations, &["server", "stop"]).await;
+            tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.code, 1);
+            assert_eq!(value(&output)["error"]["code"], "overloaded");
+            assert_eq!(
+                value(&output)["error"]["context"]["effect"],
+                "not_submitted"
+            );
+            assert!(value(&output).get("proof").is_none());
+            assert!(backend.writes.lock().unwrap().is_empty());
+            assert_eq!(status.code, 0, "{status:?}");
+            assert_eq!(stop.code, 0, "{stop:?}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn daemon_cli_roundtrip_one_writer_status_reads_reconcile_and_clean_stop() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                Daemon::open(options.clone(), backend.clone(), ingress).await,
+                Err(DbError {
+                    code: "namespace_busy",
+                    ..
+                })
+            ));
+            let task = tokio::task::spawn_local(daemon.run());
+            let status = cli(&locations, &["status", "--json"]).await;
+            assert_eq!(status.code, 0, "{status:?}");
+            let status = value(&status);
+            assert_eq!(status["running"], true);
+            assert_eq!(status["instance"], "default");
+            assert_eq!(status["db"]["journal_mode"], "wal");
+            assert_eq!(status["db"]["synchronous"], "NORMAL");
+            assert_eq!(status["model"]["provider"], "off");
+            assert_eq!(status["adapter"]["name"], "fake");
+            let sent = cli(
+                &locations,
+                &[
+                    "send",
+                    "host/rex/b",
+                    "--trace",
+                    "T",
+                    "--",
+                    "alpha café\nbody",
+                ],
+            )
+            .await;
+            assert_eq!(sent.code, 0, "{sent:?}");
+            let sent = value(&sent);
+            let id = sent["request_id"].as_str().unwrap();
+            let message = sent["message_id"].as_str().unwrap();
+            let duplicate = cli(
+                &locations,
+                &[
+                    "send",
+                    "host/rex/b",
+                    "--request-id",
+                    id,
+                    "--trace",
+                    "T",
+                    "--",
+                    "alpha café\nbody",
+                ],
+            )
+            .await;
+            assert_eq!(duplicate.code, 0, "{duplicate:?}");
+            assert_eq!(value(&duplicate), sent);
+            let retry = cli(&locations, &["send", "--retry-request", id]).await;
+            assert_eq!(retry.code, 0, "{retry:?}");
+            assert_eq!(value(&retry), sent);
+            let conflict = cli(
+                &locations,
+                &["send", "host/rex/b", "--request-id", id, "--", "changed"],
+            )
+            .await;
+            assert_eq!(value(&conflict)["error"]["code"], "request_conflict");
+            let thread = cli(&locations, &["thread", message, "--json"]).await;
+            assert_eq!(thread.code, 0, "{thread:?}");
+            assert_eq!(value(&thread)["messages"][0]["body"], "alpha café\nbody");
+            let query = cli(&locations, &["query", "alpha", "--json"]).await;
+            assert_eq!(query.code, 0, "{query:?}");
+            assert_eq!(value(&query)["provider"], "off");
+            let backfill = cli(&locations, &["db", "backfill-embeddings", "--json"]).await;
+            assert_eq!(backfill.code, 1);
+            assert_eq!(value(&backfill)["code"], "embeddings_off");
+            assert_eq!(backend.writes.lock().unwrap().len(), 1);
+            let stop = cli(&locations, &["server", "stop"]).await;
+            assert_eq!(stop.code, 0, "{stop:?}");
+            tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!options.socket.exists());
+            let store = crate::store::Store::open(&options.db, &options.identity)
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn daemon_backend_outage_does_not_block_explicit_history_or_claim_the_daemon_is_absent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let sent = cli(&locations, &["send", "host/rex/b", "body"]).await;
+            assert_eq!(sent.code, 0, "{sent:?}");
+            let message = value(&sent)["message_id"].as_str().unwrap().to_owned();
+            backend.online.store(false, Ordering::SeqCst);
+            let status = cli(&locations, &["status", "--json"]).await;
+            assert_eq!(status.code, 0, "{status:?}");
+            assert_eq!(value(&status)["running"], true);
+            assert_eq!(value(&status)["adapter"]["available"], false);
+            for args in [
+                vec!["thread", message.as_str(), "--json"],
+                vec!["inbox", "--agent", "pi", "--json"],
+                vec!["query", "body", "--json"],
+            ] {
+                let result = cli(&locations, &args).await;
+                assert_eq!(result.code, 0, "{result:?}");
+            }
+            let implicit = cli(&locations, &["inbox", "--json"]).await;
+            assert_eq!(implicit.code, 1);
+            assert_eq!(value(&implicit)["code"], "backend_unavailable");
+            let refused = cli(&locations, &["send", "host/rex/b", "later"]).await;
+            assert_eq!(refused.code, 1);
+            assert_eq!(value(&refused)["error"]["code"], "backend_unavailable");
+            assert_eq!(backend.writes.lock().unwrap().len(), 1);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+}

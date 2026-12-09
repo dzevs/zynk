@@ -57,6 +57,7 @@ pub enum FinalOutcome {
 }
 
 enum Write {
+    Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
     ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
     CompleteEmbeddings(
         super::indexing::ModelBatch,
@@ -87,6 +88,20 @@ impl WriterTask {
         self.0
             .await
             .map_err(|_| DbError::new("writer_panicked", "writer exited unexpectedly"))?
+    }
+
+    pub(crate) async fn join_until(self, deadline: tokio::time::Instant) -> Result<(), DbError> {
+        let mut task = self.0;
+        match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(result) => {
+                result.map_err(|_| DbError::new("writer_panicked", "writer exited unexpectedly"))?
+            }
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(DbError::new("shutdown_timeout", "writer shutdown exceeded its bound; interrupted attempts remain recoverable as unknown"))
+            }
+        }
     }
 }
 
@@ -139,6 +154,10 @@ impl Writer {
         let task = tokio::spawn(async move {
             while let Some(command) = rx.recv().await {
                 match command {
+                    Write::Status(reply) => {
+                        let result = store_status(&mut store.connection).await;
+                        let _ = reply.send(result);
+                    }
                     Write::ClaimEmbeddings(reply) => {
                         if !reply.is_closed() {
                             let result =
@@ -197,6 +216,16 @@ impl Writer {
             .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
     }
 
+    pub async fn status(&self) -> Result<serde_json::Value, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Status(reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "writer status lost"))?
+    }
+
     pub async fn claim_embeddings(&self) -> Result<super::indexing::ModelBatch, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -252,6 +281,28 @@ impl Writer {
             .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
         Ok(receive)
     }
+}
+
+async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, DbError> {
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut *conn)
+        .await?;
+    let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(&mut *conn)
+        .await?;
+    let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut *conn)
+        .await?;
+    if journal != "wal" || synchronous != 1 || foreign_keys != 1 {
+        return Err(DbError::new(
+            "db_settings_mismatch",
+            "writer no longer reads back WAL/NORMAL/foreign_keys",
+        ));
+    }
+    let row = sqlx::query("SELECT format,format_version,backend_host_id,zynk_instance_id FROM v4_store_identity WHERE singleton=1").fetch_one(&mut *conn).await?;
+    Ok(
+        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; acknowledged commits may be lost on power loss"}),
+    )
 }
 
 async fn anchor(
@@ -848,6 +899,76 @@ mod tests {
         reader.close().await.unwrap();
         drop(writer);
         task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_never_turns_recent_or_old_attempts_into_definite_failure() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let first = bound(&writer);
+        let second = bound(&writer);
+        let epoch = writer.epoch().clone();
+        drop(writer);
+        task.join().await.unwrap();
+        let mut store = Store::open(&path, &identity()).await.unwrap();
+        let context = WriterContext {
+            identity: identity(),
+            namespace: "ns".into(),
+            epoch,
+            model: EmbeddingModel::Off,
+        };
+        for (send, at) in [
+            (&first, "2000-01-01T00:00:00Z"),
+            (&second, "2099-01-01T00:00:00Z"),
+        ] {
+            assert!(matches!(
+                admit_new(&mut store.connection, &context, send, at)
+                    .await
+                    .unwrap(),
+                Admission::New(_)
+            ));
+        }
+        store.close().await.unwrap();
+        for _ in 0..2 {
+            let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+            let mut reader = super::super::db::open_query_readonly_at(&path)
+                .await
+                .unwrap();
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM v4_attempts WHERE state='unknown'"
+                )
+                .fetch_one(&mut reader)
+                .await
+                .unwrap(),
+                2
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM delivery_events WHERE event_type='unknown'"
+                )
+                .fetch_one(&mut reader)
+                .await
+                .unwrap(),
+                2
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM delivery_events WHERE event_type='failed'"
+                )
+                .fetch_one(&mut reader)
+                .await
+                .unwrap(),
+                0
+            );
+            assert!(
+                matches!(writer.admit(Arc::new(first.clone())).await.unwrap(),Admission::Existing(value) if value["error"]["code"]=="delivery_unknown")
+            );
+            reader.close().await.unwrap();
+            drop(writer);
+            task.join().await.unwrap();
+        }
     }
 
     #[tokio::test]

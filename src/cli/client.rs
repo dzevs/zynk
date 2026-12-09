@@ -133,7 +133,31 @@ async fn exchange(
     write_frame_async(socket, &bytes, MAX_REQUEST_BYTES)
         .await
         .map_err(frame_error)?;
-    read_response(socket, request).await
+    let value = read_response(socket, request).await?;
+    if value["command"] != request.method.command() {
+        return Err(DbError::new(
+            "invalid_response",
+            "daemon replied for a different pre-dispatch command",
+        ));
+    }
+    if value["result"] == "failed" {
+        let code = match value["code"].as_str() {
+            Some("overloaded") => "overloaded",
+            Some("shutting_down") => "shutting_down",
+            Some("store_unavailable") => "store_unavailable",
+            Some("random_unavailable") => "random_unavailable",
+            Some("protocol_mismatch") => "protocol_mismatch",
+            Some("invalid_request") => "invalid_request",
+            _ => "invalid_response",
+        };
+        return Err(DbError::new(
+            code,
+            value["message"]
+                .as_str()
+                .unwrap_or("v4 pre-dispatch request refused"),
+        ));
+    }
+    Ok(value)
 }
 async fn read_response(
     socket: &mut tokio::net::UnixStream,

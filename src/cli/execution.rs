@@ -79,13 +79,20 @@ impl Locations {
 fn default_socket() -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
-        Ok(std::env::temp_dir().join("zynk-v4/api.sock"))
+        temporary_socket(&std::env::temp_dir())
     }
     #[cfg(not(target_os = "macos"))]
     {
         std::env::var_os("XDG_RUNTIME_DIR").map(|root|PathBuf::from(root).join("zynk-v4/api.sock"))
         .ok_or_else(||"XDG_RUNTIME_DIR is absent; set ZYNK_V4_SOCKET to an absolute private v4 socket path".into())
     }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn temporary_socket(root: &std::path::Path) -> Result<PathBuf, String> {
+    root.canonicalize()
+        .map(|root|root.join("zynk-v4/api.sock"))
+        .map_err(|error|format!("cannot resolve the private OS temporary directory: {error}; set ZYNK_V4_SOCKET to a private canonical path"))
 }
 
 fn load_config(locations: &Locations) -> Result<Config, DbError> {
@@ -241,20 +248,25 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     let string = |key: &str| value[key].as_str().unwrap_or("");
     match method {
         Method::IssueId if ok => text(0, format!("{}\n", string("request_id"))),
-        Method::Status if ok => text(
-            0,
-            format!(
-                "daemon: running\ninstance: {}\nmodel: {}\n",
-                string("instance"),
-                if value["model"]["stalled"] == true {
-                    "stalled"
-                } else if value["model"]["busy"] == true {
-                    "busy"
-                } else {
-                    "idle"
-                }
-            ),
-        ),
+        Method::Status if ok => {
+            let safe = |value: &serde_json::Value| {
+                crate::core::header::escape_metadata(value.as_str().unwrap_or("?"))
+            };
+            let adapter = if value["adapter"]["available"] == false {
+                format!("unavailable [{}]", safe(&value["adapter"]["code"]))
+            } else {
+                format!("{} (available)", safe(&value["adapter"]["name"]))
+            };
+            let model = if value["model"]["stalled"] == true {
+                "stalled"
+            } else if value["model"]["busy"] == true {
+                "busy"
+            } else {
+                "idle"
+            };
+            text(0,format!("daemon: running\ninstance: {}\nsocket: {}\nDB: {} / {} / {}\nrequest epoch: {}\nadapter: {}\nmodel: {} ({})\n",
+                safe(&value["instance"]),safe(&value["socket_namespace"]),safe(&value["db"]["format"]),safe(&value["db"]["journal_mode"]),safe(&value["db"]["synchronous"]),safe(&value["request_epoch"]),adapter,safe(&value["model"]["provider"]),model))
+        }
         Method::Query { .. } => {
             match serde_json::from_value::<crate::store::retrieval::QueryResponse>(value) {
                 Ok(response) => text(code, format!("{}\n", response.to_human())),

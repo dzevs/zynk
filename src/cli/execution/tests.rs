@@ -16,6 +16,55 @@ fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discove
     assert!(removed.stderr.contains("Usage:"));
     assert!(removed.stdout.is_empty());
 }
+
+#[test]
+fn cli_temporary_socket_canonicalizes_the_os_temp_prefix_before_private_namespace_binding() {
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let actual = temp.path().join("actual");
+    std::fs::create_dir(&actual).unwrap();
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&actual, &alias).unwrap();
+    assert_eq!(
+        temporary_socket(&alias).unwrap(),
+        actual.canonicalize().unwrap().join("zynk-v4/api.sock")
+    );
+    assert!(
+        !actual.join("zynk-v4").exists(),
+        "path discovery must not create a namespace"
+    );
+}
+
+#[test]
+fn cli_status_human_shows_namespace_db_epoch_adapter_and_model_without_hiding_outages() {
+    let data = serde_json::json!({"result":"ok","command":"zynk status","running":true,"instance":"alpha","socket_namespace":"/private/v4/api.sock","db":{"format":"zynk-message-v4","journal_mode":"wal","synchronous":"NORMAL"},"request_epoch":"epoch-1","adapter":{"name":"fake","available":true},"model":{"provider":"off","busy":false,"stalled":false}});
+    let output = render(&Method::Status, data.clone(), false);
+    assert_eq!(output.code, 0);
+    for fragment in [
+        "daemon: running",
+        "instance: alpha",
+        "socket: /private/v4/api.sock",
+        "DB: zynk-message-v4 / wal / NORMAL",
+        "request epoch: epoch-1",
+        "adapter: fake (available)",
+        "model: off (idle)",
+    ] {
+        assert!(
+            output.stdout.contains(fragment),
+            "missing {fragment:?}: {output:?}"
+        );
+    }
+    let mut offline = data;
+    offline["adapter"] = serde_json::json!({"available":false,"code":"backend_unavailable"});
+    let output = render(&Method::Status, offline, false);
+    assert_eq!(output.code, 0);
+    assert!(output.stdout.contains("daemon: running"));
+    assert!(output
+        .stdout
+        .contains("adapter: unavailable [backend_unavailable]"));
+}
 use std::os::unix::fs::PermissionsExt;
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| (*v).into()).collect()
