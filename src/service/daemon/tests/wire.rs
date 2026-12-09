@@ -1,4 +1,33 @@
 use super::*;
+
+#[test]
+fn writer_fault_surface_reconciliation_failure_never_claims_no_original_effect() {
+    let request = crate::core::request_id::Epoch::random()
+        .unwrap()
+        .issue()
+        .unwrap();
+    let method = Method::Reconcile {
+        command: crate::core::message::SendCommand::ZynkSend,
+        request_id: request.as_str().into(),
+    };
+    for code in [
+        "writer_unavailable",
+        "store_unavailable",
+        "request_conflict",
+        "deadline_exceeded",
+    ] {
+        let result = failure(
+            &method,
+            DbError::new(code, "cannot establish the original outcome").into(),
+        );
+        assert_eq!(result["result"], "failed");
+        assert_eq!(result["error"]["code"], code);
+        assert_eq!(result["error"]["context"]["effect"], "unknown");
+        assert_eq!(result["request_id"], request.as_str());
+        assert!(result.get("delivery_status").is_none());
+        assert!(result.get("proof").is_none());
+    }
+}
 use crate::core::{
     frame::{encode_json, read_frame_async, write_frame_async},
     message::SendCommand,

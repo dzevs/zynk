@@ -571,7 +571,7 @@ fn failure(method: &Method, error: Failure) -> serde_json::Value {
         } => (*command, None, Some(request_id.clone())),
         _ => return read_failure(method.command(), error),
     };
-    let unknown = error.code == "delivery_unknown";
+    let unknown = error.code == "delivery_unknown" || matches!(method, Method::Reconcile { .. });
     let mut context = error.context.unwrap_or_else(|| serde_json::json!({}));
     if !context.is_object() {
         context = serde_json::json!({});

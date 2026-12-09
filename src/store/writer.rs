@@ -72,6 +72,10 @@ enum Write {
     BackfillEmbeddings(oneshot::Sender<Result<super::indexing::BackfillCounts, DbError>>),
     #[cfg(test)]
     FixtureSql(&'static str, oneshot::Sender<Result<(), DbError>>),
+    #[cfg(test)]
+    FixturePause(oneshot::Sender<()>, oneshot::Receiver<()>),
+    #[cfg(test)]
+    FixturePanic,
     Admit(Arc<BoundSend>, oneshot::Sender<Result<Admission, DbError>>),
     Complete(
         String,
@@ -117,7 +121,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::FixtureSql(sql, reply))
-            .map_err(|_| DbError::new("overloaded", "fixture writer queue full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "fixture writer exited"))?
@@ -196,6 +200,13 @@ impl Writer {
                             }
                         }
                         #[cfg(test)]
+                        Write::FixturePause(entered, release) => {
+                            let _ = entered.send(());
+                            let _ = release.await;
+                        }
+                        #[cfg(test)]
+                        Write::FixturePanic => panic!("owned writer fixture panic"),
+                        #[cfg(test)]
                         Write::FixtureSql(sql, reply) => {
                             let result = async {
                                 sqlx::query(sql)
@@ -234,9 +245,7 @@ impl Writer {
 
     pub async fn ready(&self) -> Result<(), DbError> {
         let (reply, receive) = oneshot::channel();
-        self.tx
-            .try_send(Write::Ready(reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        self.tx.try_send(Write::Ready(reply)).map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "writer readiness lost"))?
@@ -246,7 +255,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::Relocate(reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive.await.map_err(|_| {
             DbError::new(
                 "writer_unavailable",
@@ -259,7 +268,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::Admit(send, reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
@@ -269,7 +278,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::Status(reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "writer status lost"))?
@@ -279,7 +288,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::ClaimEmbeddings(reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "embedding claim lost"))?
@@ -293,7 +302,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::CompleteEmbeddings(batch, result, reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "embedding completion lost"))?
@@ -303,7 +312,7 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::BackfillEmbeddings(reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "embedding backfill lost"))?
@@ -327,8 +336,15 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::Complete(id, outcome, reply))
-            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+            .map_err(queue_error)?;
         Ok(receive)
+    }
+}
+
+fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> DbError {
+    match error {
+        mpsc::error::TrySendError::Full(_) => DbError::new("overloaded", "writer queue is full; command was not enqueued"),
+        mpsc::error::TrySendError::Closed(_) => DbError::new("writer_unavailable", "writer stopped; command was not enqueued; restart the daemon and reconcile uncertain attempts"),
     }
 }
 
@@ -645,6 +661,7 @@ async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod queue;
 
     #[tokio::test]
     async fn writer_shutdown_deadline_releases_waiter_without_stealing_a_still_held_lease() {

@@ -48,3 +48,7 @@ The service obtains SQLite pragma readback through its writer, never reports a
 reader connection's defaults as writer durability, and keeps explicit history
 independent of backend availability. The implicit inbox and live effects still
 require live authority; loss of proof cannot be cured by historical intent.
+Queue capacity exhaustion reports overloaded; a closed writer reports
+writer_unavailable instead. A failed reconciliation never claims that the
+original attempt had no effect: its failure context stays unknown. The
+current reconciliation operation itself never retypes input.
