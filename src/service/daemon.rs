@@ -29,6 +29,9 @@ use tokio::{
 const MAX_CONNECTIONS: usize = 32;
 const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
 
+#[cfg(target_os = "macos")]
+mod darwin;
+
 #[derive(Clone)]
 pub struct ServiceOptions {
     pub socket: PathBuf,
@@ -41,6 +44,11 @@ pub struct Daemon<A, I> {
     socket: BoundSocket,
     service: Arc<Service<A, I>>,
     writer_task: WriterTask,
+    #[cfg(target_os = "macos")]
+    authority: Option<(
+        crate::authority::darwin::Registration,
+        crate::authority::darwin::MachInbox,
+    )>,
 }
 
 struct Service<A, I> {
@@ -89,6 +97,12 @@ struct Envelope {
     major: serde_json::Number,
     instance: String,
     namespace: String,
+}
+
+enum Ingress<'a> {
+    Unix(&'a UnixStream),
+    #[cfg(target_os = "macos")]
+    Mach(&'a mut crate::authority::darwin::MachCall),
 }
 impl From<DbError> for Failure {
     fn from(error: DbError) -> Self {
@@ -196,6 +210,8 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             socket,
             service,
             writer_task,
+            #[cfg(target_os = "macos")]
+            authority: None,
         })
     }
 
@@ -217,11 +233,21 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             socket,
             service,
             writer_task,
+            #[cfg(target_os = "macos")]
+            authority,
         } = self;
         let mut stop = service.stop.subscribe();
         let permits = service.connections.clone();
         let mut connections = JoinSet::new();
         let mut indexing = JoinSet::new();
+        #[cfg(target_os = "macos")]
+        let mut authority = authority
+            .map(|(registry, inbox)| {
+                darwin::Authority::start(&service.options, registry, inbox, permits.clone())
+            })
+            .transpose()?;
+        #[cfg(target_os = "macos")]
+        let mut native_reader_failed = false;
         if service.model.status().provider != "off" {
             let service = service.clone();
             let mut stopped = service.stop.subscribe();
@@ -243,6 +269,28 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                 _=stop.changed()=>break,
                 _=&mut external_stop=>break,
                 Some(_)=connections.join_next(),if !connections.is_empty()=>{},
+                native=async {
+                    #[cfg(target_os = "macos")]
+                    if let Some(reader) = authority.as_mut() {
+                        return reader.next().await;
+                    }
+                    std::future::pending().await
+                } => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let Some((call, permit)) = native else {
+                            native_reader_failed = true;
+                            break;
+                        };
+                        let service = service.clone();
+                        connections.spawn_local(async move {
+                            let _permit = permit;
+                            service.mach_connection(call).await;
+                        });
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let () = native;
+                }
                 accepted=socket.listener.accept()=> {
                     let (mut stream,_)=match accepted {Ok(value)=>value,Err(error)=>{service.stop.send_replace(true);tracing::error!(%error,"v4 accept failed");break}};
                     let service=service.clone();
@@ -267,6 +315,10 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             }
         }
         service.stop.send_replace(true);
+        #[cfg(target_os = "macos")]
+        if let Some(reader) = authority.as_mut() {
+            reader.stop_admission();
+        }
         indexing.abort_all();
         while indexing.join_next().await.is_some() {}
         let deadline = Instant::now() + TARGET_SLOT_LIMIT;
@@ -280,6 +332,18 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         while connections.join_next().await.is_some() {}
         drop(service);
         let result = writer_task.join_until(deadline).await;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut reader) = authority {
+                reader.close()?;
+            }
+            if native_reader_failed {
+                return Err(DbError::new(
+                    "daemon_unavailable",
+                    "Mach authority receive worker stopped",
+                ));
+            }
+        }
         drop(socket);
         result
     }
@@ -356,6 +420,20 @@ pub(crate) fn run_rex_foreground(
         backend
             .bind_host(daemon.service.options.identity.backend_host_id.clone())
             .map_err(|error| DbError::new("backend_unavailable", error.message))?;
+        #[cfg(target_os = "macos")]
+        let daemon = {
+            let mut daemon = daemon;
+            daemon.authority = Some(
+                crate::authority::darwin::Registration::start(&daemon.service.options.socket)
+                    .map_err(|error| {
+                        DbError::new(
+                            "daemon_unavailable",
+                            format!("Mach authority registrar: {error}"),
+                        )
+                    })?,
+            );
+            daemon
+        };
         Ok(daemon)
     })
 }
@@ -383,24 +461,95 @@ fn run_open_daemon<A: LocalBackend, I: LocalIngress>(
 }
 
 impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
-    async fn respond(
-        &self,
-        stream: &mut UnixStream,
-        data: serde_json::Value,
-    ) -> Result<(), FrameError> {
+    fn response_bytes(&self, data: serde_json::Value) -> Result<Vec<u8>, FrameError> {
         let mut response = Response::for_exchange(
             &self.options.config.instance,
             &self.options.socket.to_string_lossy(),
             data,
         );
-        let bytes = match encode_json(&response, MAX_REPLY_BYTES) {
+        match encode_json(&response, MAX_REPLY_BYTES) {
             Err(FrameError::TooLarge { .. }) => {
                 response.data = oversized_response(&response.data);
-                encode_json(&response, MAX_REPLY_BYTES)?
+                encode_json(&response, MAX_REPLY_BYTES)
             }
-            result => result?,
-        };
+            result => result,
+        }
+    }
+
+    async fn respond(
+        &self,
+        stream: &mut UnixStream,
+        data: serde_json::Value,
+    ) -> Result<(), FrameError> {
+        let bytes = self.response_bytes(data)?;
         write_frame_async(stream, &bytes, MAX_REPLY_BYTES).await
+    }
+
+    fn mismatch() -> Failure {
+        DbError::new(
+            "protocol_mismatch",
+            "wrong protocol, instance, namespace or missing v4 handshake; no method was dispatched",
+        )
+        .into()
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<Request, serde_json::Value> {
+        match serde_json::from_slice::<Envelope>(bytes) {
+            Ok(header)
+                if header.protocol == PROTOCOL
+                    && header.major.as_u64() == Some(u64::from(MAJOR))
+                    && header.instance == self.options.config.instance
+                    && header.namespace == self.options.socket.to_string_lossy() => {}
+            Ok(_) => {
+                // Known method formatting does not change the scope refusal.
+                return Err(match serde_json::from_slice::<Request>(bytes) {
+                    Ok(request) => failure(&request.method, Self::mismatch()),
+                    Err(_) => read_failure("zynk protocol", Self::mismatch()),
+                });
+            }
+            Err(error) => {
+                return Err(read_failure(
+                    "zynk protocol",
+                    DbError::new("invalid_request", error.to_string()).into(),
+                ))
+            }
+        }
+        serde_json::from_slice::<Request>(bytes).map_err(|error| {
+            read_failure(
+                "zynk protocol",
+                DbError::new("invalid_request", error.to_string()).into(),
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn mach_connection(&self, mut call: crate::authority::darwin::MachCall) {
+        let deadline = Instant::now() + CALL_LIMIT;
+        let data = match self.decode(call.bytes()) {
+            Err(data) => data,
+            Ok(request) if !request.method.caller_bound() => {
+                failure(&request.method, Self::mismatch())
+            }
+            Ok(request) if *self.stop.borrow() => failure(
+                &request.method,
+                DbError::new(
+                    "shutting_down",
+                    "daemon stopped Mach admission before dispatch",
+                )
+                .into(),
+            ),
+            Ok(request) => {
+                self.dispatch(&request.method, Ingress::Mach(&mut call), deadline)
+                    .await
+            }
+        };
+        if let Ok(bytes) = self.response_bytes(data) {
+            darwin::reply(
+                call,
+                &bytes,
+                deadline.saturating_duration_since(Instant::now()),
+            );
+        }
     }
 
     async fn respond_admitted(
@@ -463,56 +612,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     }
                 }
             };
-            let mismatch = || {
-                DbError::new(
-                "protocol_mismatch",
-                "wrong protocol, instance, namespace or missing v4 handshake; no method was dispatched",
-            ).into()
-            };
-            match serde_json::from_slice::<Envelope>(&bytes) {
-                Ok(header)
-                    if header.protocol == PROTOCOL
-                        && header.major.as_u64() == Some(u64::from(MAJOR))
-                        && header.instance == self.options.config.instance
-                        && header.namespace == self.options.socket.to_string_lossy() => {}
-                Ok(_) => {
-                    // A known method still gets its usual F4 envelope. Strict
-                    // parsing here is for formatting only, after refusal.
-                    let data = match serde_json::from_slice::<Request>(&bytes) {
-                        Ok(request) => failure(&request.method, mismatch()),
-                        Err(_) => read_failure("zynk protocol", mismatch()),
-                    };
+            let request = match self.decode(&bytes) {
+                Ok(request) => request,
+                Err(data) => {
                     self.respond_admitted(&mut stream, data, &mut stop, deadline)
                         .await?;
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.respond_admitted(
-                        &mut stream,
-                        read_failure(
-                            "zynk protocol",
-                            DbError::new("invalid_request", error.to_string()).into(),
-                        ),
-                        &mut stop,
-                        deadline,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            }
-            let request: Request = match serde_json::from_slice(&bytes) {
-                Ok(request) => request,
-                Err(error) => {
-                    self.respond_admitted(
-                        &mut stream,
-                        read_failure(
-                            "zynk protocol",
-                            DbError::new("invalid_request", error.to_string()).into(),
-                        ),
-                        &mut stop,
-                        deadline,
-                    )
-                    .await?;
                     return Ok(());
                 }
             };
@@ -520,7 +624,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             if !handshake && !matches!(method, Method::Hello) {
                 self.respond_admitted(
                     &mut stream,
-                    failure(method, mismatch()),
+                    failure(method, Self::mismatch()),
                     &mut stop,
                     deadline,
                 )
@@ -560,23 +664,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             if matches!(method, Method::Hello) {
                 handshake = true;
             }
-            let result = timeout_at(deadline, self.handle(method, &stream)).await;
-            let data = match result {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => failure(method, error),
-                Err(_) => failure(
-                    method,
-                    DbError::new(
-                        if matches!(method, Method::Submit(_)) {
-                            "delivery_unknown"
-                        } else {
-                            "deadline_exceeded"
-                        },
-                        "v4 request deadline elapsed; never automatically resend input",
-                    )
-                    .into(),
-                ),
-            };
+            let data = self
+                .dispatch(method, Ingress::Unix(&stream), deadline)
+                .await;
             self.respond_admitted(&mut stream, data, &mut stop, deadline)
                 .await?;
             if matches!(method, Method::Stop) {
@@ -586,10 +676,46 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         }
     }
 
+    async fn dispatch(
+        &self,
+        method: &Method,
+        origin: Ingress<'_>,
+        deadline: Instant,
+    ) -> serde_json::Value {
+        match timeout_at(deadline, self.handle(method, origin)).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => failure(method, error),
+            Err(_) => failure(
+                method,
+                DbError::new(
+                    if matches!(method, Method::Submit(_)) {
+                        "delivery_unknown"
+                    } else {
+                        "deadline_exceeded"
+                    },
+                    "v4 request deadline elapsed; never automatically resend input",
+                )
+                .into(),
+            ),
+        }
+    }
+
+    async fn authenticated(
+        &self,
+        origin: Ingress<'_>,
+        method: &Method,
+    ) -> Result<crate::authority::VerifiedSender, SendError> {
+        match origin {
+            Ingress::Unix(stream) => self.ingress.caller(stream, method).await,
+            #[cfg(target_os = "macos")]
+            Ingress::Mach(call) => self.ingress.mach_caller(call, method).await,
+        }
+    }
+
     async fn handle(
         &self,
         method: &Method,
-        stream: &UnixStream,
+        origin: Ingress<'_>,
     ) -> Result<serde_json::Value, Failure> {
         let namespace = self.options.socket.to_string_lossy();
         if !matches!(
@@ -658,7 +784,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":self.backend.topology().await?,"next":"qualified endpoints belong only to this runtime"}),
             ),
             Method::Whoami => {
-                let source = self.ingress.caller(stream, method).await?;
+                let source = self.authenticated(origin, method).await?;
                 source.validate_policy()?;
                 let mut value = serde_json::to_value(source.party()).map_err(json_error)?;
                 value["result"] = "ok".into();
@@ -668,11 +794,15 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 value["next"] = "identity is live; environment hints cannot grant authority".into();
                 Ok(value)
             }
-            Method::Submit(params) => self.submit(params, method, stream).await,
+            Method::CodexSessionStart { .. } => {
+                self.authenticated(origin, method).await?;
+                Ok(serde_json::json!({"result":"ok","command":method.command()}))
+            }
+            Method::Submit(params) => self.submit(params, method, origin).await,
             Method::Reconcile { request_id, .. } => {
                 let request_id = RequestId::parse(request_id)
                     .map_err(|error| DbError::new("invalid_request_id", error))?;
-                let source = self.ingress.caller(stream, method).await?;
+                let source = self.authenticated(origin, method).await?;
                 Ok(self.engine.reconcile(source, request_id).await?)
             }
             Method::Thread { selector } => {
@@ -684,7 +814,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
             Method::Inbox { agent, limit } => {
                 let caller = if agent.is_none() {
-                    Some(self.ingress.caller(stream, method).await?)
+                    Some(self.authenticated(origin, method).await?)
                 } else {
                     None
                 };
@@ -749,7 +879,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         &self,
         params: &SubmitParams,
         method: &Method,
-        stream: &UnixStream,
+        origin: Ingress<'_>,
     ) -> Result<serde_json::Value, Failure> {
         let id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
             .map_err(|message| DbError::new("invalid_request_id", message))?;
@@ -769,7 +899,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             })?;
         let current_epoch = id.belongs_to(self.engine.writer.epoch());
         let source = async {
-            let source = self.ingress.caller(stream, method).await?;
+            let source = self.authenticated(origin, method).await?;
             source.validate_policy()?;
             source.constrain_hints(&params.hints)
         }

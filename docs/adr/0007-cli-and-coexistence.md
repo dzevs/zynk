@@ -23,12 +23,29 @@ M3 adds Rex host links. Lifecycle remains `zynk server run --instance NAME`
 and `zynk server stop`. There is no `server status`, v3 client/server split
 or multiplexer client status.
 
-Operator follow-up msg_74242a345e318cac: M2 status also reports each agent's
-v4 skill installation, with the exact fix command. For Codex it distinguishes
-SessionStart hook installed from trusted; missing either refuses Codex sends.
-Claude and Pi use backend identity and need no zynk hook: say "not required",
-never "missing". M2 skill install writes only a short stub invoking the installed
-binary's guide command, so documentation cannot drift from the binary.
+Operator follow-up msg_74242a345e318cac: M2 status reports each agent's
+v4 skill installation with the exact fix command. The short `zynk-v4` stub
+invokes the absolute installed binary with `--skill`. Its managed path is under
+`~/.claude/skills`, `~/.agents/skills` (the user root in the Codex
+[0.174.0](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/ext/skills/src/host_roots.rs#L151-L166)
+and [0.175.0](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/ext/skills/src/host_roots.rs#L151-L166)
+loaders), or `~/.pi/agent/skills`. Claude and Pi need no zynk hook.
+
+Disposition msg_524ac023b939cb3e: Codex status separates the owned skill and
+SessionStart entry from trust, which is always `unknown`. Pinned Codex
+app-server startup writes non-log state even for `hooks/list`; status neither
+spawns it nor infers trust from `config.toml`. Open Codex `/hooks`, approve the
+zynk-v4 entry, then start a new session. The observed live hook binding is
+separate from trust and only that binding can establish a Codex session for
+sends. Status itself never gates message delivery.
+
+`skill install AGENT` only installs the stub; `integration install AGENT`
+also appends the managed Codex SessionStart group when applicable.
+`integration uninstall AGENT` removes only assets that still match their
+expected bytes or exact group, refuses if another group's trust position would
+shift, and never edits Codex trust configuration. Shared-file edits save a
+private timestamped backup and report pre/post hashes. Modified files and
+changed group positions are not automatically repaired (integration_conflict).
 
 The same decision makes config the single instance source. `server run
 --instance NAME` asserts equality with config; it never overrides. Mismatch
@@ -62,7 +79,23 @@ Bounded live before/after metadata/hash observations are not a claim that an
 active v3 ledger cannot change through ordinary messaging after that window.
 
 User documentation retains these explicit qualifications:
-- Codex in a sandbox that forbids Unix sockets needs approval to reach the zynk socket, the same as v3 today. No fence change.
+- On both OSes Codex tools must run inside their Rex agent's native tree.
+  Configure `[features] daemon_auto_start = false`, or use `codex --no-daemon`
+  for the session, including when a shared daemon is already running. The
+  Mac control (msg_c6c6daaa326e8fd7) observed an approved call from the shared
+  daemon refuse as `caller_outside_backend`; local `--no-daemon` preserved
+  owner/root ancestry and admitted a real G05 binding and submitted send.
+  This is user setup, not an argv test or a daemon stop performed by zynk.
+- Use Codex's on-request approval policy when its sandbox blocks zynk:
+  Unix socket on Linux, Mach lookup on macOS. Approve the specific command
+  once, or save approval only for the exact zynk command prefix. Keep the
+  sandbox enabled. The Darwin native lookup denial (SDK
+  `BOOTSTRAP_NOT_PRIVILEGED`, distinct from a missing service)
+  returns `authority_approval_required`, `effect=not_submitted`,
+  `approval_required=true`, and the one-time approval instruction.
+  For an explicit request ID any previous attempt remains unverified.
+  There is no Unix fallback, durable sandbox permission or proof change
+  (msg_9f05297fdadb149e, msg_2f3695f001365f6a).
 - The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
 
 This ADR supersedes only the v3 CLI/runtime assumptions relevant to a message

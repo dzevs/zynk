@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: &str = "zynk.message";
 pub const MAJOR: u16 = 4;
+pub(crate) const CODEX_HOOK_LIMIT: std::time::Duration = std::time::Duration::from_millis(750);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +84,8 @@ pub enum Method {
     Whoami,
     #[serde(rename = "identity.who")]
     Who,
+    #[serde(rename = "identity.codex_session_start")]
+    CodexSessionStart { session_id: String },
     #[serde(rename = "server.status")]
     Status,
     #[serde(rename = "server.stop")]
@@ -102,6 +105,18 @@ pub enum Method {
 }
 
 impl Method {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn caller_bound(&self) -> bool {
+        matches!(
+            self,
+            Self::Submit(_)
+                | Self::Reconcile { .. }
+                | Self::Whoami
+                | Self::Inbox { agent: None, .. }
+                | Self::CodexSessionStart { .. }
+        )
+    }
+
     pub fn command(&self) -> &'static str {
         match self {
             Self::Hello => "zynk protocol",
@@ -113,6 +128,7 @@ impl Method {
             Self::Trace { .. } => "zynk trace",
             Self::Whoami => "zynk whoami",
             Self::Who => "zynk who",
+            Self::CodexSessionStart { .. } => "zynk __internal codex-session-start",
             Self::Status => "zynk status",
             Self::Stop => "zynk server stop",
             Self::IssueId => "zynk request-id",

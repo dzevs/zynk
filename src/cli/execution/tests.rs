@@ -20,6 +20,51 @@ fn gate2_minor1_unrecorded_cli_failure_omits_message_id() {
 }
 
 #[test]
+fn m2_mach_approval_refusal_explains_known_no_dispatch_without_asserting_earlier_outcome() {
+    let id = crate::core::request_id::Epoch::random()
+        .unwrap()
+        .issue()
+        .unwrap();
+    for command in ["send", "reply"] {
+        for explicit in [false, true] {
+            let mut args = vec![command.into(), "host/rex/target".into()];
+            if explicit {
+                args.extend(["--request-id".into(), id.as_str().into()]);
+            }
+            args.push("body".into());
+            let action = crate::cli::parse(&args).unwrap();
+            let result = failure(
+                &action,
+                DbError::new("authority_approval_required", "native lookup denied"),
+            );
+            assert_eq!(result.code, 1);
+            let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+            assert_eq!(value["error"]["code"], "authority_approval_required");
+            assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+            assert_eq!(value["error"]["context"]["approval_required"], true);
+            assert_eq!(value["error"]["context"]["transport"], "darwin_mach");
+            assert!(value["next"]
+                .as_str()
+                .unwrap()
+                .contains("one-time approval"));
+            assert_eq!(
+                value["request_id"].as_str(),
+                explicit.then_some(id.as_str())
+            );
+            assert_eq!(
+                value["error"]["context"]
+                    .get("earlier_attempt_unverified")
+                    .is_some(),
+                explicit
+            );
+            for field in ["message_id", "proof", "submitted_at", "delivery_status"] {
+                assert!(value.get(field).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discovery() {
     let strings = |args: &[&str]| args.iter().map(|s| (*s).into()).collect::<Vec<String>>();
     let output = run(&strings(&["--default-config"]));

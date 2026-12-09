@@ -1,0 +1,256 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, file: &str) -> std::path::PathBuf {
+        self.0.path().canonicalize().unwrap().join(file)
+    }
+
+    fn write(&self, file: &str, data: impl AsRef<[u8]>) {
+        let path = self.path(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let binary = std::env::var_os("NEXTEST_BIN_EXE_zynk")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_zynk").into());
+        let mut command = Command::new(binary);
+        command
+            .env("HOME", self.path(""))
+            .env("ZYNK_V4_CONFIG", self.path("config.toml"))
+            .env("ZYNK_V4_STATE", self.path("v4"))
+            .env("ZYNK_V4_SOCKET", self.path("v4/api.sock"));
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "managed CLI command should succeed: {args:?}: {} {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_slice(&self.run(args).stdout).unwrap()
+    }
+}
+
+fn group(command: &str) -> Value {
+    json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+}
+
+#[test]
+fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
+    let f = Fixture::new();
+    f.write(".codex/skills/zynk-v4/SKILL.md", "legacy path sentinel");
+    let missing = f.ok(&["skill", "status", "--json"]);
+    let missing: Value = serde_json::from_str(&missing).unwrap();
+    assert_eq!(missing["integrations"]["codex"]["skill"], "missing");
+    for (agent, dir) in [
+        ("claude", ".claude/skills"),
+        ("codex", ".agents/skills"),
+        ("pi", ".pi/agent/skills"),
+    ] {
+        f.ok(&["skill", "install", agent]);
+        f.ok(&["skill", "install", agent]);
+        let path = f.path(&format!("{dir}/zynk-v4/SKILL.md"));
+        let stub = fs::read_to_string(&path).unwrap();
+        assert!(stub.contains("name: zynk-v4"));
+        assert!(stub.contains(" --skill"));
+        assert!(!stub.contains("send TARGET"));
+        assert_eq!(
+            f.json(&["skill", "status", "--json"])["integrations"][agent]["skill"],
+            "installed",
+        );
+        f.ok(&["integration", "uninstall", agent]);
+        assert!(!path.exists());
+    }
+    let guide = f.ok(&["--skill"]);
+    assert!(guide.contains(env!("CARGO_PKG_VERSION")));
+    assert!(guide.contains("zynk send"));
+    for instruction in [
+        "codex --no-daemon",
+        "daemon_auto_start = false",
+        "Unix socket on Linux",
+        "Mach lookup on macOS",
+        "Keep the sandbox enabled",
+    ] {
+        assert!(
+            guide.contains(instruction),
+            "missing guide text: {instruction}"
+        );
+    }
+    assert!(!f.path(".codex/hooks.json").exists());
+    assert!(!f.path("v4/api.sock").exists());
+    assert_eq!(
+        fs::read_to_string(f.path(".codex/skills/zynk-v4/SKILL.md")).unwrap(),
+        "legacy path sentinel",
+    );
+}
+
+#[test]
+fn m2_managed_hook_append_and_removal_preserve_neighbor_groups() {
+    let f = Fixture::new();
+    let path = ".codex/hooks.json";
+    let before = json!({"hooks": {"SessionStart": [group("/v3"), group("/rex")],
+        "Stop":[group("/existing-stop")]}, "extra": {"retain":true}});
+    let original = serde_json::to_vec_pretty(&before).unwrap();
+    f.write(path, &original);
+    let trust_path = f.path(".codex/config.toml");
+    symlink(f.path("unreadable-policy"), &trust_path).unwrap();
+    f.ok(&["integration", "install", "codex"]);
+    f.ok(&["integration", "install", "codex"]);
+    let after: Value = serde_json::from_slice(&fs::read(f.path(path)).unwrap()).unwrap();
+    let start = after["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(start.len(), 3);
+    assert_eq!(
+        start[..2],
+        *before["hooks"]["SessionStart"].as_array().unwrap()
+    );
+    assert_eq!(start[2]["hooks"][0]["timeout"], 10);
+    let command = start[2]["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.contains("__internal codex-session-start"));
+    assert!(command.contains(f.path("v4/api.sock").to_str().unwrap()));
+    let installed = f.json(&["integration", "status", "--json"]);
+    assert_eq!(installed["integrations"]["codex"]["hook"], "installed");
+    assert_eq!(installed["integrations"]["codex"]["trust"], "unknown");
+    assert!(installed["integrations"]["codex"]["trust_fix"]
+        .as_str()
+        .unwrap()
+        .contains("/hooks"));
+    assert_eq!(installed["integrations"]["pi"]["hook"], "not_required");
+    assert_eq!(installed["integrations"]["claude"]["hook"], "not_required");
+    let mut changed = after;
+    changed["hooks"]["Stop"]
+        .as_array_mut()
+        .unwrap()
+        .push(group("/new-stop"));
+    f.write(path, serde_json::to_vec(&changed).unwrap());
+    f.ok(&["integration", "uninstall", "codex"]);
+    let remaining: Value = serde_json::from_slice(&fs::read(f.path(path)).unwrap()).unwrap();
+    changed["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert_eq!(remaining, changed);
+    assert!(trust_path.is_symlink());
+    assert!(!f.path("v4/api.sock").exists());
+    assert!(fs::read_dir(f.path("v4/integration-backups"))
+        .unwrap()
+        .any(|file| { fs::read(file.unwrap().path()).unwrap() == original }));
+}
+
+#[test]
+fn m2_managed_removal_refuses_modified_or_position_sensitive_assets() {
+    let f = Fixture::new();
+    let path = ".codex/hooks.json";
+    f.write(
+        path,
+        serde_json::to_vec(&json!({"hooks": {"SessionStart": [group("/rex")]}})).unwrap(),
+    );
+    f.ok(&["integration", "install", "codex"]);
+    let owned = fs::read(f.path(path)).unwrap();
+    let mut other: Value = serde_json::from_slice(&owned).unwrap();
+    other["hooks"]["SessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(group("/new-hook"));
+    let changed = serde_json::to_vec(&other).unwrap();
+    f.write(path, &changed);
+    assert!(!f
+        .run(&["integration", "uninstall", "codex"])
+        .status
+        .success());
+    assert_eq!(fs::read(f.path(path)).unwrap(), changed);
+    assert!(f.path(".agents/skills/zynk-v4/SKILL.md").is_file());
+    f.write(path, owned);
+    f.write(".agents/skills/zynk-v4/SKILL.md", "user-edited");
+    assert_eq!(
+        f.json(&["integration", "status", "--json"])["integrations"]["codex"]["skill"],
+        "modified",
+    );
+    assert!(!f.run(&["integration", "install", "codex"]).status.success());
+    assert!(!f
+        .run(&["integration", "uninstall", "codex"])
+        .status
+        .success());
+    assert_eq!(
+        fs::read(f.path(".agents/skills/zynk-v4/SKILL.md")).unwrap(),
+        b"user-edited"
+    );
+
+    let target = f.path("outside");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, f.path(".claude")).unwrap();
+    assert!(!f.run(&["skill", "install", "claude"]).status.success());
+    assert!(!target.join("skills").exists());
+}
+
+#[test]
+fn m2_managed_status_lists_integrations_even_when_the_daemon_is_down() {
+    let f = Fixture::new();
+    let value = f.json(&["status", "--json"]);
+    assert_eq!(value["running"], false);
+    assert_eq!(value["integrations"]["codex"]["skill"], "missing");
+    assert_eq!(value["integrations"]["codex"]["hook"], "missing");
+    assert_eq!(value["integrations"]["codex"]["trust"], "unknown");
+    assert_eq!(value["integrations"]["pi"]["hook"], "not_required");
+    let output = f.run(&["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("codex: skill missing, hook missing, trust unknown"));
+    assert!(text.contains("claude: skill missing, hook not required"));
+    assert!(!f.path("v4").exists());
+}
+
+#[test]
+fn m2_codex_hook_absent_service_is_quiet_even_with_unreadable_stdin() {
+    let f = Fixture::new();
+    let mut child = f
+        .command()
+        .args(["__internal", "codex-session-start"])
+        .arg(f.path("v4/api.sock"))
+        .arg("default")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the writer open until the helper exits. An absent endpoint must
+    // not wait for its input at all.
+    let stdin = child.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("absent service stalled the fail-open hook");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert!(output.status.success(), "Codex hook should fail open");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(!f.path("v4").exists());
+}

@@ -381,7 +381,7 @@ pub(super) struct Attempt<'a> {
 impl<'a> Attempt<'a> {
     pub(super) async fn prepare(
         live: LiveServer,
-        source: &VerifiedSender,
+        source: &'a VerifiedSender,
         target: &'a ResolvedTarget,
         deadline: Instant,
         policy: &impl InputPolicy,
@@ -419,11 +419,21 @@ impl<'a> Attempt<'a> {
                 }
             }
             Classification::Agent(owner) => {
-                let session = reported_session(owner.agent, owner.native.principal.pid, &resume)?
-                    .ok_or_else(unverified)?;
-                if !source.party().agent_session.as_ref().is_some_and(|actual| {
-                    actual["kind"] == session.kind && actual["value"] == session.value
-                }) {
+                let session = reported_session(owner.agent, owner.native.principal.pid, &resume)?;
+                let agrees = source.party().agent_session.as_ref().is_some_and(|actual| {
+                    if owner.agent == crate::authority::rex_owner::AgentKind::Codex {
+                        from.codex.as_ref().is_some_and(|binding| {
+                            binding.current()
+                                && actual["kind"] == "id"
+                                && actual["value"] == binding.session
+                        })
+                    } else {
+                        session.as_ref().is_some_and(|session| {
+                            actual["kind"] == session.kind && actual["value"] == session.value
+                        })
+                    }
+                });
+                if !agrees {
                     return Err(unverified());
                 }
             }
@@ -435,6 +445,13 @@ impl<'a> Attempt<'a> {
         let modes = control.block(&to.route, "modes").await?;
         wire::paste_mode(&modes)?;
         let status = control.validate(to, None, Some(policy)).await?;
+        if from
+            .codex
+            .as_ref()
+            .is_some_and(|binding| !binding.current())
+        {
+            return Err(unverified());
+        }
         let blocked = records(&status)?
             .iter()
             .find(|state| state["state"] == "blocked")

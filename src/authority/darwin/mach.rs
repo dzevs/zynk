@@ -62,8 +62,7 @@ struct WireMessage {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct AuditToken([u32; 8]);
 
 unsafe extern "C" {
@@ -78,13 +77,13 @@ unsafe extern "C" {
     ) -> i32;
     fn mach_msg_destroy(message: *mut Header);
     fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
-    #[cfg(test)]
     fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
     #[cfg(test)]
     fn mach_port_insert_right(task: u32, name: u32, poly: u32, disposition: u32) -> i32;
     fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
     fn bootstrap_check_in(bootstrap: u32, name: *const libc::c_char, port: *mut u32) -> i32;
+    fn bootstrap_look_up(bootstrap: u32, name: *const libc::c_char, port: *mut u32) -> i32;
     static bootstrap_port: u32;
     static mach_task_self_: u32;
     fn proc_pidpath_audittoken(
@@ -124,7 +123,6 @@ fn milliseconds(timeout: Duration) -> u32 {
 }
 
 impl AuditToken {
-    #[cfg(test)]
     pub(super) fn current() -> io::Result<Self> {
         let mut token = Self([0; 8]);
         let mut count = 8;
@@ -176,7 +174,6 @@ pub(super) struct Port {
 }
 
 impl Port {
-    #[cfg(test)]
     pub(super) fn receive() -> io::Result<Self> {
         let mut name = 0;
         check(
@@ -209,19 +206,54 @@ impl Port {
     }
 
     pub(super) fn check_in(name: &str) -> io::Result<Self> {
+        Self::bootstrap(name, true)
+    }
+
+    pub(super) fn lookup(name: &str) -> io::Result<Self> {
+        Self::bootstrap(name, false)
+    }
+
+    fn bootstrap(name: &str, check_in: bool) -> io::Result<Self> {
         let name = CString::new(name).map_err(io::Error::other)?;
         let mut port = 0;
-        let code = unsafe { bootstrap_check_in(bootstrap_port, name.as_ptr(), &mut port) };
-        check(code, "launchd MachServices check-in")?;
+        let code = unsafe {
+            if check_in {
+                bootstrap_check_in(bootstrap_port, name.as_ptr(), &mut port)
+            } else {
+                bootstrap_look_up(bootstrap_port, name.as_ptr(), &mut port)
+            }
+        };
+        // SDK 15.5 servers/bootstrap.h: NOT_PRIVILEGED is 1100;
+        // UNKNOWN_SERVICE is 1102 and must not imply an approval remedy.
+        if !check_in && code == 1100 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                LookupDenied,
+            ));
+        }
+        check(code, "launchd MachServices")?;
         if port == 0 || port == u32::MAX {
             return Err(io::Error::other("invalid launchd service right"));
         }
         Ok(Self {
             name: Cell::new(port),
-            kind: 1,
+            kind: u32::from(check_in),
         })
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct LookupDenied;
+
+impl std::fmt::Display for LookupDenied {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "macOS denied lookup of the owned zynk Mach service (BOOTSTRAP_NOT_PRIVILEGED)",
+        )
+    }
+}
+
+impl std::error::Error for LookupDenied {}
 
 impl Drop for Port {
     fn drop(&mut self) {
@@ -352,6 +384,20 @@ impl std::fmt::Display for SendFailure {
 }
 
 impl std::error::Error for SendFailure {}
+
+pub(super) fn custody_is_unknown(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<SendFailure>())
+        .is_some_and(|failure| matches!(failure, SendFailure::UnknownCustody(_)))
+}
+
+pub(super) fn not_submitted(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<SendFailure>())
+        .is_some_and(|failure| matches!(failure, SendFailure::NotSubmitted(_)))
+}
 
 pub(super) struct Received {
     pub(super) bytes: Vec<u8>,

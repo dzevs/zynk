@@ -1,3 +1,4 @@
+pub(crate) mod codex;
 #[cfg(target_os = "macos")]
 pub mod darwin;
 pub(crate) mod hints;
@@ -24,6 +25,16 @@ pub trait LocalIngress: Send + Sync + 'static {
         stream: &tokio::net::UnixStream,
         method: &crate::core::protocol::Method,
     ) -> impl std::future::Future<Output = Result<VerifiedSender, crate::core::message::SendError>> + Send;
+
+    #[cfg(target_os = "macos")]
+    fn mach_caller(
+        &self,
+        _call: &mut darwin::MachCall,
+        _method: &crate::core::protocol::Method,
+    ) -> impl std::future::Future<Output = Result<VerifiedSender, crate::core::message::SendError>> + Send
+    {
+        async { Err(placement::unverified()) }
+    }
 }
 
 use crate::core::{endpoint::EndpointKey, message::Party};

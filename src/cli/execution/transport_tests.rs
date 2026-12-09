@@ -246,6 +246,62 @@ fn g3d_d_n02_submission_requires_parties_resolution_and_guidance() {
 }
 
 #[test]
+fn m2_optional_f4_members_require_their_known_types_without_closing_the_schema() {
+    use serde_json::json;
+    let invalid = [
+        ("from", Some(json!({"agent":7}))),
+        ("to", Some(json!({"endpoint":false}))),
+        ("from", Some(json!({"identity_verification":["verified"]}))),
+        ("from", Some(json!({"agent_session":"unwrapped"}))),
+        ("to", Some(json!({"agent_session":{"source":{}}}))),
+        (
+            "from",
+            Some(json!({"agent_session":{"value":null,"future":true}})),
+        ),
+        ("status_override", Some(json!([]))),
+        ("status_override", Some(json!({"kind":true}))),
+    ];
+    check_bad_submit_successes(&invalid);
+
+    let id = Epoch::random().unwrap().issue().unwrap();
+    for change in invalid {
+        let (_temp, locations) = fixture();
+        let server = socket_with_success_change(&locations, false, false, Some(change));
+        let output = run_with(
+            &args(&["reply", "--retry-request", id.as_str()]),
+            &locations,
+        );
+        let calls = server.calls.clone();
+        drop(server);
+        assert!(matches!(
+            calls.lock().unwrap().as_slice(),
+            [Method::Hello, Method::Reconcile { .. }]
+        ));
+        let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(output.code, 1, "{value}");
+        assert_eq!(value["error"]["context"]["effect"], "unknown");
+        assert_eq!(value["request_id"], id.as_str());
+    }
+
+    for (key, optional) in [
+        (
+            "from",
+            json!({"agent_session":{"source":"zynk:codex","future":false},"later":["field"]}),
+        ),
+        (
+            "status_override",
+            json!({"state":"blocked","kind":"permission","new_metadata":{}}),
+        ),
+    ] {
+        let (_temp, locations) = fixture();
+        let _server =
+            socket_with_success_change(&locations, false, false, Some((key, Some(optional))));
+        let output = run_with(&args(&["send", "host/rex/block", "body"]), &locations);
+        assert_eq!(output.code, 0, "{}", output.stdout);
+    }
+}
+
+#[test]
 fn g3d_d_n02_reconciliation_validates_original_id_command_and_success_shape_without_submit() {
     use serde_json::json;
 

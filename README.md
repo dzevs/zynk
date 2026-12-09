@@ -1,8 +1,8 @@
 # Zynk V4 Message Service
 
-M1 work in progress: the message engine, store, CLI and a test-only backend
-contract suite. The real Rex adapter and native caller authority are M2.
-This tree is not an installed replacement for the live v3 runtime.
+M2 work in progress: the local Rex adapter and native caller authority on
+Linux and macOS. Cross-host delivery is M3. This tree is not an installed
+replacement for the live v3 runtime.
 
 Binding specification: V4-SPEC-V5.md, SHA-256
 da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c,
@@ -24,15 +24,27 @@ Explicit same-ID reconciliation queries stored outcomes, never resends input.
 Each host keeps its own ledger/order; a copy whose parent is not local retains
 an origin-only parent reference without fetching, syncing or a placeholder.
 
-The M1 release artifact has no fake ingress, adapter or peer mode. Its
-`server run` refuses backend_unsupported until M2 provides the real Rex adapter
-and native authority. Static help/config/completion and client-side failures
-remain available without autostart. Status names a foreign-store administrative
-state as running but not ready; only explicit db adopt/backup/import may
-relocate that foreign bundle, never import its contents or touch v3 history.
+The release artifact has no fake ingress, adapter or peer mode. Effects
+require the pinned local Rex backend. Static help/config/completion and
+client-side failures remain available without autostart. Explicit historical
+reads from a bound v4 store still work when Rex is down. Status names a
+foreign-store administrative state as running but not ready; only explicit
+db adopt/backup/import may relocate that foreign bundle, never import its
+contents or touch v3 history.
 
-Codex in a sandbox that forbids Unix sockets needs approval to reach the zynk
-socket, the same as v3 today. No authority fence is weakened.
+On Linux and macOS, run Codex without the shared background daemon. Set
+`daemon_auto_start = false` in Codex's `[features]` table, or start the session
+with `codex --no-daemon` (also avoids an already-running shared daemon). Approve
+the installed zynk SessionStart hook in Codex `/hooks`, then start a new
+session. An approved command running outside the live Rex terminal still
+refuses; approval is not proof of placement.
+
+When Codex's sandbox blocks local zynk access, use an on-request approval
+policy and approve the specific command once, or save approval limited to
+the exact zynk command prefix. On Linux this permits access to the local Unix
+socket; on macOS it permits lookup of the local Mach service. Keep the sandbox
+enabled. On macOS, a denied lookup returns `authority_approval_required`
+before dispatch; it does not fall back to the Unix socket.
 The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
 
 Embedding is off by default: no model download, jobs or lazy vec table. Explicit
@@ -51,4 +63,5 @@ See WORKFLOW.md and docs/adr/. PROVENANCE.tsv is the approved maximum carry
 allowlist; docs/EXTRACTION.tsv records the actual selected subset and functional
 adaptations at this checkpoint. Provenance is recorded per function; owner
 integrity is carried and upstream-dependent plumbing independently replaced.
-No service installation, path switch or ref push is authorized by M1.
+Only isolated test services are in scope for M2. No live path switch or ref
+push is authorized.

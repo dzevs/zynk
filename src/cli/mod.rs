@@ -4,12 +4,15 @@ mod client;
 pub(crate) use client::fixture_exchange_frame;
 pub mod execution;
 mod grammar;
+pub mod integrations;
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
     Help,
     Version,
+    SkillGuide,
+    Integration { command: integrations::Action },
     DefaultConfig,
     ConfigCheck,
     Completion { shell: String },

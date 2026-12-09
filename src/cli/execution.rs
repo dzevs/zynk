@@ -1,4 +1,4 @@
-use super::{Action, UsageError};
+use super::{integrations, Action, UsageError};
 use crate::{
     core::{
         config::Config,
@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{io::Read, path::PathBuf};
 
-pub const HELP: &str = "Zynk message service\n\nUsage: zynk <command> [options]\n\n  send TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  reply TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  send|reply --retry-request ID\n  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact] [filters] [--json]\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--json]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status|backup|adopt|import [--json]\n  db backfill-embeddings [--json]\n  completion SHELL\n  --default-config, --version, --help\n\nUse the backend CLI for terminals and sessions. V3 and v4 do not route to each other.\n";
+pub const HELP: &str = "Zynk message service\n\nUsage: zynk <command> [options]\n\n  send TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  reply TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  send|reply --retry-request ID\n  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact] [filters] [--json]\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--json]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status|backup|adopt|import [--json]\n  db backfill-embeddings [--json]\n  skill install AGENT\n  skill status [--json]\n  integration install|uninstall AGENT\n  integration status [--json]\n  completion SHELL\n  --skill, --default-config, --version, --help\n\nUse the backend CLI for terminals and sessions. V3 and v4 do not route to each other.\n";
 
 #[derive(Clone, Debug)]
 pub struct Locations {
@@ -28,12 +28,15 @@ pub struct Output {
 
 pub fn run(args: &[String]) -> Output {
     match super::parse(args) {
-        Ok(action @ (Action::ConfigCheck | Action::ServerRun { .. } | Action::Rpc { .. })) => {
-            match Locations::discover() {
-                Ok(locations) => run_with(args, &locations),
-                Err(error) => failure(&action, error),
-            }
-        }
+        Ok(
+            action @ (Action::ConfigCheck
+            | Action::ServerRun { .. }
+            | Action::Rpc { .. }
+            | Action::Integration { .. }),
+        ) => match Locations::discover() {
+            Ok(locations) => run_with(args, &locations),
+            Err(error) => failure(&action, error),
+        },
         _ => run_with(
             args,
             &Locations {
@@ -95,7 +98,7 @@ fn temporary_socket(root: &std::path::Path) -> Result<PathBuf, String> {
         .map_err(|error|format!("cannot resolve the private OS temporary directory: {error}; set ZYNK_V4_SOCKET to a private canonical path"))
 }
 
-fn load_config(locations: &Locations) -> Result<Config, DbError> {
+pub(super) fn load_config(locations: &Locations) -> Result<Config, DbError> {
     let file = match std::fs::File::open(&locations.config) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
@@ -118,6 +121,11 @@ fn load_config(locations: &Locations) -> Result<Config, DbError> {
     Config::parse(text).map_err(|e| DbError::new(e.code, e.message))
 }
 
+/// Called only by the short-lived, fail-open SessionStart process.
+pub fn codex_session_start(socket: &std::path::Path, instance: &str) {
+    super::client::codex_session_start(socket, instance);
+}
+
 pub fn run_with(args: &[String], locations: &Locations) -> Output {
     let action = match super::parse(args) {
         Ok(action) => action,
@@ -138,6 +146,32 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
     match action {
         Action::Help => text(0, HELP.into()),
         Action::Version => text(0, format!("zynk {}\n", env!("CARGO_PKG_VERSION"))),
+        Action::SkillGuide => match integrations::guide() {
+            Ok(guide) => text(0, guide),
+            Err(error) => read_failure("zynk --skill", error),
+        },
+        Action::Integration { command } => {
+            let assets = match integrations::Assets::discover(locations) {
+                Ok(assets) => assets,
+                Err(error) => return read_failure(command.command(), error),
+            };
+            match command {
+                integrations::Action::Status { json, skill_only } => {
+                    let rows = assets.status(skill_only);
+                    if json {
+                        json_output(serde_json::json!({
+                            "result":"ok","command":command.command(),"integrations":rows,
+                        }))
+                    } else {
+                        text(0, integrations::human_status(&rows))
+                    }
+                }
+                _ => match assets.change(&command) {
+                    Ok(result) => json_output(result),
+                    Err(error) => read_failure(command.command(), error),
+                },
+            }
+        }
         Action::DefaultConfig => match toml::to_string_pretty(&Config::default()) {
             Ok(config) => text(0, config),
             Err(error) => read_failure(
@@ -171,6 +205,21 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
             };
             let config = match load_config(locations) {
                 Ok(config) => config,
+                Err(error)
+                    if matches!(
+                        action,
+                        Action::Rpc {
+                            method: Method::Status,
+                            ..
+                        }
+                    ) =>
+                {
+                    return render_status(
+                        read_error_value(command, &error.into()),
+                        matches!(action, Action::Rpc { json: true, .. }),
+                        locations,
+                    );
+                }
                 Err(error) => return failure(&action, error),
             };
             match action {
@@ -199,9 +248,12 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                 Action::Rpc { mut method, json } => {
                     let error = match super::client::call(&mut method, &config, locations) {
                         Ok(mut value) => {
-                            if matches!(method, Method::Status) && value["result"] == "failed" {
-                                value["running"] = true.into();
-                                value["ready"] = false.into();
+                            if matches!(method, Method::Status) {
+                                if value["result"] == "failed" {
+                                    value["running"] = true.into();
+                                    value["ready"] = false.into();
+                                }
+                                return render_status(value, json, locations);
                             }
                             return render(&method, value, json);
                         }
@@ -219,7 +271,7 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                         if let Ok(path) = &locations.socket {
                             value["socket_namespace"] = path.display().to_string().into();
                         }
-                        return render(&method, value, json);
+                        return render_status(value, json, locations);
                     }
                     failure(&Action::Rpc { method, json }, error)
                 }
@@ -265,6 +317,32 @@ fn read_error_value(command: &str, error: &super::client::CallError) -> serde_js
 }
 fn read_failure(command: &str, error: impl Into<super::client::CallError>) -> Output {
     json_output(read_error_value(command, &error.into()))
+}
+fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations) -> Output {
+    let info = match integrations::Assets::discover(locations) {
+        Ok(assets) => {
+            let rows = assets.status(false);
+            let human = (!json).then(|| integrations::human_status(&rows));
+            value["integrations"] = rows;
+            human
+        }
+        Err(error) => {
+            let human = (!json).then(|| {
+                format!(
+                    "integrations: {}\n",
+                    crate::core::header::escape_metadata(&error.message)
+                )
+            });
+            value["integration_error"] =
+                serde_json::json!({"code": error.code, "message": error.message});
+            human
+        }
+    };
+    let mut output = render(&Method::Status, value, json);
+    if let Some(info) = info {
+        output.stdout.push_str(&info);
+    }
+    output
 }
 fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     if json
@@ -412,11 +490,22 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
             _ => None,
         };
         if let Some((command, message_type, request_id)) = submit {
-            let effect = if request_id.is_some() || error.code == "delivery_unknown" {
+            let approval = error.code == "authority_approval_required";
+            let effect = if approval {
+                "not_submitted"
+            } else if request_id.is_some() || error.code == "delivery_unknown" {
                 "unknown"
             } else {
                 "not_submitted"
             };
+            let mut context = serde_json::json!({"effect":effect});
+            if approval {
+                context["approval_required"] = true.into();
+                context["transport"] = "darwin_mach".into();
+                if request_id.is_some() {
+                    context["earlier_attempt_unverified"] = true.into();
+                }
+            }
             let mut outcome = SendOutcome::failed(
                 command,
                 None,
@@ -425,12 +514,15 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
                 TargetResolution::Unknown,
                 message_type,
                 SendError {
-                    context: Some(serde_json::json!({"effect":effect})),
+                    context: Some(context),
                     code: error.code.into_owned(),
                     message: error.message,
                 },
             );
             outcome.request_id = request_id;
+            if approval {
+                outcome.next = "Request one-time approval for this zynk command to reach its local Mach service; this call did not submit input".into();
+            }
             return match serde_json::to_value(outcome) {
                 Ok(value) => json_output(value),
                 Err(error) => read_failure(
@@ -441,14 +533,12 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
         }
         return read_failure(method.command(), error);
     }
-    read_failure(
-        if matches!(action, Action::ConfigCheck) {
-            "zynk config check"
-        } else {
-            "zynk server run"
-        },
-        error,
-    )
+    let command = match action {
+        Action::ConfigCheck => "zynk config check",
+        Action::Integration { command } => command.command(),
+        _ => "zynk server run",
+    };
+    read_failure(command, error)
 }
 
 #[cfg(test)]

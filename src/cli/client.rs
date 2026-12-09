@@ -82,7 +82,27 @@ pub(super) fn call(
     let mut dispatched = false;
     let mut reached = false;
     let result = runtime.block_on(async {
-        tokio::time::timeout(CALL_LIMIT, async {
+        let deadline = tokio::time::Instant::now() + CALL_LIMIT;
+        tokio::time::timeout_at(deadline, async {
+            #[cfg(target_os = "macos")]
+            let native = (!cfg!(test) && method.caller_bound())
+                .then(|| crate::authority::darwin::Client::connect(path))
+                .transpose()
+                .map_err(|error| {
+                    if error
+                        .get_ref()
+                        .is_some_and(|cause| cause.is::<crate::authority::darwin::LookupDenied>())
+                    {
+                        CallError::new("authority_approval_required", error.to_string())
+                    } else {
+                        CallError::new(
+                            "local_zynk_unavailable",
+                            format!("Darwin authority: {error}; no daemon was autostarted"),
+                        )
+                    }
+                })?;
+            // The Unix handshake and any ID allocation are read-only.
+            // Caller-bound methods on Darwin never dispatch over Unix.
             let mut socket = tokio::net::UnixStream::connect(path).await.map_err(|e| {
                 DbError::new(
                     "local_zynk_unavailable",
@@ -113,11 +133,49 @@ pub(super) fn call(
             }
             let encoded =
                 encode_json(&request(method.clone()), MAX_REQUEST_BYTES).map_err(frame_error)?;
-            dispatched = matches!(method, Method::Submit(_));
-            write_frame_async(&mut socket, &encoded, MAX_REQUEST_BYTES)
-                .await
-                .map_err(frame_error)?;
-            let value = read_response(&mut socket, &request(method.clone())).await?;
+            let outbound = request(method.clone());
+            #[cfg(target_os = "macos")]
+            let reply = match native {
+                Some(client) => {
+                    let bytes = client
+                        .request_authority(&outbound, deadline.into_std())
+                        .map_err(|failure| {
+                            dispatched = failure.uncertain && matches!(method, Method::Submit(_));
+                            CallError::new(
+                                "local_zynk_unavailable",
+                                format!("Darwin authority: {}", failure.error),
+                            )
+                        })?;
+                    dispatched = matches!(method, Method::Submit(_));
+                    let value = decode_response(&bytes, &outbound)?;
+                    if value["command"] == "zynk protocol"
+                        && value["result"] == "failed"
+                        && value["code"] == "overloaded"
+                    {
+                        dispatched = false;
+                        let mut error = CallError::new(
+                            "overloaded",
+                            "Mach authority connection limit reached; nothing was dispatched",
+                        );
+                        error.reported = true;
+                        return Err(error);
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let reply = None;
+            let value = match reply {
+                Some(value) => value,
+                None => {
+                    dispatched = matches!(method, Method::Submit(_));
+                    write_frame_async(&mut socket, &encoded, MAX_REQUEST_BYTES)
+                        .await
+                        .map_err(frame_error)?;
+                    read_response(&mut socket, &outbound).await?
+                }
+            };
             if !matches!(method, Method::Reconcile { .. }) && value["command"] != method.command() {
                 return Err(CallError::new(
                     "invalid_response",
@@ -157,6 +215,83 @@ pub(super) fn call(
     })
 }
 
+pub(super) fn codex_session_start(path: &std::path::Path, instance: &str) {
+    use crate::core::protocol::CODEX_HOOK_LIMIT;
+    let deadline = tokio::time::Instant::now() + CODEX_HOOK_LIMIT;
+    let Some(namespace) = path.to_str().filter(|_| path.is_absolute()) else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let request = |method| Request {
+        protocol: PROTOCOL.into(),
+        major: MAJOR,
+        instance: instance.into(),
+        namespace: namespace.into(),
+        method,
+    };
+    runtime.block_on(async {
+        let _ = tokio::time::timeout_at(deadline, async {
+            #[cfg(target_os = "macos")]
+            let client = crate::authority::darwin::Client::connect(path).ok()?;
+            #[cfg(target_os = "linux")]
+            let mut socket = {
+                let mut socket = tokio::net::UnixStream::connect(path).await.ok()?;
+                if exchange(&mut socket, &request(Method::Hello)).await.ok()?["result"] != "ok" {
+                    return None;
+                }
+                socket
+            };
+            let session_id = tokio::task::spawn_blocking(read_codex_hook).await.ok()??;
+            let outbound = request(Method::CodexSessionStart { session_id });
+            #[cfg(target_os = "macos")]
+            {
+                let bytes = client
+                    .request_authority(&outbound, deadline.into_std())
+                    .ok()?;
+                decode_response(&bytes, &outbound).ok()
+            }
+            #[cfg(target_os = "linux")]
+            exchange(&mut socket, &outbound).await.ok()
+        })
+        .await;
+    });
+    // Only the helper process invokes this path. On timeout a blocked stdin
+    // worker must not keep the process alive or delay the agent.
+    runtime.shutdown_timeout(Duration::ZERO);
+}
+
+fn read_codex_hook() -> Option<String> {
+    use std::io::Read;
+    const LIMIT: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct HookInput {
+        hook_event_name: String,
+        source: String,
+        session_id: String,
+    }
+    let input: HookInput = serde_json::from_slice(&bytes).ok()?;
+    (input.hook_event_name == "SessionStart"
+        && matches!(
+            input.source.as_str(),
+            "startup" | "resume" | "clear" | "compact" | "fork"
+        )
+        && crate::authority::codex::valid_session_id(&input.session_id))
+    .then_some(input.session_id)
+}
+
 fn validate_submission_success(
     method: &Method,
     value: &serde_json::Value,
@@ -191,8 +326,11 @@ fn validate_submission_success(
         || value["request_id"].as_str() != requested_id
         || !valid_id
         || value["delivery_status"] != "submitted"
-        || !value["from"].is_object()
-        || !value["to"].is_object()
+        || !valid_party_types(&value["from"])
+        || !valid_party_types(&value["to"])
+        || value
+            .get("status_override")
+            .is_some_and(|record| !object_strings(record, &["state", "kind", "msg"]))
         || value["target_resolution"] != "resolved"
         || !value["next"]
             .as_str()
@@ -211,6 +349,39 @@ fn validate_submission_success(
         ));
     }
     Ok(())
+}
+
+fn object_strings(value: &serde_json::Value, known: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        known
+            .iter()
+            .all(|key| fields.get(*key).is_none_or(serde_json::Value::is_string))
+    })
+}
+
+fn valid_party_types(party: &serde_json::Value) -> bool {
+    object_strings(
+        party,
+        &[
+            "agent",
+            "pane",
+            "terminal_id",
+            "identity_verification",
+            "workspace",
+            "tab",
+            "cwd",
+            "branch",
+            "git_sha",
+            "host",
+            "backend",
+            "endpoint",
+            "generation",
+            "identity_tier",
+            "session_provenance",
+        ],
+    ) && party
+        .get("agent_session")
+        .is_none_or(|session| object_strings(session, &["agent", "source", "kind", "value"]))
 }
 
 fn valid_submission_time(value: &str) -> bool {
@@ -312,7 +483,11 @@ async fn read_response(
             FrameError::TooLarge { .. } => CallError::new("reply_too_large", error.to_string()),
             error => frame_error(error),
         })?;
-    let response: Response = serde_json::from_slice(&bytes)
+    decode_response(&bytes, request)
+}
+
+fn decode_response(bytes: &[u8], request: &Request) -> Result<serde_json::Value, CallError> {
+    let response: Response = serde_json::from_slice(bytes)
         .map_err(|e| CallError::new("invalid_response", e.to_string()))?;
     if response.protocol != PROTOCOL
         || response.major != MAJOR

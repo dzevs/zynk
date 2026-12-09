@@ -1,4 +1,4 @@
-use super::{Action, UsageError};
+use super::{integrations, Action, UsageError};
 use crate::{
     core::{
         message::{parse_type_trace_and_text, validate_trace_id, SendCommand, TraceSpec},
@@ -48,11 +48,31 @@ fn query_command() -> Command {
     }
     cmd
 }
+
+fn managed_command(name: &'static str) -> Command {
+    let edit = |verb| {
+        command(verb).arg(
+            Arg::new("agent")
+                .value_parser(integrations::Agent::parse)
+                .required(true),
+        )
+    };
+    let mut cmd = command(name)
+        .subcommand_required(true)
+        .subcommand(read("status"))
+        .subcommand(edit("install"));
+    if name == "integration" {
+        cmd = cmd.subcommand(edit("uninstall"));
+    }
+    cmd
+}
+
 pub(super) fn surface() -> Command {
     let mut root = command("zynk")
         .arg(flag("help").short('h'))
         .arg(flag("version").short('V').exclusive(true))
         .arg(flag("default-config").exclusive(true))
+        .arg(flag("skill").exclusive(true))
         .subcommand(read("thread").arg(Arg::new("selector").required(true)))
         .subcommand(read("inbox").arg(value("agent")).arg(value("limit")))
         .subcommand(read("trace").arg(Arg::new("trace_id").required(true)))
@@ -66,6 +86,8 @@ pub(super) fn surface() -> Command {
         .subcommand(read("who"))
         .subcommand(read("status"))
         .subcommand(read("request-id"))
+        .subcommand(managed_command("skill"))
+        .subcommand(managed_command("integration"))
         .subcommand(
             command("server")
                 .subcommand_required(true)
@@ -124,6 +146,9 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
     }
     if args == ["--default-config"] {
         return Ok(Action::DefaultConfig);
+    }
+    if args == ["--skill"] {
+        return Ok(Action::SkillGuide);
     }
     if matches!(args[0].as_str(), "send" | "reply") {
         if args
@@ -188,6 +213,31 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
             "who" => Method::Who,
             "status" => Method::Status,
             "request-id" => Method::IssueId,
+            "skill" | "integration" => {
+                let skill_only = name == "skill";
+                let (verb, values) = params
+                    .subcommand()
+                    .ok_or_else(|| UsageError::Syntax(format!("{name} needs a subcommand")))?;
+                let agent = || {
+                    values
+                        .get_one::<integrations::Agent>("agent")
+                        .copied()
+                        .ok_or_else(|| UsageError::Syntax("an agent is required".into()))
+                };
+                let command = match verb {
+                    "status" => integrations::Action::Status {
+                        json: values.get_flag("json"),
+                        skill_only,
+                    },
+                    "install" => integrations::Action::Install {
+                        agent: agent()?,
+                        skill_only,
+                    },
+                    "uninstall" => integrations::Action::Uninstall { agent: agent()? },
+                    _ => return Err(UsageError::Syntax("unknown integration command".into())),
+                };
+                return Ok(Action::Integration { command });
+            }
             "server" => match params.subcommand() {
                 Some(("run", values)) => {
                     return Ok(Action::ServerRun {

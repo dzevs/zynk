@@ -1,9 +1,18 @@
 //! Per-message authority at the Mach receive boundary, separate from Unix IPC.
 mod mach;
 mod proof;
+mod registrar;
+mod registrar_command;
+pub use registrar::run_registrar;
+pub(crate) use registrar::{Client, Registration};
 
 use super::{placement::unverified, RexIngress, VerifiedSender};
-use crate::core::{message::SendError, protocol::Method, MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
+use crate::core::{
+    message::SendError,
+    protocol::{Method, CODEX_HOOK_LIMIT},
+    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+};
+pub(crate) use mach::LookupDenied;
 use mach::Port;
 use proof::AuthorityProof;
 use std::{
@@ -53,6 +62,10 @@ impl MachInbox {
             proof,
         })
     }
+
+    pub(crate) fn custody_failed(error: &io::Error) -> bool {
+        mach::custody_is_unknown(error)
+    }
 }
 
 impl MachCall {
@@ -66,13 +79,11 @@ impl MachCall {
         method: &Method,
     ) -> Result<VerifiedSender, SendError> {
         let captured = self.proof.validate().ok_or_else(unverified)?;
-        let sender = ingress
-            .prove(
-                captured,
-                method,
-                tokio::time::Instant::from_std(self.proof.deadline),
-            )
-            .await?;
+        let mut deadline = tokio::time::Instant::from_std(self.proof.deadline);
+        if matches!(method, Method::CodexSessionStart { .. }) {
+            deadline = deadline.min(tokio::time::Instant::now() + CODEX_HOOK_LIMIT);
+        }
+        let sender = ingress.prove(captured, method, deadline).await?;
         if self.proof.validate() != Some(captured) {
             return Err(unverified());
         }

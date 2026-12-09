@@ -1,7 +1,30 @@
 fn main() {
     use std::io::Write;
-    let args = std::env::args_os()
-        .skip(1)
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "__internal")
+        && args.get(1).is_some_and(|arg| arg == "authority-registrar")
+    {
+        let result = match args.as_slice() {
+            [_, _, descriptor] => {
+                zynk::authority::darwin::run_registrar(std::path::Path::new(descriptor))
+            }
+            _ => Err(std::io::Error::other("invalid registrar arguments")),
+        };
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
+    if args.first().is_some_and(|arg| arg == "__internal")
+        && args.get(1).is_some_and(|arg| arg == "codex-session-start")
+    {
+        if let [_, _, socket, instance] = args.as_slice() {
+            if let Some(instance) = instance.to_str() {
+                zynk::cli::execution::codex_session_start(std::path::Path::new(socket), instance);
+            }
+        }
+        return;
+    }
+    let args = args
+        .into_iter()
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>()
         .unwrap_or_else(|_| {
