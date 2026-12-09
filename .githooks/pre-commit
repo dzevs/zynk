@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+: "${CARGO_TARGET_DIR:?set an absolute isolated CARGO_TARGET_DIR}"
+case "$CARGO_TARGET_DIR" in /*) ;; *) exit 2 ;; esac
+exec node scripts/hook.mjs pre-commit

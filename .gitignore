@@ -1,1 +1,9 @@
 /target/
+/.codex/
+/.pi/
+/.zed/
+/.local/
+/backlog/
+/website/
+/docs/next/
+/CLAUDE.local.md

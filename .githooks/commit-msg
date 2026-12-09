@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec node scripts/hook.mjs commit-msg "$1"

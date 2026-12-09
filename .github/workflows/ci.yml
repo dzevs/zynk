@@ -1,0 +1,93 @@
+name: V4 Checks
+
+on:
+  push:
+    branches: [main, v4/message-service, 'candidate/v4-*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v4-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.23.0'
+      - name: Assert native Mac SDK and floor
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          test "$(xcrun --sdk "$SDKROOT" --show-sdk-version)" = 15.5
+          printf 'DEVELOPER_DIR=%s\nSDKROOT=%s\n' "$DEVELOPER_DIR" "$SDKROOT" >> "$GITHUB_ENV"
+      - name: Install pinned Rust and author tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/zynk-product-target" >> "$GITHUB_ENV"
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+          rustup show active-toolchain
+          node scripts/ci-tools.mjs
+          printf '%s\n' "$RUNNER_TEMP/zynk-tools" "$RUNNER_TEMP/cargo-tools/bin" >> "$GITHUB_PATH"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/audit-tool-target" cargo install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/cargo-tools"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/deny-tool-target" cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/cargo-tools"
+          cargo fetch --locked
+      - name: PR subject
+        if: github.event_name == 'pull_request'
+        run: node scripts/gate.mjs --subject "$PR_TITLE"
+      - name: Lint
+        run: just lint
+      - name: Check
+        run: just check
+      - name: Tree and complete branch-history gates
+        run: just gate
+      - name: Additional parity contracts
+        run: just parity
+      - name: Full default and optional hermetic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --all-targets --features fastembed --no-run --locked
+          just full
+      - name: Fresh advisory database
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/advisory-db"
+          git -C "$RUNNER_TEMP/advisory-db" rev-parse HEAD
+          cargo audit --db "$RUNNER_TEMP/advisory-db" --no-fetch
+      - name: Actual standalone release artifact
+        run: just release-audit
+
+  check-required:
+    if: always()
+    needs: [native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      NATIVE_RESULT: ${{ needs.native.result }}
+    steps:
+      - run: test "$NATIVE_RESULT" = success

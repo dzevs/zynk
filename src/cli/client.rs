@@ -266,6 +266,38 @@ mod tests {
 
     #[tokio::test]
     async fn overload_recovery_never_accepts_a_misrouted_invalid_or_oversize_response() {
+        const CHILD: &str = "ZYNK_V4_TEST_OVERLOAD_RESPONSE";
+        if std::env::var_os(CHILD).is_none() {
+            // A concurrent test's fork can retain a peer after our drop. Make
+            // these close-before-write fixtures in their own exec'd process.
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cli::client::tests::overload_recovery_never_accepts_a_misrouted_invalid_or_oversize_response", "--nocapture"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let limit = std::time::Instant::now() + TARGET_SLOT_LIMIT * 8;
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= limit {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("isolated overload fixture exceeded its existing eight-case bound");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         use tokio::io::AsyncWriteExt;
         let request = hello();
         for case in [
