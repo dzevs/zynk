@@ -117,11 +117,26 @@ async fn history_default_inbox_is_endpoint_only_and_explicit_agent_is_visibly_wi
             .code,
         "caller_outside_backend"
     );
-    let new_root = fixture_sender("b-fresh-generation", Some("pi"), Some("S"));
-    assert!(ids(&inbox(&mut reader, "ns", None, Some(&new_root), 50)
-        .await
-        .unwrap())
-    .is_empty());
+    for change in ["root-generation", "backend-instance"] {
+        let mut key = crate::core::endpoint::fixture_key("b");
+        if change == "root-generation" {
+            key.generation = "root-b-birth-2".into();
+        } else {
+            key.backend_instance_id = "new-backend-instance".into();
+        }
+        let new_root = crate::authority::fixture_sender_from_key(key, Some("pi"), Some("S"));
+        assert_eq!(new_root.endpoint().address(), "host/rex/b");
+        let response = inbox(&mut reader, "ns", None, Some(&new_root), 50)
+            .await
+            .unwrap();
+        for probe in [&own, &peer, &legacy] {
+            assert!(
+                !ids(&response).contains(&probe.as_str()),
+                "{change} leaked named probe {probe}"
+            );
+        }
+        assert!(ids(&response).is_empty());
+    }
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_events")
         .fetch_one(&mut reader)
         .await

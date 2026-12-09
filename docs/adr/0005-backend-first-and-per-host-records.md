@@ -45,3 +45,13 @@ M1 uses the fake adapter implementing G03-G11 operations and measured partial
 inventory, delayed Pi session, lost ACK and orphaned forward states. Build only
 G13-G18 engine gaps; add evidence/register review before any additional path.
 No live zynk v3 runtime, DB, hook or binary is changed in M1.
+
+The M1 fake suite supplies partial, reordered, ambiguous and replaced observation
+snapshots; it does not implement an API parser, event cache or native walk.
+Captured owner/session/root facts are checked again after the status read, and
+neither force nor an old blocked record grants identity. The Pi control starts
+with owner-only evidence and refuses until a reported live session is present.
+The restart control distinguishes an existing tunnel block from a live carrier;
+reconnection never replays a failed request. Default inbox controls rotate root
+generation and backend instance while retaining the same endpoint address.
+Real event handling, forward takeover and native root custody remain M2/M3.

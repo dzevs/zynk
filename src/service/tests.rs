@@ -13,6 +13,7 @@ use crate::{
 use sqlx::Connection;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
+mod observations;
 
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -30,6 +31,14 @@ struct FakeAdapter {
     writes: Mutex<Vec<String>>,
     started: Semaphore,
     invalidate_on_status: Mutex<bool>,
+    observations: Mutex<Option<observations::Snapshot>>,
+    replace_on_status: Mutex<Option<observations::Snapshot>>,
+    forward: Mutex<Option<FakeForward>>,
+}
+
+struct FakeForward {
+    present: bool,
+    live: bool,
 }
 
 fn refusal(code: &str) -> SendError {
@@ -41,16 +50,39 @@ fn refusal(code: &str) -> SendError {
 }
 
 impl DeliveryBackend for FakeAdapter {
-    async fn revalidate(&self, _: &VerifiedSender, _: &ResolvedTarget) -> Result<(), SendError> {
-        if *self.valid.lock().unwrap() {
-            Ok(())
-        } else {
-            Err(refusal("sender_identity_unverified"))
+    async fn revalidate(
+        &self,
+        source: &VerifiedSender,
+        target: &ResolvedTarget,
+    ) -> Result<(), SendError> {
+        if !(*self.valid.lock().unwrap()
+            && self
+                .observations
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.accepts(source, target)))
+        {
+            return Err(refusal("sender_identity_unverified"));
         }
+        // M0 G09: the tunnel block may exist while its carrier is orphaned.
+        if self
+            .forward
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|forward| !forward.present || !forward.live)
+        {
+            return Err(refusal("backend_host_unreachable"));
+        }
+        Ok(())
     }
     async fn status(&self, _: &ResolvedTarget) -> Result<Option<ProgramStatus>, SendError> {
         if *self.invalidate_on_status.lock().unwrap() {
             *self.valid.lock().unwrap() = false;
+        }
+        if let Some(snapshot) = self.replace_on_status.lock().unwrap().take() {
+            *self.observations.lock().unwrap() = Some(snapshot);
         }
         self.state.lock().unwrap().clone()
     }
@@ -117,6 +149,9 @@ async fn fixture() -> (
         writes: Mutex::new(Vec::new()),
         started: Semaphore::new(0),
         invalidate_on_status: Mutex::new(false),
+        observations: Mutex::new(None),
+        replace_on_status: Mutex::new(None),
+        forward: Mutex::new(None),
     });
     let header = HeaderConfig {
         style: HeaderStyle::Compact,

@@ -142,7 +142,15 @@ pub(crate) fn fixture_sender(
     agent: Option<&str>,
     session: Option<&str>,
 ) -> VerifiedSender {
-    let endpoint = crate::core::endpoint::fixture_key(id);
+    fixture_sender_from_key(crate::core::endpoint::fixture_key(id), agent, session)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_sender_from_key(
+    endpoint: EndpointKey,
+    agent: Option<&str>,
+    session: Option<&str>,
+) -> VerifiedSender {
     let mut party = endpoint.party(agent.map(str::to_string));
     party.identity_tier = Some(
         match agent {
@@ -168,6 +176,23 @@ pub(crate) fn fixture_sender(
         party,
         identity,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_owner_observation(
+    endpoint: EndpointKey,
+    agent: &str,
+    session: Option<&str>,
+    owner_generation: &str,
+) -> VerifiedSender {
+    let mut sender = fixture_sender_from_key(endpoint, Some(agent), session);
+    if session.is_none() {
+        sender.party.identity_tier = Some("backend_owner_verified_only".into());
+        sender.identity["tier"] = "backend_owner_verified_only".into();
+    }
+    // Opaque stand-in for a native owner proof, not a birth field supplied by Rex.
+    sender.identity["owner_generation"] = owner_generation.into();
+    sender
 }
 
 #[cfg(test)]
