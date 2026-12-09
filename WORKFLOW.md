@@ -40,6 +40,9 @@ causal faults (cap 20), one separately authorized candidate push and hosted Linu
 and Mac run, then signed Layer B. A correction needs red-first/delta review and
 a new exact SHA. Check every gating exit before push, freeze or submission.
 Never silently rerun a failed acceptance step.
+Source-mutated diagnostic/fault worktrees use separate build targets, never the
+normal worktree's cache. Before accepting staged test binaries, verify dep-info
+names the intended source root as well as checking source/artifact hashes.
 
 M1 covers engine/store/CLI and the fake adapter suite (G13-G18), not a real Rex
 adapter or live path switch. Follow the milestone-to-AC partitions: fake tests

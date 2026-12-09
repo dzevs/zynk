@@ -24,6 +24,8 @@ struct Backend {
     online: Arc<AtomicBool>,
     writes: Mutex<Vec<String>>,
     resolves: std::sync::atomic::AtomicUsize,
+    effect_log: Mutex<Option<PathBuf>>,
+    hold_after_effect: AtomicBool,
 }
 struct Ingress {
     online: Arc<AtomicBool>,
@@ -98,6 +100,20 @@ impl DeliveryBackend for Backend {
         assert!(count > 0, "IPC reached input before the writer committed");
         conn.close().await.unwrap();
         self.writes.lock().unwrap().push(text);
+        let effect_log = self.effect_log.lock().unwrap().clone();
+        if let Some(path) = effect_log {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(b"effect\n").unwrap();
+        }
+        if self.hold_after_effect.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         InputResult::Accepted(InputProof::fake())
     }
 }
@@ -112,10 +128,15 @@ fn fixture() -> (
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let db = temp.path().join("state/messages.db");
+    let (options, locations, backend, ingress) = fixture_at(temp.path());
+    (temp, options, locations, backend, ingress)
+}
+
+fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend>, Arc<Ingress>) {
+    let db = root.join("state/messages.db");
     let online = Arc::new(AtomicBool::new(true));
     let options = ServiceOptions {
-        socket: temp.path().join("run/api.sock"),
+        socket: root.join("run/api.sock"),
         db: db.clone(),
         config: Config::default(),
         identity: StoreIdentity {
@@ -124,8 +145,8 @@ fn fixture() -> (
         },
     };
     let locations = Locations {
-        config: temp.path().join("config.toml"),
-        state: temp.path().join("state"),
+        config: root.join("config.toml"),
+        state: root.join("state"),
         socket: Ok(options.socket.clone()),
     };
     let backend = Arc::new(Backend {
@@ -133,12 +154,14 @@ fn fixture() -> (
         online: online.clone(),
         writes: Mutex::new(Vec::new()),
         resolves: std::sync::atomic::AtomicUsize::new(0),
+        effect_log: Mutex::new(None),
+        hold_after_effect: AtomicBool::new(false),
     });
     let ingress = Arc::new(Ingress {
         online,
         source: Mutex::new(Ok(fixture_sender("a", Some("pi"), Some("S")))),
     });
-    (temp, options, locations, backend, ingress)
+    (options, locations, backend, ingress)
 }
 async fn cli(locations: &Locations, args: &[&str]) -> Output {
     let locations = locations.clone();
@@ -152,6 +175,7 @@ fn value(output: &Output) -> serde_json::Value {
 }
 
 mod admin;
+mod process;
 mod wire;
 
 #[tokio::test]
