@@ -56,6 +56,7 @@ pub struct Engine<A> {
     active: Arc<Mutex<HashSet<String>>>,
     workers: Arc<Semaphore>,
     supervisor: Mutex<Supervisor>,
+    peer: Option<Arc<dyn crate::bridge::PeerClient>>,
 }
 
 impl<A: DeliveryBackend> Engine<A> {
@@ -70,6 +71,7 @@ impl<A: DeliveryBackend> Engine<A> {
                 accepting: true,
                 jobs: JoinSet::new(),
             }),
+            peer: None,
         }
     }
 
@@ -93,9 +95,22 @@ impl<A: DeliveryBackend> Engine<A> {
             Admission::Existing(value) => return Ok(value),
             Admission::New(record) => record,
         };
+        let work = match record.peer.clone() {
+            Some(copy) => peers::Work::Origin(send, copy),
+            None => peers::Work::Local(send),
+        };
+        self.execute(work, record).await
+    }
+
+    async fn execute(
+        &self,
+        work: peers::Work,
+        record: AttemptRecord,
+    ) -> Result<serde_json::Value, DbError> {
+        let send = Arc::new(work);
         let deadline = Instant::now() + TARGET_SLOT_LIMIT;
         let permit = self.workers.clone().try_acquire_owned();
-        let key = send.target.key().anchor_id();
+        let key = send.target().key().anchor_id();
         let slot = {
             let mut active = self.active.lock().map_err(|_| internal())?;
             if permit.is_ok() && active.insert(key.clone()) {
@@ -123,24 +138,27 @@ impl<A: DeliveryBackend> Engine<A> {
         let permit = permit.map_err(|_| internal())?;
         let adapter = self.adapter.clone();
         let writer = self.writer.clone();
-        let text = if is_agent_target(send.target.party()) {
+        let text = if matches!(&*send, peers::Work::Origin(..)) {
+            String::new()
+        } else if is_agent_target(send.target().party()) {
             let header = render_message_header(
-                send.source.party(),
-                send.target.party(),
+                send.from(),
+                send.target().party(),
                 &record.persisted,
-                send.input.message_type.as_deref(),
+                send.message_type(),
                 &self.header,
                 display_home().as_deref(),
             );
-            prepend_header(&header, &send.input.body)
+            prepend_header(&header, send.body())
         } else {
-            send.input.body.clone()
+            send.body().to_owned()
         };
         let (reply, receive) = oneshot::channel();
         let recovery = record.recovery.clone();
         let attempt_id = record.attempt_id.clone();
         let observed = Arc::new(Mutex::new(None));
         let worker_observation = observed.clone();
+        let peer = self.peer.clone();
         let stopped = {
             let mut supervisor = self.supervisor.lock().map_err(|_| internal())?;
             if !supervisor.accepting {
@@ -152,7 +170,7 @@ impl<A: DeliveryBackend> Engine<A> {
                     let mut action = JoinSet::new();
                     let observation = observed.clone();
                     action.spawn(async move {
-                        deliver(adapter, send, text, observation, deadline).await
+                        deliver(adapter, send, text, observation, deadline, peer).await
                     });
                     let outcome = match timeout_at(deadline, action.join_next()).await {
                         Ok(Some(Ok(outcome))) => outcome,
@@ -233,21 +251,36 @@ fn internal() -> DbError {
 
 async fn deliver<A: DeliveryBackend>(
     adapter: Arc<A>,
-    send: Arc<BoundSend>,
+    send: Arc<peers::Work>,
     text: String,
     observed: Arc<Mutex<Option<ProgramStatus>>>,
     deadline: Instant,
+    peer: Option<Arc<dyn crate::bridge::PeerClient>>,
 ) -> FinalOutcome {
     if Instant::now() >= deadline {
         return expired();
     }
-    if let Err(error) = adapter.revalidate(&send.source, &send.target).await {
+    if let Err(error) = send.revalidate(&*adapter).await {
         return FinalOutcome::Failed(error);
     }
-    let status = adapter.status(&send.target).await.ok().flatten();
+    if let peers::Work::Origin(_, copy) = &*send {
+        let Some(peer) = peer else {
+            return FinalOutcome::Failed(SendError {
+                code: "backend_host_unsupported".into(),
+                message: "no backend-host peer capability is configured".into(),
+                context: None,
+            });
+        };
+        let query = match copy.query() {
+            Ok(query) => query,
+            Err(_) => return FinalOutcome::Unknown,
+        };
+        return peers::outcome(peer.deliver((**copy).clone()).await, &query);
+    }
+    let status = adapter.status(send.target()).await.ok().flatten();
     // A status read can yield while the owner/root changes. Check that proof
     // again rather than typing under the pre-read snapshot.
-    if let Err(error) = adapter.revalidate(&send.source, &send.target).await {
+    if let Err(error) = send.revalidate(&*adapter).await {
         return FinalOutcome::Failed(error);
     }
     if Instant::now() >= deadline {
@@ -255,23 +288,23 @@ async fn deliver<A: DeliveryBackend>(
     }
     let blocked = status.filter(|status| status.state == "blocked");
     if let Some(status) = &blocked {
-        if !send.input.force {
+        if !send.force() {
             return FinalOutcome::Failed(SendError {
                 code: "agent_blocked".into(),
                 message: format!(
                     "{} is blocked ({}): {}; retry once the user has answered",
-                    send.target.key().address(),
+                    send.target().key().address(),
                     escape_metadata(status.kind.as_deref().unwrap_or("unspecified")),
                     escape_metadata(status.msg.as_deref().unwrap_or("waiting for the user"))
                 ),
                 context: Some(
-                    serde_json::json!({"target":send.target.key().address(),"kind":status.kind}),
+                    serde_json::json!({"target":send.target().key().address(),"kind":status.kind}),
                 ),
             });
         }
         *observed.lock().unwrap_or_else(|e| e.into_inner()) = blocked.clone();
     }
-    match adapter.input(&send, text).await {
+    match adapter.input(send.target(), text).await {
         InputResult::Accepted(proof) => FinalOutcome::Submitted {
             proof,
             submitted_at: now_rfc3339(),
@@ -326,5 +359,6 @@ async fn finish(
 }
 
 pub mod embedding;
+mod peers;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,535 @@
+use super::*;
+use crate::bridge::{PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerQuery, PeerReply};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct FakePeer {
+    destination: Arc<Engine<FakeAdapter>>,
+    delivered: AtomicUsize,
+    queries: AtomicUsize,
+    lose_reply: AtomicBool,
+    refusal: Mutex<Option<&'static str>>,
+    query_behavior: Mutex<Option<&'static str>>,
+}
+impl FakePeer {
+    fn new(destination: Arc<Engine<FakeAdapter>>) -> Self {
+        Self {
+            destination,
+            delivered: AtomicUsize::new(0),
+            queries: AtomicUsize::new(0),
+            lose_reply: AtomicBool::new(false),
+            refusal: Mutex::new(None),
+            query_behavior: Mutex::new(None),
+        }
+    }
+}
+impl PeerClient for FakePeer {
+    fn deliver(&self, copy: PeerMessage) -> PeerFuture<'_> {
+        Box::pin(async move {
+            if let Some(code) = *self.refusal.lock().unwrap() {
+                return Err(PeerFailure::Refused(refusal(code)));
+            }
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+            let query = copy.query().unwrap();
+            let result = self
+                .destination
+                .receive_peer(crate::bridge::AdmittedPeer::fixture(copy))
+                .await
+                .map_err(|_| PeerFailure::Unknown)?;
+            if self.lose_reply.load(Ordering::SeqCst) {
+                return Err(PeerFailure::Unknown);
+            }
+            Ok(PeerReply::fixture(query, &result))
+        })
+    }
+    fn query(&self, query: PeerQuery) -> PeerFuture<'_> {
+        Box::pin(async move {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let behavior = *self.query_behavior.lock().unwrap();
+            if behavior == Some("absent") {
+                return Err(PeerFailure::Unknown);
+            }
+            if behavior == Some("unreachable") {
+                return Err(PeerFailure::Refused(refusal("peer_zynk_unavailable")));
+            }
+            match self.destination.writer.peer_result(query.clone()).await {
+                Ok(Some(result)) => {
+                    let mut reply = PeerReply::fixture(query, &result);
+                    if behavior == Some("misrouted") {
+                        reply.query.fingerprint = "0".repeat(64);
+                    }
+                    Ok(reply)
+                }
+                _ => Err(PeerFailure::Unknown),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
+    let (_ot, origin, ob, ow) = fixture().await;
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(FakePeer::new(destination.clone()));
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let mut input = send(&origin);
+    let mut key = crate::core::endpoint::fixture_key("b");
+    key.backend_host_id = "remote-host".into();
+    input.target = ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+    let value = origin.submit(input.clone()).await.unwrap();
+    assert_eq!(value["delivery_status"], "submitted");
+    assert_eq!(
+        peer.delivered.load(Ordering::SeqCst),
+        1,
+        "origin must contact the peer after recording its own attempt"
+    );
+    assert!(
+        ob.writes.lock().unwrap().is_empty(),
+        "an origin never types a remote message through its local adapter"
+    );
+    assert_eq!(db.writes.lock().unwrap().len(), 1);
+    assert_eq!(origin.submit(input).await.unwrap(), value);
+    assert_eq!(peer.delivered.load(Ordering::SeqCst), 1);
+    let mut a = crate::store::db::open_query_readonly_at(&ob.path)
+        .await
+        .unwrap();
+    let mut b = crate::store::db::open_query_readonly_at(&db.path)
+        .await
+        .unwrap();
+    let sql = "SELECT id,body,body_hash,derived_parent_id,meta_json FROM messages ORDER BY id";
+    type CopyRow = (String, String, String, Option<String>, String);
+    assert_eq!(
+        sqlx::query_as::<_, CopyRow>(sql)
+            .fetch_all(&mut a)
+            .await
+            .unwrap(),
+        sqlx::query_as::<_, CopyRow>(sql)
+            .fetch_all(&mut b)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT role FROM v4_attempts")
+            .fetch_one(&mut a)
+            .await
+            .unwrap(),
+        "origin"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT role FROM v4_attempts")
+            .fetch_one(&mut b)
+            .await
+            .unwrap(),
+        "destination"
+    );
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_lost_reply_is_unknown_and_explicit_reconciliation_only_queries() {
+    let (_ot, origin, ob, ow) = fixture().await;
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(FakePeer::new(destination.clone()));
+    peer.lose_reply.store(true, Ordering::SeqCst);
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let mut input = send(&origin);
+    let mut key = crate::core::endpoint::fixture_key("b");
+    key.backend_host_id = "remote-host".into();
+    input.target = ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+    let unknown = origin.submit(input.clone()).await.unwrap();
+    assert_eq!(unknown["error"]["code"], "delivery_unknown");
+    assert_eq!(unknown["error"]["context"]["effect"], "unknown");
+    assert!(unknown.get("proof").is_none());
+    assert_eq!(db.writes.lock().unwrap().len(), 1);
+    peer.lose_reply.store(false, Ordering::SeqCst);
+    assert_eq!(origin.submit(input.clone()).await.unwrap(), unknown);
+    assert_eq!(peer.delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        origin
+            .reconcile(
+                fixture_sender("other", Some("pi"), Some("other-S")),
+                input.input.request_id.clone()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "request_conflict"
+    );
+    assert_eq!(peer.queries.load(Ordering::SeqCst), 0);
+    for behavior in ["absent", "unreachable", "misrouted"] {
+        *peer.query_behavior.lock().unwrap() = Some(behavior);
+        assert_eq!(
+            origin
+                .reconcile(input.source.clone(), input.input.request_id.clone())
+                .await
+                .unwrap(),
+            unknown,
+            "{behavior} cannot establish the old effect"
+        );
+    }
+    *peer.query_behavior.lock().unwrap() = None;
+    let reconciled = origin
+        .reconcile(input.source.clone(), input.input.request_id.clone())
+        .await
+        .expect("explicit reconciliation must query the peer stored result without dispatch");
+    assert_eq!(reconciled["delivery_status"], "submitted");
+    assert_eq!(reconciled["message_id"], unknown["message_id"]);
+    assert_eq!(reconciled["socket_namespace"], unknown["socket_namespace"]);
+    assert_eq!(peer.delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.queries.load(Ordering::SeqCst), 4);
+    assert_eq!(db.writes.lock().unwrap().len(), 1);
+    assert!(ob.writes.lock().unwrap().is_empty());
+    assert_eq!(
+        origin
+            .reconcile(input.source, input.input.request_id)
+            .await
+            .unwrap(),
+        reconciled
+    );
+    assert_eq!(peer.queries.load(Ordering::SeqCst), 4);
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_destination_records_before_one_input_and_duplicate_never_retypes() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    let copy = crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+    let frame = copy.message.clone();
+    let sent = engine
+        .receive_peer(copy.clone())
+        .await
+        .expect("destination copy must use the shared bounded engine");
+    assert_eq!(sent["message_id"], frame.message_id);
+    assert_eq!(sent["body_hash"], frame.body_hash);
+    assert_eq!(sent["delivery_status"], "submitted");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    assert!(adapter.writes.lock().unwrap()[0].ends_with(&frame.body));
+    assert_eq!(engine.receive_peer(copy).await.unwrap(), sent);
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_prerequisites_fail_locally_without_contact_input_or_later_replay() {
+    let (_ot, origin, ob, ow) = fixture().await;
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(FakePeer::new(destination.clone()));
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let mut rejected = Vec::new();
+    for code in [
+        "backend_host_unregistered",
+        "backend_host_unreachable",
+        "peer_zynk_unavailable",
+    ] {
+        *peer.refusal.lock().unwrap() = Some(code);
+        let mut input = send(&origin);
+        let mut key = crate::core::endpoint::fixture_key("b");
+        key.backend_host_id = "remote-host".into();
+        input.target =
+            ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+        let value = origin.submit(input.clone()).await.unwrap();
+        assert_eq!(value["error"]["code"], code);
+        assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+        assert!(value.get("delivery_status").is_none());
+        assert!(value.get("proof").is_none());
+        rejected.push((input, value));
+    }
+    assert_eq!(peer.delivered.load(Ordering::SeqCst), 0);
+    assert!(ob.writes.lock().unwrap().is_empty());
+    assert!(db.writes.lock().unwrap().is_empty());
+    *peer.refusal.lock().unwrap() = None;
+    for (input, value) in rejected {
+        assert_eq!(origin.submit(input).await.unwrap(), value);
+    }
+    assert_eq!(peer.delivered.load(Ordering::SeqCst), 0);
+    let mut read = crate::store::db::open_query_readonly_at(&ob.path)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM v4_attempts WHERE state='failed'")
+            .fetch_one(&mut read)
+            .await
+            .unwrap(),
+        3
+    );
+    read.close().await.unwrap();
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_destination_blocked_force_and_live_target_fences_use_the_same_attempt_path() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    for kind in ["permission", "question", "auth"] {
+        *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
+            state: "blocked".into(),
+            kind: Some(kind.into()),
+            msg: Some("answer this dialog".into()),
+        }));
+        let mut copy =
+            crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+        let result = engine.receive_peer(copy.clone()).await.unwrap();
+        assert_eq!(result["error"]["code"], "agent_blocked");
+        assert!(adapter.writes.lock().unwrap().is_empty());
+        copy.message.force = true;
+        assert_eq!(
+            engine.receive_peer(copy).await.unwrap_err().code,
+            "request_conflict"
+        );
+    }
+    let mut forced =
+        crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+    forced.message.force = true;
+    let result = engine.receive_peer(forced).await.unwrap();
+    assert_eq!(result["delivery_status"], "submitted");
+    assert_eq!(result["force"], true);
+    assert_eq!(result["status_override"]["kind"], "auth");
+    *adapter.valid.lock().unwrap() = false;
+    let mut invalid =
+        crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+    invalid.message.force = true;
+    assert_eq!(
+        engine.receive_peer(invalid).await.unwrap()["error"]["code"],
+        "target_identity_unverified"
+    );
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_destination_unknown_releases_the_same_slot_for_local_and_new_peer_sends() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    *adapter.behavior.lock().unwrap() = Behavior::LostAck;
+    let old = crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+    let clone = engine.clone();
+    let original = old.clone();
+    let pending = tokio::spawn(async move { clone.receive_peer(original).await });
+    adapter.started.acquire().await.unwrap().forget();
+    assert_eq!(
+        engine.submit(send(&engine)).await.unwrap()["error"]["code"],
+        "overloaded"
+    );
+    tokio::time::pause();
+    tokio::time::advance(TARGET_SLOT_LIMIT).await;
+    tokio::time::resume();
+    let unknown = pending.await.unwrap().unwrap();
+    assert_eq!(unknown["error"]["code"], "delivery_unknown");
+    *adapter.behavior.lock().unwrap() = Behavior::Accepted;
+    assert_eq!(engine.receive_peer(old).await.unwrap(), unknown);
+    assert_eq!(
+        engine.submit(send(&engine)).await.unwrap()["delivery_status"],
+        "submitted"
+    );
+    assert_eq!(
+        engine
+            .receive_peer(crate::bridge::AdmittedPeer::fixture(
+                crate::store::writer::peer::tests::message()
+            ))
+            .await
+            .unwrap()["delivery_status"],
+        "submitted"
+    );
+    assert_eq!(adapter.writes.lock().unwrap().len(), 3);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_fresh_destination_accepts_the_next_send_with_an_external_parent_and_own_order()
+{
+    let (_ot, origin, ob, ow) = fixture().await;
+    // The origin retains the last peer message while the destination starts
+    // with a fresh store, as after an explicit adopt or lost NORMAL commits.
+    let mut earlier = crate::store::writer::peer::tests::message();
+    let mut remote = crate::core::endpoint::fixture_key("b");
+    remote.backend_host_id = "remote-host".into();
+    let sender =
+        crate::authority::fixture_sender_from_key(remote.clone(), Some("pi"), Some("remote-S"));
+    earlier.source = remote.clone();
+    earlier.from = sender.party().clone();
+    earlier.source_identity = sender.identity().clone();
+    earlier.origin_backend_host_id = "remote-host".into();
+    earlier.origin_zynk_instance_id = "remote-instance".into();
+    let local = fixture_target("a");
+    earlier.target = local.key().clone();
+    earlier.to = local.party().clone();
+    let old_id = earlier.message_id.clone();
+    assert_eq!(
+        origin
+            .receive_peer(crate::bridge::AdmittedPeer::fixture(earlier))
+            .await
+            .unwrap()["delivery_status"],
+        "submitted"
+    );
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(FakePeer::new(destination.clone()));
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let mut input = send(&origin);
+    input.target =
+        ResolvedTarget::from_backend(remote.clone(), remote.party(Some("pi".into()))).unwrap();
+    input.input.command = SendCommand::ZynkReply;
+    input.input.trace = Some(crate::core::message::TraceSpec::Inherit);
+    let sent = origin.submit(input).await.unwrap();
+    assert_eq!(sent["delivery_status"], "submitted");
+    assert_eq!(sent["derived_parent_id"], old_id);
+    assert!(sent.get("parent_location").is_none());
+    let id = sent["message_id"].as_str().unwrap();
+    let mut a = crate::store::db::open_query_readonly_at(&ob.path)
+        .await
+        .unwrap();
+    let mut b = crate::store::db::open_query_readonly_at(&db.path)
+        .await
+        .unwrap();
+    let external: String =
+        sqlx::query_scalar("SELECT parent_id FROM v4_external_parents WHERE message_id=?")
+            .bind(id)
+            .fetch_one(&mut b)
+            .await
+            .unwrap();
+    assert_eq!(external, old_id);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages")
+            .fetch_one(&mut b)
+            .await
+            .unwrap(),
+        1,
+        "no placeholder ancestor"
+    );
+    let origin_order: i64 =
+        sqlx::query_scalar("SELECT local_order FROM v4_attempts WHERE message_id=?")
+            .bind(id)
+            .fetch_one(&mut a)
+            .await
+            .unwrap();
+    let dest_order: i64 =
+        sqlx::query_scalar("SELECT local_order FROM v4_attempts WHERE message_id=?")
+            .bind(id)
+            .fetch_one(&mut b)
+            .await
+            .unwrap();
+    assert_eq!(
+        (origin_order, dest_order),
+        (2, 1),
+        "each ledger allocates its own order"
+    );
+    let destination_record: String =
+        sqlx::query_scalar("SELECT result_json FROM v4_attempts WHERE message_id=?")
+            .bind(id)
+            .fetch_one(&mut b)
+            .await
+            .unwrap();
+    let destination_record: serde_json::Value = serde_json::from_str(&destination_record).unwrap();
+    assert_eq!(destination_record["derived_parent_id"], old_id);
+    assert_eq!(destination_record["parent_location"], "origin_only");
+    for read in [&mut a, &mut b] {
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT json_extract(meta_json,'$.trace_id') FROM messages WHERE id=?"
+            )
+            .bind(id)
+            .fetch_one(read)
+            .await
+            .unwrap(),
+            "peer-trace"
+        );
+    }
+    assert_eq!(db.writes.lock().unwrap().len(), 1);
+    assert_eq!(ob.writes.lock().unwrap().len(), 1);
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_engine_force_keeps_the_receiving_status_audit_and_header_configuration() {
+    let (_ot, origin, ob, ow) = fixture().await;
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let mut destination = Arc::try_unwrap(destination).ok().unwrap();
+    destination.header.style = HeaderStyle::Full;
+    let destination = Arc::new(destination);
+    *db.state.lock().unwrap() = Ok(Some(ProgramStatus {
+        state: "blocked".into(),
+        kind: Some("permission".into()),
+        msg: Some("waiting for permission".into()),
+    }));
+    let peer = Arc::new(FakePeer::new(destination.clone()));
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let mut input = send(&origin);
+    let mut key = crate::core::endpoint::fixture_key("b");
+    key.backend_host_id = "remote-host".into();
+    input.target = ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+    assert_eq!(
+        origin.submit(input.clone()).await.unwrap()["error"]["code"],
+        "agent_blocked"
+    );
+    assert!(db.writes.lock().unwrap().is_empty());
+    let mut conflict = input.clone();
+    conflict.input.force = true;
+    assert_eq!(
+        origin.submit(conflict).await.unwrap_err().code,
+        "request_conflict"
+    );
+    input.input.request_id = origin.writer.epoch().issue().unwrap();
+    input.input.force = true;
+    let sent = origin.submit(input).await.unwrap();
+    assert_eq!(sent["delivery_status"], "submitted");
+    assert_eq!(sent["force"], true);
+    assert_eq!(sent["status_override"]["state"], "blocked");
+    assert_eq!(sent["status_override"]["kind"], "permission");
+    assert_eq!(sent["status_override"]["msg"], "waiting for permission");
+    assert!(ob.writes.lock().unwrap().is_empty());
+    let written = db.writes.lock().unwrap().clone();
+    assert_eq!(written.len(), 1);
+    assert!(
+        written[0].starts_with('\u{256d}'),
+        "receiving host full header, not origin compact config"
+    );
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}

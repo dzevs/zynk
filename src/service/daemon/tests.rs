@@ -7,7 +7,6 @@ use crate::{
         endpoint::{fixture_target, ResolvedTarget},
         message::{Party, SendError},
         protocol::Method,
-        submission::BoundSend,
     },
 };
 use sqlx::Connection;
@@ -84,7 +83,7 @@ impl DeliveryBackend for Backend {
     async fn status(&self, _: &ResolvedTarget) -> Result<Option<ProgramStatus>, SendError> {
         Ok(None)
     }
-    async fn input(&self, _: &BoundSend, text: String) -> InputResult {
+    async fn input(&self, _: &ResolvedTarget, text: String) -> InputResult {
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&self.db)
             .read_only(true)

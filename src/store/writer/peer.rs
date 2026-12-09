@@ -66,7 +66,46 @@ pub(super) async fn admit(
         attempt_id: id,
         persisted: record,
         recovery,
+        peer: None,
     }))
+}
+
+pub(super) async fn prepare_origin(
+    conn: &mut SqliteConnection,
+    identity: &StoreIdentity,
+    send: &BoundSend,
+    record: &PersistedSend,
+    at: &str,
+) -> Result<Option<Arc<crate::bridge::PeerMessage>>, DbError> {
+    if send.target.key().backend_host_id == identity.backend_host_id {
+        return Ok(None);
+    }
+    let parent_id: Option<String> =
+        sqlx::query_scalar("SELECT derived_parent_id FROM messages WHERE id=?")
+            .bind(&record.message_id)
+            .fetch_one(conn)
+            .await?;
+    let copy = crate::bridge::PeerMessage {
+        origin_backend_host_id: identity.backend_host_id.clone(),
+        origin_zynk_instance_id: identity.zynk_instance_id.clone(),
+        request_id: send.input.request_id.as_str().into(),
+        message_id: record.message_id.clone(),
+        command: send.input.command,
+        source: send.source.endpoint().clone(),
+        from: send.source.party().clone(),
+        source_identity: send.source.identity().clone(),
+        target: send.target.key().clone(),
+        to: send.target.party().clone(),
+        body: send.input.body.clone(),
+        body_hash: record.body_hash.clone(),
+        parent_id,
+        trace_id: record.trace_id.clone(),
+        message_type: send.input.message_type.clone(),
+        force: send.input.force,
+        created_at: at.into(),
+    };
+    copy.fingerprint()?;
+    Ok(Some(Arc::new(copy)))
 }
 
 pub(super) async fn lookup(
@@ -75,10 +114,30 @@ pub(super) async fn lookup(
     fingerprint: &str,
 ) -> Result<Option<serde_json::Value>, DbError> {
     let m = &copy.message;
-    let row=sqlx::query("SELECT fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
-        .bind(&m.origin_backend_host_id).bind(&m.origin_zynk_instance_id).bind(&m.request_id).fetch_optional(&mut *conn).await?;
+    query_result(
+        conn,
+        &crate::bridge::PeerQuery {
+            origin_backend_host_id: m.origin_backend_host_id.clone(),
+            origin_zynk_instance_id: m.origin_zynk_instance_id.clone(),
+            request_id: m.request_id.clone(),
+            fingerprint: fingerprint.into(),
+        },
+    )
+    .await
+}
+
+pub(super) async fn query_result(
+    conn: &mut SqliteConnection,
+    query: &crate::bridge::PeerQuery,
+) -> Result<Option<serde_json::Value>, DbError> {
+    crate::core::request_id::RequestId::parse(&query.request_id)
+        .map_err(|error| DbError::new("peer_record_invalid", error))?;
+    let row=sqlx::query("SELECT role,fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+        .bind(&query.origin_backend_host_id).bind(&query.origin_zynk_instance_id).bind(&query.request_id).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(None) };
-    if row.try_get::<String, _>("fingerprint")? != fingerprint {
+    if row.try_get::<String, _>("role")? != "destination"
+        || row.try_get::<String, _>("fingerprint")? != query.fingerprint
+    {
         return Err(DbError::new(
             "request_conflict",
             "origin request is bound to different immutable data",
@@ -94,5 +153,50 @@ pub(super) async fn lookup(
     })?))
 }
 
+pub(super) async fn reconciliation(
+    conn: &mut SqliteConnection,
+    context: &WriterContext,
+    source: &crate::authority::VerifiedSender,
+    request_id: &crate::core::request_id::RequestId,
+) -> Result<Reconciliation, DbError> {
+    source
+        .validate_policy()
+        .map_err(|error| DbError::new("sender_identity_unverified", error.message))?;
+    let row=sqlx::query("SELECT id,state,source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+        .bind(&context.identity.backend_host_id).bind(&context.identity.zynk_instance_id).bind(request_id.as_str()).fetch_optional(&mut *conn).await?
+        .ok_or_else(||DbError::new("delivery_unknown","the original request is absent; input was not replayed"))?;
+    let recorded: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>("source_json")?).map_err(json_error)?;
+    if recorded.get("identity") != Some(source.identity()) {
+        return Err(DbError::new(
+            "request_conflict",
+            "request belongs to a different original identity; input was not replayed",
+        ));
+    }
+    let target: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>("target_json")?).map_err(json_error)?;
+    let value = match row.try_get::<Option<String>, _>("result_json")? {
+        Some(result) => serde_json::from_str(&result).map_err(json_error)?,
+        None => target
+            .get("recovery")
+            .cloned()
+            .ok_or_else(|| DbError::new("db_error", "missing request recovery envelope"))?,
+    };
+    let query = target
+        .get("peer_query")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(json_error)?;
+    let state: String = row.try_get("state")?;
+    Ok(Reconciliation {
+        id: row.try_get("id")?,
+        terminal: state == "submitted" || state == "failed",
+        value,
+        query,
+    })
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

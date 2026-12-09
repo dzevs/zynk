@@ -1,6 +1,6 @@
 # ADR 0013: Peer Records and External Parents
 
-Status: M1 store slice implemented / pending review, 2026-12-09.
+Status: M1 store and engine implemented / pending review, 2026-12-09.
 Authority: V5 sections 49-56 and msg_1cecde8e5b33b27f; API design items 1-13
 accepted in msg_e1568c2d12b547b6; external-parent design and exact 0007 DDL
 accepted in msg_0ae42884b7c4b26d (504840c5, a4f12613).
@@ -43,3 +43,31 @@ then 226/226 tests and strict Clippy on both. Fixture-only corrections retain
 their failed logs: helper visibility, thread argument order, and opening the
 read-only connection before installing a deliberately foreign fault trigger.
 No assertion, limit or production fence changed for those corrections.
+
+The shared supervisor/worker limit/target slot/deadline/completion path now runs
+both local sends and admitted destination copies. The input adapter receives
+only the resolved local target and text. Source-only origin and target-only
+destination revalidation are separate, default-refusing adapter operations.
+The receiving host renders its own header; the origin never types remotely.
+
+The origin persists role=origin before invoking an optional PeerClient. The
+in-process fake implements deliver and query; no transport implementation or
+release producer is present. Replies bind to the immutable origin-scoped query
+fingerprint. A lost/misrouted/unavailable reply is unknown, never definite no
+effect. Explicit reconciliation queries the destination result and completes
+the original local attempt; duplicate submits and reconnect never resend.
+Query failure cannot turn an uncertain original effect into a failed send.
+
+The M1 contract suite covers prerequisite failed rows/no contact, blocked and
+force, generation/proof fences, lost reply/query-only resolution, absent and
+misrouted query results, independent local order, a fresh destination with a
+missing origin parent, receiving header config, and the same bounded slot for
+local and imported input. The writer concurrency control mixes local sends,
+destination imports, completions, indexing and explicit backfill while a second
+writer refuses. Each copy/attempt ID and local sequence is unique.
+
+Origin/engine/query behavior has causal reds on both OSes; final source passes
+235/235 and strict Clippy on both. Author corrections are retained in raw logs:
+the direct test action uses the new Work wrapper, the large writer enum payload
+is boxed, and the cfg(test) peer-result converter preserves status_override
+(causal red on both OSes). These are not a real-host M3 proof or self-approval.

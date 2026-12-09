@@ -17,7 +17,7 @@ use crate::{
         StoreIdentity,
     },
 };
-use sqlx::{Connection, Row};
+use sqlx::Connection;
 use std::{future::Future, path::PathBuf, sync::Arc};
 use tokio::{
     net::UnixStream,
@@ -443,41 +443,10 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     .await?)
             }
             Method::Reconcile { request_id, .. } => {
-                RequestId::parse(request_id)
+                let request_id = RequestId::parse(request_id)
                     .map_err(|error| DbError::new("invalid_request_id", error))?;
                 let source = self.ingress.caller(stream, method).await?;
-                source.validate_policy()?;
-                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let row=sqlx::query("SELECT source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
-                    .bind(&self.options.identity.backend_host_id).bind(&self.options.identity.zynk_instance_id).bind(request_id).fetch_optional(&mut reader).await?;
-                reader.close().await?;
-                let row = row.ok_or_else(|| {
-                    DbError::new(
-                        "delivery_unknown",
-                        "the original request is absent; input was not replayed",
-                    )
-                })?;
-                let recorded: serde_json::Value =
-                    serde_json::from_str(&row.try_get::<String, _>("source_json")?)
-                        .map_err(json_error)?;
-                if recorded.get("identity") != Some(source.identity()) {
-                    return Err(DbError::new(
-                        "request_conflict",
-                        "request belongs to a different original identity; input was not replayed",
-                    )
-                    .into());
-                }
-                match row.try_get::<Option<String>, _>("result_json")? {
-                    Some(result) => Ok(serde_json::from_str(&result).map_err(json_error)?),
-                    None => {
-                        let target: serde_json::Value =
-                            serde_json::from_str(&row.try_get::<String, _>("target_json")?)
-                                .map_err(json_error)?;
-                        target.get("recovery").cloned().ok_or_else(|| {
-                            DbError::new("db_error", "missing request recovery envelope").into()
-                        })
-                    }
-                }
+                Ok(self.engine.reconcile(source, request_id).await?)
             }
             Method::Thread { selector } => {
                 let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;

@@ -12,6 +12,11 @@ da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c.
 The accepted V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6) is also binding.
 The accepted V4-DB-ADMIN-DELTA-V1.md (2cf9b372), msg_cff750d4699922f5,
 adds the leased foreign administrative state and explicit relocation only.
+The internal fake-peer contract V2 (a4f12613) and exact 0007 DDL (504840c5)
+are accepted in msg_0ae42884b7c4b26d. M1 includes the store/engine destination
+copy, local order and query-only peer reconciliation contracts, with
+peer_record_invalid and external-parent projections. Actual transport remains
+M3; there is no M1 peer IPC method or release fake producer.
 The accepted V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f),
 msg_eab0e98d1220a999, adds config-only instance, full/compact fields and explicit
 off/fastembed. Fake embedding/input providers are test-only. Default off neither

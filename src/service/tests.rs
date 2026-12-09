@@ -14,6 +14,7 @@ use sqlx::Connection;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
 mod observations;
+mod peers;
 
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -50,6 +51,20 @@ fn refusal(code: &str) -> SendError {
 }
 
 impl DeliveryBackend for FakeAdapter {
+    async fn revalidate_source(&self, _: &VerifiedSender) -> Result<(), SendError> {
+        if *self.valid.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(refusal("sender_identity_unverified"))
+        }
+    }
+    async fn revalidate_target(&self, _: &ResolvedTarget) -> Result<(), SendError> {
+        if *self.valid.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(refusal("target_identity_unverified"))
+        }
+    }
     async fn revalidate(
         &self,
         source: &VerifiedSender,
@@ -86,7 +101,7 @@ impl DeliveryBackend for FakeAdapter {
         }
         self.state.lock().unwrap().clone()
     }
-    async fn input(&self, _: &BoundSend, text: String) -> InputResult {
+    async fn input(&self, _: &ResolvedTarget, text: String) -> InputResult {
         // The fake accepts only after the real store has committed admission.
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&self.path)
@@ -126,6 +141,17 @@ async fn fixture() -> (
     Arc<FakeAdapter>,
     WriterTask,
 ) {
+    fixture_for("host").await
+}
+
+async fn fixture_for(
+    host: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<Engine<FakeAdapter>>,
+    Arc<FakeAdapter>,
+    WriterTask,
+) {
     let temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -134,7 +160,7 @@ async fn fixture() -> (
     let (writer, task) = Writer::start(
         &path,
         StoreIdentity {
-            backend_host_id: "host".into(),
+            backend_host_id: host.into(),
             zynk_instance_id: "instance".into(),
         },
         "ns".into(),
@@ -354,10 +380,11 @@ async fn engine_expired_unstarted_action_never_reaches_the_input_path() {
     ));
     let outcome = deliver(
         adapter.clone(),
-        input,
+        Arc::new(super::peers::Work::Local(input)),
         "not dispatched".into(),
         Arc::new(Mutex::new(None)),
         Instant::now() - std::time::Duration::from_secs(1),
+        None,
     )
     .await;
     assert!(

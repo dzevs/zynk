@@ -18,7 +18,7 @@ impl InputProof {
 }
 use crate::{
     authority::VerifiedSender,
-    core::{endpoint::ResolvedTarget, message::SendError, submission::BoundSend},
+    core::{endpoint::ResolvedTarget, message::SendError},
 };
 use std::future::Future;
 
@@ -49,7 +49,36 @@ pub trait DeliveryBackend: Send + Sync + 'static {
         &self,
         target: &ResolvedTarget,
     ) -> impl Future<Output = Result<Option<ProgramStatus>, SendError>> + Send;
-    fn input(&self, send: &BoundSend, text: String) -> impl Future<Output = InputResult> + Send;
+    fn input(
+        &self,
+        target: &ResolvedTarget,
+        text: String,
+    ) -> impl Future<Output = InputResult> + Send;
+
+    fn revalidate_target(
+        &self,
+        _target: &ResolvedTarget,
+    ) -> impl Future<Output = Result<(), SendError>> + Send {
+        async {
+            Err(SendError {
+                code: "backend_unsupported".into(),
+                message: "adapter has no target-only peer admission".into(),
+                context: None,
+            })
+        }
+    }
+    fn revalidate_source(
+        &self,
+        _source: &VerifiedSender,
+    ) -> impl Future<Output = Result<(), SendError>> + Send {
+        async {
+            Err(SendError {
+                code: "backend_unsupported".into(),
+                message: "adapter has no origin-only revalidation".into(),
+                context: None,
+            })
+        }
+    }
 }
 
 /// Provided inventory/identity/health operations, not a second transport.

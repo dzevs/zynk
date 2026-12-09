@@ -24,7 +24,7 @@ use tokio::{
 
 const QUEUE_CAPACITY: usize = 64;
 mod admin;
-mod peer;
+pub(crate) mod peer;
 #[cfg(test)]
 use super::Store;
 
@@ -40,6 +40,7 @@ pub struct AttemptRecord {
     pub attempt_id: String,
     pub persisted: PersistedSend,
     pub recovery: serde_json::Value,
+    pub(crate) peer: Option<Arc<crate::bridge::PeerMessage>>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +83,15 @@ enum Write {
         Arc<crate::bridge::AdmittedPeer>,
         oneshot::Sender<Result<Admission, DbError>>,
     ),
+    PeerResult(
+        crate::bridge::PeerQuery,
+        oneshot::Sender<Result<Option<serde_json::Value>, DbError>>,
+    ),
+    Reconciliation(
+        Box<crate::authority::VerifiedSender>,
+        crate::core::request_id::RequestId,
+        oneshot::Sender<Result<Reconciliation, DbError>>,
+    ),
     Complete(
         String,
         FinalOutcome,
@@ -96,6 +106,13 @@ pub struct Writer {
 }
 
 pub struct WriterTask(JoinHandle<Result<(), DbError>>);
+
+pub(crate) struct Reconciliation {
+    pub id: String,
+    pub terminal: bool,
+    pub value: serde_json::Value,
+    pub query: Option<crate::bridge::PeerQuery>,
+}
 
 impl WriterTask {
     pub async fn join(self) -> Result<(), DbError> {
@@ -243,6 +260,25 @@ impl Writer {
                                 let _ = reply.send(result);
                             }
                         }
+                        Write::PeerResult(query, reply) => {
+                            let result =
+                                async { peer::query_result(store.connection()?, &query).await }
+                                    .await;
+                            let _ = reply.send(result);
+                        }
+                        Write::Reconciliation(source, request_id, reply) => {
+                            let result = async {
+                                peer::reconciliation(
+                                    store.connection()?,
+                                    &context,
+                                    &source,
+                                    &request_id,
+                                )
+                                .await
+                            }
+                            .await;
+                            let _ = reply.send(result);
+                        }
                         Write::Complete(id, outcome, reply) => {
                             let result =
                                 async { complete_attempt(store.connection()?, &id, outcome).await }
@@ -299,6 +335,36 @@ impl Writer {
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "destination admission outcome lost"))?
+    }
+
+    pub async fn peer_result(
+        &self,
+        query: crate::bridge::PeerQuery,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::PeerResult(query, reply))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "peer result cannot be established"))?
+    }
+
+    pub(crate) async fn reconciliation(
+        &self,
+        source: crate::authority::VerifiedSender,
+        request_id: crate::core::request_id::RequestId,
+    ) -> Result<Reconciliation, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Reconciliation(Box::new(source), request_id, reply))
+            .map_err(queue_error)?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "writer_unavailable",
+                "original result cannot be established",
+            )
+        })?
     }
 
     pub async fn status(&self) -> Result<serde_json::Value, DbError> {
@@ -457,6 +523,12 @@ async fn admit_new(
         model,
     } = context;
     let fingerprint = send.fingerprint().map_err(json_error)?;
+    if send.source.endpoint().backend_host_id != identity.backend_host_id {
+        return Err(DbError::new(
+            "sender_identity_unverified",
+            "local admission cannot assert a sender from another host",
+        ));
+    }
     let recorded = sqlx::query("SELECT fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
         .bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).fetch_optional(&mut *conn).await?;
     let matches = recorded
@@ -518,14 +590,20 @@ async fn admit_new(
         namespace.into(),
     )
     .await?;
-    let recovery = unknown_outcome(send, Some(&persisted), namespace)?;
+    let peer = peer::prepare_origin(&mut tx, identity, send, &persisted, at).await?;
+    let mut recovery = unknown_outcome(send, Some(&persisted), namespace)?;
+    if let Some(parent) = peer.as_ref().and_then(|copy| copy.parent_id.as_ref()) {
+        recovery["derived_parent_id"] = parent.clone().into();
+    }
+    let peer_query = peer.as_ref().map(|copy| copy.query()).transpose()?;
     let attempt_id = new_prefixed_id("attempt");
     let source_anchor = anchor(&mut tx, send.source.endpoint(), at).await?;
     let target_anchor = anchor(&mut tx, send.target.key(), at).await?;
     let source = serde_json::json!({"party":send.source.party(),"identity":send.source.identity()});
-    let target = serde_json::json!({"party":send.target.party(),"endpoint":send.target.key(),"recovery":recovery});
-    sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'local',?,?,?,?,?,'in_flight',?,?,?)")
+    let target = serde_json::json!({"party":send.target.party(),"endpoint":send.target.key(),"recovery":recovery,"peer_query":peer_query});
+    sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'in_flight',?,?,?)")
         .bind(&attempt_id).bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).bind(send.input.request_id.epoch_hex()).bind(&fingerprint).bind(&message_id)
+        .bind(if peer.is_some(){"origin"}else{"local"})
         .bind(source_anchor).bind(target_anchor).bind(source.to_string()).bind(target.to_string()).bind(send.input.force).bind(epoch.hex()).bind(at).bind(at)
         .execute(&mut *tx).await?;
     tx.commit().await?;
@@ -533,6 +611,7 @@ async fn admit_new(
         attempt_id,
         persisted,
         recovery,
+        peer,
     }))
 }
 
@@ -688,6 +767,7 @@ async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod concurrent;
     mod queue;
 
     #[tokio::test]

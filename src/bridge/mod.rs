@@ -35,7 +35,87 @@ pub struct AdmittedPeer {
     pub(crate) peer_zynk_instance_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerQuery {
+    pub(crate) origin_backend_host_id: String,
+    pub(crate) origin_zynk_instance_id: String,
+    pub(crate) request_id: String,
+    pub(crate) fingerprint: String,
+}
+
+pub enum PeerFailure {
+    // Only a definite refusal before peer admission may use this variant.
+    Refused(crate::core::message::SendError),
+    Unknown,
+}
+
+pub struct PeerReply {
+    pub(crate) query: PeerQuery,
+    pub(crate) outcome: crate::store::writer::FinalOutcome,
+}
+
+pub type PeerFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<PeerReply, PeerFailure>> + Send + 'a>,
+>;
+
+/// Engine boundary only. No transport implementation or release producer in M1.
+pub trait PeerClient: Send + Sync + 'static {
+    fn deliver(&self, copy: PeerMessage) -> PeerFuture<'_>;
+    fn query(&self, key: PeerQuery) -> PeerFuture<'_>;
+}
+
+#[cfg(test)]
+impl PeerReply {
+    pub(crate) fn fixture(query: PeerQuery, value: &serde_json::Value) -> Self {
+        use crate::store::writer::FinalOutcome;
+        assert_eq!(value["request_id"], query.request_id);
+        let status_override =
+            value
+                .get("status_override")
+                .map(|status| crate::adapters::ProgramStatus {
+                    state: status["state"].as_str().unwrap().into(),
+                    kind: status
+                        .get("kind")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned),
+                    msg: status
+                        .get("msg")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned),
+                });
+        let outcome = if value["delivery_status"] == "submitted" {
+            assert_eq!(value["proof"]["proof_source"], "fake.block.event+write");
+            FinalOutcome::Submitted {
+                proof: crate::adapters::InputProof::fake(),
+                submitted_at: value["submitted_at"].as_str().unwrap().into(),
+                status_override,
+            }
+        } else if value["error"]["code"] == "delivery_unknown" {
+            match status_override {
+                Some(status) => FinalOutcome::UnknownWithOverride(status),
+                None => FinalOutcome::Unknown,
+            }
+        } else {
+            FinalOutcome::Failed(crate::core::message::SendError {
+                code: value["error"]["code"].as_str().unwrap().into(),
+                message: value["error"]["message"].as_str().unwrap().into(),
+                context: value["error"].get("context").cloned(),
+            })
+        };
+        Self { query, outcome }
+    }
+}
+
 impl PeerMessage {
+    pub(crate) fn query(&self) -> Result<PeerQuery, crate::store::db::DbError> {
+        Ok(PeerQuery {
+            origin_backend_host_id: self.origin_backend_host_id.clone(),
+            origin_zynk_instance_id: self.origin_zynk_instance_id.clone(),
+            request_id: self.request_id.clone(),
+            fingerprint: self.fingerprint()?,
+        })
+    }
     pub(crate) fn fingerprint(&self) -> Result<String, crate::store::db::DbError> {
         let bytes = crate::core::frame::encode_json(self, crate::core::MAX_REQUEST_BYTES)
             .map_err(|error| invalid(error.to_string()))?;
