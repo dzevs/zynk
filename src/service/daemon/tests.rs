@@ -195,6 +195,7 @@ fn value(output: &Output) -> serde_json::Value {
 mod admin;
 mod gate2;
 mod gate3;
+mod offline;
 mod process;
 mod wire;
 
@@ -440,8 +441,11 @@ async fn daemon_backend_outage_does_not_block_explicit_history_or_claim_the_daem
             let message = value(&sent)["message_id"].as_str().unwrap().to_owned();
             backend.online.store(false, Ordering::SeqCst);
             let status = cli(&locations, &["status", "--json"]).await;
-            assert_eq!(status.code, 0, "{status:?}");
+            assert_eq!(status.code, 1, "{status:?}");
             assert_eq!(value(&status)["running"], true);
+            assert_eq!(value(&status)["ready"], false);
+            assert_eq!(value(&status)["code"], "backend_unavailable");
+            assert_eq!(value(&status)["db"]["ready"], true);
             assert_eq!(value(&status)["adapter"]["available"], false);
             for args in [
                 vec!["thread", message.as_str(), "--json"],

@@ -18,7 +18,7 @@ pub(super) struct Candidate {
     pub fact: Snapshot,
 }
 
-pub(super) fn unverified() -> SendError {
+pub(crate) fn unverified() -> SendError {
     SendError {
         code: "sender_identity_unverified".into(),
         message: "the local caller, Rex block root or agent owner could not be proven".into(),

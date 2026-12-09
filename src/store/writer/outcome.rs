@@ -77,7 +77,7 @@ enum Source {
 enum Disposition {
     Submitted(InputProof, String),
     Failed(SendError),
-    Unknown,
+    Unknown { enter_withheld: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -103,16 +103,39 @@ impl FinalOutcome {
         Self::new(Disposition::Failed(error), Source::Adapter)
     }
     pub fn unknown() -> Self {
-        Self::new(Disposition::Unknown, Source::Adapter)
+        Self::new(
+            Disposition::Unknown {
+                enter_withheld: false,
+            },
+            Source::Adapter,
+        )
+    }
+    pub(crate) fn unsubmitted_text() -> Self {
+        Self::new(
+            Disposition::Unknown {
+                enter_withheld: true,
+            },
+            Source::Adapter,
+        )
     }
     pub(crate) fn engine_refused(error: SendError) -> Self {
         Self::new(Disposition::Failed(error), Source::Engine)
     }
     pub(crate) fn engine_unknown() -> Self {
-        Self::new(Disposition::Unknown, Source::Engine)
+        Self::new(
+            Disposition::Unknown {
+                enter_withheld: false,
+            },
+            Source::Engine,
+        )
     }
     pub(super) fn recovery() -> Self {
-        Self::new(Disposition::Unknown, Source::Recovery)
+        Self::new(
+            Disposition::Unknown {
+                enter_withheld: false,
+            },
+            Source::Recovery,
+        )
     }
     pub(crate) fn with_audit(mut self, audit: AttemptAudit) -> Self {
         self.audit = audit;
@@ -122,7 +145,7 @@ impl FinalOutcome {
         match self.disposition {
             Disposition::Submitted(..) => "submitted",
             Disposition::Failed(_) => "failed",
-            Disposition::Unknown => "unknown",
+            Disposition::Unknown { .. } => "unknown",
         }
     }
     pub(super) fn event(&self) -> (DeliveryEventType, &str) {
@@ -134,13 +157,13 @@ impl FinalOutcome {
                 (DeliveryEventType::Failed, "adapter.refused")
             }
             (Disposition::Failed(_), _) => (DeliveryEventType::Failed, "engine.refused"),
-            (Disposition::Unknown, Source::Adapter) => {
+            (Disposition::Unknown { .. }, Source::Adapter) => {
                 (DeliveryEventType::Unknown, "adapter.unknown")
             }
-            (Disposition::Unknown, Source::Engine) => {
+            (Disposition::Unknown { .. }, Source::Engine) => {
                 (DeliveryEventType::Unknown, "engine.unknown")
             }
-            (Disposition::Unknown, Source::Recovery) => {
+            (Disposition::Unknown { .. }, Source::Recovery) => {
                 (DeliveryEventType::Unknown, "system.recovery")
             }
         }
@@ -149,7 +172,7 @@ impl FinalOutcome {
         match &self.disposition {
             Disposition::Submitted(..) => None,
             Disposition::Failed(error) => Some(&error.code),
-            Disposition::Unknown => Some("delivery_unknown"),
+            Disposition::Unknown { .. } => Some("delivery_unknown"),
         }
     }
 
@@ -188,7 +211,16 @@ impl FinalOutcome {
                     "resolve the refusal before making an explicit new attempt".into(),
                 );
             }
-            Disposition::Unknown => {}
+            Disposition::Unknown {
+                enter_withheld: true,
+            } => {
+                object.insert("error".into(), json!({"code":"delivery_unknown",
+                    "message":"target could not be revalidated after paste; Enter was withheld and text may remain unsubmitted in the input line",
+                    "context":{"effect":"unknown","enter_withheld":true}}));
+            }
+            Disposition::Unknown {
+                enter_withheld: false,
+            } => {}
         }
     }
 
@@ -196,7 +228,7 @@ impl FinalOutcome {
         // Definite no-effect stays definite. A submitted result is never
         // exposed unless the writer actually committed the completion.
         match self.disposition {
-            Disposition::Failed(_) => self.render(&mut recovery),
+            Disposition::Failed(_) | Disposition::Unknown { .. } => self.render(&mut recovery),
             _ => {
                 self.audit.apply(&mut recovery);
             }

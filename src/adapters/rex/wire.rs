@@ -15,7 +15,7 @@ pub(super) fn unavailable(why: &str) -> SendError {
     }
 }
 
-fn unsupported() -> SendError {
+pub(super) fn unsupported() -> SendError {
     SendError {
         code: "backend_unsupported".into(),
         message: "the installed Rex CLI/server does not match the pinned Rex 1.0.1 API31 build"
@@ -102,6 +102,12 @@ pub(in crate::adapters) fn server(
     {
         return Err(error());
     }
+    control_status(status)
+}
+
+pub(super) fn control_status(status: &Value) -> Result<Server, SendError> {
+    let error =
+        || unavailable("Rex did not report a unique primary peer-authenticated Unix listener");
     let status = Status::deserialize(status).map_err(|_| error())?;
     let [listener]: [Listener; 1] = status
         .listeners

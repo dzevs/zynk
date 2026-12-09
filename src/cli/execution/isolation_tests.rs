@@ -76,7 +76,7 @@ fn child_probe(root: &Path, explicit: bool) {
     assert_eq!(server.code, 1);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&server.stdout).unwrap()["code"],
-        "backend_unsupported"
+        "backend_unavailable"
     );
     let removed = run(&args(&["pane", "list"]));
     assert_eq!(removed.code, 2);

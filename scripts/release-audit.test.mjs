@@ -33,7 +33,7 @@ function fixture(change = () => {}, { platform = process.platform, dependency } 
       return readFileSync(options.env.ZYNK_V4_CONFIG, 'utf8').includes('fake')
         ? response({ result: 'failed', code: 'config_invalid' }) : response({ result: 'ok' }, 0);
     }
-    if (key === 'server run') return response({ result: 'failed', command: 'zynk server run', code: 'backend_unsupported' });
+    if (key === 'server run') return response({ result: 'failed', command: 'zynk server run', code: 'backend_unavailable' });
     if (key.includes('--request-id') || key.startsWith('__') || key.includes('--fake')) return usage();
     return response({ result: 'failed', command: 'zynk send', error: { code: 'local_zynk_unavailable', context: { effect: 'not_submitted' } } });
   };

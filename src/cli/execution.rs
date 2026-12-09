@@ -181,7 +181,20 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                     if let Err(error) = config.assert_instance(instance.as_deref()) {
                         return read_failure(command, DbError::new(error.code, error.message));
                     }
-                    read_failure(command,DbError::new("backend_unsupported","the real Rex adapter/authority is M2; this M1 artifact has no release fake adapter and cannot invent a backend host identity"))
+                    let socket = match &locations.socket {
+                        Ok(path) => path.clone(),
+                        Err(message) => {
+                            return read_failure(command, DbError::new("config_invalid", message))
+                        }
+                    };
+                    match crate::service::daemon::run_rex_foreground(
+                        socket,
+                        locations.state.join("messages.db"),
+                        config,
+                    ) {
+                        Ok(()) => text(0, String::new()),
+                        Err(error) => read_failure(command, error),
+                    }
                 }
                 Action::Rpc { mut method, json } => {
                     let error = match super::client::call(&mut method, &config, locations) {

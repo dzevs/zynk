@@ -1,7 +1,7 @@
 use super::{embedding::ModelExecutor, socket::BoundSocket, Engine};
 use crate::{
-    adapters::LocalBackend,
-    authority::LocalIngress,
+    adapters::{rex::RexAdapter, LocalBackend},
+    authority::{LocalIngress, RexIngress},
     core::{
         config::Config,
         frame::{encode_json, write_frame_async, FrameError, FrameReader},
@@ -13,7 +13,7 @@ use crate::{
     },
     store::{
         db::DbError,
-        writer::{RecordedRequest, UnresolvedAttempt, Writer, WriterTask},
+        writer::{RecordedRequest, StartupStore, UnresolvedAttempt, Writer, WriterTask},
         StoreIdentity,
     },
 };
@@ -121,30 +121,67 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         backend: Arc<A>,
         ingress: Arc<I>,
     ) -> Result<Self, DbError> {
-        options
-            .config
-            .assert_instance(Some(&options.identity.zynk_instance_id))
+        Self::open_scoped(
+            options.socket,
+            options.db,
+            options.config,
+            StartupStore::Live(options.identity),
+            backend,
+            ingress,
+        )
+        .await
+    }
+
+    async fn open_previously_bound(
+        socket: PathBuf,
+        db: PathBuf,
+        config: Config,
+        backend: Arc<A>,
+        ingress: Arc<I>,
+    ) -> Result<Self, DbError> {
+        let startup = StartupStore::PreviouslyBound(config.instance.clone());
+        Self::open_scoped(socket, db, config, startup, backend, ingress).await
+    }
+
+    async fn open_scoped(
+        socket_path: PathBuf,
+        db: PathBuf,
+        config: Config,
+        startup: StartupStore,
+        backend: Arc<A>,
+        ingress: Arc<I>,
+    ) -> Result<Self, DbError> {
+        let instance = match &startup {
+            StartupStore::Live(identity) => &identity.zynk_instance_id,
+            StartupStore::PreviouslyBound(instance) => instance,
+        };
+        config
+            .assert_instance(Some(instance))
             .map_err(|error| DbError::new(error.code, error.message))?;
-        if !options.db.is_absolute() || !options.socket.is_absolute() {
+        if !db.is_absolute() || !socket_path.is_absolute() {
             return Err(DbError::new(
                 "config_invalid",
                 "v4 store and namespace paths must be absolute",
             ));
         }
-        super::socket::private_parent(&options.db)?;
-        let socket = BoundSocket::bind(&options.socket).await?;
-        let namespace = options
-            .socket
+        if matches!(startup, StartupStore::PreviouslyBound(_)) {
+            crate::store::db::require_bound_path(&db)?;
+        }
+        super::socket::private_parent(&db)?;
+        let socket = BoundSocket::bind(&socket_path).await?;
+        let namespace = socket_path
             .to_str()
             .ok_or_else(|| DbError::new("config_invalid", "namespace must be UTF-8"))?
             .to_owned();
-        let (writer, writer_task) = Writer::start_with_model(
-            &options.db,
-            options.identity.clone(),
-            namespace,
-            options.config.retrieval.embedding.into(),
-        )
-        .await?;
+        let (writer, writer_task, identity) =
+            Writer::start_scoped(&db, startup, namespace, config.retrieval.embedding.into())
+                .await?;
+        let options = ServiceOptions {
+            socket: socket_path,
+            db,
+            config,
+            identity,
+        };
         let (stop, _) = watch::channel(false);
         let service = Arc::new(Service {
             engine: Engine::new(writer, backend.clone(), options.config.header.clone()),
@@ -255,6 +292,77 @@ pub fn run_foreground<A: LocalBackend, I: LocalIngress>(
     backend: Arc<A>,
     ingress: Arc<I>,
 ) -> Result<(), DbError> {
+    run_open_daemon(Daemon::open(options, backend, ingress))
+}
+
+pub(crate) fn run_rex_foreground(
+    socket: PathBuf,
+    db: PathBuf,
+    config: Config,
+) -> Result<(), DbError> {
+    run_open_daemon(async {
+        let backend = Arc::new(RexAdapter::new());
+        let ingress = Arc::new(RexIngress::new(backend.as_ref().clone()));
+        let daemon = match backend.startup().await {
+            Ok(live) => {
+                let identity = StoreIdentity {
+                    backend_host_id: live.record.epoch.host_id,
+                    zynk_instance_id: config.instance.clone(),
+                };
+                Daemon::open(
+                    ServiceOptions {
+                        socket,
+                        db,
+                        config,
+                        identity,
+                    },
+                    backend.clone(),
+                    ingress,
+                )
+                .await?
+            }
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "backend_unavailable" | "backend_unsupported"
+                ) =>
+            {
+                if let Err(db_error) = crate::store::db::require_bound_path(&db) {
+                    return Err(if db_error.code == "backend_unavailable" {
+                        let code = if error.code == "backend_unsupported" {
+                            "backend_unsupported"
+                        } else {
+                            "backend_unavailable"
+                        };
+                        DbError::new(
+                            code,
+                            format!("{}; no previously bound v4 store to open", error.message),
+                        )
+                    } else {
+                        db_error
+                    });
+                }
+                Daemon::open_previously_bound(socket, db, config, backend.clone(), ingress).await?
+            }
+            Err(error) => {
+                let code = match error.code.as_str() {
+                    "overloaded" => "overloaded",
+                    "backend_unsupported" => "backend_unsupported",
+                    _ => "backend_unavailable",
+                };
+                return Err(DbError::new(code, error.message));
+            }
+        };
+        backend
+            .bind_host(daemon.service.options.identity.backend_host_id.clone())
+            .map_err(|error| DbError::new("backend_unavailable", error.message))?;
+        Ok(daemon)
+    })
+}
+
+fn run_open_daemon<A: LocalBackend, I: LocalIngress>(
+    open: impl Future<Output = Result<Daemon<A, I>, DbError>>,
+) -> Result<(), DbError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(2)
         .enable_all()
@@ -264,8 +372,7 @@ pub fn run_foreground<A: LocalBackend, I: LocalIngress>(
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|error| DbError::new("daemon_unavailable", error.to_string()))?;
-        Daemon::open(options, backend, ingress)
-            .await?
+        open.await?
             .run_until(async move {
                 tokio::select! { _=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{} }
             })
@@ -511,16 +618,30 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
             Method::Status => {
                 let db = self.engine.writer.status().await?;
-                let ready = db["ready"] == true;
+                let store_ready = db["ready"] == true;
                 let adapter = match self.backend.health().await {
                     Ok(value) => value,
                     Err(error) => {
                         serde_json::json!({"available":false,"code":error.code,"message":error.message})
                     }
                 };
-                let mut status = serde_json::json!({"result":if ready {"ok"}else{"failed"},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":if ready {"submitted means backend input acceptance, not receipt or comprehension"}else{db["next"].as_str().unwrap_or("store unavailable")},"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()});
-                if !ready {
+                let ready = store_ready && adapter["available"] != false;
+                let next = if !store_ready {
+                    db["next"].as_str().unwrap_or("store unavailable")
+                } else if ready {
+                    "submitted means backend input acceptance, not receipt or comprehension"
+                } else {
+                    "explicit local history remains available; inspect the Rex adapter before sending"
+                };
+                let mut status = serde_json::json!({"result":if ready {"ok"}else{"failed"},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":next,"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()});
+                if !store_ready {
                     status["code"] = "store_unavailable".into();
+                } else if !ready {
+                    status["code"] = status["adapter"]["code"]
+                        .as_str()
+                        .unwrap_or("backend_unavailable")
+                        .into();
+                    status["message"] = status["adapter"]["message"].clone();
                 }
                 Ok(status)
             }

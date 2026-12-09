@@ -3,12 +3,15 @@ pub mod darwin;
 pub(crate) mod hints;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::rex_listener_peer;
 pub(crate) mod native;
 pub(crate) mod placement;
 mod principal;
 mod rex;
 pub(crate) mod rex_owner;
 pub use rex::RexIngress;
+pub(crate) use rex::RexSenderPin;
 
 #[cfg(test)]
 mod native_contract_tests;
@@ -32,6 +35,7 @@ pub struct VerifiedSender {
     endpoint: EndpointKey,
     party: Party,
     identity: serde_json::Value,
+    rex: Option<RexSenderPin>,
 }
 
 impl VerifiedSender {
@@ -65,6 +69,9 @@ impl VerifiedSender {
     }
     pub fn identity(&self) -> &serde_json::Value {
         &self.identity
+    }
+    pub(crate) fn rex_pin(&self) -> Option<&RexSenderPin> {
+        self.rex.as_ref()
     }
 }
 
@@ -192,6 +199,7 @@ pub(crate) fn fixture_sender_from_key(
     }
     let identity = serde_json::json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,"tier":party.identity_tier,"provenance":party.session_provenance});
     VerifiedSender {
+        rex: None,
         endpoint,
         party,
         identity,

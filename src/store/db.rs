@@ -85,7 +85,41 @@ pub(super) async fn open_migrated_at_without_recovery(
     path: &Path,
     store_identity: &super::StoreIdentity,
 ) -> Result<SqliteConnection, DbError> {
-    open_migrated_at_with_hook(path, store_identity, &mut || {}).await
+    open_migrated_at_with_hook(path, StoreScope::Live(store_identity), &mut || {})
+        .await
+        .map(|(conn, _)| conn)
+}
+
+pub(super) async fn open_bound_at_without_recovery(
+    path: &Path,
+    zynk_instance_id: &str,
+) -> Result<(SqliteConnection, super::StoreIdentity), DbError> {
+    open_migrated_at_with_hook(
+        path,
+        StoreScope::PreviouslyBound(zynk_instance_id),
+        &mut || {},
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum StoreScope<'a> {
+    Live(&'a super::StoreIdentity),
+    PreviouslyBound(&'a str),
+}
+
+fn unbound_without_backend() -> DbError {
+    DbError::new("backend_unavailable", "cannot initialize a zynk store without a live Rex host; offline startup requires an already bound v4 store")
+}
+
+pub(crate) fn require_bound_path(path: &Path) -> Result<(), DbError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(unbound_without_backend())
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// The opener with a hook that runs after the inspection verdict and before the writable use of the
@@ -93,12 +127,14 @@ pub(super) async fn open_migrated_at_without_recovery(
 /// cannot be reused for a different target.
 async fn open_migrated_at_with_hook(
     path: &Path,
-    store_identity: &super::StoreIdentity,
+    scope: StoreScope<'_>,
     after_inspection: &mut dyn FnMut(),
-) -> Result<SqliteConnection, DbError> {
-    preflight_existing(path, store_identity).await?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+) -> Result<(SqliteConnection, super::StoreIdentity), DbError> {
+    preflight_existing(path, scope).await?;
+    if matches!(scope, StoreScope::Live(_)) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     // The name SQLite itself will open — and derive `-journal`/`-wal`/`-shm` from — is the configured
     // path with its final-component symlink chain followed. Resolve it ONCE and use it for the guards,
@@ -175,6 +211,9 @@ async fn open_migrated_at_with_hook(
             }
         }
     } else {
+        if matches!(scope, StoreScope::PreviouslyBound(_)) {
+            return Err(unbound_without_backend());
+        }
         let lock = match early_lock.take() {
             Some(lock) => lock,
             None => InitLock::acquire(path).await?,
@@ -195,10 +234,13 @@ async fn open_migrated_at_with_hook(
         }
     };
     if verdict == DbClassification::Empty {
-        bootstrap(&mut conn, store_identity).await?;
+        let StoreScope::Live(expected) = scope else {
+            return refuse(conn, unbound_without_backend()).await;
+        };
+        bootstrap(&mut conn, expected).await?;
         verdict = DbClassification::Native;
     }
-    verify_store_identity(&mut conn, store_identity).await?;
+    let store_identity = verify_store_identity(&mut conn, scope).await?;
     // A WAL-mode database (every zynk-initialized database) bound its `-wal`/`-shm` to this
     // connection during the inspection read, so no later open happens by name. Otherwise (first-time
     // initialization, or a database externally converted to rollback journaling) the switch to WAL in
@@ -228,7 +270,7 @@ async fn open_migrated_at_with_hook(
         .map_err(|err| DbError::new("migration_failed", err.to_string()))?;
     // Closing a dropped Store must not start new by-name mutation after its lease releases.
     set_checkpoint_on_close(&mut conn, false).await?;
-    Ok(conn)
+    Ok((conn, store_identity))
 }
 
 /// SQLite follows at most this many links while resolving a path (`SQLITE_MAX_SYMLINK`).
@@ -1157,7 +1199,7 @@ async fn bootstrap(
     Ok(())
 }
 
-async fn preflight_existing(path: &Path, identity: &super::StoreIdentity) -> Result<(), DbError> {
+async fn preflight_existing(path: &Path, scope: StoreScope<'_>) -> Result<(), DbError> {
     let (classification, state) = classify_db_at_with_state(path).await?;
     match classification {
         DbClassification::Foreign { tables } => return Err(foreign_db_error(path, &tables)),
@@ -1170,9 +1212,12 @@ async fn preflight_existing(path: &Path, identity: &super::StoreIdentity) -> Res
                 .create_if_missing(false)
                 .read_only(true);
             let mut conn = SqliteConnection::connect_with(&options).await?;
-            let result = verify_store_identity(&mut conn, identity).await;
+            let result = verify_store_identity(&mut conn, scope).await;
             let _ = conn.close().await;
             result?;
+        }
+        _ if matches!(scope, StoreScope::PreviouslyBound(_)) => {
+            return Err(unbound_without_backend())
         }
         _ => {}
     }
@@ -1181,19 +1226,25 @@ async fn preflight_existing(path: &Path, identity: &super::StoreIdentity) -> Res
 
 async fn verify_store_identity(
     conn: &mut SqliteConnection,
-    expected: &super::StoreIdentity,
-) -> Result<(), DbError> {
+    scope: StoreScope<'_>,
+) -> Result<super::StoreIdentity, DbError> {
     let row = sqlx::query(
         "SELECT backend_host_id,zynk_instance_id FROM v4_store_identity WHERE singleton=1",
     )
     .fetch_one(&mut *conn)
     .await?;
-    if row.try_get::<String, _>(0)? != expected.backend_host_id
-        || row.try_get::<String, _>(1)? != expected.zynk_instance_id
-    {
+    let identity = super::StoreIdentity {
+        backend_host_id: row.try_get(0)?,
+        zynk_instance_id: row.try_get(1)?,
+    };
+    let matches = match scope {
+        StoreScope::Live(expected) => identity == *expected,
+        StoreScope::PreviouslyBound(instance) => identity.zynk_instance_id == instance,
+    };
+    if !matches {
         return Err(DbError::new("db_identity_mismatch", "store belongs to a different backend host or stable zynk instance; select its original instance, never rebind it"));
     }
-    Ok(())
+    Ok(identity)
 }
 
 async fn valid_marker(

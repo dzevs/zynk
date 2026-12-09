@@ -129,7 +129,7 @@ export function validateObservation(o) {
     require(o.arch === 'arm64' && o.macho === 'arm64' && o.minos === '15.0', 'native-macos-floor');
   } else require(o.arch === 'x64', 'native-linux');
   require(o.server?.exit === 1 && o.server?.result === 'failed'
-    && o.server?.command === 'zynk server run' && o.server?.code === 'backend_unsupported', 'm1-server-refusal');
+    && o.server?.command === 'zynk server run' && o.server?.code === 'backend_unavailable', 'unbound-store-refusal');
   require(o.send?.exit === 1 && o.send?.result === 'failed'
     && o.send?.command === 'zynk send' && o.send?.code === 'local_zynk_unavailable'
     && o.send?.effect === 'not_submitted' && o.send?.proofAbsent === true

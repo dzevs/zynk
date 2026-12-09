@@ -84,14 +84,19 @@ impl EndpointKey {
 pub struct ResolvedTarget {
     key: EndpointKey,
     party: Party,
+    rex: Option<crate::adapters::rex::PinnedTerminal>,
 }
 
 impl ResolvedTarget {
     pub(crate) fn from_rex(
         proof: crate::adapters::rex::RexTargetProof,
     ) -> Result<Self, &'static str> {
-        let (key, party) = proof.into_parts();
-        let resolved = Self { key, party };
+        let (key, party, rex) = proof.into_parts();
+        let resolved = Self {
+            key,
+            party,
+            rex: Some(rex),
+        };
         resolved.validate()?;
         Ok(resolved)
     }
@@ -100,7 +105,11 @@ impl ResolvedTarget {
         if party.pane.is_none() {
             party.pane = Some(key.address());
         }
-        let resolved = Self { key, party };
+        let resolved = Self {
+            key,
+            party,
+            rex: None,
+        };
         resolved.validate()?;
         Ok(resolved)
     }
@@ -113,6 +122,10 @@ impl ResolvedTarget {
     }
     pub fn party(&self) -> &Party {
         &self.party
+    }
+
+    pub(crate) fn rex_pin(&self) -> Option<&crate::adapters::rex::PinnedTerminal> {
+        self.rex.as_ref()
     }
 }
 

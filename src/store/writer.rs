@@ -34,6 +34,11 @@ pub(crate) use outcome::AttemptAudit;
 pub use outcome::FinalOutcome;
 pub(crate) use unresolved::UnresolvedAttempt;
 
+pub(crate) enum StartupStore {
+    Live(StoreIdentity),
+    PreviouslyBound(String),
+}
+
 struct WriterContext {
     identity: StoreIdentity,
     namespace: String,
@@ -286,7 +291,27 @@ impl Writer {
         namespace: String,
         model: EmbeddingModel,
     ) -> Result<(Self, WriterTask), DbError> {
+        Self::start_scoped(path, StartupStore::Live(identity), namespace, model)
+            .await
+            .map(|(writer, task, _)| (writer, task))
+    }
+
+    pub(crate) async fn start_scoped(
+        path: &Path,
+        startup: StartupStore,
+        namespace: String,
+        model: EmbeddingModel,
+    ) -> Result<(Self, WriterTask, StoreIdentity), DbError> {
         let epoch = Epoch::random().map_err(|e| DbError::new("random_unavailable", e))?;
+        let (mut store, identity) = match startup {
+            StartupStore::Live(identity) => {
+                let store = admin::ActorStore::open(path, &identity, &epoch).await?;
+                (store, identity)
+            }
+            StartupStore::PreviouslyBound(instance) => {
+                admin::ActorStore::open_bound(path, &instance, &epoch).await?
+            }
+        };
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let (completions, mut finish) = mpsc::channel(QUEUE_CAPACITY);
         // Dedicated to model claims; admissions and delivery
@@ -295,14 +320,13 @@ impl Writer {
         #[cfg(test)]
         let admission_barrier = AdmissionBarrier::default();
         let context = WriterContext {
-            identity,
+            identity: identity.clone(),
             namespace,
             epoch: epoch.clone(),
             model,
             #[cfg(test)]
             admission_barrier: admission_barrier.clone(),
         };
-        let mut store = admin::ActorStore::open(path, &context).await?;
         // The sole actor keeps the carried non-Send inspection callbacks local
         // to one runtime. No unsafe Send wrapper or second writer is needed.
         let task = tokio::task::spawn_blocking(move || {
@@ -485,6 +509,7 @@ impl Writer {
                 admission_barrier,
             },
             WriterTask(task),
+            identity,
         ))
     }
 
@@ -1306,6 +1331,47 @@ mod tests {
                 .unwrap();
         assert_eq!(events, 1);
         reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m2_withheld_enter_remains_unknown_in_the_stored_and_reconciled_result() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = Arc::new(bound(&writer));
+        let Admission::New(record) = writer.fixture_admit(send.clone()).await.unwrap() else {
+            panic!("new request");
+        };
+        let result = writer
+            .complete(record.attempt_id, FinalOutcome::unsubmitted_text())
+            .await
+            .unwrap();
+        assert_eq!(result["error"]["code"], "delivery_unknown");
+        assert_eq!(result["error"]["context"]["effect"], "unknown");
+        assert_eq!(result["error"]["context"]["enter_withheld"], true);
+        assert!(result.get("submitted_at").is_none());
+        assert!(result.get("proof").is_none());
+        assert_eq!(
+            writer
+                .reconciliation(send.source.clone(), send.input.request_id.clone())
+                .await
+                .unwrap()
+                .value,
+            result
+        );
+        let mut read = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let state: (String, String) =
+            sqlx::query_as("SELECT state,error_code FROM v4_attempts WHERE request_id=?")
+                .bind(send.input.request_id.as_str())
+                .fetch_one(&mut read)
+                .await
+                .unwrap();
+        assert_eq!(state, ("unknown".into(), "delivery_unknown".into()));
+        read.close().await.unwrap();
         drop(writer);
         task.join().await.unwrap();
     }

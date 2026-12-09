@@ -5,7 +5,7 @@ use super::{
     LocalIngress, VerifiedSender,
 };
 use crate::{
-    adapters::rex::{endpoint_key, RexAdapter},
+    adapters::rex::{endpoint_key, PinnedTerminal, RexAdapter},
     core::{message::SendError, protocol::Method},
 };
 use serde_json::{json, Value};
@@ -13,6 +13,12 @@ use tokio::{net::UnixStream, time::Instant};
 
 pub struct RexIngress {
     backend: RexAdapter,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RexSenderPin {
+    pub terminal: PinnedTerminal,
+    pub caller: Snapshot,
 }
 
 impl RexIngress {
@@ -61,6 +67,7 @@ impl RexIngress {
         let mut party = endpoint.party(None);
         party.identity_tier = Some("endpoint_verified".into());
         let mut owner_birth = None;
+        let mut pin = None;
 
         if !scope_only {
             let status = self.backend.program_status(route, deadline).await?;
@@ -97,7 +104,7 @@ impl RexIngress {
             if current_class != class {
                 return Err(unverified());
             }
-            if let Classification::Agent(owner) = class {
+            if let Classification::Agent(owner) = &class {
                 let current = self.backend.resume_records(route, deadline).await?;
                 let still_live =
                     reported_session(owner.agent, owner.native.principal.pid, &current)?;
@@ -107,6 +114,14 @@ impl RexIngress {
                     return Err(unverified());
                 }
             }
+            pin = Some(RexSenderPin {
+                terminal: PinnedTerminal {
+                    route: route.clone(),
+                    root,
+                    owner: class,
+                },
+                caller,
+            });
         }
 
         if self.backend.root(route, &server, deadline).await? != Some(root)
@@ -119,6 +134,7 @@ impl RexIngress {
         let identity = json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,
             "tier":party.identity_tier,"provenance":party.session_provenance,"owner_generation":owner_birth});
         let sender = VerifiedSender {
+            rex: pin,
             endpoint,
             party,
             identity,
@@ -146,6 +162,7 @@ impl LocalIngress for RexIngress {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (stream, method);
+            self.backend.observe_server(RexAdapter::deadline()).await?;
             Err(unverified())
         }
     }

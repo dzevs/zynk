@@ -8,17 +8,40 @@ pub(super) struct ActorStore {
 }
 
 impl ActorStore {
-    pub(super) async fn open(path: &Path, context: &WriterContext) -> Result<Self, DbError> {
+    pub(super) async fn open(
+        path: &Path,
+        identity: &StoreIdentity,
+        epoch: &Epoch,
+    ) -> Result<Self, DbError> {
         let lease = WriterLease::acquire(path)?;
         let connection = match db::classify_db_at(lease.path()).await? {
             db::DbClassification::Foreign { .. } => None,
-            _ => Some(initialize(lease.path(), context).await?),
+            _ => Some(initialize(lease.path(), identity, epoch).await?),
         };
         Ok(Self {
             connection,
             lease,
             initialization_error: None,
         })
+    }
+
+    pub(super) async fn open_bound(
+        path: &Path,
+        instance: &str,
+        epoch: &Epoch,
+    ) -> Result<(Self, StoreIdentity), DbError> {
+        db::require_bound_path(path)?;
+        let lease = WriterLease::acquire(path)?;
+        let (connection, identity) =
+            db::open_bound_at_without_recovery(lease.path(), instance).await?;
+        Ok((
+            Self {
+                connection: Some(recover(connection, epoch).await?),
+                lease,
+                initialization_error: None,
+            },
+            identity,
+        ))
     }
 
     pub(super) fn ready(&self) -> Result<(), DbError> {
@@ -91,7 +114,7 @@ impl ActorStore {
         let moved = relocate(self.lease.path())
             .map_err(|message| DbError::new("db_relocation_failed", message))?;
         // The same actor and lease own both relocation and fresh initialization.
-        match initialize(self.lease.path(), context).await {
+        match initialize(self.lease.path(), &context.identity, &context.epoch).await {
             Ok(connection) => self.connection = Some(connection),
             Err(error) => {
                 let error = DbError::new("store_unavailable", format!("bundle preserved at {}; fresh v4 initialization failed [{}]: {}; restart the daemon to retry initialization; no content was imported", db::printable_path(&moved.moved_to), error.code, error.message));
@@ -116,10 +139,24 @@ fn unavailable(path: &Path) -> DbError {
     DbError::new("store_unavailable", format!("store foreign or unavailable at {}; run zynk db adopt for explicit non-destructive relocation; no content import", db::printable_path(path)))
 }
 
-async fn initialize(path: &Path, context: &WriterContext) -> Result<SqliteConnection, DbError> {
-    let mut connection = db::open_migrated_at_without_recovery(path, &context.identity).await?;
+async fn initialize(
+    path: &Path,
+    identity: &StoreIdentity,
+    epoch: &Epoch,
+) -> Result<SqliteConnection, DbError> {
+    recover(
+        db::open_migrated_at_without_recovery(path, identity).await?,
+        epoch,
+    )
+    .await
+}
+
+async fn recover(
+    mut connection: SqliteConnection,
+    epoch: &Epoch,
+) -> Result<SqliteConnection, DbError> {
     sqlx::query("INSERT INTO v4_recovery_epochs (id,started_at) VALUES (?,?)")
-        .bind(context.epoch.hex())
+        .bind(epoch.hex())
         .bind(now_rfc3339())
         .execute(&mut connection)
         .await?;
@@ -161,7 +198,9 @@ mod tests {
             model: EmbeddingModel::Off,
             admission_barrier: Default::default(),
         };
-        let mut store = ActorStore::open(&path, &context).await.unwrap();
+        let mut store = ActorStore::open(&path, &context.identity, &context.epoch)
+            .await
+            .unwrap();
         let error = store
             .relocate_using(&context, |path| {
                 let moved = crate::store::cutover::relocate_aside(path)?;

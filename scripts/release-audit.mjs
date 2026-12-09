@@ -149,6 +149,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const observation = await observeArtifact(realpathSync(binary), 'zynk ' + expected);
   const failures = validateObservation(observation);
   console.log(JSON.stringify({ artifact_sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'),
-    scope: 'M1 release refusal/isolation; not M2 native authority', observation, failures }, null, 2));
+    scope: 'Release refusal/isolation with no Rex or bound store; not native authority', observation, failures }, null, 2));
   if (failures.length) process.exitCode = 1;
 }

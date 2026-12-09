@@ -292,7 +292,7 @@ mod tests {
             .fetch_one(&mut store.connection)
             .await
             .unwrap();
-        assert_eq!(count, 8);
+        assert_eq!(count, 9);
     }
 
     #[tokio::test]
@@ -309,6 +309,123 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert!(Store::open(&path, &identity()).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn m2_0009_preserves_prior_rows_and_accepts_only_the_measured_rex_proof() {
+        use sqlx::migrate::Migrate;
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        bootstrap(&path, &identity()).await;
+        let mut prior = bare(&path).await;
+        prior
+            .ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
+        for migration in sqlx::migrate!("migrations/zynk").iter().take(8) {
+            prior.apply("_sqlx_migrations", migration).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO conversations(id,runtime_session_id,socket_namespace,workspace_id,tab_id,created_at,last_message_at) VALUES('c','i','sock','ws','tab','a','a');\n\
+             INSERT INTO conversation_participants(id,conversation_id,agent_label,participant_key,joined_at) VALUES('p','c','claude','k','a');\n\
+             INSERT INTO messages(id,conversation_id,conversation_seq,runtime_session_id,socket_namespace,created_at,target_arg,from_participant_id,to_participant_id,body,body_hash,workspace_id,tab_id) VALUES('m','c',1,'i','sock','a','t','p','p','hello','digest','ws','tab');\n\
+             INSERT INTO delivery_events(id,message_id,event_type,proof_source,zynk_event_id,seq,timestamp,payload_json) VALUES('original','m','failed','engine.refused',NULL,1,'one','{\"previous\":true}');",
+        ).execute(&mut prior).await.unwrap();
+        let write = |proof: &'static str| {
+            sqlx::query("INSERT INTO delivery_events(id,message_id,event_type,proof_source,seq,timestamp) VALUES('new','m','submitted',?,2,'two')").bind(proof)
+        };
+        let rejected = write("rex.block.event+send-key")
+            .execute(&mut prior)
+            .await
+            .unwrap_err();
+        assert!(rejected.to_string().contains("CHECK"));
+        prior.close().await.unwrap();
+
+        let mut upgraded = Store::open(&path, &identity()).await.unwrap();
+        write("rex.block.event+send-key")
+            .execute(&mut upgraded.connection)
+            .await
+            .expect("0009 must admit only the measured Rex submission proof");
+        let original: (String, String, String, Option<String>, i64, String, String) = sqlx::query_as(
+            "SELECT message_id,event_type,proof_source,zynk_event_id,seq,timestamp,payload_json FROM delivery_events WHERE id='original'",
+        ).fetch_one(&mut upgraded.connection).await.unwrap();
+        assert_eq!(
+            original,
+            (
+                "m".into(),
+                "failed".into(),
+                "engine.refused".into(),
+                None,
+                1,
+                "one".into(),
+                "{\"previous\":true}".into()
+            )
+        );
+        let rejected =
+            sqlx::query("UPDATE delivery_events SET proof_source='rex.unmeasured' WHERE id='new'")
+                .execute(&mut upgraded.connection)
+                .await
+                .unwrap_err();
+        assert!(rejected.to_string().contains("CHECK"));
+        assert!(crate::adapters::InputProof::accepts_operation(
+            "rex.block.event+send-key"
+        ));
+        assert!(!crate::adapters::InputProof::accepts_operation(
+            "rex.unmeasured"
+        ));
+    }
+
+    #[tokio::test]
+    async fn m2_offline_open_recovers_only_an_already_bound_native_store() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        let instance = identity().zynk_instance_id;
+        assert!(matches!(
+            db::open_bound_at_without_recovery(&path, &instance).await,
+            Err(DbError {
+                code: "backend_unavailable",
+                ..
+            })
+        ));
+        assert!(!path.exists());
+
+        let mut foreign = bare(&path).await;
+        foreign
+            .execute("CREATE TABLE outside_zynk (body TEXT)")
+            .await
+            .unwrap();
+        foreign.close().await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            db::open_bound_at_without_recovery(&path, &instance).await,
+            Err(DbError {
+                code: "db_foreign_conflict",
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let path = temp.path().join("bound.db");
+        let installed = Store::open(&path, &identity()).await.unwrap();
+        installed.close().await.unwrap();
+        assert!(matches!(
+            db::open_bound_at_without_recovery(&path, "wrong-instance").await,
+            Err(DbError {
+                code: "db_identity_mismatch",
+                ..
+            })
+        ));
+        let lease = lease::WriterLease::acquire(&path).unwrap();
+        let (mut existing, bound) = db::open_bound_at_without_recovery(lease.path(), &instance)
+            .await
+            .unwrap();
+        assert_eq!(bound, identity());
+        let settings: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut existing)
+            .await
+            .unwrap();
+        assert_eq!(settings, 1);
+        existing.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -366,7 +483,7 @@ mod tests {
                 expected
             );
         }
-        for prefix in 0..=8 {
+        for prefix in 0..=9 {
             let temp = private_temp();
             let path = temp.path().join("messages.db");
             bootstrap(&path, &identity()).await;
@@ -386,7 +503,7 @@ mod tests {
             assert_eq!(state.0, db::DbClassification::Native, "prefix {prefix}");
             assert_eq!(
                 state.1,
-                if prefix == 8 {
+                if prefix == 9 {
                     db::MigrationState::Current
                 } else {
                     db::MigrationState::Pending
@@ -397,7 +514,7 @@ mod tests {
                 .fetch_one(&mut store.connection)
                 .await
                 .unwrap();
-            assert_eq!(versions, 8);
+            assert_eq!(versions, 9);
             store.close().await.unwrap();
         }
     }
@@ -414,6 +531,7 @@ mod tests {
             "44a1efebeab7787727745b26acd11b81daaab93c9d718b8d3a37a804145a1846161a794c96b7760c61a92a124175b9c9",
             "34c1b56cb0905ecd8150ecda667ce2d05ac8bf4f3b011a29b816dca3d107ceb900f53fedcbdb51c20638f645865c0502",
             "140ac686e44a56a601405a93da80de3f83f08083bb8bf741be73bde38e3f1b61abdc2d8a5f2a83e6f7d13e6e2d051428",
+            "16dc07f58b5e6cf6db71c2d016ee27aee9a831293aaf0b57f7b70645e2cb72dda7d9e88e99f3d36e88c18f4cf0f2ea12",
         ];
         let migrator = sqlx::migrate!("migrations/zynk");
         assert_eq!(migrator.iter().count(), expected.len());

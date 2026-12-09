@@ -117,7 +117,7 @@ function observation() {
     platform: 'darwin', arch: 'arm64', version: 'zynk 4.0.0-dev.0', expectedVersion: 'zynk 4.0.0-dev.0',
     standalone: true, macho: 'arm64', minos: '15.0', defaultEmbedding: 'off',
     fakeRejected: true, noStateChange: true, noLegacyConnection: true,
-    server: { exit: 1, result: 'failed', command: 'zynk server run', code: 'backend_unsupported' },
+    server: { exit: 1, result: 'failed', command: 'zynk server run', code: 'backend_unavailable' },
     send: { exit: 1, result: 'failed', command: 'zynk send', code: 'local_zynk_unavailable',
       effect: 'not_submitted', proofAbsent: true, statusAbsent: true },
   };
@@ -130,6 +130,7 @@ test('artifact harness requires actual platform, isolation and refusal evidence'
     { defaultEmbedding: 'fake' }, { fakeRejected: false }, { noStateChange: false },
     { noLegacyConnection: false },
     { server: { ...observation().server, result: 'ok' } },
+    { server: { ...observation().server, code: 'backend_unsupported' } },
     { send: { ...observation().send, effect: 'unknown' } },
     { send: { ...observation().send, proofAbsent: false } },
     { send: { ...observation().send, command: 'other exchange' } },

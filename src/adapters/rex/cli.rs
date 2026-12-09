@@ -1,12 +1,7 @@
 use super::wire::{pin_cli_version, unavailable};
 use crate::core::message::SendError;
 use serde_json::{json, Value};
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-};
+use std::{io, path::PathBuf, process::Stdio, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
@@ -98,10 +93,6 @@ impl Cli {
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             subscriber: Arc::new(Semaphore::new(1)),
         }
-    }
-
-    pub(super) fn executable(&self) -> &Path {
-        &self.path
     }
 
     fn command(&self, args: &[&str]) -> Command {

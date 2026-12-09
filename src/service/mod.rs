@@ -1,5 +1,5 @@
 use crate::{
-    adapters::{DeliveryBackend, InputResult, ProgramStatus},
+    adapters::{DeliveryBackend, InputEffect, InputPolicy, InputResult, ProgramStatus},
     core::{
         header::{
             display_home, escape_metadata, is_agent_target, prepend_header, render_message_header,
@@ -43,7 +43,7 @@ struct Slot {
 
 #[derive(Default)]
 struct Observation {
-    effect_started: bool,
+    effect: InputEffect,
     audit: AttemptAudit,
 }
 
@@ -318,95 +318,122 @@ async fn deliver<A: DeliveryBackend>(
         }
         return peers::outcome(peer.deliver(copy).await, &query);
     }
-    let status = match adapter.status(send.target()).await {
-        Ok(status) => status,
-        Err(_) => {
-            observed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .audit
-                .status_unavailable = true;
-            None
-        }
+    let policy = EffectGate {
+        send: &send,
+        record,
+        observed: &observed,
+        deadline,
     };
-    // A status read can yield while the owner/root changes. Check that proof
-    // again rather than typing under the pre-read snapshot.
-    if let Err(error) = send.revalidate(&*adapter).await {
-        return FinalOutcome::engine_refused(error).with_audit(audit(&observed));
-    }
-    if Instant::now() >= deadline {
-        return expired().with_audit(audit(&observed));
-    }
-    let blocked = status.filter(|status| status.state == "blocked");
-    if let Some(status) = &blocked {
-        const STATUS_AUDIT_BYTES: usize = 4096;
-        if !send.force() {
-            const STATUS_KIND_BYTES: usize = 128;
-            let kind = status
-                .kind
-                .as_deref()
-                .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
-            let detail = match status.msg.as_deref() {
-                Some(msg) if crate::core::frame::encode_json(&msg, STATUS_AUDIT_BYTES).is_ok() => {
-                    msg
-                }
-                Some(_) => "waiting for the user; status detail exceeded its budget",
-                None => "waiting for the user",
-            };
-            return FinalOutcome::engine_refused(SendError {
-                code: "agent_blocked".into(),
-                message: format!(
-                    "{} is blocked ({}): {}; retry once the user has answered",
-                    send.target().key().address(),
-                    escape_metadata(kind.unwrap_or("unspecified")),
-                    escape_metadata(detail)
-                ),
-                context: Some(
-                    serde_json::json!({"target":send.target().key().address(),"kind":kind}),
-                ),
-            });
-        }
-        let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
-        let audit = AttemptAudit {
-            status_override: bounded.then(|| status.clone()),
-            ..audit(&observed)
-        };
-        if !bounded
-            || !audit.fits_forced_reply(
-                &record.recovery,
-                &record.persisted.runtime_session_id,
-                &record.persisted.socket_namespace,
-            )
-        {
-            return FinalOutcome::engine_refused(SendError {
-                code: "reply_too_large".into(),
-                message: "blocked status audit cannot fit the submission reply; nothing was typed"
-                    .into(),
-                context: Some(
-                    serde_json::json!({"status_metadata_exceeded":true,"status_limit_bytes":STATUS_AUDIT_BYTES}),
-                ),
-            });
-        }
-    }
-    if !start_effect(&observed, deadline, blocked) {
-        return expired().with_audit(audit(&observed));
-    }
-    let outcome = match adapter.input(send.target(), text).await {
+    let outcome = match adapter
+        .attempt(send.source(), send.target(), text, &policy, deadline)
+        .await
+    {
         InputResult::Accepted(proof) => FinalOutcome::submitted(proof, now_rfc3339()),
+        InputResult::BeforeInput(error) => FinalOutcome::engine_refused(error),
         InputResult::Refused(error) if error.code != "delivery_unknown" => {
             FinalOutcome::refused(error)
         }
+        InputResult::UnsubmittedText => FinalOutcome::unsubmitted_text(),
         _ => FinalOutcome::unknown(),
     };
     outcome.with_audit(audit(&observed))
 }
 
-fn expired() -> FinalOutcome {
-    FinalOutcome::engine_refused(SendError {
+struct EffectGate<'a> {
+    send: &'a peers::Work,
+    record: &'a AttemptRecord,
+    observed: &'a Mutex<Observation>,
+    deadline: Instant,
+}
+
+impl InputPolicy for EffectGate<'_> {
+    fn status_unavailable(&self) {
+        self.observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audit
+            .status_unavailable = true;
+    }
+
+    fn before_paste(&self, status: Option<ProgramStatus>) -> Result<InputEffect, SendError> {
+        let send = self.send;
+        let record = self.record;
+        if Instant::now() >= self.deadline {
+            return Err(deadline_error());
+        }
+        let blocked = status.filter(|status| status.state == "blocked");
+        if let Some(status) = &blocked {
+            const STATUS_AUDIT_BYTES: usize = 4096;
+            if !send.force() {
+                const STATUS_KIND_BYTES: usize = 128;
+                let kind = status
+                    .kind
+                    .as_deref()
+                    .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
+                let detail = match status.msg.as_deref() {
+                    Some(msg)
+                        if crate::core::frame::encode_json(&msg, STATUS_AUDIT_BYTES).is_ok() =>
+                    {
+                        msg
+                    }
+                    Some(_) => "waiting for the user; status detail exceeded its budget",
+                    None => "waiting for the user",
+                };
+                return Err(SendError {
+                    code: "agent_blocked".into(),
+                    message: format!(
+                        "{} is blocked ({}): {}; retry once the user has answered",
+                        send.target().key().address(),
+                        escape_metadata(kind.unwrap_or("unspecified")),
+                        escape_metadata(detail)
+                    ),
+                    context: Some(
+                        serde_json::json!({"target":send.target().key().address(),"kind":kind}),
+                    ),
+                });
+            }
+            let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
+            let audit = AttemptAudit {
+                status_override: bounded.then(|| status.clone()),
+                ..audit(self.observed)
+            };
+            if !bounded
+                || !audit.fits_forced_reply(
+                    &record.recovery,
+                    &record.persisted.runtime_session_id,
+                    &record.persisted.socket_namespace,
+                )
+            {
+                return Err(SendError {
+                    code: "reply_too_large".into(),
+                    message:
+                        "blocked status audit cannot fit the submission reply; nothing was typed"
+                            .into(),
+                    context: Some(
+                        serde_json::json!({"status_metadata_exceeded":true,"status_limit_bytes":STATUS_AUDIT_BYTES}),
+                    ),
+                });
+            }
+        }
+        let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        if Instant::now() >= self.deadline {
+            return Err(deadline_error());
+        }
+        observed.audit.status_override = blocked;
+        Ok(observed.effect.clone())
+    }
+}
+
+fn deadline_error() -> SendError {
+    SendError {
         code: "deadline_exceeded".into(),
         message: "attempt expired before input; nothing was typed".into(),
         context: None,
-    })
+    }
+}
+
+fn expired() -> FinalOutcome {
+    FinalOutcome::engine_refused(deadline_error())
 }
 
 fn busy() -> FinalOutcome {
@@ -432,7 +459,7 @@ fn unavailable_before_input() -> FinalOutcome {
 }
 fn interrupted(observed: &Mutex<Observation>, before_input: FinalOutcome) -> FinalOutcome {
     let observed = observed.lock().unwrap_or_else(|e| e.into_inner());
-    let outcome = if observed.effect_started {
+    let outcome = if observed.effect.has_written() {
         FinalOutcome::engine_unknown()
     } else {
         before_input
@@ -456,7 +483,7 @@ fn start_effect(
         return false;
     }
     observed.audit.status_override = status_override;
-    observed.effect_started = true;
+    observed.effect.mark_written();
     true
 }
 async fn catch_action<T>(action: impl Future<Output = T>) -> std::thread::Result<T> {

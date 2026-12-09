@@ -22,6 +22,13 @@ pub(super) enum Work {
 }
 
 impl Work {
+    pub(super) fn source(&self) -> Option<&crate::authority::VerifiedSender> {
+        match self {
+            Self::Local(send) | Self::Origin(send, _) => Some(&send.source),
+            Self::Destination(_) => None,
+        }
+    }
+
     pub(super) fn target(&self) -> &ResolvedTarget {
         match self {
             Self::Local(send) | Self::Origin(send, _) => &send.target,

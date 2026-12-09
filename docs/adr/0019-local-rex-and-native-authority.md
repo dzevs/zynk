@@ -1,8 +1,8 @@
-# ADR 0019: Local Rex Read Contract and Native Authority
+# ADR 0019: Local Rex Delivery and Native Authority
 
-Status: implementing M2 under V4-SPEC-V5 and msg_ce1a672c91e8caf0. Native
-read/proof slice; daemon dispatch, registrar lifecycle, delivery and user
-service acceptance remain subsequent M2 work.
+Status: implementing M2 under V4-SPEC-V5, msg_ce1a672c91e8caf0 and
+msg_431aaea2a471d8fc. Darwin caller dispatch, Codex hook custody and the
+user-service and ordinary-tab cohort still have their own M2 acceptance.
 
 Pin Rex CLI/server 1.0.1/API31 at fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0.
 Use its documented local CLI with no autostart, target selectors or arbitrary
@@ -32,8 +32,75 @@ Agent kind and owner come from `program_status`; only live owner-scoped
 report and Codex without the admitted SessionStart binding cannot send as an
 agent. No M0 argv reader was imported. The existing Codex hints constrain a
 proven session only. `ResolvedTarget` and `VerifiedSender` have no caller JSON
-producer. No input is implemented in this slice. The measured paste and Enter
-see separate API calls; real wrong-generation input must stop M2.
+producer. The captured caller and owner/root facts remain attached to the
+proof for pre-input revalidation; neither environment nor stored hints can
+substitute for current native facts.
+
+## Input generation fence
+
+At the exact Rex pin, ordinary clean exit retires the block. A kept-open or
+failed command may retain an addressable block with no live root and can
+acknowledge input. Undo holds the old process, or restores the dead block
+without spawning a child. A new root under a restored block ID occurs across
+server restart, where the old control connection is lost. This is not a
+guarantee for unmeasured versions.
+
+On startup and per effect connection, verify the pinned version and API.
+Use one `rex.control.v1` client on the reported primary local Unix listener.
+Do not reconnect, resume or resend. Await each dependent response.
+Validate instance, live root PID/birth and the target owner on this connection
+before paste, before Enter, and after the Enter press/release acknowledgements.
+An agent owner must still match the proven agent's native process. Missing
+authority cannot be repaired by force. The positive blocked policy and its
+force audit apply before paste; bracketed paste is handled by Rex.
+
+No paste bytes accepted means definite no input. Once paste bytes may have
+reached Rex, loss of certainty is unknown. If a check after paste fails before
+Enter, report that Enter was withheld and text may be left unsubmitted. An
+acknowledgement from a dead or changed block never establishes submission.
+Only a live, same-generation post-Enter check can mint the
+`rex.block.event+send-key` proof (migration 0009). It is input acceptance,
+not a receipt. An owner or dialog can change between a check and the next
+operation; this is the accepted section 45 race, not a root-generation bypass.
+
+## Native listener custody (section 12, G11)
+
+On Linux the kernel peer must be the execution UID. The connected path must
+equal the primary Unix listener reported by Rex. Require one listening stream
+inode for that exact path in the bounded `/proc/net/unix` read, held open in the
+authenticated server's bounded `/proc/PID/fd` scan. The kernel peer must be
+that same server process or its older native parent. This covers Rex's
+[documented socket activation](https://www.superlogical.com/rex/docs/linux/shared-server#starting-on-demand):
+Linux peer credentials reflect the process that listened, while the Rex
+child holds the same listener. No unit-name heuristic, systemd API or D-Bus
+call is part of authentication. Unreadable or ambiguous facts refuse before
+the WebSocket handshake. The Mac keeps the native server PID/birth/UID check.
+
+On the same physical connection, confirm the pinned server version, primary
+path, PID/instance and unchanged native peer/root facts before input. A
+different listener, missing FD or unrelated peer is not a usable connection.
+Authority: msg_81073071a2ad36fc.
+
+G03/G06/G07/G10/G11 use the installed backend rather than a new transport.
+Per msg_19af2bc313b99b13, the RFC6455 client is `tokio-tungstenite` 0.30.0,
+default features off, `handshake` only. There is no dialer, TLS, WebSocket
+extension, credential or route override. Frames/messages and the write
+buffer are bounded. Added lock nodes: `tungstenite` 0.30.0,
+`data-encoding` 2.11.1 and `const-oid` 0.10.3, besides the pinned Tokio
+binding itself. `futures-util` 0.3.34 was already in the closure. A fresh
+RustSec pin and both target license/source graphs are required with this
+change; the bundled SQLite node remains `libsqlite3-sys` 0.39.1.
+
+## Offline store startup
+
+A pinned and authenticated Rex may bind a new store. If Rex is unavailable or
+unsupported, only an existing native v4 store for the configured stable zynk
+instance can start, under the same namespace and writer leases. Use the host
+already bound in the store, never a configured guess or a different live host.
+Explicit history works while degraded. `status` is running and non-ready
+with exit 1 and no fabricated live Rex instance. Caller-bound effects,
+`whoami` and the implicit inbox require live proof. Offline startup is not
+foreign-store administration and does not relocate or create a database.
 
 Before M2 integration acceptance, verify the actual Codex skill path on both
 installed versions, and run `hooks/list` only from an explicitly requested
