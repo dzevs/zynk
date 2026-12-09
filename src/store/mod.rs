@@ -1,0 +1,358 @@
+pub mod db;
+mod lease;
+
+use std::path::Path;
+
+use db::DbError;
+use sqlx::SqliteConnection;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreIdentity {
+    pub backend_host_id: String,
+    pub zynk_instance_id: String,
+}
+
+pub struct Store {
+    pub(crate) connection: SqliteConnection,
+    _lease: lease::WriterLease,
+}
+
+impl Store {
+    pub async fn close(self) -> Result<(), DbError> {
+        use sqlx::Connection;
+        self.connection.close().await?;
+        Ok(())
+    }
+    pub async fn open(path: &Path, identity: &StoreIdentity) -> Result<Self, DbError> {
+        let lease = lease::WriterLease::acquire(path)?;
+        let connection = db::open_migrated_at_without_recovery(lease.path(), identity).await?;
+        Ok(Self {
+            connection,
+            _lease: lease,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::{Connection, Executor};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn identity() -> StoreIdentity {
+        StoreIdentity {
+            backend_host_id: "test-host".into(),
+            zynk_instance_id: "test-zynk-instance".into(),
+        }
+    }
+
+    async fn bare(path: &Path) -> SqliteConnection {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        SqliteConnection::connect_with(&options).await.unwrap()
+    }
+
+    async fn bootstrap(path: &Path, id: &StoreIdentity) {
+        let mut connection = bare(path).await;
+        let mut tx = connection.begin().await.unwrap();
+        sqlx::raw_sql(include_str!("bootstrap.sql"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO v4_store_identity VALUES (1,'zynk-message-v4',4,?,?, '2026-12-09T00:00:00Z')")
+            .bind(&id.backend_host_id)
+            .bind(&id.zynk_instance_id)
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        connection.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_store_is_marked_before_baseline_and_has_reviewed_v4_tables() {
+        let temp = private_temp();
+        let mut store = Store::open(&temp.path().join("messages.db"), &identity())
+            .await
+            .unwrap();
+        let app: i64 = sqlx::query_scalar("PRAGMA application_id")
+            .fetch_one(&mut store.connection)
+            .await
+            .unwrap();
+        assert_eq!(app, 0x5a594e34, "new v4 DB must never look like v3");
+        for table in [
+            "v4_store_identity",
+            "v4_recovery_epochs",
+            "v4_endpoint_anchors",
+            "v4_attempts",
+        ] {
+            let present: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",
+            )
+            .bind(table)
+            .fetch_one(&mut store.connection)
+            .await
+            .unwrap();
+            assert_eq!(present, 1, "missing reviewed table {table}");
+        }
+        for (pragma, expected) in [
+            ("journal_mode", "wal"),
+            ("synchronous", "1"),
+            ("foreign_keys", "1"),
+        ] {
+            let value = sqlx::query(&format!("PRAGMA {pragma}"))
+                .fetch_one(&mut store.connection)
+                .await
+                .unwrap();
+            use sqlx::Row;
+            let actual = value
+                .try_get::<String, _>(0)
+                .unwrap_or_else(|_| value.get::<i64, _>(0).to_string());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_database_is_foreign_and_its_bytes_do_not_change() {
+        let temp = private_temp();
+        let path = temp.path().join("v3.db");
+        let mut connection = bare(&path).await;
+        use sqlx::migrate::Migrate;
+        connection.ensure_migrations_table().await.unwrap();
+        for migration in sqlx::migrate!("migrations/zynk")
+            .iter()
+            .filter(|m| m.version <= 5)
+        {
+            connection.apply(migration).await.unwrap();
+        }
+        connection.close().await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = Store::open(&path, &identity()).await;
+        assert!(
+            matches!(
+                result,
+                Err(DbError {
+                    code: "db_foreign_conflict",
+                    ..
+                })
+            ),
+            "v3 must be refused, not migrated"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn arbitrary_foreign_schema_is_never_modified() {
+        let temp = private_temp();
+        let path = temp.path().join("foreign.db");
+        let mut connection = bare(&path).await;
+        connection
+            .execute("CREATE TABLE unrelated (value TEXT)")
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(Store::open(&path, &identity()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn crash_after_canonical_bootstrap_can_resume_but_never_look_like_v3() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        bootstrap(&path, &identity()).await;
+        let mut store = Store::open(&path, &identity())
+            .await
+            .expect("the committed canonical v4 bootstrap must resume");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(&mut store.connection)
+            .await
+            .unwrap();
+        assert_eq!(count, 6);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_with_an_extra_object_is_not_a_resumable_prefix() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        bootstrap(&path, &identity()).await;
+        let mut connection = bare(&path).await;
+        connection
+            .execute("CREATE VIEW unexpected AS SELECT 1")
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(Store::open(&path, &identity()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn second_writer_is_refused_for_the_whole_first_writer_lifetime() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        let first = Store::open(&path, &identity()).await.unwrap();
+        let second = Store::open(&path, &identity()).await;
+        assert!(
+            matches!(
+                second,
+                Err(DbError {
+                    code: "db_writer_busy",
+                    ..
+                })
+            ),
+            "only one admitted writer may own this DB"
+        );
+        drop(first);
+        assert!(Store::open(&path, &identity()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_store_cannot_be_rebound_to_another_zynk_instance() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        drop(Store::open(&path, &identity()).await.unwrap());
+        let other = StoreIdentity {
+            zynk_instance_id: "other".into(),
+            ..identity()
+        };
+        assert!(matches!(
+            Store::open(&path, &other).await,
+            Err(DbError {
+                code: "db_identity_mismatch",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn every_committed_prefix_resumes_with_unchanged_baseline_checksums() {
+        use sha2::{Digest, Sha256};
+        use sqlx::migrate::Migrate;
+        let expected = [
+            "4b5dae90de914023ebef06d0225880d5f72180191d2a01b6ea37566db48eea07",
+            "abceb9f4dff981aa5f478a27f5c04be07edd3babbffe82ab12f7530d4b501c7a",
+            "b2f00d7d74697f82cf2281539c54c7cec301a75d98206b48d1301f6355ee452b",
+            "c96f55d721bf24bae4698ee80829e33cba80409dd607317c611dbe3778bf57ab",
+            "68c336a321fd783b8be1a661cfc45fe23441a4b563e92c0dfa8b7cba41a68baa",
+        ];
+        for (migration, expected) in sqlx::migrate!("migrations/zynk").iter().zip(expected) {
+            assert_eq!(
+                format!("{:x}", Sha256::digest(migration.sql.as_bytes())),
+                expected
+            );
+        }
+        for prefix in 0..=6 {
+            let temp = private_temp();
+            let path = temp.path().join("messages.db");
+            bootstrap(&path, &identity()).await;
+            let mut connection = bare(&path).await;
+            connection.ensure_migrations_table().await.unwrap();
+            for migration in sqlx::migrate!("migrations/zynk").iter().take(prefix) {
+                connection.apply(migration).await.unwrap();
+            }
+            connection.close().await.unwrap();
+            let state = db::classify_db_at_with_state(&path).await.unwrap();
+            assert_eq!(state.0, db::DbClassification::Native, "prefix {prefix}");
+            assert_eq!(
+                state.1,
+                if prefix == 6 {
+                    db::MigrationState::Current
+                } else {
+                    db::MigrationState::Pending
+                }
+            );
+            let mut store = Store::open(&path, &identity()).await.unwrap();
+            let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+                .fetch_one(&mut store.connection)
+                .await
+                .unwrap();
+            assert_eq!(versions, 6);
+            store.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_checksum_or_marker_refuses_without_repair() {
+        for mutation in [
+            "UPDATE _sqlx_migrations SET checksum=X'00' WHERE version=1",
+            "PRAGMA application_id=0",
+            "UPDATE v4_store_identity SET format_version=3",
+        ] {
+            let temp = private_temp();
+            let path = temp.path().join("messages.db");
+            Store::open(&path, &identity())
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            let mut connection = bare(&path).await;
+            connection
+                .execute("PRAGMA ignore_check_constraints=ON")
+                .await
+                .unwrap();
+            connection.execute(mutation).await.unwrap();
+            connection.close().await.unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(Store::open(&path, &identity()).await.is_err(), "{mutation}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_open_never_migrates_or_creates_events() {
+        let temp = private_temp();
+        let path = temp.path().join("messages.db");
+        bootstrap(&path, &identity()).await;
+        let before = std::fs::read(&path).unwrap();
+        assert!(db::open_query_readonly_at(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        Store::open(&path, &identity())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let mut reader = db::open_query_readonly_at(&path).await.unwrap();
+        assert!(reader
+            .execute("INSERT INTO v4_recovery_epochs VALUES ('fake','now',0,NULL)")
+            .await
+            .is_err());
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_events")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        reader.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn linked_database_or_lease_is_refused_without_following_it() {
+        use std::os::unix::fs::symlink;
+        for suffix in ["", ".writer-lock", "-wal", "-journal", "-shm"] {
+            let temp = private_temp();
+            let path = temp.path().join("messages.db");
+            let victim = temp.path().join("unrelated");
+            std::fs::write(&victim, b"do not change these bytes").unwrap();
+            symlink(&victim, temp.path().join(format!("messages.db{suffix}"))).unwrap();
+            assert!(Store::open(&path, &identity()).await.is_err(), "{suffix}");
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"do not change these bytes"
+            );
+            assert!(
+                std::fs::symlink_metadata(temp.path().join(format!("messages.db{suffix}")))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+}
