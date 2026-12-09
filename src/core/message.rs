@@ -2,9 +2,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SendCommand {
+    #[serde(rename = "zynk send")]
     ZynkSend,
+    #[serde(rename = "zynk reply")]
     ZynkReply,
 }
 

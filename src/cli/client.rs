@@ -1,0 +1,175 @@
+use super::execution::Locations;
+use crate::{
+    core::{
+        config::Config,
+        frame::{encode_json, read_frame_async, write_frame_async, FrameError},
+        protocol::{Method, Request, Response, MAJOR, PROTOCOL},
+        request_id::RequestId,
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
+    },
+    store::db::DbError,
+};
+use std::time::Duration;
+
+const CALL_LIMIT: Duration = Duration::from_secs(35);
+
+pub(super) fn call(
+    method: &mut Method,
+    config: &Config,
+    locations: &Locations,
+) -> Result<serde_json::Value, DbError> {
+    let path = locations
+        .socket
+        .as_ref()
+        .map_err(|message| DbError::new("config_invalid", message))?;
+    let capacity = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() || path.as_os_str().as_bytes().len() >= capacity {
+        return Err(DbError::new(
+            "config_invalid",
+            "ZYNK_V4_SOCKET must be an absolute Unix socket path within the platform length limit",
+        ));
+    }
+    let namespace = path
+        .to_str()
+        .ok_or_else(|| DbError::new("config_invalid", "v4 socket namespace must be UTF-8"))?;
+    let request = |method| Request {
+        protocol: PROTOCOL.into(),
+        major: MAJOR,
+        instance: config.instance.clone(),
+        namespace: namespace.into(),
+        method,
+    };
+    if let Method::Submit(params) = method {
+        params.hints = crate::authority::CallerHints::capture()
+            .map_err(|error| DbError::new("caller_identity_conflict", error.message))?;
+    }
+    let mut preflight = method.clone();
+    if let Method::Submit(params) = &mut preflight {
+        if params.request_id.is_none() {
+            params.request_id = Some(format!("req4.{}.{}", "0".repeat(64), "0".repeat(32)));
+        }
+    }
+    encode_json(&request(preflight), MAX_REQUEST_BYTES).map_err(frame_error)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| DbError::new("local_zynk_unavailable", e.to_string()))?;
+    let mut dispatched = false;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(CALL_LIMIT, async {
+            let mut socket = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                DbError::new(
+                    "local_zynk_unavailable",
+                    format!("connect {}: {e}; no daemon was autostarted", path.display()),
+                )
+            })?;
+            let hello = exchange(&mut socket, &request(Method::Hello)).await?;
+            if hello["result"] != "ok" {
+                return Err(DbError::new("protocol_mismatch", "v4 handshake refused"));
+            }
+            if matches!(method,Method::Submit(params) if params.request_id.is_none()) {
+                let issued = exchange(&mut socket, &request(Method::IssueId)).await?;
+                let id = issued["request_id"].as_str().ok_or_else(|| {
+                    DbError::new("invalid_response", "daemon did not issue a request ID")
+                })?;
+                let parsed =
+                    RequestId::parse(id).map_err(|e| DbError::new("invalid_response", e))?;
+                if issued["request_epoch"] != parsed.epoch_hex() {
+                    return Err(DbError::new(
+                        "invalid_response",
+                        "issued ID and epoch disagree",
+                    ));
+                }
+                if let Method::Submit(params) = method {
+                    params.request_id = Some(id.into());
+                }
+            }
+            let encoded =
+                encode_json(&request(method.clone()), MAX_REQUEST_BYTES).map_err(frame_error)?;
+            dispatched = matches!(method, Method::Submit(_));
+            write_frame_async(&mut socket, &encoded, MAX_REQUEST_BYTES)
+                .await
+                .map_err(frame_error)?;
+            let value = read_response(&mut socket, &request(method.clone())).await?;
+            if !matches!(method, Method::Reconcile { .. }) && value["command"] != method.command() {
+                return Err(DbError::new(
+                    "invalid_response",
+                    "daemon replied for a different command",
+                ));
+            }
+            Ok(value)
+        })
+        .await
+        .map_err(|_| {
+            DbError::new(
+                "local_zynk_unavailable",
+                "v4 call deadline exceeded; no automatic retry occurs",
+            )
+        })?
+    });
+    runtime.shutdown_timeout(TARGET_SLOT_LIMIT);
+    result.map_err(|error| {
+        if dispatched {
+            DbError::new(
+                "delivery_unknown",
+                format!(
+                    "{}; reconcile the original request ID; no input was retried",
+                    error.message
+                ),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+async fn exchange(
+    socket: &mut tokio::net::UnixStream,
+    request: &Request,
+) -> Result<serde_json::Value, DbError> {
+    let bytes = encode_json(request, MAX_REQUEST_BYTES).map_err(frame_error)?;
+    write_frame_async(socket, &bytes, MAX_REQUEST_BYTES)
+        .await
+        .map_err(frame_error)?;
+    read_response(socket, request).await
+}
+async fn read_response(
+    socket: &mut tokio::net::UnixStream,
+    request: &Request,
+) -> Result<serde_json::Value, DbError> {
+    let bytes = read_frame_async(socket, MAX_REPLY_BYTES)
+        .await
+        .map_err(|error| match error {
+            FrameError::TooLarge { .. } => DbError::new("reply_too_large", error.to_string()),
+            error => frame_error(error),
+        })?;
+    let response: Response = serde_json::from_slice(&bytes)
+        .map_err(|e| DbError::new("invalid_response", e.to_string()))?;
+    if response.protocol != PROTOCOL
+        || response.major != MAJOR
+        || response.instance != request.instance
+        || response.namespace != request.namespace
+    {
+        return Err(DbError::new(
+            "protocol_mismatch",
+            "wrong v4 protocol, instance or namespace; no method was authorized by this handshake",
+        ));
+    }
+    if !matches!(response.data["result"].as_str(), Some("ok" | "failed")) {
+        return Err(DbError::new(
+            "invalid_response",
+            "response has no complete F4 result",
+        ));
+    }
+    Ok(response.data)
+}
+fn frame_error(error: FrameError) -> DbError {
+    let code = match error {
+        FrameError::TooLarge { .. } => "request_too_large",
+        FrameError::ProtocolMismatch => "protocol_mismatch",
+        _ => "local_zynk_unavailable",
+    };
+    DbError::new(code, error.to_string())
+}

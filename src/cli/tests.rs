@@ -1,0 +1,234 @@
+use super::*;
+use crate::{
+    core::{message::SendCommand, request_id::Epoch},
+    store::retrieval::QueryMode,
+};
+fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| (*v).into()).collect()
+}
+
+#[test]
+fn cli_static_help_version_config_and_completion_have_no_runtime_dependency() {
+    for (input, expected) in [
+        (vec![], "help"),
+        (vec!["--help"], "help"),
+        (vec!["--version"], "version"),
+        (vec!["--default-config"], "default_config"),
+        (vec!["config", "check"], "config_check"),
+        (vec!["completion", "zsh"], "completion"),
+        (vec!["completions", "bash"], "completion"),
+    ] {
+        let value = serde_json::to_value(parse(&args(&input)).unwrap()).unwrap();
+        assert_eq!(value["action"], expected);
+    }
+}
+
+#[test]
+fn cli_query_modes_keep_legacy_filters_and_exact_is_not_ignored_by_vector() {
+    for mode in ["auto", "fts", "vector", "hybrid"] {
+        let action = parse(&args(&[
+            "query", "alpha", "beta", "--mode", mode, "--json", "--trace", "T", "--agent", "pi",
+            "--limit", "7",
+        ]))
+        .unwrap();
+        let Action::Rpc {
+            method:
+                Method::Query {
+                    text,
+                    filters,
+                    mode: actual,
+                },
+            json,
+        } = action
+        else {
+            panic!("query")
+        };
+        assert_eq!(text, "alpha beta");
+        assert!(json);
+        assert_eq!(filters.trace_id.as_deref(), Some("T"));
+        assert_eq!(filters.agent.as_deref(), Some("pi"));
+        assert_eq!(filters.limit, 7);
+        assert_eq!(serde_json::to_value(actual).unwrap(), mode);
+        let exact = parse(&args(&["query", "alpha", "--mode", mode, "--exact"]));
+        if mode == "vector" {
+            assert!(exact.is_err());
+        } else {
+            assert!(exact.is_ok());
+        }
+    }
+    for prefix in [vec!["query", "alpha"], vec!["zynk", "query", "alpha"]] {
+        assert!(matches!(
+            parse(&args(&prefix)).unwrap(),
+            Action::Rpc {
+                method: Method::Query {
+                    mode: QueryMode::Auto,
+                    ..
+                },
+                json: false
+            }
+        ));
+    }
+}
+
+#[test]
+fn cli_send_keeps_leading_options_and_literal_body_barrier_with_issued_ids() {
+    let id = Epoch::random().unwrap().issue().unwrap();
+    for (verb, command) in [
+        ("send", SendCommand::ZynkSend),
+        ("reply", SendCommand::ZynkReply),
+    ] {
+        let action = parse(&args(&[
+            verb,
+            "host/rex/block",
+            "--trace",
+            "inherit",
+            "--request-id",
+            id.as_str(),
+            "--type",
+            "request-review",
+            "--force",
+            "--",
+            "literal",
+            "--help",
+            "--force",
+        ]))
+        .unwrap();
+        let Action::Rpc {
+            method: Method::Submit(params),
+            json,
+        } = action
+        else {
+            panic!("submit")
+        };
+        assert!(json);
+        assert_eq!(params.command, command);
+        assert!(params.force);
+        assert_eq!(params.body, "literal --help --force");
+        assert_eq!(params.message_type.as_deref(), Some("request-review"));
+        assert_eq!(params.request_id.as_deref(), Some(id.as_str()));
+        assert!(matches!(
+            parse(&args(&[verb, "--retry-request", id.as_str()])).unwrap(),
+            Action::Rpc {
+                method: Method::Reconcile { .. },
+                ..
+            }
+        ));
+        assert!(parse(&args(&[
+            verb,
+            "host/rex/block",
+            "--request-id",
+            "raw-literal",
+            "body"
+        ]))
+        .is_err());
+    }
+}
+
+#[test]
+fn cli_status_and_server_lifecycle_are_distinct_and_backfill_is_explicit() {
+    for json in [false, true] {
+        let input = if json {
+            vec!["status", "--json"]
+        } else {
+            vec!["status"]
+        };
+        assert!(
+            matches!(parse(&args(&input)).unwrap(), Action::Rpc { method: Method::Status, json: value } if value == json)
+        );
+    }
+    assert!(
+        matches!(parse(&args(&["server","run","--instance","work"])).unwrap(), Action::ServerRun { instance: Some(value) } if value == "work")
+    );
+    assert!(matches!(
+        parse(&args(&["server", "stop"])).unwrap(),
+        Action::Rpc {
+            method: Method::Stop,
+            ..
+        }
+    ));
+    assert!(parse(&args(&["server", "status"])).is_err());
+    assert!(matches!(
+        parse(&args(&["db", "backfill-embeddings", "--json"])).unwrap(),
+        Action::Rpc {
+            method: Method::Backfill,
+            json: true
+        }
+    ));
+}
+
+#[test]
+fn legacy_pane_send_text_is_explicitly_unsupported() {
+    assert!(parse(&args(&["pane", "send-text", "w1:p1", "hello"])).is_err());
+    for command in [
+        "workspace",
+        "worktree",
+        "tab",
+        "session",
+        "agent",
+        "wait",
+        "update",
+        "channel",
+        "message-received",
+    ] {
+        assert!(parse(&args(&[command])).is_err(), "{command}");
+    }
+    assert!(parse(&args(&["--remote", "macmini"])).is_err());
+}
+
+#[test]
+fn cli_read_grammar_and_malformed_filters_never_turn_into_other_commands() {
+    for input in [
+        vec!["thread", "msg_A", "--json"],
+        vec!["inbox", "--agent", "pi", "--limit", "2"],
+        vec!["trace", "T"],
+        vec!["whoami"],
+        vec!["who", "--json"],
+        vec!["request-id"],
+        vec!["db", "status"],
+    ] {
+        assert!(matches!(parse(&args(&input)).unwrap(), Action::Rpc { .. }));
+    }
+    for input in [
+        vec!["query", "alpha", "--mode", "random"],
+        vec!["query", "alpha", "--since", "yesterday"],
+        vec!["query", "alpha", "--limit", "-1"],
+        vec!["inbox", "--verified"],
+        vec!["send"],
+        vec!["reply", "--retry-request", "literal"],
+    ] {
+        assert!(parse(&args(&input)).is_err(), "{input:?}");
+    }
+}
+
+#[test]
+fn cli_retry_flag_with_a_target_never_turns_into_a_fresh_message_body() {
+    let id = Epoch::random().unwrap().issue().unwrap();
+    for verb in ["send", "reply"] {
+        assert!(
+            parse(&args(&[
+                verb,
+                "host/rex/block",
+                "--retry-request",
+                id.as_str()
+            ]))
+            .is_err(),
+            "reconciliation must not be interpreted as a new body and issued a fresh request ID"
+        );
+        let action = parse(&args(&[
+            verb,
+            "host/rex/block",
+            "--",
+            "--retry-request",
+            id.as_str(),
+        ]))
+        .unwrap();
+        let Action::Rpc {
+            method: Method::Submit(params),
+            ..
+        } = action
+        else {
+            panic!("literal body")
+        };
+        assert_eq!(params.body, format!("--retry-request {}", id.as_str()));
+    }
+}

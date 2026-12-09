@@ -1,0 +1,30 @@
+use crate::core::protocol::Method;
+mod client;
+pub mod execution;
+mod grammar;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Help,
+    Version,
+    DefaultConfig,
+    ConfigCheck,
+    Completion { shell: String },
+    ServerRun { instance: Option<String> },
+    Rpc { method: Method, json: bool },
+}
+
+#[derive(Debug)]
+pub enum UsageError {
+    Syntax(String),
+    QueryFilter(String),
+    QueryEmpty(String),
+}
+
+pub fn parse(args: &[String]) -> Result<Action, UsageError> {
+    grammar::parse(args)
+}
+
+#[cfg(test)]
+mod tests;

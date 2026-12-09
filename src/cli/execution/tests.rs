@@ -1,0 +1,192 @@
+use super::*;
+
+#[test]
+fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discovery() {
+    let strings = |args: &[&str]| args.iter().map(|s| (*s).into()).collect::<Vec<String>>();
+    let output = run(&strings(&["--default-config"]));
+    assert_eq!(output.code, 0);
+    let config = Config::parse(&output.stdout).expect("entrypoint prints the actual config");
+    assert_eq!(config.instance, "default");
+    assert_eq!(
+        config.retrieval.embedding,
+        crate::core::embedding::EmbeddingProvider::Off
+    );
+    let removed = run(&strings(&["pane", "list"]));
+    assert_eq!(removed.code, 2);
+    assert!(removed.stderr.contains("Usage:"));
+    assert!(removed.stdout.is_empty());
+}
+use std::os::unix::fs::PermissionsExt;
+fn args(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| (*v).into()).collect()
+}
+fn fixture() -> (tempfile::TempDir, Locations) {
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let locations = Locations {
+        config: temp.path().join("config.toml"),
+        state: temp.path().join("state"),
+        socket: Ok(temp.path().join("api.sock")),
+    };
+    (temp, locations)
+}
+fn assert_no_runtime(locations: &Locations) {
+    assert!(!locations.state.exists());
+    assert!(!locations.socket.as_ref().unwrap().exists());
+}
+
+#[test]
+fn cli_execution_config_goldens_reject_future_backends_and_test_only_providers() {
+    let (_temp, locations) = fixture();
+    for name in ["herdr-core", "orca", "t3-code", "fake"] {
+        std::fs::write(&locations.config, format!("[backend]\nname={name:?}\n")).unwrap();
+        let output = run_with(&args(&["config", "check"]), &locations);
+        assert_eq!(output.code, 1);
+        let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(json["result"], "failed");
+        assert_eq!(json["command"], "zynk config check");
+        assert_eq!(json["code"], "config_invalid");
+        assert!(json["message"].is_string());
+        assert_no_runtime(&locations);
+    }
+    std::fs::write(&locations.config, "[retrieval]\nembedding='fake'\n").unwrap();
+    assert_eq!(run_with(&args(&["config", "check"]), &locations).code, 1);
+    std::fs::write(&locations.config, "[backend]\nname='rex'\n").unwrap();
+    let output = run_with(&args(&["config", "check"]), &locations);
+    assert_eq!(output.code, 0);
+    let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(json["result"], "ok");
+    assert_no_runtime(&locations);
+}
+
+#[test]
+fn cli_execution_default_print_and_help_ignore_broken_config_without_autostart() {
+    let (_temp, locations) = fixture();
+    std::fs::write(&locations.config, "broken {{ config").unwrap();
+    let output = run_with(&args(&["--default-config"]), &locations);
+    assert_eq!(output.code, 0);
+    let config = crate::core::config::Config::parse(&output.stdout).unwrap();
+    let json = serde_json::to_value(config).unwrap();
+    assert_eq!(json["instance"], "default");
+    assert_eq!(json["header"]["style"], "full");
+    assert_eq!(json["retrieval"]["embedding"], "off");
+    assert_eq!(json["backend"]["name"], "rex");
+    assert!(json["header"].get("verbose").is_none());
+    assert!(json["header"].get("max_width").is_none());
+    for input in [
+        vec![],
+        vec!["--help"],
+        vec!["--version"],
+        vec!["completion", "bash"],
+    ] {
+        assert_eq!(run_with(&args(&input), &locations).code, 0);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&locations.config).unwrap(),
+        "broken {{ config"
+    );
+    assert_no_runtime(&locations);
+}
+
+#[test]
+fn cli_execution_absent_status_reports_clearly_in_human_and_json_without_starting() {
+    let (_temp, locations) = fixture();
+    for json in [false, true] {
+        let input = if json {
+            vec!["status", "--json"]
+        } else {
+            vec!["status"]
+        };
+        let output = run_with(&args(&input), &locations);
+        assert_eq!(output.code, 1);
+        if json {
+            let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+            assert_eq!(json["result"], "failed");
+            assert_eq!(json["command"], "zynk status");
+            assert_eq!(json["code"], "local_zynk_unavailable");
+            assert_eq!(json["running"], false);
+            assert_eq!(json["instance"], "default");
+            assert_eq!(
+                json["socket_namespace"],
+                locations.socket.as_ref().unwrap().to_str().unwrap()
+            );
+        } else {
+            assert!(output.stdout.contains("not running"));
+        }
+        assert_no_runtime(&locations);
+    }
+    assert!(!locations.config.exists());
+}
+
+#[test]
+fn cli_execution_absent_send_and_reply_have_one_complete_f4_without_delivery_fields() {
+    let (_temp, locations) = fixture();
+    for command in ["send", "reply"] {
+        let output = run_with(
+            &args(&[command, "host/rex/block", "--", "body"]),
+            &locations,
+        );
+        assert_eq!(output.code, 1);
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout.lines().count(), 1);
+        let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(json["result"], "failed");
+        assert_eq!(json["command"], format!("zynk {command}"));
+        assert_eq!(json["error"]["code"], "local_zynk_unavailable");
+        for field in ["delivery_status", "proof", "submitted_at"] {
+            assert!(json.get(field).is_none());
+        }
+        assert_no_runtime(&locations);
+    }
+}
+
+#[test]
+fn cli_execution_instance_mismatch_and_malformed_usage_refuse_before_binding() {
+    let (_temp, locations) = fixture();
+    std::fs::write(&locations.config, "instance='one'\n").unwrap();
+    let output = run_with(&args(&["server", "run", "--instance", "two"]), &locations);
+    assert_eq!(output.code, 1);
+    let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(json["code"], "instance_mismatch");
+    let output = run_with(
+        &args(&["query", "alpha", "--exact", "--mode", "vector"]),
+        &locations,
+    );
+    assert_eq!(output.code, 2);
+    assert!(output.stderr.contains("Usage:"));
+    assert_no_runtime(&locations);
+}
+
+#[test]
+fn cli_execution_legacy_query_errors_keep_the_read_f4_instead_of_stderr_only_usage() {
+    let (_temp, locations) = fixture();
+    std::fs::write(&locations.config, "broken config").unwrap();
+    for (input, code) in [
+        (
+            vec!["query", "alpha", "--since", "yesterday", "--json"],
+            "invalid_filter",
+        ),
+        (
+            vec!["query", "alpha", "--unknown", "--json"],
+            "invalid_filter",
+        ),
+        (vec!["query", "--json"], "invalid_query"),
+    ] {
+        let output = run_with(&args(&input), &locations);
+        assert_eq!(
+            output.code, 1,
+            "legacy query filter errors are read F4, not bare usage"
+        );
+        assert!(output.stderr.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(value["result"], "failed");
+        assert_eq!(value["command"], "zynk query");
+        assert_eq!(value["code"], code);
+        assert!(value["context"].is_object());
+        assert!(value["next"].is_string());
+        assert!(value.get("results").is_none());
+        assert_no_runtime(&locations);
+    }
+}

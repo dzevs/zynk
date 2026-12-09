@@ -80,7 +80,7 @@ async fn query_with_model(
             "vector",
             serde_json::json!({"ready":vector.pending_jobs==0,"pending_jobs":vector.pending_jobs,"model_id":vector.model_id}),
         );
-        response.provider = Some(model.provider_name());
+        response.provider = Some(model.provider_name().into());
         response.next = "vector-only results; scores are cosine distances (lower is closer)".into();
         return response;
     }
@@ -109,7 +109,7 @@ async fn query_with_model(
         ),
     };
     let mut response = QueryResponse::ok(text, &filters, hits, ranking, vector_index);
-    response.provider = Some(model.provider_name());
+    response.provider = Some(model.provider_name().into());
     response.next = if ranking == "rrf" {
         "hybrid results fused from lexical and vector ranks"
     } else {
@@ -120,7 +120,8 @@ async fn query_with_model(
 }
 
 /// Filters that prefilter the candidate set BEFORE ranking (plan §8).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct QueryFilters {
     pub workspace: Option<String>,
     pub conversation: Option<String>,
@@ -140,7 +141,7 @@ pub struct QueryFilters {
 const MAX_LIMIT: usize = 200;
 
 /// One ranked result row (provenance per plan §7).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueryHit {
     pub message_id: String,
     pub conversation_id: String,
@@ -174,7 +175,7 @@ pub struct QueryHit {
     pub delivery_status: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QueryStatus {
     Ok,
@@ -183,21 +184,21 @@ pub enum QueryStatus {
 
 /// The F4-enveloped `zynk query` response (matches the `SendOutcome` contract:
 /// leads with `result` + `command`; failures carry `code`/`message`/`context`).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<&'static str>,
+    pub provider: Option<String>,
     pub result: QueryStatus,
-    pub command: &'static str,
+    pub command: String,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub response_type: Option<&'static str>,
+    pub response_type: Option<String>,
     // success payload (omitted on failure):
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filters: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ranking: Option<&'static str>,
+    pub ranking: Option<String>,
     /// Hybrid-retrieval vector-index health, present on success (omitted on failure):
     /// `{ "ready": bool, "pending_jobs": i64, "model_id": <string|null> }`. `ready`
     /// is honest — `false` when the vector path degraded or jobs are still landing.
@@ -397,11 +398,11 @@ impl QueryResponse {
         QueryResponse {
             provider: None,
             result: QueryStatus::Ok,
-            command: COMMAND,
-            response_type: Some(RESPONSE_TYPE),
+            command: COMMAND.into(),
+            response_type: Some(RESPONSE_TYPE.into()),
             query: Some(query.to_string()),
             filters: Some(filters.as_json()),
-            ranking: Some(ranking),
+            ranking: Some(ranking.into()),
             vector_index: Some(vector_index),
             count: Some(count),
             results: Some(hits),
@@ -421,7 +422,7 @@ impl QueryResponse {
         QueryResponse {
             provider: None,
             result: QueryStatus::Failed,
-            command: COMMAND,
+            command: COMMAND.into(),
             response_type: None,
             query: None,
             filters: None,

@@ -174,7 +174,7 @@ pub(crate) async fn backfill(
     // Preserve monotonically increasing attempts so an old result never owns a
     // later explicit retry. Pending permits one new claim even beyond the cap.
     let requeued = sqlx::query("UPDATE embedding_jobs SET status='pending',started_at=NULL,finished_at=NULL,last_error=NULL WHERE id IN (SELECT id FROM embedding_jobs WHERE model_id=? AND status='failed' ORDER BY enqueued_at,id LIMIT ?)")
-        .bind(&batch.model_id).bind(MODEL_BATCH_LIMIT as i64).execute(&mut *tx).await?.rows_affected();
+        .bind(&batch.model_id).bind(MODEL_BATCH_LIMIT as i64 - queued as i64).execute(&mut *tx).await?.rows_affected();
     tx.commit().await?;
     Ok(BackfillCounts { queued, requeued })
 }

@@ -7,6 +7,7 @@ pub enum FrameError {
     ProtocolMismatch,
     TooLarge { size: usize, limit: usize },
     Io(io::Error),
+    Json(serde_json::Error),
 }
 
 impl std::fmt::Display for FrameError {
@@ -15,8 +16,54 @@ impl std::fmt::Display for FrameError {
             Self::ProtocolMismatch => f.write_str("not a zynk v4 frame"),
             Self::TooLarge { size, limit } => write!(f, "frame size {size} exceeds limit {limit}"),
             Self::Io(error) => write!(f, "frame I/O failed: {error}"),
+            Self::Json(error) => write!(f, "frame JSON failed: {error}"),
         }
     }
+}
+
+pub fn encode_json(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, FrameError> {
+    struct Capped {
+        bytes: Vec<u8>,
+        limit: usize,
+        exceeded: bool,
+    }
+    impl Write for Capped {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.bytes.len().saturating_add(bytes.len()) > self.limit {
+                self.exceeded = true;
+                return Err(io::Error::other("encoded JSON exceeds the frame limit"));
+            }
+            let needed = self.bytes.len() + bytes.len();
+            if needed > self.bytes.capacity() {
+                let capacity = needed
+                    .checked_next_power_of_two()
+                    .unwrap_or(self.limit)
+                    .min(self.limit);
+                self.bytes
+                    .try_reserve_exact(capacity - self.bytes.len())
+                    .map_err(io::Error::other)?;
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = Capped {
+        bytes: Vec::new(),
+        limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut output, value);
+    if output.exceeded {
+        return Err(FrameError::TooLarge {
+            size: limit.saturating_add(1),
+            limit,
+        });
+    }
+    result.map_err(FrameError::Json)?;
+    Ok(output.bytes)
 }
 impl std::error::Error for FrameError {}
 impl From<io::Error> for FrameError {
@@ -28,6 +75,13 @@ impl From<io::Error> for FrameError {
 pub fn read_frame(input: &mut impl Read, limit: usize) -> Result<Vec<u8>, FrameError> {
     let mut header = [0; 8];
     input.read_exact(&mut header)?;
+    let size = decode_header(header, limit)?;
+    let mut bytes = vec![0; size];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn decode_header(header: [u8; 8], limit: usize) -> Result<usize, FrameError> {
     if header[..4] != MAGIC {
         return Err(FrameError::ProtocolMismatch);
     }
@@ -35,9 +89,43 @@ pub fn read_frame(input: &mut impl Read, limit: usize) -> Result<Vec<u8>, FrameE
     if size > limit {
         return Err(FrameError::TooLarge { size, limit });
     }
+    Ok(size)
+}
+
+pub async fn read_frame_async(
+    input: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Vec<u8>, FrameError> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0; 8];
+    input.read_exact(&mut header).await?;
+    let size = decode_header(header, limit)?;
     let mut bytes = vec![0; size];
-    input.read_exact(&mut bytes)?;
+    input.read_exact(&mut bytes).await?;
     Ok(bytes)
+}
+
+pub async fn write_frame_async(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(), FrameError> {
+    use tokio::io::AsyncWriteExt;
+    if bytes.len() > limit {
+        return Err(FrameError::TooLarge {
+            size: bytes.len(),
+            limit,
+        });
+    }
+    let size = u32::try_from(bytes.len()).map_err(|_| FrameError::TooLarge {
+        size: bytes.len(),
+        limit: u32::MAX as usize,
+    })?;
+    output.write_all(&MAGIC).await?;
+    output.write_all(&size.to_be_bytes()).await?;
+    output.write_all(bytes).await?;
+    output.flush().await?;
+    Ok(())
 }
 
 pub fn write_frame(output: &mut impl Write, bytes: &[u8], limit: usize) -> Result<(), FrameError> {
@@ -129,5 +217,33 @@ mod tests {
             read_frame(&mut Cursor::new(b"ZYN4"), 8),
             Err(FrameError::Io(_))
         ));
+    }
+
+    #[test]
+    fn bounded_json_stops_before_building_an_oversized_payload_or_reply() {
+        use serde::ser::SerializeSeq;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Many(AtomicUsize);
+        impl serde::Serialize for Many {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(None)?;
+                for _ in 0..10000 {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    seq.serialize_element("text")?;
+                }
+                seq.end()
+            }
+        }
+        let value = Many(AtomicUsize::new(0));
+        assert!(matches!(
+            encode_json(&value, 1024),
+            Err(FrameError::TooLarge { limit: 1024, .. })
+        ));
+        assert!(
+            value.0.load(Ordering::SeqCst) < 1000,
+            "serialization must stop at the cap, not allocate the whole reply and check later"
+        );
+        let bytes = encode_json(&serde_json::json!({"text":"alpha"}), 16).unwrap();
+        assert_eq!(bytes, br#"{"text":"alpha"}"#);
     }
 }

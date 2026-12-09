@@ -308,3 +308,30 @@ async fn index_claim_respects_aggregate_bytes_before_fetching_all_bodies() {
     task.join().await.unwrap();
     drop(temp);
 }
+
+#[tokio::test]
+async fn index_backfill_combined_new_and_failed_rows_share_one_batch_bound() {
+    let (temp, writer, task) = fixture(EmbeddingModel::Off).await;
+    for n in 0..35 {
+        seed(&writer, &format!("body-{n}")).await;
+    }
+    drop(writer);
+    task.join().await.unwrap();
+    let (writer, task) = reopen(&temp, EmbeddingModel::Fake).await;
+    assert_eq!(writer.backfill_embeddings().await.unwrap().queued, 32);
+    let batch = writer.claim_embeddings().await.unwrap();
+    writer
+        .complete_embeddings(batch, Err("fixture failure".into()))
+        .await
+        .unwrap();
+    let counts = writer.backfill_embeddings().await.unwrap();
+    assert_eq!(counts.queued, 3);
+    assert_eq!(
+        counts.queued + counts.requeued,
+        32,
+        "new and failed rows share the same bounded writer batch"
+    );
+    assert_eq!(writer.backfill_embeddings().await.unwrap().requeued, 3);
+    drop(writer);
+    task.join().await.unwrap();
+}
