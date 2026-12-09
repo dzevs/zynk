@@ -30,3 +30,11 @@ M1 tests use fake proof/adapter contracts only (G13-G18), without native ingress
 reuse. M0 native G01/G02 primitives are selected by M2's manifest, not M1.
 M0 transient registrar/lifecycle authorizations were scoped measurement tools,
 not permission to install a product service. Preserve teardown/custody fences.
+
+M1's sealed VerifiedSender has no release constructor and is not Deserialize.
+The engine additionally checks complete live-session provenance and canonical
+endpoint metadata; it does not promote a missing-session agent to a non-agent.
+The only endpoint_verified send path is a separately proven non-agent value.
+This completeness policy is not a substitute for M2's kernel/owner producer or
+its pre-effect revalidation. Codex hints constrain the admitted session before
+message persistence/input; absent hints remain absent, never synthetic proof.

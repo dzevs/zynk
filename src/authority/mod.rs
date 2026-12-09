@@ -1,0 +1,169 @@
+pub(crate) mod hints;
+
+use crate::core::{endpoint::EndpointKey, message::Party};
+
+// Not Deserialize and no release constructor in M1. M2 supplies the real native
+// ingress implementation. Backend metadata alone cannot construct this value.
+#[derive(Clone, Debug)]
+pub struct VerifiedSender {
+    endpoint: EndpointKey,
+    party: Party,
+    identity: serde_json::Value,
+}
+
+impl VerifiedSender {
+    // Completeness/provenance policy only. Native owner/tree evidence comes
+    // from the sealed M2 producer and its pre-effect revalidation, not JSON.
+    pub(crate) fn validate_policy(&self) -> Result<(), crate::core::message::SendError> {
+        let fail = || {
+            crate::core::message::SendError {
+            code:"sender_identity_unverified".into(),
+            message:"agent sends require a current reported session under their proven owner; intent cannot become live proof or downgrade to a non-agent".into(),
+            context:None,
+        }
+        };
+        self.endpoint.validate().map_err(|_| fail())?;
+        let canonical = self.endpoint.anchor_id();
+        if self.party.terminal_id.as_deref() != Some(canonical.as_str())
+            || self.party.host.as_deref() != Some(self.endpoint.backend_host_id.as_str())
+            || self.party.backend.as_deref() != Some(self.endpoint.backend.as_str())
+            || self.party.endpoint.as_deref() != Some(self.endpoint.endpoint_id.as_str())
+            || self.party.generation.as_deref() != Some(self.endpoint.generation.as_str())
+        {
+            return Err(fail());
+        }
+        match self.party.agent.as_deref() {
+            None if self.party.identity_tier.as_deref() == Some("endpoint_verified")
+                && self.party.agent_session.is_none()
+                && self.party.session_provenance.is_none() =>
+            {
+                Ok(())
+            }
+            Some(agent) => {
+                let session = self.party.agent_session.as_ref().ok_or_else(fail)?;
+                if agent.is_empty()
+                    || self.party.session_provenance.as_deref() != Some("reported_live")
+                    || session.get("agent").and_then(|v| v.as_str()) != Some(agent)
+                {
+                    return Err(fail());
+                }
+                for name in ["source", "kind", "value"] {
+                    if !session
+                        .get(name)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|value| {
+                            !value.is_empty()
+                                && value.len() <= 4096
+                                && !value.chars().any(char::is_control)
+                        })
+                    {
+                        return Err(fail());
+                    }
+                }
+                let tier = if agent == "codex" {
+                    "hook_session_verified"
+                } else {
+                    "backend_session_verified"
+                };
+                if self.party.identity_tier.as_deref() != Some(tier)
+                    || (agent == "codex"
+                        && session.get("source").and_then(|v| v.as_str()) != Some("zynk:codex"))
+                {
+                    return Err(fail());
+                }
+                Ok(())
+            }
+            _ => Err(fail()),
+        }
+    }
+    pub(crate) fn constrain_hints(
+        mut self,
+        raw: &CallerHints,
+    ) -> Result<Self, crate::core::message::SendError> {
+        let map_error = |e: hints::CallerIdentityConflict| crate::core::message::SendError {
+            code: e.code.into(),
+            message: e.message,
+            context: None,
+        };
+        let hints = hints::CodexSessionHints::from_values(raw.codex_session_hint.clone(), None)
+            .map_err(map_error)?;
+        let verification = hints
+            .validate_agent_session(self.party.agent_session.as_ref())
+            .map_err(map_error)?;
+        self.party.identity_verification = hints.is_present().then_some(verification);
+        Ok(self)
+    }
+    pub fn endpoint(&self) -> &EndpointKey {
+        &self.endpoint
+    }
+    pub fn party(&self) -> &Party {
+        &self.party
+    }
+    pub fn identity(&self) -> &serde_json::Value {
+        &self.identity
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerHints {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_session_hint: Option<String>,
+}
+
+impl CallerHints {
+    pub fn capture() -> Result<Self, crate::core::message::SendError> {
+        let hint = hints::CodexSessionHints::from_process_env().map_err(|e| {
+            crate::core::message::SendError {
+                code: e.code.into(),
+                message: e.message,
+                context: None,
+            }
+        })?;
+        Ok(Self {
+            codex_session_hint: hint.value().map(str::to_owned),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_sender(
+    id: &str,
+    agent: Option<&str>,
+    session: Option<&str>,
+) -> VerifiedSender {
+    let endpoint = crate::core::endpoint::fixture_key(id);
+    let mut party = endpoint.party(agent.map(str::to_string));
+    party.identity_tier = Some(
+        match agent {
+            Some("codex") => "hook_session_verified",
+            Some(_) => "backend_session_verified",
+            None => "endpoint_verified",
+        }
+        .into(),
+    );
+    if let (Some(agent), Some(session)) = (agent, session) {
+        let source = if agent == "codex" {
+            "zynk:codex"
+        } else {
+            "rex:program_resume"
+        };
+        party.agent_session =
+            Some(serde_json::json!({"source":source,"agent":agent,"kind":"id","value":session}));
+        party.session_provenance = Some("reported_live".into());
+    }
+    let identity = serde_json::json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,"tier":party.identity_tier,"provenance":party.session_provenance});
+    VerifiedSender {
+        endpoint,
+        party,
+        identity,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_intent_sender(id: &str) -> VerifiedSender {
+    let mut sender = fixture_sender(id, Some("pi"), Some("saved-S"));
+    sender.party.session_provenance = Some("restored_intent".into());
+    sender.identity["provenance"] = serde_json::json!("restored_intent");
+    sender
+}

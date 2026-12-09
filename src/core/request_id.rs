@@ -27,6 +27,10 @@ impl RequestId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    pub fn epoch_hex(&self) -> &str {
+        // The private newtype is constructed only by the strict parser or issuer.
+        &self.0[5..69]
+    }
     pub fn belongs_to(&self, epoch: &Epoch) -> bool {
         self.0.starts_with(&format!("req4.{}.", epoch.hex()))
     }

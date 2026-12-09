@@ -1,5 +1,7 @@
 pub mod db;
 mod lease;
+pub mod persistence;
+pub mod writer;
 
 use std::path::Path;
 

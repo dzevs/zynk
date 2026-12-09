@@ -1,0 +1,921 @@
+use super::{
+    db::DbError,
+    persistence::{
+        append_delivery_event_in_transaction, begin_send_attempt_in_transaction,
+        DeliveryEventInput, DeliveryEventType, PersistedSend, SendAttempt,
+    },
+    Store, StoreIdentity,
+};
+use crate::core::{
+    embedding::EmbeddingModel,
+    endpoint::EndpointKey,
+    message::{
+        new_message_id, new_prefixed_id, now_rfc3339, SendError, SendOutcome, TargetResolution,
+    },
+    request_id::Epoch,
+    submission::BoundSend,
+};
+use sqlx::{Connection, Row, SqliteConnection};
+use std::{path::Path, sync::Arc};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+const QUEUE_CAPACITY: usize = 64;
+
+struct WriterContext {
+    identity: StoreIdentity,
+    namespace: String,
+    epoch: Epoch,
+    model: EmbeddingModel,
+}
+
+#[derive(Clone, Debug)]
+pub struct AttemptRecord {
+    pub attempt_id: String,
+    pub persisted: PersistedSend,
+    pub recovery: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub enum Admission {
+    New(AttemptRecord),
+    Existing(serde_json::Value),
+}
+
+#[derive(Clone, Debug)]
+pub enum FinalOutcome {
+    Submitted {
+        proof: crate::adapters::InputProof,
+        submitted_at: String,
+        status_override: Option<crate::adapters::ProgramStatus>,
+    },
+    Failed(SendError),
+    Unknown,
+    UnknownWithOverride(crate::adapters::ProgramStatus),
+}
+
+enum Write {
+    #[cfg(test)]
+    FixtureSql(&'static str, oneshot::Sender<Result<(), DbError>>),
+    Admit(Arc<BoundSend>, oneshot::Sender<Result<Admission, DbError>>),
+    Complete(
+        String,
+        FinalOutcome,
+        oneshot::Sender<Result<serde_json::Value, DbError>>,
+    ),
+}
+
+#[derive(Clone)]
+pub struct Writer {
+    tx: mpsc::Sender<Write>,
+    epoch: Epoch,
+}
+
+pub struct WriterTask(JoinHandle<Result<(), DbError>>);
+
+impl WriterTask {
+    pub async fn join(self) -> Result<(), DbError> {
+        self.0
+            .await
+            .map_err(|_| DbError::new("writer_panicked", "writer exited unexpectedly"))?
+    }
+}
+
+impl Writer {
+    #[cfg(test)]
+    pub(crate) async fn fixture_sql(&self, sql: &'static str) -> Result<(), DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::FixtureSql(sql, reply))
+            .map_err(|_| DbError::new("overloaded", "fixture writer queue full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "fixture writer exited"))?
+    }
+
+    pub fn epoch(&self) -> &Epoch {
+        &self.epoch
+    }
+
+    pub async fn start(
+        path: &Path,
+        identity: StoreIdentity,
+        namespace: String,
+    ) -> Result<(Self, WriterTask), DbError> {
+        Self::start_with_model(path, identity, namespace, EmbeddingModel::Off).await
+    }
+
+    pub(crate) async fn start_with_model(
+        path: &Path,
+        identity: StoreIdentity,
+        namespace: String,
+        model: EmbeddingModel,
+    ) -> Result<(Self, WriterTask), DbError> {
+        let mut store = Store::open(path, &identity).await?;
+        let epoch = Epoch::random().map_err(|e| DbError::new("random_unavailable", e))?;
+        sqlx::query("INSERT INTO v4_recovery_epochs (id,started_at) VALUES (?,?)")
+            .bind(epoch.hex())
+            .bind(now_rfc3339())
+            .execute(&mut store.connection)
+            .await?;
+        recover_interrupted(&mut store.connection).await?;
+        let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
+        let context = WriterContext {
+            identity,
+            namespace,
+            epoch: epoch.clone(),
+            model,
+        };
+        let task = tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                match command {
+                    #[cfg(test)]
+                    Write::FixtureSql(sql, reply) => {
+                        let result = sqlx::query(sql)
+                            .execute(&mut store.connection)
+                            .await
+                            .map(|_| ())
+                            .map_err(DbError::from);
+                        let _ = reply.send(result);
+                    }
+                    Write::Admit(send, reply) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let result =
+                            admit_new(&mut store.connection, &context, &send, &now_rfc3339()).await;
+                        let _ = reply.send(result);
+                    }
+                    Write::Complete(id, outcome, reply) => {
+                        let result = complete_attempt(&mut store.connection, &id, outcome).await;
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+            store.close().await
+        });
+        Ok((Self { tx, epoch }, WriterTask(task)))
+    }
+
+    pub async fn admit(&self, send: Arc<BoundSend>) -> Result<Admission, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Admit(send, reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
+    }
+
+    pub async fn complete(
+        &self,
+        id: String,
+        outcome: FinalOutcome,
+    ) -> Result<serde_json::Value, DbError> {
+        self.enqueue_completion(id, outcome)?
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "outcome completion lost"))?
+    }
+
+    pub(crate) fn enqueue_completion(
+        &self,
+        id: String,
+        outcome: FinalOutcome,
+    ) -> Result<oneshot::Receiver<Result<serde_json::Value, DbError>>, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Complete(id, outcome, reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        Ok(receive)
+    }
+}
+
+async fn anchor(
+    conn: &mut SqliteConnection,
+    endpoint: &EndpointKey,
+    at: &str,
+) -> Result<String, DbError> {
+    let id = endpoint.anchor_id();
+    sqlx::query("INSERT INTO v4_endpoint_anchors (id,backend_host_id,backend_instance_id,backend,endpoint_id,generation,created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(backend_host_id,backend_instance_id,backend,endpoint_id,generation) DO NOTHING")
+        .bind(&id).bind(&endpoint.backend_host_id).bind(&endpoint.backend_instance_id).bind(&endpoint.backend).bind(&endpoint.endpoint_id).bind(&endpoint.generation).bind(at)
+        .execute(&mut *conn).await?;
+    Ok(id)
+}
+
+fn json_error(e: serde_json::Error) -> DbError {
+    DbError::new("json_encode_failed", e.to_string())
+}
+
+pub(crate) fn unknown_outcome(
+    send: &BoundSend,
+    record: Option<&PersistedSend>,
+    namespace: &str,
+) -> Result<serde_json::Value, DbError> {
+    let mut outcome = SendOutcome::failed(
+        send.input.command,
+        record.map(|r| r.message_id.clone()).unwrap_or_default(),
+        send.source.party().clone(),
+        send.target.party().clone(),
+        TargetResolution::Resolved,
+        send.input.message_type.clone(),
+        SendError {
+            code: "delivery_unknown".into(),
+            message: "the original delivery state cannot be established; input is never replayed"
+                .into(),
+            context: Some(
+                serde_json::json!({"effect":"unknown","request_id":send.input.request_id.as_str()}),
+            ),
+        },
+    );
+    if let Some(record) = record {
+        outcome = super::persistence::attach_to_outcome(outcome, record);
+    }
+    outcome.socket_namespace = Some(namespace.into());
+    outcome.request_id = Some(send.input.request_id.as_str().into());
+    outcome.force = Some(send.input.force);
+    outcome.next="reconcile with --retry-request and the same request ID; a deliberate new ID accepts possible duplication".into();
+    serde_json::to_value(outcome).map_err(json_error)
+}
+
+async fn admit_new(
+    conn: &mut SqliteConnection,
+    context: &WriterContext,
+    send: &BoundSend,
+    at: &str,
+) -> Result<Admission, DbError> {
+    let WriterContext {
+        identity,
+        namespace,
+        epoch,
+        model,
+    } = context;
+    let fingerprint = send.fingerprint().map_err(json_error)?;
+    let recorded = sqlx::query("SELECT fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+        .bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).fetch_optional(&mut *conn).await?;
+    let matches = recorded
+        .as_ref()
+        .map(|row| {
+            row.try_get::<String, _>("fingerprint")
+                .map(|stored| stored == fingerprint)
+        })
+        .transpose()?;
+    use crate::core::request_id::{replay_decision, ReplayDecision};
+    match replay_decision(
+        matches,
+        send.input.request_id.belongs_to(epoch),
+        send.input.retry_only,
+    ) {
+        ReplayDecision::Conflict => {
+            return Err(DbError::new(
+                "request_conflict",
+                "request ID is already bound to different immutable intent",
+            ))
+        }
+        ReplayDecision::Recorded => {
+            let row =
+                recorded.ok_or_else(|| DbError::new("db_error", "recorded request disappeared"))?;
+            let value = match row.try_get::<Option<String>, _>("result_json")? {
+                Some(result) => serde_json::from_str(&result).map_err(json_error)?,
+                None => serde_json::from_str::<serde_json::Value>(
+                    &row.try_get::<String, _>("target_json")?,
+                )
+                .map_err(json_error)?
+                .get("recovery")
+                .cloned()
+                .ok_or_else(|| DbError::new("db_error", "attempt has no recovery envelope"))?,
+            };
+            return Ok(Admission::Existing(value));
+        }
+        ReplayDecision::Unknown => {
+            return Ok(Admission::Existing(unknown_outcome(send, None, namespace)?))
+        }
+        ReplayDecision::New => {}
+    }
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let message_id = new_message_id();
+    let persisted = begin_send_attempt_in_transaction(
+        &mut tx,
+        SendAttempt {
+            command: send.input.command,
+            message_id: &message_id,
+            target_arg: &send.target.key().address(),
+            from: send.source.party(),
+            to: send.target.party(),
+            message_type: send.input.message_type.as_deref(),
+            body: &send.input.body,
+            created_at: at,
+            trace: send.input.trace.as_ref(),
+            model_id: model.id(),
+        },
+        identity.zynk_instance_id.clone(),
+        namespace.into(),
+    )
+    .await?;
+    let recovery = unknown_outcome(send, Some(&persisted), namespace)?;
+    let attempt_id = new_prefixed_id("attempt");
+    let source_anchor = anchor(&mut tx, send.source.endpoint(), at).await?;
+    let target_anchor = anchor(&mut tx, send.target.key(), at).await?;
+    let source = serde_json::json!({"party":send.source.party(),"identity":send.source.identity()});
+    let target = serde_json::json!({"party":send.target.party(),"endpoint":send.target.key(),"recovery":recovery});
+    sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'local',?,?,?,?,?,'in_flight',?,?,?)")
+        .bind(&attempt_id).bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).bind(send.input.request_id.epoch_hex()).bind(&fingerprint).bind(&message_id)
+        .bind(source_anchor).bind(target_anchor).bind(source.to_string()).bind(target.to_string()).bind(send.input.force).bind(epoch.hex()).bind(at).bind(at)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Admission::New(AttemptRecord {
+        attempt_id,
+        persisted,
+        recovery,
+    }))
+}
+
+async fn complete_attempt(
+    conn: &mut SqliteConnection,
+    id: &str,
+    outcome: FinalOutcome,
+) -> Result<serde_json::Value, DbError> {
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let row =
+        sqlx::query("SELECT state,result_json,target_json,message_id FROM v4_attempts WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let current: String = row.try_get("state")?;
+    if current == "submitted"
+        || current == "failed"
+        || (current == "unknown"
+            && matches!(
+                outcome,
+                FinalOutcome::Unknown | FinalOutcome::UnknownWithOverride(_)
+            ))
+    {
+        let stored: String = row.try_get("result_json")?;
+        let value = serde_json::from_str(&stored).map_err(json_error)?;
+        tx.rollback().await?;
+        return Ok(value);
+    }
+    let target: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>("target_json")?).map_err(json_error)?;
+    let mut value = target
+        .get("recovery")
+        .cloned()
+        .ok_or_else(|| DbError::new("db_error", "attempt recovery envelope missing"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| DbError::new("db_error", "attempt recovery envelope is not an object"))?;
+    for name in ["delivery_status", "proof", "submitted_at"] {
+        object.remove(name);
+    }
+    let status_override = match &outcome {
+        FinalOutcome::Submitted {
+            status_override, ..
+        } => status_override.as_ref(),
+        FinalOutcome::UnknownWithOverride(status) => Some(status),
+        _ => None,
+    };
+    if let Some(status) = status_override {
+        object.insert(
+            "status_override".into(),
+            serde_json::to_value(status).map_err(json_error)?,
+        );
+    }
+    let (state, code, event, proof_source) = match outcome {
+        FinalOutcome::Submitted {
+            proof,
+            submitted_at,
+            ..
+        } => {
+            object.insert("result".into(), serde_json::json!("ok"));
+            object.remove("error");
+            object.insert("delivery_status".into(), serde_json::json!("submitted"));
+            object.insert(
+                "proof".into(),
+                serde_json::json!({"proof_source":proof.operation()}),
+            );
+            object.insert("submitted_at".into(), serde_json::json!(submitted_at));
+            object.insert("next".into(),serde_json::json!("delivered (submitted); agent targets receive a visible Zynk header and can reply via `zynk reply`"));
+            (
+                "submitted",
+                None,
+                DeliveryEventType::Submitted,
+                proof.operation(),
+            )
+        }
+        FinalOutcome::Failed(mut error) => {
+            if error.code == "delivery_unknown" {
+                return Err(DbError::new(
+                    "invalid_delivery_transition",
+                    "unknown is not a definite failure",
+                ));
+            }
+            let mut context = match error.context.take() {
+                Some(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            context.insert("effect".into(), serde_json::json!("not_submitted"));
+            error.context = Some(serde_json::Value::Object(context));
+            object.insert("result".into(), serde_json::json!("failed"));
+            object.insert(
+                "error".into(),
+                serde_json::to_value(&error).map_err(json_error)?,
+            );
+            object.insert(
+                "next".into(),
+                serde_json::json!("resolve the refusal before making an explicit new attempt"),
+            );
+            (
+                "failed",
+                Some(error.code),
+                DeliveryEventType::Failed,
+                "adapter.refused",
+            )
+        }
+        FinalOutcome::Unknown | FinalOutcome::UnknownWithOverride(_) => (
+            "unknown",
+            Some("delivery_unknown".into()),
+            DeliveryEventType::Unknown,
+            "adapter.unknown",
+        ),
+    };
+    let encoded = serde_json::to_string(&value).map_err(json_error)?;
+    if encoded.len() > crate::core::MAX_REPLY_BYTES {
+        return Err(DbError::new(
+            "reply_too_large",
+            "complete outcome exceeds the reply limit",
+        ));
+    }
+    let at = now_rfc3339();
+    if let Some(message_id) = row.try_get::<Option<String>, _>("message_id")? {
+        append_delivery_event_in_transaction(&mut tx,DeliveryEventInput {message_id:&message_id,event_type:event,proof_source,timestamp:&at,payload:serde_json::json!({"request_id":value.get("request_id"),"error":value.get("error"),"force":value.get("force")})}).await?;
+    }
+    sqlx::query(
+        "UPDATE v4_attempts SET state=?,error_code=?,result_json=?,updated_at=? WHERE id=?",
+    )
+    .bind(state)
+    .bind(code)
+    .bind(encoded)
+    .bind(at)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError> {
+    loop {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM v4_attempts WHERE state='in_flight' ORDER BY local_order LIMIT 64",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            complete_attempt(conn, &id, FinalOutcome::Unknown).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        authority::fixture_sender,
+        core::{
+            endpoint::fixture_target,
+            message::{body_hash, SendCommand, TraceSpec},
+            submission::Submission,
+        },
+    };
+    use sqlx::{Connection, Row};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+    fn identity() -> StoreIdentity {
+        StoreIdentity {
+            backend_host_id: "host".into(),
+            zynk_instance_id: "instance".into(),
+        }
+    }
+    fn bound(writer: &Writer) -> BoundSend {
+        BoundSend {
+            source: fixture_sender("a", Some("pi"), Some("S")),
+            target: fixture_target("b"),
+            input: Submission {
+                command: SendCommand::ZynkSend,
+                request_id: writer.epoch().issue().unwrap(),
+                body: "pure body café\nline two".into(),
+                message_type: Some("review".into()),
+                trace: Some(TraceSpec::Explicit("trace-A".into())),
+                force: false,
+                retry_only: false,
+                hints: crate::authority::CallerHints::default(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn one_transaction_records_body_hash_trace_fts_and_attempt_before_io() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start_with_model(
+            &path,
+            identity(),
+            "test-namespace".into(),
+            EmbeddingModel::Fake,
+        )
+        .await
+        .unwrap();
+        let send = bound(&writer);
+        let result = writer
+            .admit(Arc::new(send.clone()))
+            .await
+            .expect("persisted admission must precede any adapter I/O");
+        let Admission::New(record) = result else {
+            panic!("first current-epoch request must own a new attempt")
+        };
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let row =
+            sqlx::query("SELECT body,body_hash,meta_json,protocol_json FROM messages WHERE id=?")
+                .bind(&record.persisted.message_id)
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(row.get::<String, _>("body"), send.input.body);
+        assert_eq!(
+            row.get::<String, _>("body_hash"),
+            body_hash(&send.input.body)
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.get::<String, _>("meta_json")).unwrap(),
+            serde_json::json!({"trace_id":"trace-A"})
+        );
+        assert!(!row.get::<String, _>("protocol_json").contains("trace-A"));
+        let fts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'pure'")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(fts, 1);
+        let attempt: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM v4_attempts WHERE state='in_flight'")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(attempt, 1);
+        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM embedding_jobs")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(jobs, 1);
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_events")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_request_never_gets_a_second_owner_and_changed_intent_conflicts() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = bound(&writer);
+        assert!(matches!(
+            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            Admission::New(_)
+        ));
+        assert!(matches!(
+            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            Admission::Existing(_)
+        ));
+        let mut changed = send.clone();
+        changed.input.force = true;
+        assert_eq!(
+            writer.admit(Arc::new(changed)).await.unwrap_err().code,
+            "request_conflict"
+        );
+        let mut changed = send.clone();
+        changed.input.body.push('!');
+        assert_eq!(
+            writer.admit(Arc::new(changed)).await.unwrap_err().code,
+            "request_conflict"
+        );
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_absent_old_epoch_id_is_unknown_and_creates_no_message() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let mut send = bound(&writer);
+        send.input.request_id = Epoch::random().unwrap().issue().unwrap();
+        let Admission::Existing(value) = writer
+            .admit(Arc::new(send))
+            .await
+            .expect("old absent ID must be unknown, not a new insert")
+        else {
+            panic!("old epoch obtained a new effect owner")
+        };
+        assert_eq!(value["error"]["code"], "delivery_unknown");
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_absent_current_epoch_retry_is_unknown_without_an_attempt() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let mut send = bound(&writer);
+        send.input.retry_only = true;
+        let Admission::Existing(value) = writer.admit(Arc::new(send)).await.unwrap() else {
+            panic!("absent --retry-request obtained a new effect owner")
+        };
+        assert_eq!(value["error"]["code"], "delivery_unknown");
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recorded_request_is_looked_up_before_a_new_run_epoch() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = bound(&writer);
+        assert!(matches!(
+            writer.admit(Arc::new(send.clone())).await.unwrap(),
+            Admission::New(_)
+        ));
+        let old_epoch = writer.epoch().clone();
+        drop(writer);
+        task.join().await.unwrap();
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        assert_ne!(writer.epoch(), &old_epoch);
+        let Admission::Existing(value) = writer.admit(Arc::new(send)).await.unwrap() else {
+            panic!("recorded request was re-admitted after restart")
+        };
+        assert_eq!(value["error"]["code"], "delivery_unknown");
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submitted_completion_is_atomic_terminal_and_idempotently_readable() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = bound(&writer);
+        let Admission::New(record) = writer.admit(Arc::new(send.clone())).await.unwrap() else {
+            panic!("new request")
+        };
+        let result = writer
+            .complete(
+                record.attempt_id.clone(),
+                FinalOutcome::Submitted {
+                    proof: crate::adapters::InputProof::fake(),
+                    submitted_at: "2026-12-09T01:00:00Z".into(),
+                    status_override: None,
+                },
+            )
+            .await
+            .expect("accepted input must commit its truthful outcome");
+        assert_eq!(result["result"], "ok");
+        assert_eq!(result["delivery_status"], "submitted");
+        assert_eq!(result["proof"]["proof_source"], "fake.block.event+write");
+        assert!(result.get("error").is_none());
+        let Admission::Existing(replayed) = writer.admit(Arc::new(send)).await.unwrap() else {
+            panic!("retyped completed request")
+        };
+        assert_eq!(replayed, result);
+        let unchanged = writer
+            .complete(record.attempt_id, FinalOutcome::Unknown)
+            .await
+            .unwrap();
+        assert_eq!(unchanged, result);
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM delivery_events WHERE event_type='submitted'")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(events, 1);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_marks_interrupted_attempts_unknown_without_input_replay() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = bound(&writer);
+        let request_id = send.input.request_id.as_str().to_string();
+        assert!(matches!(
+            writer.admit(Arc::new(send)).await.unwrap(),
+            Admission::New(_)
+        ));
+        drop(writer);
+        task.join().await.unwrap();
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM v4_attempts WHERE request_id=?")
+            .bind(&request_id)
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(state, "in_flight");
+        reader.close().await.unwrap();
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM v4_attempts WHERE request_id=?")
+            .bind(&request_id)
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(
+            state, "unknown",
+            "interrupted attempts are never inferred failed from age"
+        );
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM delivery_events WHERE event_type='unknown'")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(events, 1);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn endpoint_pair_selects_the_reply_parent_and_inherited_trace() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let first = bound(&writer);
+        let Admission::New(first_record) = writer.admit(Arc::new(first)).await.unwrap() else {
+            panic!("first request")
+        };
+        let mut unrelated = bound(&writer);
+        unrelated.source = fixture_sender("c", Some("pi"), Some("C"));
+        unrelated.input.trace = Some(TraceSpec::Explicit("trace-C".into()));
+        let Admission::New(unrelated_record) = writer.admit(Arc::new(unrelated)).await.unwrap()
+        else {
+            panic!("unrelated request")
+        };
+        let mut reply = bound(&writer);
+        reply.source = fixture_sender("b", Some("pi"), Some("B"));
+        reply.target = fixture_target("a");
+        reply.input.command = SendCommand::ZynkReply;
+        reply.input.trace = Some(TraceSpec::Inherit);
+        let Admission::New(reply_record) = writer.admit(Arc::new(reply)).await.unwrap() else {
+            panic!("reply request")
+        };
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT derived_parent_id FROM messages WHERE id=?")
+                .bind(&reply_record.persisted.message_id)
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            parent.as_deref(),
+            Some(first_record.persisted.message_id.as_str()),
+            "same-label helper C must never become the parent of B's reply to A"
+        );
+        assert_eq!(reply_record.persisted.trace_id.as_deref(), Some("trace-A"));
+        assert_eq!(
+            reply_record.persisted.conversation_id,
+            first_record.persisted.conversation_id
+        );
+        assert_ne!(
+            reply_record.persisted.conversation_id,
+            unrelated_record.persisted.conversation_id
+        );
+        let mut next = bound(&writer);
+        next.input.trace = Some(TraceSpec::Inherit);
+        let Admission::New(next_record) = writer.admit(Arc::new(next)).await.unwrap() else {
+            panic!("next request")
+        };
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT derived_parent_id FROM messages WHERE id=?")
+                .bind(&next_record.persisted.message_id)
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            parent.as_deref(),
+            Some(reply_record.persisted.message_id.as_str())
+        );
+        assert_eq!(next_record.persisted.trace_id.as_deref(), Some("trace-A"));
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_a_counterparty_message_inherits_no_trace() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let first = bound(&writer);
+        writer.admit(Arc::new(first)).await.unwrap();
+        let mut other = bound(&writer);
+        other.source = fixture_sender("c", Some("pi"), Some("C"));
+        other.target = fixture_target("d");
+        other.input.trace = Some(TraceSpec::Inherit);
+        let Admission::New(record) = writer.admit(Arc::new(other)).await.unwrap() else {
+            panic!("unrelated request")
+        };
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let parent: Option<String> =
+            sqlx::query_scalar("SELECT derived_parent_id FROM messages WHERE id=?")
+                .bind(&record.persisted.message_id)
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert!(
+            parent.is_none(),
+            "a same-label message from another pair is not a parent"
+        );
+        assert!(record.persisted.trace_id.is_none());
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_embedding_off_creates_no_jobs_or_lazy_vec_table() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let send = bound(&writer);
+        assert!(matches!(
+            writer.admit(Arc::new(send)).await.unwrap(),
+            Admission::New(_)
+        ));
+        let mut reader = super::super::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM embedding_jobs")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        assert_eq!(jobs, 0, "off must never enqueue hash/random embeddings");
+        let vec_tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND sql LIKE '%USING vec0%'",
+        )
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+        assert_eq!(vec_tables, 0);
+        reader.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+}

@@ -6,7 +6,8 @@ This tree is not an installed replacement for the live v3 runtime.
 
 Binding specification: V4-SPEC-V5.md, SHA-256
 da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c,
-plus V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6). M1 authority:
+plus V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6) and the accepted
+V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f). M1 authority:
 operator "mulai M1 sekarang", relayed in msg_44ac201e75517f3f.
 
 V3 and v4 are separate messaging worlds. Migrate communicating cohorts
@@ -22,6 +23,16 @@ Codex in a sandbox that forbids Unix sockets needs approval to reach the zynk
 socket, the same as v3 today. No authority fence is weakened.
 The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
 
-See WORKFLOW.md and docs/adr/. Provenance is recorded per function; owner
+Embedding is off by default: no model download, jobs or lazy vec table. Explicit
+fastembed/backfill is opt-in; vector/hybrid while off refuses embeddings_off.
+Headers are receiving-host config, full/compact with selectable fields, mandatory
+sender/non-agent marking and both hosts on a cross-host message. A positive
+blocked report refuses loudly unless the caller explicitly uses audited force;
+other states do not hold a message. A draft or a dialog-opening race remains
+an accepted risk. No receipt or acknowledgement hook is provided.
+
+See WORKFLOW.md and docs/adr/. PROVENANCE.tsv is the approved maximum carry
+allowlist; docs/EXTRACTION.tsv records the actual selected subset and functional
+adaptations at this checkpoint. Provenance is recorded per function; owner
 integrity is carried and upstream-dependent plumbing independently replaced.
 No service installation, path switch or ref push is authorized by M1.

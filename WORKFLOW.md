@@ -10,6 +10,10 @@ milestones only. It does not change the paused upstream-catch-up workflow.
 Frozen M1 source of truth: V4-SPEC-V5.md, sha256
 da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c.
 The accepted V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6) is also binding.
+The accepted V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f),
+msg_eab0e98d1220a999, adds config-only instance, full/compact fields and explicit
+off/fastembed. Fake embedding/input providers are test-only. Default off neither
+enqueues work nor creates vec tables; vector/hybrid while off refuses explicitly.
 M1 authority: operator "mulai M1 sekarang", msg_44ac201e75517f3f. M0 closed;
 its source/archive/evidence remain immutable. Main's WORKFLOW is not changed.
 

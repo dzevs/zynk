@@ -9,6 +9,32 @@ Optional request_id/host/backend/generation/tier metadata is additive; v4 wire
 is not a v3 socket protocol. Remove multiplexer/receipt commands explicitly.
 Bare zynk prints help; it cannot launch a multiplexer or discover v3.
 
+Operator naming decision msg_130668d628b5f5b6, 2026-12-09: `zynk status
+[--json]` is the status command. Human text is the default, JSON is explicit,
+and neither form autostarts the daemon. An absent daemon exits 1, reports
+local_zynk_unavailable/running=false clearly, creates no DB row and types
+nothing. The CLI golden fixtures pin this exit and both output forms.
+
+Status includes the configured stable zynk instance, namespace/socket,
+format/WAL/NORMAL readback and current request epoch, plus adapter health.
+M1 fixtures show the cfg(test) fake adapter; no fake input adapter is reachable
+from a release artifact. M2 adds pinned Rex version/API, host_id and instance;
+M3 adds Rex host links. Lifecycle remains `zynk server run --instance NAME`
+and `zynk server stop`. There is no `server status`, v3 client/server split
+or multiplexer client status.
+
+Operator follow-up msg_74242a345e318cac: M2 status also reports each agent's
+v4 skill installation, with the exact fix command. For Codex it distinguishes
+SessionStart hook installed from trusted; missing either refuses Codex sends.
+Claude and Pi use backend identity and need no zynk hook: say "not required",
+never "missing". M2 skill install writes only a short stub invoking the installed
+binary's guide command, so documentation cannot drift from the binary.
+
+The same decision makes config the single instance source. `server run
+--instance NAME` asserts equality with config; it never overrides. Mismatch
+refuses before bind. Changing config's instance after first use refuses the
+existing DB with db_identity_mismatch, never silently relabels history.
+
 CLI is a client, never a DB writer. Missing local service gives one complete
 nonzero local_zynk_unavailable failure, no input and no possible ledger row.
 Pre-input failures are not_submitted; possible input without conclusive outcome

@@ -1,0 +1,105 @@
+use super::message::{lowercase_hex_sha256, Party};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointKey {
+    pub backend_host_id: String,
+    pub backend_instance_id: String,
+    pub backend: String,
+    pub endpoint_id: String,
+    pub generation: String,
+}
+
+impl EndpointKey {
+    pub fn address(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.backend_host_id, self.backend, self.endpoint_id
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for value in [
+            &self.backend_host_id,
+            &self.backend_instance_id,
+            &self.backend,
+            &self.endpoint_id,
+            &self.generation,
+        ] {
+            if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
+                return Err(
+                    "endpoint fields must be nonempty bounded identifiers without controls",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn anchor_id(&self) -> String {
+        let fields = [
+            &self.backend_host_id,
+            &self.backend_instance_id,
+            &self.backend,
+            &self.endpoint_id,
+            &self.generation,
+        ];
+        let mut encoded = Vec::new();
+        for field in fields {
+            encoded.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            encoded.extend_from_slice(field.as_bytes());
+        }
+        format!("ep_{}", lowercase_hex_sha256(&encoded))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn party(&self, agent: Option<String>) -> Party {
+        Party {
+            agent,
+            pane: Some(self.address()),
+            terminal_id: Some(self.anchor_id()),
+            host: Some(self.backend_host_id.clone()),
+            backend: Some(self.backend.clone()),
+            endpoint: Some(self.endpoint_id.clone()),
+            generation: Some(self.generation.clone()),
+            ..Party::default()
+        }
+    }
+}
+
+// A target is resolved by an adapter, never by a caller-supplied verified bit.
+#[derive(Clone, Debug)]
+pub struct ResolvedTarget {
+    key: EndpointKey,
+    party: Party,
+}
+
+impl ResolvedTarget {
+    #[cfg(test)]
+    pub(crate) fn from_backend(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
+        key.validate()?;
+        Ok(Self { key, party })
+    }
+    pub fn key(&self) -> &EndpointKey {
+        &self.key
+    }
+    pub fn party(&self) -> &Party {
+        &self.party
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_key(id: &str) -> EndpointKey {
+    EndpointKey {
+        backend_host_id: "host".into(),
+        backend_instance_id: "backend-run".into(),
+        backend: "rex".into(),
+        endpoint_id: id.into(),
+        generation: format!("root-{id}-birth-1"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_target(id: &str) -> ResolvedTarget {
+    let key = fixture_key(id);
+    ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap()
+}
