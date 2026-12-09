@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::{
     frame::{encode_json, read_frame, write_frame},
+    message::{Proof, SendCommand, SendOutcome, TargetResolution},
     protocol::{Request, Response, MAJOR, PROTOCOL},
     request_id::Epoch,
     MAX_REPLY_BYTES,
@@ -31,6 +32,39 @@ fn socket(locations: &Locations, wrong_instance: bool, lost_ack: bool) -> Socket
     socket_with_success_change(locations, wrong_instance, lost_ack, None)
 }
 type SuccessChange = (&'static str, Option<serde_json::Value>);
+
+fn submit_success(
+    command: SendCommand,
+    request_id: Option<String>,
+    change: Option<&SuccessChange>,
+) -> serde_json::Value {
+    let mut outcome = SendOutcome::ok(
+        command,
+        crate::core::message::new_message_id(),
+        crate::core::endpoint::fixture_key("a").party(Some("pi".into())),
+        crate::core::endpoint::fixture_key("b").party(Some("codex".into())),
+        TargetResolution::Resolved,
+        None,
+        Proof {
+            proof_source: crate::adapters::InputProof::fake().operation(),
+        },
+        "2026-12-09T10:00:00Z".into(),
+    );
+    outcome.request_id = request_id;
+    let mut value = serde_json::to_value(outcome).unwrap();
+    if let Some((key, replacement)) = change {
+        let object = value.as_object_mut().unwrap();
+        match replacement {
+            Some(other) => {
+                object.insert((*key).into(), other.clone());
+            }
+            None => {
+                object.remove(*key);
+            }
+        }
+    }
+    value
+}
 
 fn socket_with_success_change(
     locations: &Locations,
@@ -81,19 +115,17 @@ fn socket_with_success_change(
                         serde_json::json!({"result":"ok","command":"zynk status","running":true,"model":{"stalled":true},"instance":"default"})
                     }
                     Method::Submit(params) => {
-                        let mut value = serde_json::json!({"result":"ok","command":params.command.as_str(),"message_id":crate::core::message::new_message_id(),"request_id":params.request_id,"delivery_status":"submitted","submitted_at":"2026-12-09T10:00:00Z","proof":{"proof_source":crate::adapters::InputProof::fake().operation()}});
-                        if let Some((key, replacement)) = &change {
-                            let object = value.as_object_mut().unwrap();
-                            match replacement {
-                                Some(other) => {
-                                    object.insert((*key).into(), other.clone());
-                                }
-                                None => {
-                                    object.remove(*key);
-                                }
-                            }
-                        }
-                        value
+                        submit_success(params.command, params.request_id.clone(), change.as_ref())
+                    }
+                    Method::Reconcile {
+                        command,
+                        request_id,
+                    } => {
+                        let original = match command {
+                            SendCommand::ZynkSend => SendCommand::ZynkReply,
+                            SendCommand::ZynkReply => SendCommand::ZynkSend,
+                        };
+                        submit_success(original, Some(request_id.clone()), change.as_ref())
                     }
                     method => serde_json::json!({"result":"ok","command":method.command()}),
                 };
@@ -139,34 +171,42 @@ fn args(input: &[&str]) -> Vec<String> {
 
 #[test]
 fn gate3_01_send_and_reply_reject_incomplete_or_mismatched_success_after_one_dispatch() {
+    let mut changes: Vec<_> = [
+        "delivery_status",
+        "proof",
+        "message_id",
+        "submitted_at",
+        "request_id",
+        "command",
+    ]
+    .into_iter()
+    .map(|key| (key, None))
+    .collect();
+    use serde_json::json;
+    changes.extend([
+        ("proof", Some(json!({"proof_source":"operator"}))),
+        ("message_id", Some(json!(""))),
+        ("submitted_at", Some(json!("not-a-time"))),
+        (
+            "request_id",
+            Some(json!(Epoch::random().unwrap().issue().unwrap().as_str())),
+        ),
+        ("command", Some(json!("zynk who"))),
+    ]);
+    check_bad_submit_successes(&changes);
+}
+
+fn check_bad_submit_successes(changes: &[SuccessChange]) {
     let mut false_successes = Vec::new();
     for command in ["send", "reply"] {
-        let mut changes: Vec<_> = [
-            "delivery_status",
-            "proof",
-            "message_id",
-            "submitted_at",
-            "request_id",
-            "command",
-        ]
-        .into_iter()
-        .map(|key| (key, None))
-        .collect();
-        use serde_json::json;
-        changes.extend([
-            ("proof", Some(json!({"proof_source":"operator"}))),
-            ("message_id", Some(json!(""))),
-            ("submitted_at", Some(json!("not-a-time"))),
-            (
-                "request_id",
-                Some(json!(Epoch::random().unwrap().issue().unwrap().as_str())),
-            ),
-            ("command", Some(json!("zynk who"))),
-        ]);
         for (key, mutation) in changes {
             let (_temp, locations) = fixture();
-            let server =
-                socket_with_success_change(&locations, false, false, Some((key, mutation)));
+            let server = socket_with_success_change(
+                &locations,
+                false,
+                false,
+                Some((*key, mutation.clone())),
+            );
             let output = run_with(&args(&[command, "host/rex/block", "body"]), &locations);
             let calls = server.calls.clone();
             drop(server);
@@ -182,6 +222,68 @@ fn gate3_01_send_and_reply_reject_incomplete_or_mismatched_success_after_one_dis
                 assert_eq!(value["request_id"].as_str(), sent.request_id.as_deref());
                 assert!(value.get("proof").is_none());
             }
+        }
+    }
+    assert!(false_successes.is_empty(), "{false_successes:?}");
+}
+
+#[test]
+fn g3d_d_n02_submission_requires_parties_resolution_and_guidance() {
+    use serde_json::json;
+
+    check_bad_submit_successes(&[
+        ("from", None),
+        ("to", None),
+        ("target_resolution", None),
+        ("next", None),
+        ("from", Some(json!("host/rex/a"))),
+        ("to", Some(json!([]))),
+        ("target_resolution", Some(json!(true))),
+        ("target_resolution", Some(json!("not_found"))),
+        ("next", Some(json!(false))),
+    ]);
+}
+
+#[test]
+fn g3d_d_n02_reconciliation_validates_original_id_command_and_success_shape_without_submit() {
+    use serde_json::json;
+
+    let id = Epoch::random().unwrap().issue().unwrap();
+    let other = Epoch::random().unwrap().issue().unwrap();
+    let mut false_successes = Vec::new();
+    for change in [
+        None,
+        Some(("request_id", Some(json!(other.as_str())))),
+        Some(("command", Some(json!("zynk status")))),
+        Some(("from", None)),
+        Some(("next", Some(json!({})))),
+    ] {
+        let (_temp, locations) = fixture();
+        let server = socket_with_success_change(&locations, false, false, change.clone());
+        let output = run_with(&args(&["send", "--retry-request", id.as_str()]), &locations);
+        let calls = server.calls.clone();
+        drop(server);
+        let calls = calls.lock().unwrap();
+        let [Method::Hello, Method::Reconcile {
+            command,
+            request_id,
+        }] = calls.as_slice()
+        else {
+            panic!("expected a reconciliation only; got {calls:?}");
+        };
+        assert_eq!(*command, SendCommand::ZynkSend);
+        assert_eq!(request_id, id.as_str());
+        let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(value["request_id"], id.as_str(), "{value}");
+        if change.is_none() {
+            assert_eq!(output.code, 0, "{value}");
+            assert_eq!(value["command"], "zynk reply");
+            assert_eq!(value["delivery_status"], "submitted");
+        } else if output.code != 1 || value["error"]["code"] != "invalid_response" {
+            false_successes.push((change, value));
+        } else {
+            assert_eq!(value["error"]["context"]["effect"], "unknown");
+            assert!(value.get("proof").is_none());
         }
     }
     assert!(false_successes.is_empty(), "{false_successes:?}");

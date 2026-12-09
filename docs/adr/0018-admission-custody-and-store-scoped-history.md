@@ -16,7 +16,9 @@ migration, runtime adapter, or transport is introduced.
   the origin; checking them does not grant native sender authority.
 - Positive blocked status is still the only dialog gate. Its full audit
   has a 4096-byte encoded limit and must fit the complete forced reply
-  before input. Oversized error detail does not change known no-effect.
+  before input. Non-force refusals bound the kind and detail separately:
+  an oversized detail does not lose a short known kind or change known
+  no-effect.
 - A proven current-epoch not-found or ambiguous resolution owns a
   terminal failed attempt with a tagged unresolved-selector fingerprint.
   Same intent returns it without resolving again. No endpoint, message
@@ -36,9 +38,12 @@ migration, runtime adapter, or transport is introduced.
   by local admission order. Unsequenced legacy rows precede sequenced
   rows in ascending order; within legacy rows use time, conversation
   sequence and ID. Thread order remains conversation sequence.
-- A filtered vector leg that cannot fill its limit at the candidate
-  cutoff reports incomplete plus the cutoff. Hybrid and human output
-  show the ranking actually used and its index state.
+- A standalone vector search that cannot fill its limit at the candidate
+  cutoff reports incomplete plus the cutoff. With row filters, hybrid
+  and auto disclose a reached global cutoff as possibly incomplete
+  even when the final result window is full: RRF needs the vector leg
+  beyond the output limit. No additional candidates are fetched. JSON
+  and human output show the ranking used and its index state.
 - V3 header parity: only agent recipients get an awareness header.
   Mandatory header fields still apply there. Non-agent recipients get
   body only, because a header typed into a shell would run extra lines.

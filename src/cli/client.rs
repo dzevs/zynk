@@ -191,6 +191,12 @@ fn validate_submission_success(
         || value["request_id"].as_str() != requested_id
         || !valid_id
         || value["delivery_status"] != "submitted"
+        || !value["from"].is_object()
+        || !value["to"].is_object()
+        || value["target_resolution"] != "resolved"
+        || !value["next"]
+            .as_str()
+            .is_some_and(|next| !next.trim().is_empty())
         || value.get("error").is_some()
         || !value["proof"]["proof_source"]
             .as_str()

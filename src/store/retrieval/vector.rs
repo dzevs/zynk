@@ -15,8 +15,9 @@ pub struct VectorOutcome {
     pub pending_jobs: i64,
     /// The active model id (`None` only if `active_model_id()` resolves empty).
     pub model_id: Option<String>,
-    /// A full global candidate pool did not fill the filtered result limit.
-    pub candidate_limit: Option<i64>,
+    /// The global pool reached this limit. Whether it limits the results
+    /// depends on how the caller uses the vector leg.
+    pub reached_candidate_limit: Option<i64>,
 }
 
 /// Format a query vector as the JSON-array string vec0 binds — EXACTLY as the
@@ -173,7 +174,7 @@ pub async fn knn_search(
             functional: true,
             pending_jobs,
             model_id: Some(model_id),
-            candidate_limit: None,
+            reached_candidate_limit: None,
         };
     }
 
@@ -258,14 +259,12 @@ pub async fn knn_search(
         }
     }
 
-    let candidate_limit = (knn_rows.len() == candidate_k as usize && hits.len() < limit as usize)
-        .then_some(candidate_k);
     VectorOutcome {
         hits,
         functional: true,
         pending_jobs,
         model_id: Some(model_id),
-        candidate_limit,
+        reached_candidate_limit: (knn_rows.len() == candidate_k as usize).then_some(candidate_k),
     }
 }
 
@@ -296,13 +295,13 @@ fn build_hit(row: &sqlx::sqlite::SqliteRow, score: f64) -> Option<QueryHit> {
 }
 
 impl VectorOutcome {
-    pub(super) fn index_status(&self) -> serde_json::Value {
+    pub(super) fn index_status(&self, candidate_limit: Option<i64>) -> serde_json::Value {
         let mut info = serde_json::json!({
-            "ready": self.functional && self.pending_jobs == 0 && self.candidate_limit.is_none(),
+            "ready": self.functional && self.pending_jobs == 0 && candidate_limit.is_none(),
             "pending_jobs": self.pending_jobs,
             "model_id": self.model_id,
         });
-        if let Some(limit) = self.candidate_limit {
+        if let Some(limit) = candidate_limit {
             info["complete"] = false.into();
             info["candidate_limit"] = limit.into();
         }
@@ -316,7 +315,7 @@ impl VectorOutcome {
             functional: false,
             pending_jobs,
             model_id,
-            candidate_limit: None,
+            reached_candidate_limit: None,
         }
     }
 }

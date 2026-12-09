@@ -150,3 +150,39 @@ async fn gate3_05_force_refuses_over_limit_status_before_input_and_records_the_f
     let audit: serde_json::Value = serde_json::from_str(&event.unwrap()).unwrap();
     assert_eq!(audit["error"]["context"]["status_metadata_exceeded"], true);
 }
+
+#[tokio::test]
+async fn g3d_d_n01_blocked_refusal_keeps_permission_kind_when_detail_is_too_large() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
+        state: "blocked".into(),
+        kind: Some("permission".into()),
+        msg: Some("omitted-detail".repeat(4096)),
+    }));
+    let input = send(&engine);
+    assert!(!input.input.force);
+    let result = engine.submit(input.clone()).await.unwrap();
+    let mut reader = crate::store::db::open_query_readonly_at(&adapter.path)
+        .await
+        .unwrap();
+    let (state, code, event): (String, String, String) = sqlx::query_as(
+        "SELECT a.state,a.error_code,e.payload_json FROM v4_attempts a JOIN delivery_events e ON e.message_id=a.message_id WHERE a.request_id=?",
+    ).bind(input.input.request_id.as_str()).fetch_one(&mut reader).await.unwrap();
+    reader.close().await.unwrap();
+    let writes = adapter.writes.lock().unwrap().len();
+    drop(engine);
+    task.join().await.unwrap();
+
+    assert_eq!(writes, 0);
+    assert_eq!((state.as_str(), code.as_str()), ("failed", "agent_blocked"));
+    assert_eq!(result["error"]["context"]["effect"], "not_submitted");
+    assert_eq!(result["error"]["code"], "agent_blocked");
+    assert_ne!(result["delivery_status"], "submitted");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("status detail exceeded its budget"));
+    assert!(!message.contains("omitted-detail"));
+    assert_eq!(result["error"]["context"]["kind"], "permission");
+    assert!(message.contains("blocked (permission)"));
+    let audit: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(audit["error"]["context"]["kind"], "permission");
+}

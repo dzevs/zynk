@@ -166,6 +166,89 @@ async fn gate3_04_nonreading_admitted_clients_release_all_permits_after_reply_de
 }
 
 #[tokio::test]
+async fn g3d_d_n03_stop_releases_an_admitted_stalled_write_before_call_deadline() {
+    use tokio::io::AsyncReadExt;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, _, backend, ingress) = fixture();
+            const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+            backend
+                .topology_bytes
+                .store(PAYLOAD_BYTES, Ordering::SeqCst);
+            let daemon = Daemon::open(options.clone(), backend, ingress)
+                .await
+                .unwrap();
+            let capacity = daemon.service.connections.clone();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let mut task = tokio::task::spawn_local(daemon.run_until(async {
+                let _ = stopped.await;
+            }));
+            let mut stream = UnixStream::connect(&options.socket).await.unwrap();
+            assert_eq!(
+                exchange(&mut stream, &request(&options, Method::Hello)).await["result"],
+                "ok"
+            );
+            let sent = Instant::now();
+            let read = encode_json(&request(&options, Method::Who), MAX_REQUEST_BYTES).unwrap();
+            write_frame_async(&mut stream, &read, MAX_REQUEST_BYTES)
+                .await
+                .unwrap();
+            // Synchronize on the reply prefix, not a sleep or arrival at the handler.
+            // Leave the large body unread until after stop and permit return.
+            let mut header = [0u8; 8];
+            tokio::time::timeout(TARGET_SLOT_LIMIT, stream.read_exact(&mut header))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&header[..4], b"ZYN4");
+            assert!(u32::from_be_bytes(header[4..].try_into().unwrap()) as usize > PAYLOAD_BYTES);
+            assert_eq!(capacity.available_permits(), MAX_CONNECTIONS - 1);
+
+            let signalled = Instant::now();
+            assert!(signalled + TARGET_SLOT_LIMIT < sent + CALL_LIMIT);
+            stop.send(()).unwrap();
+            // The fallback connection abort runs at TARGET_SLOT_LIMIT, so it cannot
+            // satisfy this earlier permit check when the reply ignores shutdown.
+            let permits = timeout_at(
+                signalled + std::time::Duration::from_secs(2),
+                capacity.clone().acquire_many_owned(MAX_CONNECTIONS as u32),
+            )
+            .await;
+            let prompt = permits.is_ok();
+            drop(permits);
+            let exit = if prompt {
+                timeout_at(signalled + TARGET_SLOT_LIMIT, &mut task)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            drop(stream);
+            let bounded = exit.is_some();
+            if let Some(exit) = exit {
+                exit.unwrap().unwrap();
+            } else {
+                tokio::time::timeout(TARGET_SLOT_LIMIT, task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                prompt,
+                "stop must cancel an admitted reply before the fallback abort"
+            );
+            assert!(
+                bounded,
+                "daemon must exit within the shutdown bound with the client still open"
+            );
+            assert!(!options.socket.exists());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn gate3_05_full_wrapper_overflow_preserves_known_no_input_and_original_code() {
     let (_temp, options, _, backend, ingress) = fixture();
     let daemon = Daemon::open(options.clone(), backend, ingress)

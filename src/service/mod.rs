@@ -340,17 +340,18 @@ async fn deliver<A: DeliveryBackend>(
     let blocked = status.filter(|status| status.state == "blocked");
     if let Some(status) = &blocked {
         const STATUS_AUDIT_BYTES: usize = 4096;
-        let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
         if !send.force() {
-            let kind = if bounded {
-                status.kind.as_deref()
-            } else {
-                None
-            };
-            let detail = if bounded {
-                status.msg.as_deref().unwrap_or("waiting for the user")
-            } else {
-                "waiting for the user; status detail exceeded its budget"
+            const STATUS_KIND_BYTES: usize = 128;
+            let kind = status
+                .kind
+                .as_deref()
+                .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
+            let detail = match status.msg.as_deref() {
+                Some(msg) if crate::core::frame::encode_json(&msg, STATUS_AUDIT_BYTES).is_ok() => {
+                    msg
+                }
+                Some(_) => "waiting for the user; status detail exceeded its budget",
+                None => "waiting for the user",
             };
             return FinalOutcome::engine_refused(SendError {
                 code: "agent_blocked".into(),
@@ -365,6 +366,7 @@ async fn deliver<A: DeliveryBackend>(
                 ),
             });
         }
+        let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
         let audit = AttemptAudit {
             status_override: bounded.then(|| status.clone()),
             ..audit(&observed)
