@@ -246,6 +246,32 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     let ok = value["result"] == "ok";
     let code = if ok { 0 } else { 1 };
     let string = |key: &str| value[key].as_str().unwrap_or("");
+    if !ok && value["code"] == "store_unavailable" {
+        if matches!(method, Method::Status) && value["running"] == true {
+            return text(
+                1,
+                format!(
+                    "daemon: running, not ready\nstore: {}\npath: {}\n{}\n",
+                    crate::core::header::escape_metadata(
+                        value["db"]["state"].as_str().unwrap_or("unavailable")
+                    ),
+                    crate::core::header::escape_metadata(
+                        value["db"]["path"].as_str().unwrap_or("?")
+                    ),
+                    crate::core::header::escape_metadata(string("next"))
+                ),
+            );
+        }
+        return text(
+            1,
+            format!(
+                "[{}] {}\n{}\n",
+                crate::core::header::escape_metadata(string("code")),
+                crate::core::header::escape_metadata(string("message")),
+                crate::core::header::escape_metadata(string("next"))
+            ),
+        );
+    }
     match method {
         Method::IssueId if ok => text(0, format!("{}\n", string("request_id"))),
         Method::Status if ok => {

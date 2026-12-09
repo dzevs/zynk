@@ -13,6 +13,19 @@ pub(super) struct WriterLease {
 }
 
 impl WriterLease {
+    pub(super) fn validate_path(&self) -> Result<(), DbError> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        // SAFETY: geteuid has no pointer arguments or failure mode.
+        let uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+            return Err(DbError::new(
+                "db_custody_error",
+                "DB must remain an owned regular file with one link; nothing was relocated",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

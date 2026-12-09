@@ -4,7 +4,7 @@ use super::{
         append_delivery_event_in_transaction, begin_send_attempt_in_transaction,
         DeliveryEventInput, DeliveryEventType, PersistedSend, SendAttempt,
     },
-    Store, StoreIdentity,
+    StoreIdentity,
 };
 use crate::core::{
     embedding::EmbeddingModel,
@@ -23,6 +23,9 @@ use tokio::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
+mod admin;
+#[cfg(test)]
+use super::Store;
 
 struct WriterContext {
     identity: StoreIdentity,
@@ -57,6 +60,8 @@ pub enum FinalOutcome {
 }
 
 enum Write {
+    Ready(oneshot::Sender<Result<(), DbError>>),
+    Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
     ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
     CompleteEmbeddings(
@@ -98,7 +103,8 @@ impl WriterTask {
             }
             Err(_) => {
                 task.abort();
-                let _ = task.await;
+                // A started blocking actor cannot be forcibly aborted. The
+                // foreground runtime has a bounded shutdown before process exit.
                 Err(DbError::new("shutdown_timeout", "writer shutdown exceeded its bound; interrupted attempts remain recoverable as unknown"))
             }
         }
@@ -135,15 +141,7 @@ impl Writer {
         namespace: String,
         model: EmbeddingModel,
     ) -> Result<(Self, WriterTask), DbError> {
-        let mut store = Store::open(path, &identity).await?;
         let epoch = Epoch::random().map_err(|e| DbError::new("random_unavailable", e))?;
-        sqlx::query("INSERT INTO v4_recovery_epochs (id,started_at) VALUES (?,?)")
-            .bind(epoch.hex())
-            .bind(now_rfc3339())
-            .execute(&mut store.connection)
-            .await?;
-        recover_interrupted(&mut store.connection).await?;
-        super::indexing::recover(&mut store.connection).await?;
         let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
         let context = WriterContext {
             identity,
@@ -151,59 +149,110 @@ impl Writer {
             epoch: epoch.clone(),
             model,
         };
-        let task = tokio::spawn(async move {
-            while let Some(command) = rx.recv().await {
-                match command {
-                    Write::Status(reply) => {
-                        let result = store_status(&mut store.connection).await;
-                        let _ = reply.send(result);
-                    }
-                    Write::ClaimEmbeddings(reply) => {
-                        if !reply.is_closed() {
-                            let result =
-                                super::indexing::claim(&mut store.connection, context.model).await;
+        let mut store = admin::ActorStore::open(path, &context).await?;
+        // The sole actor keeps the carried non-Send inspection callbacks local
+        // to one runtime. No unsafe Send wrapper or second writer is needed.
+        let task = tokio::task::spawn_blocking(move || {
+            super::db::block_on(async move {
+                while let Some(command) = rx.recv().await {
+                    match command {
+                        Write::Ready(reply) => {
+                            let _ = reply.send(store.ready());
+                        }
+                        Write::Relocate(reply) => {
+                            if !reply.is_closed() {
+                                let result = store.relocate(&context).await;
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Write::Status(reply) => {
+                            let result = store.status().await;
                             let _ = reply.send(result);
                         }
-                    }
-                    Write::CompleteEmbeddings(batch, result, reply) => {
-                        let result =
-                            super::indexing::complete(&mut store.connection, batch, result).await;
-                        let _ = reply.send(result);
-                    }
-                    Write::BackfillEmbeddings(reply) => {
-                        if !reply.is_closed() {
+                        Write::ClaimEmbeddings(reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    super::indexing::claim(store.connection()?, context.model).await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Write::CompleteEmbeddings(batch, result, reply) => {
+                            let result = async {
+                                super::indexing::complete(store.connection()?, batch, result).await
+                            }
+                            .await;
+                            let _ = reply.send(result);
+                        }
+                        Write::BackfillEmbeddings(reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    super::indexing::backfill(store.connection()?, context.model)
+                                        .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
+                        #[cfg(test)]
+                        Write::FixtureSql(sql, reply) => {
+                            let result = async {
+                                sqlx::query(sql)
+                                    .execute(store.connection()?)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(DbError::from)
+                            }
+                            .await;
+                            let _ = reply.send(result);
+                        }
+                        Write::Admit(send, reply) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let result = async {
+                                admit_new(store.connection()?, &context, &send, &now_rfc3339())
+                                    .await
+                            }
+                            .await;
+                            let _ = reply.send(result);
+                        }
+                        Write::Complete(id, outcome, reply) => {
                             let result =
-                                super::indexing::backfill(&mut store.connection, context.model)
+                                async { complete_attempt(store.connection()?, &id, outcome).await }
                                     .await;
                             let _ = reply.send(result);
                         }
                     }
-                    #[cfg(test)]
-                    Write::FixtureSql(sql, reply) => {
-                        let result = sqlx::query(sql)
-                            .execute(&mut store.connection)
-                            .await
-                            .map(|_| ())
-                            .map_err(DbError::from);
-                        let _ = reply.send(result);
-                    }
-                    Write::Admit(send, reply) => {
-                        if reply.is_closed() {
-                            continue;
-                        }
-                        let result =
-                            admit_new(&mut store.connection, &context, &send, &now_rfc3339()).await;
-                        let _ = reply.send(result);
-                    }
-                    Write::Complete(id, outcome, reply) => {
-                        let result = complete_attempt(&mut store.connection, &id, outcome).await;
-                        let _ = reply.send(result);
-                    }
                 }
-            }
-            store.close().await
+                store.close().await
+            })
         });
         Ok((Self { tx, epoch }, WriterTask(task)))
+    }
+
+    pub async fn ready(&self) -> Result<(), DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Ready(reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "writer readiness lost"))?
+    }
+
+    pub async fn relocate(&self) -> Result<serde_json::Value, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Relocate(reply))
+            .map_err(|_| DbError::new("overloaded", "writer queue unavailable or full"))?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "writer_unavailable",
+                "writer relocation outcome was lost; inspect the configured path before any retry",
+            )
+        })?
     }
 
     pub async fn admit(&self, send: Arc<BoundSend>) -> Result<Admission, DbError> {
@@ -596,6 +645,31 @@ async fn recover_interrupted(conn: &mut SqliteConnection) -> Result<(), DbError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_shutdown_deadline_releases_waiter_without_stealing_a_still_held_lease() {
+        let temp = temp();
+        let path = temp.path().join("messages.db");
+        let (writer, task) = Writer::start(&path, identity(), "namespace".into())
+            .await
+            .unwrap();
+        writer.ready().await.unwrap();
+        let result = tokio::time::timeout(
+            crate::core::TARGET_SLOT_LIMIT,
+            task.join_until(tokio::time::Instant::now() + std::time::Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().code, "shutdown_timeout");
+        assert!(matches!(
+            Writer::start(&path, identity(), "other".into()).await,
+            Err(DbError {
+                code: "db_writer_busy",
+                ..
+            })
+        ));
+        drop(writer);
+    }
     use crate::{
         authority::fixture_sender,
         core::{

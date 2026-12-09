@@ -329,95 +329,219 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         stream: &UnixStream,
     ) -> Result<serde_json::Value, Failure> {
         let namespace = self.options.socket.to_string_lossy();
+        if !matches!(
+            method,
+            Method::Hello
+                | Method::Status
+                | Method::DbStatus
+                | Method::Stop
+                | Method::Adopt
+                | Method::Backup
+                | Method::Import
+        ) {
+            self.engine.writer.ready().await?;
+        }
         match method {
-            Method::Hello=>Ok(serde_json::json!({"result":"ok","command":method.command()})),
-            Method::IssueId=>{
-                let epoch=self.engine.writer.epoch();
-                let id=epoch.issue().map_err(|error|DbError::new("random_unavailable",error))?;
-                Ok(serde_json::json!({"result":"ok","command":method.command(),"request_id":id.as_str(),"request_epoch":epoch.hex(),"next":"use this ID once; a daemon restart makes an absent ID unknown"}))
+            Method::Hello => Ok(serde_json::json!({"result":"ok","command":method.command()})),
+            Method::IssueId => {
+                let epoch = self.engine.writer.epoch();
+                let id = epoch
+                    .issue()
+                    .map_err(|error| DbError::new("random_unavailable", error))?;
+                Ok(
+                    serde_json::json!({"result":"ok","command":method.command(),"request_id":id.as_str(),"request_epoch":epoch.hex(),"next":"use this ID once; a daemon restart makes an absent ID unknown"}),
+                )
             }
-            Method::Status=>{
-                let db=self.engine.writer.status().await?;
-                let adapter=match self.backend.health().await {Ok(value)=>value,Err(error)=>serde_json::json!({"available":false,"code":error.code,"message":error.message})};
-                Ok(serde_json::json!({"result":"ok","command":method.command(),"running":true,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status(),"next":"submitted means backend input acceptance, not receipt or comprehension"}))
+            Method::Status => {
+                let db = self.engine.writer.status().await?;
+                let ready = db["ready"] == true;
+                let adapter = match self.backend.health().await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        serde_json::json!({"available":false,"code":error.code,"message":error.message})
+                    }
+                };
+                Ok(
+                    serde_json::json!({"result":if ready {"ok"}else{"failed"},"code":if ready {None}else{Some("store_unavailable")},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":if ready {"submitted means backend input acceptance, not receipt or comprehension"}else{db["next"].as_str().unwrap_or("store unavailable")},"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()}),
+                )
             }
-            Method::DbStatus=>Ok(serde_json::json!({"result":"ok","command":method.command(),"path":self.options.db,"db":self.engine.writer.status().await?,"next":"v4 store only; no v3 discovery or content import"})),
-            Method::Stop=>Ok(serde_json::json!({"result":"ok","command":method.command(),"next":"v4 daemon stopping; backend terminals and v3 remain untouched"})),
-            Method::Backfill=>Ok(serde_json::json!({"result":"ok","command":method.command(),"counts":self.engine.writer.backfill_embeddings().await?,"next":"one bounded batch queued; run explicitly again for additional history"})),
-            Method::Who=>Ok(serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":self.backend.topology().await?,"next":"qualified endpoints belong only to this runtime"})),
-            Method::Whoami=>{
-                let source=self.ingress.caller(stream,method).await?;
+            Method::DbStatus => Ok(
+                serde_json::json!({"result":"ok","command":method.command(),"path":self.options.db,"db":self.engine.writer.status().await?,"next":"v4 store only; no v3 discovery or content import"}),
+            ),
+            Method::Stop => Ok(
+                serde_json::json!({"result":"ok","command":method.command(),"next":"v4 daemon stopping; backend terminals and v3 remain untouched"}),
+            ),
+            Method::Backfill => Ok(
+                serde_json::json!({"result":"ok","command":method.command(),"counts":self.engine.writer.backfill_embeddings().await?,"next":"one bounded batch queued; run explicitly again for additional history"}),
+            ),
+            Method::Who => Ok(
+                serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":self.backend.topology().await?,"next":"qualified endpoints belong only to this runtime"}),
+            ),
+            Method::Whoami => {
+                let source = self.ingress.caller(stream, method).await?;
                 source.validate_policy()?;
-                let mut value=serde_json::to_value(source.party()).map_err(json_error)?;
-                value["result"]="ok".into();value["command"]=method.command().into();
-                value["type"]="zynk_whoami_result".into();value["socket_namespace"]=namespace.as_ref().into();
-                value["next"]="identity is live; environment hints cannot grant authority".into();
+                let mut value = serde_json::to_value(source.party()).map_err(json_error)?;
+                value["result"] = "ok".into();
+                value["command"] = method.command().into();
+                value["type"] = "zynk_whoami_result".into();
+                value["socket_namespace"] = namespace.as_ref().into();
+                value["next"] = "identity is live; environment hints cannot grant authority".into();
                 Ok(value)
             }
-            Method::Submit(params)=>{
-                let request_id=RequestId::parse(params.request_id.as_deref().unwrap_or("")).map_err(|message|DbError::new("invalid_request_id",message))?;
-                if params.body.is_empty() {return Err(DbError::new("invalid_params","a message body is required").into());}
-                if let Some(crate::core::message::TraceSpec::Explicit(trace))=&params.trace {
-                    crate::core::message::validate_trace_id(trace).map_err(|(code,message)|DbError::new(code,message))?;
+            Method::Submit(params) => {
+                let request_id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
+                    .map_err(|message| DbError::new("invalid_request_id", message))?;
+                if params.body.is_empty() {
+                    return Err(DbError::new("invalid_params", "a message body is required").into());
                 }
-                let source=self.ingress.caller(stream,method).await?;
+                if let Some(crate::core::message::TraceSpec::Explicit(trace)) = &params.trace {
+                    crate::core::message::validate_trace_id(trace)
+                        .map_err(|(code, message)| DbError::new(code, message))?;
+                }
+                let source = self.ingress.caller(stream, method).await?;
                 source.validate_policy()?;
-                let source=source.constrain_hints(&params.hints)?;
-                let target=self.backend.resolve(&params.target).await?;
+                let source = source.constrain_hints(&params.hints)?;
+                let target = self.backend.resolve(&params.target).await?;
                 #[derive(serde::Serialize)]
-                struct Preview<'a> {from:&'a Party,to:&'a Party,identity:&'a serde_json::Value,request_id:&'a str}
-                encode_json(&Preview{from:source.party(),to:target.party(),identity:source.identity(),request_id:request_id.as_str()},MAX_REPLY_BYTES/2)
-                    .map_err(|error|DbError::new("reply_too_large",format!("reply metadata exceeds its pre-effect budget: {error}")))?;
-                Ok(self.engine.submit(BoundSend{source,target,input:Submission {command:params.command,request_id,body:params.body.clone(),message_type:params.message_type.clone(),trace:params.trace.clone(),force:params.force,retry_only:false,hints:params.hints.clone()}}).await?)
+                struct Preview<'a> {
+                    from: &'a Party,
+                    to: &'a Party,
+                    identity: &'a serde_json::Value,
+                    request_id: &'a str,
+                }
+                encode_json(
+                    &Preview {
+                        from: source.party(),
+                        to: target.party(),
+                        identity: source.identity(),
+                        request_id: request_id.as_str(),
+                    },
+                    MAX_REPLY_BYTES / 2,
+                )
+                .map_err(|error| {
+                    DbError::new(
+                        "reply_too_large",
+                        format!("reply metadata exceeds its pre-effect budget: {error}"),
+                    )
+                })?;
+                Ok(self
+                    .engine
+                    .submit(BoundSend {
+                        source,
+                        target,
+                        input: Submission {
+                            command: params.command,
+                            request_id,
+                            body: params.body.clone(),
+                            message_type: params.message_type.clone(),
+                            trace: params.trace.clone(),
+                            force: params.force,
+                            retry_only: false,
+                            hints: params.hints.clone(),
+                        },
+                    })
+                    .await?)
             }
-            Method::Reconcile{request_id,..}=>{
-                RequestId::parse(request_id).map_err(|error|DbError::new("invalid_request_id",error))?;
-                let source=self.ingress.caller(stream,method).await?;
+            Method::Reconcile { request_id, .. } => {
+                RequestId::parse(request_id)
+                    .map_err(|error| DbError::new("invalid_request_id", error))?;
+                let source = self.ingress.caller(stream, method).await?;
                 source.validate_policy()?;
-                let mut reader=crate::store::db::open_query_readonly_at(&self.options.db).await?;
+                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
                 let row=sqlx::query("SELECT source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
                     .bind(&self.options.identity.backend_host_id).bind(&self.options.identity.zynk_instance_id).bind(request_id).fetch_optional(&mut reader).await?;
                 reader.close().await?;
-                let row=row.ok_or_else(||DbError::new("delivery_unknown","the original request is absent; input was not replayed"))?;
-                let recorded:serde_json::Value=serde_json::from_str(&row.try_get::<String,_>("source_json")?).map_err(json_error)?;
-                if recorded.get("identity")!=Some(source.identity()) {return Err(DbError::new("request_conflict","request belongs to a different original identity; input was not replayed").into());}
-                match row.try_get::<Option<String>,_>("result_json")? {
-                    Some(result)=>Ok(serde_json::from_str(&result).map_err(json_error)?),
-                    None=>{
-                        let target:serde_json::Value=serde_json::from_str(&row.try_get::<String,_>("target_json")?).map_err(json_error)?;
-                        target.get("recovery").cloned().ok_or_else(||DbError::new("db_error","missing request recovery envelope").into())
+                let row = row.ok_or_else(|| {
+                    DbError::new(
+                        "delivery_unknown",
+                        "the original request is absent; input was not replayed",
+                    )
+                })?;
+                let recorded: serde_json::Value =
+                    serde_json::from_str(&row.try_get::<String, _>("source_json")?)
+                        .map_err(json_error)?;
+                if recorded.get("identity") != Some(source.identity()) {
+                    return Err(DbError::new(
+                        "request_conflict",
+                        "request belongs to a different original identity; input was not replayed",
+                    )
+                    .into());
+                }
+                match row.try_get::<Option<String>, _>("result_json")? {
+                    Some(result) => Ok(serde_json::from_str(&result).map_err(json_error)?),
+                    None => {
+                        let target: serde_json::Value =
+                            serde_json::from_str(&row.try_get::<String, _>("target_json")?)
+                                .map_err(json_error)?;
+                        target.get("recovery").cloned().ok_or_else(|| {
+                            DbError::new("db_error", "missing request recovery envelope").into()
+                        })
                     }
                 }
             }
-            Method::Thread{selector}=>{
-                let mut reader=crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response=crate::store::history::thread(&mut reader,&namespace,selector).await?;
+            Method::Thread { selector } => {
+                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
+                let response =
+                    crate::store::history::thread(&mut reader, &namespace, selector).await?;
                 reader.close().await?;
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Inbox{agent,limit}=>{
-                let caller=if agent.is_none(){Some(self.ingress.caller(stream,method).await?)}else{None};
-                let mut reader=crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response=crate::store::history::inbox(&mut reader,&namespace,agent.as_deref(),caller.as_ref(),*limit).await?;
+            Method::Inbox { agent, limit } => {
+                let caller = if agent.is_none() {
+                    Some(self.ingress.caller(stream, method).await?)
+                } else {
+                    None
+                };
+                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
+                let response = crate::store::history::inbox(
+                    &mut reader,
+                    &namespace,
+                    agent.as_deref(),
+                    caller.as_ref(),
+                    *limit,
+                )
+                .await?;
                 reader.close().await?;
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Trace{trace_id}=>{
-                let mut reader=crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response=crate::store::history::trace(&mut reader,&namespace,trace_id).await?;
+            Method::Trace { trace_id } => {
+                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
+                let response =
+                    crate::store::history::trace(&mut reader, &namespace, trace_id).await?;
                 reader.close().await?;
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Query{text,filters,mode}=>{
-                let vector=if self.options.config.retrieval.embedding!=crate::core::embedding::EmbeddingProvider::Off&&!matches!(mode,crate::store::retrieval::QueryMode::Fts) {
+            Method::Query {
+                text,
+                filters,
+                mode,
+            } => {
+                let vector = if self.options.config.retrieval.embedding
+                    != crate::core::embedding::EmbeddingProvider::Off
+                    && !matches!(mode, crate::store::retrieval::QueryMode::Fts)
+                {
                     Some(self.model.compute(vec![text.clone()]).await?.remove(0))
-                }else{None};
-                let mut reader=crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response=crate::store::retrieval::query(&mut reader,text,*filters.clone(),*mode,self.options.config.retrieval.embedding,vector.as_deref()).await;
+                } else {
+                    None
+                };
+                let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
+                let response = crate::store::retrieval::query(
+                    &mut reader,
+                    text,
+                    *filters.clone(),
+                    *mode,
+                    self.options.config.retrieval.embedding,
+                    vector.as_deref(),
+                )
+                .await;
                 reader.close().await?;
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Backup|Method::Adopt|Method::Import=>Err(DbError::new("db_native_refused","a current native v4 store is never relocated; no foreign-content import is implemented").into()),
+            Method::Backup | Method::Adopt | Method::Import => {
+                let mut outcome = self.engine.writer.relocate().await?;
+                outcome["command"] = method.command().into();
+                Ok(outcome)
+            }
         }
     }
 }

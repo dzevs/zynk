@@ -1,3 +1,4 @@
+pub(crate) mod cutover;
 pub mod db;
 pub mod embed;
 pub mod history;

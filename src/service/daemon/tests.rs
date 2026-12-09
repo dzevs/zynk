@@ -151,6 +151,7 @@ fn value(output: &Output) -> serde_json::Value {
     serde_json::from_str(&output.stdout).unwrap()
 }
 
+mod admin;
 mod wire;
 
 #[tokio::test]
