@@ -1,3 +1,7 @@
+pub mod rex;
+#[cfg(test)]
+mod rex_contract_tests;
+
 // Input acknowledgements are created by compiled adapter implementations, not
 // deserialized from a caller. M2 adds measured Rex operations and their DDL.
 #[derive(Clone, Debug)]

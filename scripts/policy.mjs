@@ -33,6 +33,26 @@ export function validateSubject(subject) {
     ? [] : [{ path: '<commit-subject>', rule: 'conventional-subject' }];
 }
 
+const m0Archive = '47c0a8e0d8b0f77f3e3f3c502ff0e213a420c86c77c308f92b568e30dce2249c';
+const m2CarryVerdict = 'msg_ce1a672c91e8caf0';
+
+function validM0Provenance(row, history, artifact) {
+  if (artifact) {
+    return row.classification === 'CARRIED_M0_ARTIFACT'
+      && history.archive === 'M0-SOURCE-V1.tar' && history.approval === m2CarryVerdict
+      && row.source_artifact === 'native/proc_facts.c' && row.destination === row.source_artifact
+      && row.source_sha256 === '87eb6ed16efc0850da1a8e0153363ba821d264b8a26e67128afedda3184f7b07';
+  }
+  const range = typeof history.lines === 'string' && /^([1-9]\d{0,4})-([1-9]\d{0,4})$/.exec(history.lines);
+  if (!range || Number(range[1]) > Number(range[2]) || typeof history.lineage !== 'string'
+      || !history.lineage.trim() || row.first_commit !== 'M0 archive (unborn branch)'
+      || !row.approved_change.includes(m2CarryVerdict)) return false;
+  if (row.source_file === 'src/arguments.rs') {
+    return row.classification === 'NOT_SELECTED_M2' && row.destination === '-';
+  }
+  return ['CARRIED_M0', 'CARRIED_M0_BOUNDARY'].includes(row.classification) && row.destination !== '-';
+}
+
 export function inspectManifest(text, artifact = false) {
   const rows = text.trimEnd().split('\n').map(line => line.split('\t'));
   const header = artifact
@@ -46,12 +66,19 @@ export function inspectManifest(text, artifact = false) {
     let history;
     try { history = JSON.parse(artifact ? row.history : row.blame); } catch { history = null; }
     if (values.length !== header.length || values.some(value => !value.trim())
-        || !/^[a-f0-9]{40}$/.test(row.source_sha)
         || !/^[a-f0-9]{64}$/.test(artifact ? row.source_sha256 : row.source_fragment_sha256)
-        || !history || !Object.keys(history).length
+        || !history || !Object.keys(history).length) {
+      failures.push(`manifest-row-${index + 2}`);
+      continue;
+    }
+    if (row.source_sha === m0Archive) {
+      if (!validM0Provenance(row, history, artifact)) failures.push(`manifest-row-${index + 2}`);
+    } else if (!/^[a-f0-9]{40}$/.test(row.source_sha)
         || (artifact ? row.classification !== 'CARRIED_OWNER_ARTIFACT'
           : !['CARRIED_OWNER_CODE', 'NOT_SELECTED_CURRENT'].includes(row.classification)
-            || !/^[a-f0-9]{40}$/.test(row.first_commit))) failures.push(`manifest-row-${index + 2}`);
+            || !/^[a-f0-9]{40}$/.test(row.first_commit))) {
+      failures.push(`manifest-row-${index + 2}`);
+    }
   }
   return failures;
 }

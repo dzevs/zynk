@@ -1,0 +1,325 @@
+//! Local, read-only Rex API31 contract. No hidden fallback or generic RPC entrypoint.
+pub(crate) mod catalog;
+mod cli;
+pub(crate) mod wire;
+
+use self::{
+    catalog::{blocks, sessions, Catalog, Route},
+    cli::{Cli, Read},
+    wire::{pin_server_version, server, unavailable, Server},
+};
+use crate::{
+    authority::{
+        native::{self, Snapshot},
+        placement::{self, ReportedRoot},
+        rex_owner::{classify, Classification},
+    },
+    core::{
+        endpoint::{EndpointKey, ResolvedTarget},
+        message::{Party, SendError},
+    },
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, ChildStdout},
+    sync::OwnedSemaphorePermit,
+    time::{timeout_at, Instant},
+};
+
+const READ_LIMIT: Duration = Duration::from_secs(4);
+const EVENT_LIMIT: u64 = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct RexAdapter {
+    cli: Cli,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveServer {
+    pub record: Server,
+    pub native: Snapshot,
+}
+
+pub(crate) struct RexTargetProof {
+    key: EndpointKey,
+    party: Party,
+}
+
+impl RexTargetProof {
+    pub(crate) fn into_parts(self) -> (EndpointKey, Party) {
+        (self.key, self.party)
+    }
+}
+
+pub(crate) fn endpoint_key(epoch: &wire::Epoch, route: &Route, root: Snapshot) -> EndpointKey {
+    EndpointKey {
+        backend_host_id: epoch.host_id.clone(),
+        backend_instance_id: epoch.instance_id.clone(),
+        backend: "rex".into(),
+        endpoint_id: route.block.clone(),
+        generation: format!("{}:{}", root.principal.pid, root.principal.start_time),
+    }
+}
+
+impl RexAdapter {
+    pub async fn local() -> Result<Self, SendError> {
+        let deadline = Self::deadline();
+        let cli = Cli::discover(deadline).await?;
+        let adapter = Self { cli };
+        adapter.observe_server(deadline).await?;
+        Ok(adapter)
+    }
+
+    pub fn executable(&self) -> &Path {
+        self.cli.executable()
+    }
+
+    pub(crate) fn deadline() -> Instant {
+        Instant::now() + READ_LIMIT
+    }
+
+    pub(crate) async fn observe_server(&self, deadline: Instant) -> Result<LiveServer, SendError> {
+        let first = self.cli.read(Read::Status, deadline).await?;
+        let who = self.cli.read(Read::Whoami, deadline).await?;
+        let uid = unsafe { libc::geteuid() };
+        let record = server(&first, &who, uid)?;
+        let native = native::snapshot(record.pid)
+            .filter(|row| row.uid == uid)
+            .ok_or_else(|| unavailable("could not pin the native Rex server process"))?;
+        pin_server_version(&self.cli.read(Read::Version, deadline).await?)?;
+        let last = self.cli.read(Read::Status, deadline).await?;
+        if !record.epoch.matches(&last)
+            || server(&last, &who, uid)? != record
+            || native::snapshot(record.pid) != Some(native)
+        {
+            return Err(unavailable(
+                "the Rex server changed during local authentication",
+            ));
+        }
+        Ok(LiveServer { record, native })
+    }
+
+    pub(crate) async fn inventory(
+        &self,
+        deadline: Instant,
+    ) -> Result<(LiveServer, Catalog), SendError> {
+        let first = self.observe_server(deadline).await?;
+        let catalog = self.read_catalog(&first.record, deadline).await?;
+        // Session list order is not a generation. Compare two complete normalized
+        // reads, and never publish a partial set or one from a rotated server.
+        let repeated = self.read_catalog(&first.record, deadline).await?;
+        let last = self.observe_server(deadline).await?;
+        if first != last || catalog != repeated {
+            return Err(unavailable("Rex inventory changed during the local read"));
+        }
+        Ok((last, catalog))
+    }
+
+    async fn read_catalog(&self, server: &Server, deadline: Instant) -> Result<Catalog, SendError> {
+        let selected = sessions(&self.cli.read(Read::Sessions, deadline).await?)?;
+        let mut pages = BTreeMap::new();
+        for session in selected.keys() {
+            let rows = self.cli.read(Read::Blocks(session), deadline).await?;
+            pages.insert(
+                session.clone(),
+                blocks(&rows, session, &server.epoch.host_id)?,
+            );
+        }
+        Catalog::complete(server.clone(), selected, pages)
+    }
+
+    pub(crate) async fn root(
+        &self,
+        route: &Route,
+        server: &LiveServer,
+        deadline: Instant,
+    ) -> Result<Option<Snapshot>, SendError> {
+        let read = self.cli.read(Read::Process(route), deadline).await?;
+        if !read.is_object() {
+            return Err(unavailable("invalid Rex process response"));
+        }
+        let Some(value) = read.get("child").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let root = ReportedRoot::deserialize(value)
+            .map_err(|_| unavailable("incomplete Rex terminal root"))?;
+        #[cfg(target_os = "macos")]
+        let image = native::image;
+        #[cfg(not(target_os = "macos"))]
+        let image = |_| None;
+        placement::pin_root(
+            &root,
+            server.native,
+            server.native.uid,
+            cfg!(target_os = "macos"),
+            native::snapshot,
+            image,
+        )
+        .map(Some)
+    }
+
+    pub(crate) async fn program_status(
+        &self,
+        route: &Route,
+        deadline: Instant,
+    ) -> Result<Value, SendError> {
+        self.cli.read(Read::ProgramStatus(route), deadline).await
+    }
+
+    pub(crate) async fn resume_records(
+        &self,
+        route: &Route,
+        deadline: Instant,
+    ) -> Result<Value, SendError> {
+        self.cli.read(Read::ResumeRecords(route), deadline).await
+    }
+
+    pub async fn health(&self) -> Result<Value, SendError> {
+        let live = self.observe_server(Self::deadline()).await?;
+        Ok(
+            serde_json::json!({"name":"rex", "version":wire::VERSION, "api_revision":wire::API,
+            "host_id":live.record.epoch.host_id, "instance_id":live.record.epoch.instance_id}),
+        )
+    }
+
+    pub async fn local_terminal_count(&self) -> Result<usize, SendError> {
+        Ok(self.inventory(Self::deadline()).await?.1.routes().len())
+    }
+
+    pub async fn resolve_local(&self, selector: &str) -> Result<ResolvedTarget, SendError> {
+        let deadline = Self::deadline();
+        let (live, inventory) = self.inventory(deadline).await?;
+        let result = resolve(&inventory, selector)?;
+        let root = self
+            .root(result, &live, deadline)
+            .await?
+            .ok_or_else(|| unavailable("the selected Rex terminal has no current process root"))?;
+        let status = self.program_status(result, deadline).await?;
+        let classification = classify(None, root, live.native.uid, &status, native::snapshot)
+            .map_err(|_| {
+                unavailable("Rex could not establish the selected terminal's current owner")
+            })?;
+        if self.root(result, &live, deadline).await? != Some(root)
+            || self.observe_server(deadline).await? != live
+        {
+            return Err(unavailable("the selected Rex terminal generation changed"));
+        }
+        let key = endpoint_key(&live.record.epoch, result, root);
+        let label = match classification {
+            Classification::Plain => None,
+            Classification::Agent(owner) => Some(owner.agent.label().into()),
+        };
+        let party = key.party(label);
+        ResolvedTarget::from_rex(RexTargetProof { key, party }).map_err(unavailable)
+    }
+
+    pub async fn bracketed_paste(&self, target: &ResolvedTarget) -> Result<bool, SendError> {
+        let deadline = Self::deadline();
+        let (live, inventory) = self.inventory(deadline).await?;
+        let route = resolve(&inventory, &target.key().address())?;
+        let root = self
+            .root(route, &live, deadline)
+            .await?
+            .ok_or_else(|| unavailable("the selected Rex terminal has no current process root"))?;
+        if endpoint_key(&live.record.epoch, route, root) != *target.key() {
+            return Err(unavailable("the selected Rex terminal generation changed"));
+        }
+        let modes = self.cli.read(Read::Modes(route), deadline).await?;
+        if self.root(route, &live, deadline).await? != Some(root)
+            || self.observe_server(deadline).await? != live
+        {
+            return Err(unavailable("the selected Rex terminal generation changed"));
+        }
+        wire::paste_mode(&modes)
+    }
+
+    pub fn changes(&self) -> Result<RexChanges, SendError> {
+        let (mut child, slot) = self.cli.subscribe()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| unavailable("Rex event stream pipe unavailable"))?;
+        Ok(RexChanges {
+            child,
+            stdout: BufReader::new(stdout),
+            _slot: slot,
+        })
+    }
+}
+
+fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, SendError> {
+    let local_prefix = format!("{}/rex/", inventory.server.epoch.host_id);
+    let matches = |route: &&Route| {
+        if selector.contains('/') {
+            selector.strip_prefix(&local_prefix) == Some(route.block.as_str())
+        } else if selector.starts_with("block:") {
+            selector == route.block
+        } else {
+            selector == route.label
+        }
+    };
+    let mut entries = inventory.routes().iter().filter(matches);
+    let first = entries.next().ok_or_else(|| SendError {
+        code: "target_not_found".into(),
+        message: "there is no matching local Rex terminal".into(),
+        context: None,
+    })?;
+    if entries.next().is_some() {
+        return Err(SendError {
+            code: "target_ambiguous".into(),
+            message: "more than one local Rex terminal has this label; use its qualified address"
+                .into(),
+            context: None,
+        });
+    }
+    Ok(first)
+}
+
+/// Announced change, not an inventory patch or an authority assertion.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RexChange {
+    Inventory,
+    Block(String),
+}
+
+pub struct RexChanges {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl RexChanges {
+    pub async fn next_change(&mut self) -> Result<RexChange, SendError> {
+        loop {
+            let mut line = Vec::new();
+            let size = (&mut self.stdout)
+                .take(EVENT_LIMIT + 1)
+                .read_until(b'\n', &mut line)
+                .await
+                .map_err(|_| unavailable("Rex event subscription was interrupted"))?;
+            if size == 0 || size as u64 > EVENT_LIMIT || line.last() != Some(&b'\n') {
+                return Err(unavailable(
+                    "Rex event subscription disconnected or exceeded its record budget",
+                ));
+            }
+            let data =
+                serde_json::from_slice(&line).map_err(|_| unavailable("invalid Rex event JSON"))?;
+            match wire::event(&data)? {
+                wire::Event::Ignore => (),
+                wire::Event::Catalog => return Ok(RexChange::Inventory),
+                wire::Event::Block(id) => return Ok(RexChange::Block(id)),
+            }
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), SendError> {
+        let stop = async { self.child.kill().await };
+        timeout_at(RexAdapter::deadline(), stop)
+            .await
+            .map_err(|_| unavailable("Rex event subscriber did not stop by its deadline"))?
+            .map_err(|_| unavailable("could not reap the Rex event subscriber"))
+    }
+}

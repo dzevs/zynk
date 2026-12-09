@@ -65,7 +65,6 @@ impl EndpointKey {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn party(&self, agent: Option<String>) -> Party {
         Party {
             agent,
@@ -88,6 +87,14 @@ pub struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
+    pub(crate) fn from_rex(
+        proof: crate::adapters::rex::RexTargetProof,
+    ) -> Result<Self, &'static str> {
+        let (key, party) = proof.into_parts();
+        let resolved = Self { key, party };
+        resolved.validate()?;
+        Ok(resolved)
+    }
     #[cfg(test)]
     pub(crate) fn from_backend(key: EndpointKey, mut party: Party) -> Result<Self, &'static str> {
         if party.pane.is_none() {

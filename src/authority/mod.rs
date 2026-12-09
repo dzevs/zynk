@@ -1,4 +1,17 @@
+#[cfg(target_os = "macos")]
+pub mod darwin;
 pub(crate) mod hints;
+#[cfg(target_os = "linux")]
+mod linux;
+pub(crate) mod native;
+pub(crate) mod placement;
+mod principal;
+mod rex;
+pub(crate) mod rex_owner;
+pub use rex::RexIngress;
+
+#[cfg(test)]
+mod native_contract_tests;
 
 /// M1 supplies only a cfg(test) producer. M2 binds native per-request authority;
 /// a Darwin Unix convenience connection cannot manufacture Mach agent proof.

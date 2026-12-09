@@ -1,4 +1,4 @@
-# V4 Development and Evidence: M1
+# V4 Development and Evidence: M2
 
 Codex implements; Claude reviews Gate-1/Gate-2; independent reviewers perform
 bounded specification-bound Gate-3; the operator gates promotion, push, install,
@@ -25,8 +25,11 @@ Retrieval refinement msg_2f0d8d6089ed73ee adds explicit query modes, model_dir
 and writer-only backfill. Model work is in-process, one bounded call; a deadline
 discards late results without starting another call, and runtime shutdown is
 bounded before process exit. No hidden model-child CLI/protocol is authorized.
-M1 authority: operator "mulai M1 sekarang", msg_44ac201e75517f3f. M0 closed;
-its source/archive/evidence remain immutable. Main's WORKFLOW is not changed.
+M1 closed on e7307d314e549a659190140a13b0de177335c313, msg_be81fdeb59121371.
+M2 authority: operator "mulai M2 sekarang", msg_ba8d080952a42fa6. The M2 design,
+selection manifest V4 and 0009 DDL are approved with conditions in
+msg_ce1a672c91e8caf0. M0/M1 source archives and evidence remain immutable.
+Main's WORKFLOW is not changed.
 
 Before any commit containing carried v3 code, Claude approves its per-function,
 artifact, history/blame and dependency manifest. Before appended migrations
@@ -49,13 +52,20 @@ Source-mutated diagnostic/fault worktrees use separate build targets, never the
 normal worktree's cache. Before accepting staged test binaries, verify dep-info
 names the intended source root as well as checking source/artifact hashes.
 
-M1 covers engine/store/CLI and the fake adapter suite (G13-G18), not a real Rex
-adapter or live path switch. Follow the milestone-to-AC partitions: fake tests
-never close real M2/M3 product rows. Local signed commits are allowed after
+M2 covers local Rex authority, input, integrations, services and the local
+three-agent matrix on both hosts. Follow the milestone-to-AC partitions: fake
+tests never close real M2/M3 product rows. The order is authority and Rex
+reads, input/proofs and offline store, hooks/services, then the native cohorts.
+Wrong-generation input in a native causal check is a named STOP, not unknown
+acceptance. Local signed commits are allowed after
 the carry manifest gate; pushes/hosted need the operator's word at that point.
 Build under an isolated /scratch target after mount/space preflight; native
-builds use the zynk account/pinned SDK and execute as zevs. No live credentials,
-hooks/configs or default-root DB in fixtures. Record v3 before/after hashes.
+builds use the zynk account/pinned SDK and execute as zevs. Record ambient HOME
+and TMPDIR for every native run and the actual user-service environment. Never
+override them to canonical paths in native evidence. Owned M2 hooks and jobs
+follow the kickoff's append/backup/remove-only custody; no credential copy or
+default-root DB in fixtures. Record v3 before/after hashes. Pin agent versions
+per cohort row and re-pin at P10.
 
 Submit one frozen SHA for consolidated Gate-2, then Claude arranges the bounded
 specification-bound Gate-3. Freeze through consolidated verdicts; probes use
@@ -63,6 +73,7 @@ isolated copies. Full Major evidence runs once after code approval per P10.
 Stop on evidentiary failures; pure tooling/hygiene fixes are retained/reported,
 not silently retried or sent back through Gate-1. Layer C is off.
 
-M2 and later require a separate kickoff. No main move, install, tag, publish,
-release, live-runtime change or A2 resume is authorized by M1. Known proof gaps
-refuse, never fall back to labels, another transport or unreported session.
+M3 and later require a separate kickoff. No main move, install for real use,
+tag, publish, release, live v3 change or A2 resume is authorized by M2. Known
+proof gaps refuse, never fall back to labels, another transport or an
+unreported session. No cross-host work in M2; never change Rex host entries.

@@ -1,0 +1,236 @@
+use super::wire::{pin_cli_version, unavailable};
+use crate::core::message::SendError;
+use serde_json::{json, Value};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{timeout_at, Instant},
+};
+
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_REQUESTS: usize = 16;
+
+#[derive(Clone)]
+pub(super) struct Cli {
+    path: PathBuf,
+    requests: Arc<Semaphore>,
+    subscriber: Arc<Semaphore>,
+}
+
+// This enum is the full read-only Rex request surface for the local adapter.
+pub(super) enum Read<'a> {
+    Version,
+    Status,
+    Whoami,
+    Sessions,
+    Blocks(&'a str),
+    Process(&'a super::catalog::Route),
+    ProgramStatus(&'a super::catalog::Route),
+    ResumeRecords(&'a super::catalog::Route),
+    Modes(&'a super::catalog::Route),
+}
+
+impl Read<'_> {
+    fn request(&self) -> (&'static str, Value) {
+        match *self {
+            Self::Version => ("server.version", json!({})),
+            Self::Status => ("server.status", json!({})),
+            Self::Whoami => ("server.whoami", json!({})),
+            Self::Sessions => ("session.list", json!({})),
+            Self::Blocks(session) => ("session.list_blocks", json!({"session_id": session})),
+            Self::Process(route) => block_method(route, "process"),
+            Self::ProgramStatus(route) => block_method(route, "program_status"),
+            Self::ResumeRecords(route) => block_method(route, "program_resume_records"),
+            Self::Modes(route) => block_method(route, "modes"),
+        }
+    }
+}
+
+fn block_method(route: &super::catalog::Route, method: &'static str) -> (&'static str, Value) {
+    (
+        "block.method",
+        json!({"session_id": route.session, "block_id": route.block, "method": method, "args": {}}),
+    )
+}
+
+fn saturated() -> SendError {
+    SendError {
+        code: "overloaded".into(),
+        message: "all local Rex adapter workers are busy".into(),
+        context: None,
+    }
+}
+
+impl Cli {
+    pub(super) async fn discover(deadline: Instant) -> Result<Self, SendError> {
+        let path = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|value| {
+                std::env::split_paths(&value)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join("rex"))
+                    .collect::<Vec<_>>()
+            })
+            .find_map(|path| {
+                std::fs::canonicalize(path)
+                    .ok()
+                    .filter(|path| path.is_file())
+            })
+            .ok_or_else(|| {
+                unavailable("the pinned Rex executable was not found in the service PATH")
+            })?;
+        let cli = Self::at(path);
+        let raw = cli.capture(&["version"], None, deadline).await?;
+        pin_cli_version(&raw)?;
+        Ok(cli)
+    }
+
+    fn at(path: PathBuf) -> Self {
+        Self {
+            path,
+            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            subscriber: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub(super) fn executable(&self) -> &Path {
+        &self.path
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.path);
+        command
+            .args(["--autostart=false", "--timeout", "4s", "--color", "never"])
+            .args(args)
+            .env_remove("REX_SERVER")
+            .env_remove("REX_SESSION")
+            .env_remove("REX_BLOCK")
+            .env_remove("REX_CLIENT")
+            .stdout(Stdio::piped())
+            // Error text can echo backend documents. Never pass it into F4 or logs.
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    pub(super) async fn read(&self, read: Read<'_>, deadline: Instant) -> Result<Value, SendError> {
+        let (method, body) = read.request();
+        let body = serde_json::to_vec(&body)
+            .map_err(|_| unavailable("could not encode a local Rex request"))?;
+        let response = self
+            .capture(&["api", "call", method, "-"], Some(body), deadline)
+            .await?;
+        serde_json::from_slice(&response)
+            .map_err(|_| unavailable("Rex returned an invalid JSON read response"))
+    }
+
+    async fn capture(
+        &self,
+        args: &[&str],
+        body: Option<Vec<u8>>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, SendError> {
+        if Instant::now() >= deadline {
+            return Err(unavailable("local Rex read deadline elapsed"));
+        }
+        let _permit = self.requests.try_acquire().map_err(|_| saturated())?;
+        let stdin_mode = if body.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = self
+            .command(args)
+            .stdin(stdin_mode)
+            .spawn()
+            .map_err(|_| unavailable("could not start the pinned Rex CLI"))?;
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| unavailable("Rex response pipe unavailable"))?;
+        let result = timeout_at(deadline, async {
+            let request = async {
+                match (body, stdin) {
+                    (Some(body), Some(mut pipe)) => pipe.write_all(&body).await,
+                    (None, None) => Ok(()),
+                    _ => Err(io::Error::other("missing Rex request pipe")),
+                }
+            };
+            tokio::try_join!(request, read_bounded(stdout), child.wait())
+        })
+        .await;
+        match result {
+            Ok(Ok(((), output, status))) if status.success() => Ok(output),
+            Ok(Ok(_)) => Err(unavailable("Rex refused a local API read")),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                Err(unavailable("Rex read exceeded the response budget"))
+            }
+            Ok(Err(_)) => Err(unavailable("the local Rex read was interrupted")),
+            Err(_) => Err(unavailable("local Rex read deadline elapsed")),
+        }
+    }
+
+    pub(super) fn subscribe(&self) -> Result<(Child, OwnedSemaphorePermit), SendError> {
+        let slot = self
+            .subscriber
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| saturated())?;
+        let child = self
+            .command(&["events", "--all", "--json"])
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|_| unavailable("could not start the Rex event subscription"))?;
+        Ok((child, slot))
+    }
+}
+
+pub(super) async fn read_bounded(mut input: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut buffer = [0u8; 8192];
+    let mut output = Vec::new();
+    loop {
+        let n = input.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(output);
+        }
+        if n > MAX_RECORD_BYTES - output.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Rex record too large",
+            ));
+        }
+        output.extend_from_slice(&buffer[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn m2_rex_child_output_stops_at_the_exact_read_budget() {
+        let size = super::MAX_RECORD_BYTES;
+        assert_eq!(
+            super::read_bounded(tokio::io::repeat(b'a').take(size as u64))
+                .await
+                .unwrap()
+                .len(),
+            size
+        );
+        assert_eq!(
+            super::read_bounded(tokio::io::repeat(b'a').take(size as u64 + 1))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    use tokio::io::AsyncReadExt;
+}

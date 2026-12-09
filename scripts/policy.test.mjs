@@ -150,3 +150,33 @@ test('carry manifest requires per-symbol history, hashes and an explicit disposi
   }
   assert.ok(inspectManifest('wrong\theader\n').length);
 });
+
+test('M2 archive carry validates the approved M0 archive without pretending it is a Git commit', () => {
+  const archive = '47c0a8e0d8b0f77f3e3f3c502ff0e213a420c86c77c308f92b568e30dce2249c';
+  const approval = 'msg_ce1a672c91e8caf0';
+  const header = ['source_sha', 'source_file', 'source_symbol', 'source_fragment_sha256',
+    'destination', 'classification', 'first_commit', 'first_author', 'blame', 'approved_change'];
+  const row = [archive, 'src/principal.rs', 'place_process_in_tree', 'b'.repeat(64),
+    'src/authority/principal.rs', 'CARRIED_M0', 'M0 archive (unborn branch)', 'Zynk M0',
+    '{"lines":"35-95","lineage":"owner provenance"}', approval + ': approved carry'];
+  const text = (fields, values) => fields.join('\t') + '\n' + values.join('\t') + '\n';
+  assert.deepEqual(inspectManifest(text(header, row)), []);
+  for (const [i, value] of [[0, 'b'.repeat(64)], [4, '-'], [5, 'CARRIED_OWNER_CODE'],
+    [6, 'c'.repeat(40)], [8, '{"lines":"95-35","lineage":"not a range"}'], [9, 'no approval']]) {
+    const bad = [...row]; bad[i] = value;
+    assert.ok(inspectManifest(text(header, bad)).length, value);
+  }
+  const argv = [...row]; argv[1] = 'src/arguments.rs';
+  assert.ok(inspectManifest(text(header, argv)).length);
+  argv[4] = '-'; argv[5] = 'NOT_SELECTED_M2';
+  assert.deepEqual(inspectManifest(text(header, argv)), []);
+
+  const artifacts = ['source_sha', 'source_artifact', 'source_sha256', 'destination',
+    'classification', 'history', 'change'];
+  const fact = [archive, 'native/proc_facts.c', '87eb6ed16efc0850da1a8e0153363ba821d264b8a26e67128afedda3184f7b07',
+    'native/proc_facts.c', 'CARRIED_M0_ARTIFACT', JSON.stringify({ archive: 'M0-SOURCE-V1.tar', approval }),
+    'exact SDK-typed shim'];
+  assert.deepEqual(inspectManifest(text(artifacts, fact), true), []);
+  fact[2] = 'b'.repeat(64);
+  assert.ok(inspectManifest(text(artifacts, fact), true).length);
+});
