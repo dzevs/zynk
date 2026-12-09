@@ -103,3 +103,57 @@ async fn writer_fault_surface_panic_completes_waiters_and_closed_is_not_queue_ov
     drop(writer);
     task.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_delivery_event() {
+    let temp = temp();
+    let path = temp.path().join("messages.db");
+    let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+    let mut input = bound(&writer);
+    input.input.force = true;
+    let Admission::New(record) = writer.admit(Arc::new(input)).await.unwrap() else {
+        panic!()
+    };
+    let old = writer
+        .complete(record.attempt_id.clone(), FinalOutcome::Unknown)
+        .await
+        .unwrap();
+    assert!(old.get("status_override").is_none());
+    let status = crate::adapters::ProgramStatus {
+        state: "blocked".into(),
+        kind: Some("permission".into()),
+        msg: Some("the receiver observed this before input".into()),
+    };
+    let known = writer
+        .complete(
+            record.attempt_id.clone(),
+            FinalOutcome::UnknownWithOverride(status.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(known["error"]["code"], "delivery_unknown");
+    assert!(known.get("proof").is_none());
+    assert_eq!(known["status_override"]["state"], "blocked");
+    assert_eq!(known["status_override"]["kind"], "permission");
+    assert_eq!(
+        writer
+            .complete(record.attempt_id, FinalOutcome::UnknownWithOverride(status))
+            .await
+            .unwrap(),
+        known
+    );
+    let mut read = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM delivery_events")
+            .fetch_one(&mut read)
+            .await
+            .unwrap(),
+        1,
+        "audit enrichment is not another delivery event"
+    );
+    read.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}

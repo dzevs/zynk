@@ -636,7 +636,27 @@ async fn complete_attempt(
             ))
     {
         let stored: String = row.try_get("result_json")?;
-        let value = serde_json::from_str(&stored).map_err(json_error)?;
+        let mut value: serde_json::Value = serde_json::from_str(&stored).map_err(json_error)?;
+        // A peer query can establish the original override observation while
+        // the effect itself stays unknown. Keep the first observation without
+        // appending a second delivery event or changing terminal states.
+        if current == "unknown" && value.get("status_override").is_none() {
+            if let FinalOutcome::UnknownWithOverride(status) = &outcome {
+                value["status_override"] = serde_json::to_value(status).map_err(json_error)?;
+                let bytes = crate::core::frame::encode_json(&value, crate::core::MAX_REPLY_BYTES)
+                    .map_err(|error| DbError::new("reply_too_large", error.to_string()))?;
+                let encoded = std::str::from_utf8(&bytes)
+                    .map_err(|error| DbError::new("json_encode_failed", error.to_string()))?;
+                sqlx::query("UPDATE v4_attempts SET result_json=?,updated_at=? WHERE id=?")
+                    .bind(encoded)
+                    .bind(now_rfc3339())
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Ok(value);
+            }
+        }
         tx.rollback().await?;
         return Ok(value);
     }

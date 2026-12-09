@@ -228,3 +228,75 @@ async fn daemon_wire_hint_conflict_and_unreported_agent_refuse_before_target_loo
         })
         .await;
 }
+
+#[tokio::test]
+async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_a_failed_agent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (temp, options, locations, backend, ingress) = fixture();
+            let sentinels = [
+                temp.path().join("preserved-v3-config"),
+                temp.path().join("preserved-v3-db"),
+                temp.path().join("preserved-v3-binary"),
+            ];
+            for path in &sentinels {
+                std::fs::write(path, b"unchanged owned v3 byte sentinel\n").unwrap();
+            }
+            let hashes = || {
+                sentinels
+                    .iter()
+                    .map(|path| {
+                        crate::core::message::lowercase_hex_sha256(&std::fs::read(path).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = hashes();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress.clone())
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            for code in ["caller_outside_backend", "sender_identity_unverified"] {
+                *ingress.source.lock().unwrap() = Err(error(code));
+                let refused = cli(&locations, &["send", "host/rex/b", "no fallback"]).await;
+                assert_eq!(refused.code, 1);
+                assert_eq!(value(&refused)["error"]["code"], code);
+                assert!(value(&refused).get("delivery_status").is_none());
+            }
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            assert!(backend.writes.lock().unwrap().is_empty());
+            *ingress.source.lock().unwrap() = Ok(fixture_sender("shell", None, None));
+            let to_v3 = cli(&locations, &["send", "wA:p1", "no cross-runtime route"]).await;
+            assert_eq!(to_v3.code, 1);
+            assert_eq!(value(&to_v3)["error"]["code"], "target_not_found");
+            assert!(backend.writes.lock().unwrap().is_empty());
+            for endpoint in ["shell", "human-script"] {
+                *ingress.source.lock().unwrap() = Ok(fixture_sender(endpoint, None, None));
+                for command in ["send", "reply"] {
+                    let sent = cli(
+                        &locations,
+                        &[command, "host/rex/b", "sparse but proven endpoint"],
+                    )
+                    .await;
+                    assert_eq!(sent.code, 0, "{sent:?}");
+                    let sent = value(&sent);
+                    assert_eq!(sent["from"]["identity_tier"], "endpoint_verified");
+                    assert!(sent["from"].get("agent").is_none());
+                    assert!(sent["from"].get("agent_session").is_none());
+                }
+            }
+            let written = backend.writes.lock().unwrap().clone();
+            assert_eq!(written.len(), 4);
+            assert!(written
+                .iter()
+                .all(|text| text.contains("non-agent host/rex/")));
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!options.socket.exists());
+            assert_eq!(hashes(), before);
+        })
+        .await;
+}

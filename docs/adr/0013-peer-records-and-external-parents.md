@@ -71,3 +71,10 @@ Origin/engine/query behavior has causal reds on both OSes; final source passes
 the direct test action uses the new Work wrapper, the large writer enum payload
 is boxed, and the cfg(test) peer-result converter preserves status_override
 (causal red on both OSes). These are not a real-host M3 proof or self-approval.
+
+Explicit reconciliation may learn the original blocked override while the
+effect remains unknown. The writer fills only a missing status_override,
+bounded by the reply cap; it preserves the first observation, terminal states
+and event count. This is audit enrichment, not another delivery or replay.
+The regression is causal red on both OSes, then the final source passes
+238/238 and strict Clippy on both, including the coexistence controls.

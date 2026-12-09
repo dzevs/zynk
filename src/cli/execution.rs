@@ -381,6 +381,8 @@ fn failure(action: &Action, error: DbError) -> Output {
 }
 
 #[cfg(test)]
+mod isolation_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod transport_tests;

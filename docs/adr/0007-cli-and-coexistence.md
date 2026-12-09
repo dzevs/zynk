@@ -51,6 +51,16 @@ cohort together; preserve v3 absolute CLI and history for rollback. M1 uses
 isolated foreground fixtures, M2 proves native user services, M3 proves the
 actual two-host migration and rollback before any gated main promotion.
 
+M1 selector isolation is tested in owned exact-filtered child processes with
+private HOME/XDG/TMP paths and inherited-looking v3 selectors. Both default
+v4 discovery and explicit ZYNK_V4_* paths ignore those selectors, never connect
+to the owned v3 listener, and leave config/DB/binary byte sentinels unchanged.
+Separate foreground fixtures cover outside-v3 callers, v3-shaped targets,
+proven shell/script send/reply and no downgrade after failed agent proof.
+The genuine v3 migration-lineage refusal remains a separate store test.
+Bounded live before/after metadata/hash observations are not a claim that an
+active v3 ledger cannot change through ordinary messaging after that window.
+
 User documentation retains these explicit qualifications:
 - Codex in a sandbox that forbids Unix sockets needs approval to reach the zynk socket, the same as v3 today. No fence change.
 - The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
