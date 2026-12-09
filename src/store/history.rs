@@ -138,6 +138,8 @@ pub struct ThreadMessage {
     pub conversation_seq: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_location: Option<String>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub message_type: Option<String>,
     pub from: String,
@@ -265,7 +267,8 @@ SELECT \
   m.id AS id, \
   m.conversation_id AS conversation_id, \
   m.conversation_seq AS conversation_seq, \
-  m.derived_parent_id AS derived_parent_id, \
+  coalesce(m.derived_parent_id,(SELECT ep.parent_id FROM v4_external_parents ep WHERE ep.message_id=m.id)) AS derived_parent_id, \
+  (SELECT 'origin_only' FROM v4_external_parents ep WHERE ep.message_id=m.id) AS parent_location, \
   m.type AS type, \
   m.created_at AS created_at, \
   m.workspace_id AS workspace_id, \
@@ -287,6 +290,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbErro
         conversation_id: row.try_get("conversation_id")?,
         conversation_seq: row.try_get("conversation_seq")?,
         derived_parent_id: row.try_get::<Option<String>, _>("derived_parent_id")?,
+        parent_location: row.try_get::<Option<String>, _>("parent_location")?,
         message_type: row.try_get::<Option<String>, _>("type")?,
         from: row.try_get("from_agent")?,
         to: row.try_get("to_agent")?,
@@ -299,6 +303,17 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbErro
         trace_id: row.try_get::<Option<String>, _>("trace_id")?,
         delivery_status: row.try_get::<Option<String>, _>("delivery_status")?,
     })
+}
+
+fn append_external_parent(out: &mut String, message: &ThreadMessage) {
+    if message.parent_location.as_deref() == Some("origin_only") {
+        if let Some(parent) = &message.derived_parent_id {
+            out.push_str(&format!(
+                "{}: parent {parent} (origin ledger; not local)\n",
+                message.message_id
+            ));
+        }
+    }
 }
 
 /// Resolve a `<conversation_id | message_id>` selector to a conversation id WITHIN the
@@ -430,6 +445,9 @@ impl ThreadResponse {
                 m.body,
             ));
         }
+        for message in msgs {
+            append_external_parent(&mut out, message);
+        }
         out.push_str(&format!("{} message(s)", msgs.len()));
         out
     }
@@ -524,6 +542,9 @@ impl InboxResponse {
                 m.message_type.as_deref().unwrap_or("-"),
                 m.body,
             ));
+        }
+        for message in msgs {
+            append_external_parent(&mut out, message);
         }
         out.push_str(&format!("{} message(s)", msgs.len()));
         out
@@ -620,6 +641,9 @@ impl TraceResponse {
                 m.message_type.as_deref().unwrap_or("-"),
                 m.body,
             ));
+        }
+        for message in msgs {
+            append_external_parent(&mut out, message);
         }
         out.push_str(&format!("{} message(s)", msgs.len()));
         out

@@ -24,6 +24,7 @@ use tokio::{
 
 const QUEUE_CAPACITY: usize = 64;
 mod admin;
+mod peer;
 #[cfg(test)]
 use super::Store;
 
@@ -77,6 +78,10 @@ enum Write {
     #[cfg(test)]
     FixturePanic,
     Admit(Arc<BoundSend>, oneshot::Sender<Result<Admission, DbError>>),
+    Import(
+        Arc<crate::bridge::AdmittedPeer>,
+        oneshot::Sender<Result<Admission, DbError>>,
+    ),
     Complete(
         String,
         FinalOutcome,
@@ -229,6 +234,15 @@ impl Writer {
                             .await;
                             let _ = reply.send(result);
                         }
+                        Write::Import(copy, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    peer::admit(store.connection()?, &context, &copy).await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
                         Write::Complete(id, outcome, reply) => {
                             let result =
                                 async { complete_attempt(store.connection()?, &id, outcome).await }
@@ -272,6 +286,19 @@ impl Writer {
         receive
             .await
             .map_err(|_| DbError::new("writer_unavailable", "writer completion was lost"))?
+    }
+
+    pub async fn import(
+        &self,
+        copy: Arc<crate::bridge::AdmittedPeer>,
+    ) -> Result<Admission, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::Import(copy, reply))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "destination admission outcome lost"))?
     }
 
     pub async fn status(&self) -> Result<serde_json::Value, DbError> {
@@ -698,13 +725,13 @@ mod tests {
     use sqlx::{Connection, Row};
     use std::os::unix::fs::PermissionsExt;
 
-    fn temp() -> tempfile::TempDir {
+    pub(super) fn temp() -> tempfile::TempDir {
         tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap()
     }
-    fn identity() -> StoreIdentity {
+    pub(super) fn identity() -> StoreIdentity {
         StoreIdentity {
             backend_host_id: "host".into(),
             zynk_instance_id: "instance".into(),

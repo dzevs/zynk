@@ -96,6 +96,28 @@ pub(crate) async fn begin_send_attempt_in_transaction(
     runtime_session_id: String,
     socket_namespace: String,
 ) -> Result<PersistedSend, DbError> {
+    begin_with_parent(
+        conn,
+        input,
+        runtime_session_id,
+        socket_namespace,
+        ParentSelection::Derive,
+    )
+    .await
+}
+
+pub(crate) enum ParentSelection<'a> {
+    Derive,
+    Copy(Option<&'a str>),
+}
+
+pub(crate) async fn begin_with_parent(
+    conn: &mut SqliteConnection,
+    input: SendAttempt<'_>,
+    runtime_session_id: String,
+    socket_namespace: String,
+    parent: ParentSelection<'_>,
+) -> Result<PersistedSend, DbError> {
     let from_anchor = input.from.terminal_id.as_deref().ok_or_else(|| {
         DbError::new(
             "sender_identity_unverified",
@@ -132,8 +154,25 @@ pub(crate) async fn begin_send_attempt_in_transaction(
     let to_participant_id =
         ensure_participant(conn, &conversation_id, &to_fields, input.created_at).await?;
 
-    let derived_parent_id =
-        latest_message_from_endpoint(conn, &conversation_id, to_anchor, from_anchor).await?;
+    let (derived_parent_id, external_parent) = match parent {
+        ParentSelection::Derive => (
+            latest_message_from_endpoint(conn, &conversation_id, to_anchor, from_anchor).await?,
+            None,
+        ),
+        ParentSelection::Copy(Some(id)) => {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
+                    .bind(id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if exists {
+                (Some(id.to_owned()), None)
+            } else {
+                (None, Some(id.to_owned()))
+            }
+        }
+        ParentSelection::Copy(None) => (None, None),
+    };
     let trace_id = match input.trace {
         Some(TraceSpec::Explicit(id)) => Some(
             crate::core::message::validate_trace_id(id)
@@ -205,6 +244,14 @@ pub(crate) async fn begin_send_attempt_in_transaction(
     .bind(&meta_json)
     .execute(&mut *conn)
     .await?;
+
+    if let Some(parent) = external_parent {
+        sqlx::query("INSERT INTO v4_external_parents (message_id,parent_id) VALUES (?,?)")
+            .bind(input.message_id)
+            .bind(parent)
+            .execute(&mut *conn)
+            .await?;
+    }
 
     let row = sqlx::query("SELECT rowid FROM messages WHERE id = ?")
         .bind(input.message_id)

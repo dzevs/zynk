@@ -205,6 +205,7 @@ mod tests {
             "v4_recovery_epochs",
             "v4_endpoint_anchors",
             "v4_attempts",
+            "v4_external_parents",
         ] {
             let present: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",
@@ -288,7 +289,7 @@ mod tests {
             .fetch_one(&mut store.connection)
             .await
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
     }
 
     #[tokio::test]
@@ -362,7 +363,7 @@ mod tests {
                 expected
             );
         }
-        for prefix in 0..=6 {
+        for prefix in 0..=7 {
             let temp = private_temp();
             let path = temp.path().join("messages.db");
             bootstrap(&path, &identity()).await;
@@ -376,7 +377,7 @@ mod tests {
             assert_eq!(state.0, db::DbClassification::Native, "prefix {prefix}");
             assert_eq!(
                 state.1,
-                if prefix == 6 {
+                if prefix == 7 {
                     db::MigrationState::Current
                 } else {
                     db::MigrationState::Pending
@@ -387,7 +388,7 @@ mod tests {
                 .fetch_one(&mut store.connection)
                 .await
                 .unwrap();
-            assert_eq!(versions, 6);
+            assert_eq!(versions, 7);
             store.close().await.unwrap();
         }
     }

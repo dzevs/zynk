@@ -25,66 +25,7 @@ impl VerifiedSender {
     // Completeness/provenance policy only. Native owner/tree evidence comes
     // from the sealed M2 producer and its pre-effect revalidation, not JSON.
     pub(crate) fn validate_policy(&self) -> Result<(), crate::core::message::SendError> {
-        let fail = || {
-            crate::core::message::SendError {
-            code:"sender_identity_unverified".into(),
-            message:"agent sends require a current reported session under their proven owner; intent cannot become live proof or downgrade to a non-agent".into(),
-            context:None,
-        }
-        };
-        self.endpoint.validate().map_err(|_| fail())?;
-        let canonical = self.endpoint.anchor_id();
-        if self.party.terminal_id.as_deref() != Some(canonical.as_str())
-            || self.party.host.as_deref() != Some(self.endpoint.backend_host_id.as_str())
-            || self.party.backend.as_deref() != Some(self.endpoint.backend.as_str())
-            || self.party.endpoint.as_deref() != Some(self.endpoint.endpoint_id.as_str())
-            || self.party.generation.as_deref() != Some(self.endpoint.generation.as_str())
-        {
-            return Err(fail());
-        }
-        match self.party.agent.as_deref() {
-            None if self.party.identity_tier.as_deref() == Some("endpoint_verified")
-                && self.party.agent_session.is_none()
-                && self.party.session_provenance.is_none() =>
-            {
-                Ok(())
-            }
-            Some(agent) => {
-                let session = self.party.agent_session.as_ref().ok_or_else(fail)?;
-                if agent.is_empty()
-                    || self.party.session_provenance.as_deref() != Some("reported_live")
-                    || session.get("agent").and_then(|v| v.as_str()) != Some(agent)
-                {
-                    return Err(fail());
-                }
-                for name in ["source", "kind", "value"] {
-                    if !session
-                        .get(name)
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|value| {
-                            !value.is_empty()
-                                && value.len() <= 4096
-                                && !value.chars().any(char::is_control)
-                        })
-                    {
-                        return Err(fail());
-                    }
-                }
-                let tier = if agent == "codex" {
-                    "hook_session_verified"
-                } else {
-                    "backend_session_verified"
-                };
-                if self.party.identity_tier.as_deref() != Some(tier)
-                    || (agent == "codex"
-                        && session.get("source").and_then(|v| v.as_str()) != Some("zynk:codex"))
-                {
-                    return Err(fail());
-                }
-                Ok(())
-            }
-            _ => Err(fail()),
-        }
+        validate_party(&self.endpoint, &self.party)
     }
     pub(crate) fn constrain_hints(
         mut self,
@@ -111,6 +52,74 @@ impl VerifiedSender {
     }
     pub fn identity(&self) -> &serde_json::Value {
         &self.identity
+    }
+}
+
+// Structural policy only, also checked on a peer assertion. Passing this does
+// not create a VerifiedSender or establish a remote kernel principal.
+pub(crate) fn validate_party(
+    endpoint: &EndpointKey,
+    party: &Party,
+) -> Result<(), crate::core::message::SendError> {
+    let fail = || {
+        crate::core::message::SendError {
+            code:"sender_identity_unverified".into(),
+            message:"agent sends require a current reported session under their proven owner; intent cannot become live proof or downgrade to a non-agent".into(),
+            context:None,
+        }
+    };
+    endpoint.validate().map_err(|_| fail())?;
+    let canonical = endpoint.anchor_id();
+    if party.terminal_id.as_deref() != Some(canonical.as_str())
+        || party.host.as_deref() != Some(endpoint.backend_host_id.as_str())
+        || party.backend.as_deref() != Some(endpoint.backend.as_str())
+        || party.endpoint.as_deref() != Some(endpoint.endpoint_id.as_str())
+        || party.generation.as_deref() != Some(endpoint.generation.as_str())
+    {
+        return Err(fail());
+    }
+    match party.agent.as_deref() {
+        None if party.identity_tier.as_deref() == Some("endpoint_verified")
+            && party.agent_session.is_none()
+            && party.session_provenance.is_none() =>
+        {
+            Ok(())
+        }
+        Some(agent) => {
+            let session = party.agent_session.as_ref().ok_or_else(fail)?;
+            if agent.is_empty()
+                || party.session_provenance.as_deref() != Some("reported_live")
+                || session.get("agent").and_then(|v| v.as_str()) != Some(agent)
+            {
+                return Err(fail());
+            }
+            for name in ["source", "kind", "value"] {
+                if !session
+                    .get(name)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|value| {
+                        !value.is_empty()
+                            && value.len() <= 4096
+                            && !value.chars().any(char::is_control)
+                    })
+                {
+                    return Err(fail());
+                }
+            }
+            let tier = if agent == "codex" {
+                "hook_session_verified"
+            } else {
+                "backend_session_verified"
+            };
+            if party.identity_tier.as_deref() != Some(tier)
+                || (agent == "codex"
+                    && session.get("source").and_then(|v| v.as_str()) != Some("zynk:codex"))
+            {
+                return Err(fail());
+            }
+            Ok(())
+        }
+        _ => Err(fail()),
     }
 }
 
