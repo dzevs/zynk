@@ -155,7 +155,7 @@ pub async fn knn_search(
          WHERE embedding MATCH ?1 AND k = ?2 \
          ORDER BY distance"
     );
-    let knn_rows = match sqlx::query(&knn_sql)
+    let knn_rows = match sqlx::query(sqlx::AssertSqlSafe(knn_sql))
         .bind(&json_vec)
         .bind(candidate_k)
         .fetch_all(&mut *conn)
@@ -195,7 +195,7 @@ pub async fn knn_search(
         .collect::<Vec<_>>()
         .join(",");
     let prov_sql = provenance_sql(&placeholders);
-    let mut prov_query = sqlx::query(&prov_sql);
+    let mut prov_query = sqlx::query(sqlx::AssertSqlSafe(prov_sql));
     for rowid in &candidate_rowids {
         prov_query = prov_query.bind(rowid);
     }

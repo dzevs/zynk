@@ -318,10 +318,11 @@ async fn engine_persistence_failure_before_admission_never_contacts_input() {
         .await
         .unwrap();
     for table in ["messages", "messages_fts", "v4_attempts", "embedding_jobs"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(&mut reader)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "partial admission leaked into {table}");
     }
     reader.close().await.unwrap();

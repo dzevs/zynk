@@ -178,6 +178,67 @@ mod process;
 mod wire;
 
 #[tokio::test]
+async fn daemon_overload_partial_hello_preserves_the_actual_refusal_without_dispatch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use crate::core::{frame::encode_json, protocol::Request, MAX_REQUEST_BYTES};
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let held = daemon
+                .service
+                .connections
+                .clone()
+                .acquire_many_owned(MAX_CONNECTIONS as u32)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let mut stream = tokio::net::UnixStream::connect(&options.socket)
+                .await
+                .unwrap();
+            let request = Request {
+                protocol: PROTOCOL.into(),
+                major: MAJOR,
+                instance: "default".into(),
+                namespace: options.socket.to_string_lossy().into_owned(),
+                method: Method::Hello,
+            };
+            let mut bytes = encode_json(&request, MAX_REQUEST_BYTES).unwrap();
+            // JSON whitespace keeps Hello valid while exceeding the socket's write buffer.
+            bytes.resize(MAX_REQUEST_BYTES, b' ');
+            let result = tokio::time::timeout(
+                TARGET_SLOT_LIMIT,
+                crate::cli::fixture_exchange_frame(&mut stream, &request, &bytes),
+            )
+            .await
+            .unwrap();
+            drop(stream);
+            drop(held);
+            let stop = cli(&locations, &["server", "stop"]).await;
+            tokio::time::timeout(TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(stop.code, 0, "{stop:?}");
+            assert_eq!(result.unwrap_err().code, "overloaded");
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            assert!(backend.writes.lock().unwrap().is_empty());
+            let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+                .await
+                .unwrap();
+            let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+            assert_eq!(attempts, 0);
+            reader.close().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn daemon_connection_capacity_is_loud_before_dispatch_and_releases_without_a_retry_loop() {
     tokio::task::LocalSet::new()
         .run_until(async {

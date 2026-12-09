@@ -72,7 +72,7 @@ pub async fn ensure_vec0_table(
          USING vec0(message_rowid INTEGER PRIMARY KEY, \
          embedding float[{dim}] distance_metric=cosine)"
     );
-    conn.execute(sql.as_str()).await?;
+    conn.execute(sqlx::AssertSqlSafe(sql)).await?;
     Ok(())
 }
 
@@ -81,6 +81,15 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{Connection, Row, SqliteConnection};
+    #[test]
+    fn bundled_sqlite_meets_the_reviewed_patched_floor() {
+        let version = unsafe { libsqlite3_sys::sqlite3_libversion_number() };
+        assert!(
+            version >= 3_054_000,
+            "bundled SQLite must be >=3.54.0 for RUSTSEC-2026-0459; got {version}"
+        );
+    }
+
     #[test]
     fn cargo_lock_pins_single_libsqlite3() {
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));

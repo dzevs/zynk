@@ -354,7 +354,7 @@ async fn write_embedding_in_transaction(
     // vec_table is a validated identifier (NOT user input); format it in.
     let insert_vec =
         format!("INSERT OR REPLACE INTO {vec_table} (message_rowid, embedding) VALUES (?, ?)");
-    sqlx::query(&insert_vec)
+    sqlx::query(sqlx::AssertSqlSafe(insert_vec))
         .bind(rowid)
         .bind(&json)
         .execute(&mut *conn)

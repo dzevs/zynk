@@ -15,7 +15,13 @@ pub async fn thread(
         return Ok(ThreadResponse::not_found(selector));
     };
     let sql = format!("{MESSAGE_SELECT} WHERE m.conversation_id=? AND m.socket_namespace=? ORDER BY m.conversation_seq ASC");
-    let messages = collect(conn, sqlx::query(&sql).bind(&conversation).bind(namespace)).await?;
+    let messages = collect(
+        conn,
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&conversation)
+            .bind(namespace),
+    )
+    .await?;
     checked(ThreadResponse::ok(conversation, namespace.into(), messages))
 }
 
@@ -51,7 +57,7 @@ pub async fn inbox(
     let sql = format!("{MESSAGE_SELECT} WHERE m.socket_namespace=? AND {predicate} ORDER BY m.created_at DESC,m.conversation_seq DESC,m.id DESC LIMIT ?");
     let messages = collect(
         conn,
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(namespace)
             .bind(agent.or(anchor.as_deref()))
             .bind(limit.clamp(1, 500) as i64),
@@ -93,13 +99,19 @@ pub async fn trace(
         }
     };
     let sql = format!("{MESSAGE_SELECT} WHERE m.socket_namespace=? AND json_extract(m.meta_json,'$.trace_id')=? ORDER BY m.created_at ASC,m.conversation_seq ASC,m.id ASC");
-    let messages = collect(conn, sqlx::query(&sql).bind(namespace).bind(&trace)).await?;
+    let messages = collect(
+        conn,
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(namespace)
+            .bind(&trace),
+    )
+    .await?;
     checked(TraceResponse::ok(trace, namespace.into(), messages))
 }
 
 async fn collect<'q>(
     conn: &mut SqliteConnection,
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
 ) -> Result<Vec<ThreadMessage>, DbError> {
     let mut rows = query.fetch(conn);
     let mut messages = Vec::new();

@@ -13,15 +13,15 @@ clap = { version = "=4.6.6", default-features = false, features = ["std"] }
 clap_complete = "=4.6.9"
 getrandom = "=0.4.3"
 libc = "=0.2.183"
-libsqlite3-sys = { version = "=0.30.1", features = ["bundled"] }
+libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 sqlite-vec = "=0.1.9"
-sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tempfile = "=3.27.0"
 time = { version = "=0.3.47", features = ["formatting"] }
-tokio = { version = "=1.50.0", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "signal"] }
+tokio = { version = "=1.51.6", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "signal"] }
 toml = "=0.8.23"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
@@ -33,7 +33,7 @@ name = "zynk"
 path = "src/main.rs"
 
 [dev-dependencies]
-tokio = { version = "=1.50.0", features = ["test-util"] }
+tokio = { version = "=1.51.6", features = ["test-util"] }
 
 [features]
 default = []

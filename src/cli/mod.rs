@@ -1,5 +1,7 @@
 use crate::core::protocol::Method;
 mod client;
+#[cfg(test)]
+pub(crate) use client::fixture_exchange_frame;
 pub mod execution;
 mod grammar;
 

@@ -130,10 +130,31 @@ async fn exchange(
     request: &Request,
 ) -> Result<serde_json::Value, DbError> {
     let bytes = encode_json(request, MAX_REQUEST_BYTES).map_err(frame_error)?;
-    write_frame_async(socket, &bytes, MAX_REQUEST_BYTES)
-        .await
-        .map_err(frame_error)?;
-    let value = read_response(socket, request).await?;
+    exchange_frame(socket, request, &bytes).await
+}
+
+async fn exchange_frame(
+    socket: &mut tokio::net::UnixStream,
+    request: &Request,
+    bytes: &[u8],
+) -> Result<serde_json::Value, DbError> {
+    let value = match write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await {
+        Ok(()) => read_response(socket, request).await?,
+        Err(FrameError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            // An early refusal can already be queued when the peer closes.
+            // Read once under call()'s remaining deadline; never resend.
+            match read_response(socket, request).await {
+                Ok(value) if value["command"] == request.method.command() => value,
+                _ => return Err(frame_error(FrameError::Io(error))),
+            }
+        }
+        Err(error) => return Err(frame_error(error)),
+    };
     if value["command"] != request.method.command() {
         return Err(DbError::new(
             "invalid_response",
@@ -196,4 +217,121 @@ fn frame_error(error: FrameError) -> DbError {
         _ => "local_zynk_unavailable",
     };
     DbError::new(code, error.to_string())
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_exchange_frame(
+    socket: &mut tokio::net::UnixStream,
+    request: &Request,
+    bytes: &[u8],
+) -> Result<serde_json::Value, DbError> {
+    exchange_frame(socket, request, bytes).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overload_response_queued_before_broken_pipe_keeps_the_actual_code() {
+        let request = hello();
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let response = response(&request);
+        write_frame_async(
+            &mut server,
+            &encode_json(&response, MAX_REPLY_BYTES).unwrap(),
+            MAX_REPLY_BYTES,
+        )
+        .await
+        .unwrap();
+        drop(server);
+        let error = tokio::time::timeout(TARGET_SLOT_LIMIT, exchange(&mut client, &request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "overloaded", "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn overload_close_without_a_response_still_reports_unavailable() {
+        let request = hello();
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        drop(server);
+        let error = tokio::time::timeout(TARGET_SLOT_LIMIT, exchange(&mut client, &request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "local_zynk_unavailable");
+    }
+
+    #[tokio::test]
+    async fn overload_recovery_never_accepts_a_misrouted_invalid_or_oversize_response() {
+        use tokio::io::AsyncWriteExt;
+        let request = hello();
+        for case in [
+            "protocol",
+            "major",
+            "instance",
+            "namespace",
+            "command",
+            "result",
+            "oversize",
+            "truncated",
+        ] {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+            let mut response = response(&request);
+            match case {
+                "protocol" => response.protocol = "other".into(),
+                "major" => response.major += 1,
+                "instance" => response.instance = "other".into(),
+                "namespace" => response.namespace = "other".into(),
+                "command" => response.data["command"] = "zynk send".into(),
+                "result" => response.data["result"] = "unknown".into(),
+                _ => {}
+            }
+            if matches!(case, "oversize" | "truncated") {
+                server.write_all(b"ZYN4").await.unwrap();
+                let size = if case == "oversize" {
+                    MAX_REPLY_BYTES as u32 + 1
+                } else {
+                    64
+                };
+                server.write_all(&size.to_be_bytes()).await.unwrap();
+            } else {
+                write_frame_async(
+                    &mut server,
+                    &encode_json(&response, MAX_REPLY_BYTES).unwrap(),
+                    MAX_REPLY_BYTES,
+                )
+                .await
+                .unwrap();
+            }
+            drop(server);
+            let error = tokio::time::timeout(TARGET_SLOT_LIMIT, exchange(&mut client, &request))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code, "local_zynk_unavailable", "{case}: {error:?}");
+        }
+    }
+
+    fn hello() -> Request {
+        Request {
+            protocol: PROTOCOL.into(),
+            major: MAJOR,
+            instance: "default".into(),
+            namespace: "private-test-namespace".into(),
+            method: Method::Hello,
+        }
+    }
+
+    fn response(request: &Request) -> Response {
+        Response {
+            protocol: request.protocol.clone(),
+            major: request.major,
+            instance: request.instance.clone(),
+            namespace: request.namespace.clone(),
+            data: serde_json::json!({"result":"failed","command":"zynk protocol","code":"overloaded","message":"connection capacity reached"}),
+        }
+    }
 }

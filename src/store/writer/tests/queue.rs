@@ -56,10 +56,11 @@ async fn writer_fault_surface_queue_cancellation_and_overload_never_mutate() {
         "delivery_events",
         "embedding_jobs",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(&mut reader)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "cancelled/overloaded command mutated {table}");
     }
     reader.close().await.unwrap();

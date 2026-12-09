@@ -1,0 +1,37 @@
+# Dependency Audit
+
+The application is Apache-2.0; dependencies retain their own licenses. No
+upstream multiplexer implementation, Git patch, system-SQLite fallback or
+second SQLite node is part of this product graph. See EXTRACTION.tsv,
+EXTRACTION-ARTIFACTS.tsv, PROVENANCE.tsv and ADR 0015 for the source boundary.
+
+The reviewed exact stack is SQLx 0.9.1, bundled libsqlite3-sys 0.39.1 (SQLite
+3.54.1), sqlite-vec 0.1.9, serde_json 1.0.157 and Tokio 1.51.6. Feature choices
+are unchanged, including default embedding off and explicit fastembed only.
+Direct sha2 0.10.9 and SQLx's transitive 0.11 family coexist intentionally.
+The lock contains no rsa, and the selected default/fastembed artifacts are
+checked independently; no RustSec ignore is configured.
+
+The advisory audit uses a fresh, separately pinned RustSec DB, with no ignore,
+target exclusion or severity threshold. The M1 remediation audit exits 0.
+RUSTSEC-2024-0436 is the recorded informational unmaintained warning for
+paste 1.0.15, in the optional fastembed closure only, not a hidden exception.
+
+Run source and license checks separately for each supported target:
+
+```sh
+cargo deny --locked --all-features --target x86_64-unknown-linux-gnu check licenses sources
+cargo deny --locked --all-features --target aarch64-apple-darwin check licenses sources
+```
+
+deny.toml lists the observed dependency-license choices; it grants no right to
+relicense those crates. Binary distribution must retain applicable dependency
+notices and required source-availability information, not just this SPDX list.
+In the opt-in graph, option-ext 0.2.0 remains MPL-2.0. Its unchanged source is
+available at https://crates.io/crates/option-ext/0.2.0. The separate-file/larger-
+work and source-availability rules are described in Mozilla's MPL FAQ Q8/Q13:
+https://www.mozilla.org/en-US/MPL/2.0/FAQ/. No MPL code is copied into zynk files.
+The optional webpki root data keeps CDLA-Permissive-2.0, also listed explicitly.
+
+Author checks and dependency smoke are not the final milestone Major evidence
+or a product-release claim. The latter follows code review under WORKFLOW.md.

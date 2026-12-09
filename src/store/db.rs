@@ -1226,7 +1226,9 @@ async fn schema_matches_prefix(
     let mut expected = SqliteConnection::connect(":memory:").await?;
     sqlx::raw_sql(BOOTSTRAP).execute(&mut expected).await?;
     for migration in MIGRATOR.iter().take(count) {
-        sqlx::raw_sql(&migration.sql).execute(&mut expected).await?;
+        sqlx::raw_sql(migration.sql.clone())
+            .execute(&mut expected)
+            .await?;
     }
     if count >= 2 {
         let base_objects = schema_objects(&mut expected).await?;

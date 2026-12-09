@@ -125,10 +125,12 @@ async fn writer_concurrent_local_peer_completion_index_and_backfill_share_one_or
     );
     for table in ["messages", "delivery_events", "message_embeddings"] {
         assert_eq!(
-            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
-                .fetch_one(&mut read)
-                .await
-                .unwrap(),
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table}"
+            )))
+            .fetch_one(&mut read)
+            .await
+            .unwrap(),
             total,
             "{table}"
         );

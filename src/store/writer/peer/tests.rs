@@ -265,10 +265,12 @@ async fn peer_copy_transaction_failure_rolls_back_parent_fts_and_dedup_mapping()
         "embedding_jobs",
     ] {
         assert_eq!(
-            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
-                .fetch_one(&mut read)
-                .await
-                .unwrap(),
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table}"
+            )))
+            .fetch_one(&mut read)
+            .await
+            .unwrap(),
             0,
             "{table}"
         );

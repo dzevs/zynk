@@ -221,7 +221,7 @@ mod tests {
             ("synchronous", "1"),
             ("foreign_keys", "1"),
         ] {
-            let value = sqlx::query(&format!("PRAGMA {pragma}"))
+            let value = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA {pragma}")))
                 .fetch_one(&mut store.connection)
                 .await
                 .unwrap();
@@ -239,12 +239,18 @@ mod tests {
         let path = temp.path().join("v3.db");
         let mut connection = bare(&path).await;
         use sqlx::migrate::Migrate;
-        connection.ensure_migrations_table().await.unwrap();
+        connection
+            .ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
         for migration in sqlx::migrate!("migrations/zynk")
             .iter()
             .filter(|m| m.version <= 5)
         {
-            connection.apply(migration).await.unwrap();
+            connection
+                .apply("_sqlx_migrations", migration)
+                .await
+                .unwrap();
         }
         connection.close().await.unwrap();
         let before = std::fs::read(&path).unwrap();
@@ -359,7 +365,7 @@ mod tests {
         ];
         for (migration, expected) in sqlx::migrate!("migrations/zynk").iter().zip(expected) {
             assert_eq!(
-                format!("{:x}", Sha256::digest(migration.sql.as_bytes())),
+                format!("{:x}", Sha256::digest(migration.sql.as_str().as_bytes())),
                 expected
             );
         }
@@ -368,9 +374,15 @@ mod tests {
             let path = temp.path().join("messages.db");
             bootstrap(&path, &identity()).await;
             let mut connection = bare(&path).await;
-            connection.ensure_migrations_table().await.unwrap();
+            connection
+                .ensure_migrations_table("_sqlx_migrations")
+                .await
+                .unwrap();
             for migration in sqlx::migrate!("migrations/zynk").iter().take(prefix) {
-                connection.apply(migration).await.unwrap();
+                connection
+                    .apply("_sqlx_migrations", migration)
+                    .await
+                    .unwrap();
             }
             connection.close().await.unwrap();
             let state = db::classify_db_at_with_state(&path).await.unwrap();
@@ -390,6 +402,29 @@ mod tests {
                 .unwrap();
             assert_eq!(versions, 7);
             store.close().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn sqlite_migrations_keep_the_recorded_raw_sha384_bytes() {
+        use sha2::{Digest, Sha384};
+        let expected = [
+            "36db8fefa409fa59f10b7ccf2df0d23a7e4c32b94979ec6e03447ef7c63effa7a62d7b17dee624f5ee2b59cc56fa792f",
+            "78454f7fa5b72c8ae93282e26c7de13b2a00e2b0b92adc7447c2806e844ba6eec28516403d721ac611626ae7c1f3ecb0",
+            "d0d3e306b3da7b055a57858c93a9cf0ea0e721fbee119f17ecbdaa6a3ef80431122127cb9ad13b2e015d1b4621c75fce",
+            "487337ead48a209fb3fd37e8d99f17244f4170befae402e14a0f02eb5f8e2822dc9ae63c41cc78e85324cdc31059f40b",
+            "de3fd532c3b0e82f5337dbed032d0c2d88cc9e9f17d85c20dee13e2b5d957c3c906a4ed1e93fa7514fe0369fe1767c3a",
+            "44a1efebeab7787727745b26acd11b81daaab93c9d718b8d3a37a804145a1846161a794c96b7760c61a92a124175b9c9",
+            "34c1b56cb0905ecd8150ecda667ce2d05ac8bf4f3b011a29b816dca3d107ceb900f53fedcbdb51c20638f645865c0502",
+        ];
+        let migrator = sqlx::migrate!("migrations/zynk");
+        assert_eq!(migrator.iter().count(), expected.len());
+        for (index, (migration, expected)) in migrator.iter().zip(expected).enumerate() {
+            assert_eq!(migration.version, index as i64 + 1);
+            let sql: &str = migration.sql.as_ref();
+            let digest = Sha384::digest(sql.as_bytes());
+            assert_eq!(format!("{digest:x}"), expected);
+            assert_eq!(migration.checksum.as_ref(), digest.as_slice());
         }
     }
 
