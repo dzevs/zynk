@@ -17,12 +17,29 @@ pub(crate) use rex::RexSenderPin;
 #[cfg(test)]
 mod native_contract_tests;
 
+/// Authority attached to an accepted Unix stream, never to its request bytes.
+pub struct UnixCaller {
+    #[cfg(target_os = "linux")]
+    peer: Option<linux::PinnedPeer>,
+}
+
+impl UnixCaller {
+    pub(crate) fn capture(stream: &tokio::net::UnixStream) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = stream;
+        Self {
+            #[cfg(target_os = "linux")]
+            peer: linux::PinnedPeer::capture(stream).ok(),
+        }
+    }
+}
+
 /// M1 supplies only a cfg(test) producer. M2 binds native per-request authority;
 /// a Darwin Unix convenience connection cannot manufacture Mach agent proof.
 pub trait LocalIngress: Send + Sync + 'static {
     fn caller(
         &self,
-        stream: &tokio::net::UnixStream,
+        peer: &UnixCaller,
         method: &crate::core::protocol::Method,
     ) -> impl std::future::Future<Output = Result<VerifiedSender, crate::core::message::SendError>> + Send;
 

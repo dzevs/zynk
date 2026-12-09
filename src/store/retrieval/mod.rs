@@ -193,6 +193,8 @@ pub struct QueryHit {
     pub snippet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_override: Option<crate::adapters::ProgramStatus>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -611,6 +613,7 @@ mod tests {
             vector_rank: None,
             snippet: Some("the [footer]".into()),
             delivery_status: Some("received".into()),
+            status_override: None,
         }
     }
 
@@ -791,6 +794,7 @@ mod tests {
                 None
             },
             delivery_status: Some("received".into()),
+            status_override: None,
         }
     }
 

@@ -65,6 +65,38 @@ pub(super) fn checked_tree(
     Ok(placement)
 }
 
+pub(crate) fn is_native_descendant(caller: Snapshot, root: Snapshot) -> bool {
+    checked_tree(caller, root, super::native::snapshot).ok() == Some(TreePlacement::Inside)
+}
+
+pub(super) fn excludes_unproven_root(
+    caller: Snapshot,
+    root_pid: u32,
+    mut inspect: impl FnMut(u32) -> Option<Snapshot>,
+) -> bool {
+    let mut seen = Vec::new();
+    let mut next = caller.principal.pid;
+    for _ in 0..64 {
+        if next == root_pid {
+            return false;
+        }
+        if next == 1 {
+            return seen
+                .into_iter()
+                .all(|fact: Snapshot| inspect(fact.principal.pid) == Some(fact));
+        }
+        let Some(fact) = inspect(next).filter(|fact| fact.principal.pid == next) else {
+            return false;
+        };
+        if (seen.is_empty() && fact != caller) || seen.contains(&fact) {
+            return false;
+        }
+        seen.push(fact);
+        next = fact.parent;
+    }
+    false
+}
+
 fn system_root_matches(
     root: Snapshot,
     reported: &ReportedRoot,

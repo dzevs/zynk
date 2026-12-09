@@ -103,6 +103,15 @@ fn m2_rex_events_invalidate_existing_proof_instead_of_supplying_identity() {
 }
 
 #[test]
+fn g2_m6_drop_notification_invalidates_the_catalog() {
+    assert_eq!(
+        event(&json!({"type":"event_dropped","payload":{"count":1}})).unwrap(),
+        Event::Catalog,
+        "a dropped-event notice was ignored",
+    );
+}
+
+#[test]
 fn m2_observer_does_not_reconcile_its_own_client_or_presentation_events() {
     for kind in [
         "client_joined",

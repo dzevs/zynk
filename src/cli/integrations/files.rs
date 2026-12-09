@@ -28,7 +28,32 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn parent(path: &Path, create: bool) -> Result<bool, DbError> {
+#[derive(Default)]
+struct CreatedDirs(Vec<(PathBuf, u64, u64)>);
+
+impl CreatedDirs {
+    fn cleanup(&self) -> Vec<String> {
+        let mut failed = Vec::new();
+        for (path, device, inode) in self.0.iter().rev() {
+            let existing = fs::symlink_metadata(path);
+            if matches!(existing,Err(ref error) if error.kind()==ErrorKind::NotFound) {
+                continue;
+            }
+            if !existing
+                .is_ok_and(|meta| meta.is_dir() && meta.dev() == *device && meta.ino() == *inode)
+            {
+                failed.push(format!("directory custody changed: {}", path.display()));
+                continue;
+            }
+            if let Err(error) = fs::remove_dir(path) {
+                failed.push(format!("{}: {error}", path.display()));
+            }
+        }
+        failed
+    }
+}
+
+fn parent(path: &Path, mut created: Option<&mut CreatedDirs>) -> Result<bool, DbError> {
     let dir = path
         .parent()
         .filter(|path| path.is_absolute())
@@ -42,15 +67,19 @@ fn parent(path: &Path, create: bool) -> Result<bool, DbError> {
         let meta = match fs::symlink_metadata(&checked) {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if !create {
+                let Some(owned) = created.as_deref_mut() else {
                     return Ok(false);
-                }
-                match fs::DirBuilder::new().mode(0o700).create(&checked) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                };
+                let made = match fs::DirBuilder::new().mode(0o700).create(&checked) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
                     Err(error) => return Err(io(&checked, error)),
+                };
+                let meta = fs::symlink_metadata(&checked).map_err(|error| io(&checked, error))?;
+                if made && meta.is_dir() && meta.uid() == uid() {
+                    owned.0.push((checked.clone(), meta.dev(), meta.ino()));
                 }
-                fs::symlink_metadata(&checked).map_err(|error| io(&checked, error))?
+                meta
             }
             Err(error) => return Err(io(&checked, error)),
         };
@@ -69,7 +98,7 @@ fn parent(path: &Path, create: bool) -> Result<bool, DbError> {
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<Image>, DbError> {
-    if !parent(path, false)? {
+    if !parent(path, None)? {
         return Ok(None);
     }
     let file = match OpenOptions::new()
@@ -117,7 +146,32 @@ pub(super) fn write(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(conflict("updated integration file would exceed 1 MiB"));
     }
-    parent(path, true)?;
+    with_parents(path, || write_file(path, before, bytes))
+}
+
+fn with_parents<T>(path: &Path, write: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+    let mut created = CreatedDirs::default();
+    match parent(path, Some(&mut created)).and_then(|_| write()) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let failed = created.cleanup();
+            if failed.is_empty() {
+                Err(error)
+            } else {
+                Err(DbError::new(
+                    error.code,
+                    format!(
+                        "{}; new directory cleanup incomplete: {}",
+                        error.message,
+                        failed.join("; ")
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), DbError> {
     let dir = path
         .parent()
         .ok_or_else(|| conflict("integration path needs a directory"))?;
@@ -144,20 +198,47 @@ pub(super) fn remove(path: &Path, before: &Image) -> Result<(), DbError> {
     fs::remove_file(path).map_err(|error| io(path, error))
 }
 
+pub(super) fn remove_managed_skill_dir(path: &Path) -> Result<(), DbError> {
+    let Some(dir) = path
+        .parent()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "zynk-v4"))
+    else {
+        return Err(conflict("not a managed skill directory"));
+    };
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(io(
+            dir,
+            format!("skill file removed; empty directory cleanup failed: {error}"),
+        )),
+    }
+}
+
 pub(super) fn backup(state: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
     let dir = state.join("integration-backups");
-    parent(&dir.join("hooks.json"), true)?;
+    with_parents(&dir.join("hooks.json"), || backup_file(&dir, bytes))
+}
+
+fn backup_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let mut file = tempfile::Builder::new()
         .prefix(&format!("hooks-before-{time}-"))
-        .tempfile_in(&dir)
-        .map_err(|error| io(&dir, error))?;
+        .tempfile_in(dir)
+        .map_err(|error| io(dir, error))?;
     file.write_all(bytes)
         .and_then(|()| File::sync_all(file.as_file()))
-        .map_err(|error| io(&dir, error))?;
-    let (_, path) = file.keep().map_err(|error| io(&dir, error.error))?;
+        .map_err(|error| io(dir, error))?;
+    let (_, path) = file.keep().map_err(|error| io(dir, error.error))?;
     Ok(path)
 }

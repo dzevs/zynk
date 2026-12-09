@@ -40,13 +40,14 @@ impl DeliveryBackend for OwnedInput {
         let target = target.rex_pin().unwrap();
         let prepared = async {
             let mut control = Control::open(self.live.clone(), deadline).await?;
-            control.attach(&target.route).await?;
-            let status = control.validate(target, None, Some(policy)).await?;
+            let status = control
+                .validate(target, None, Some(&|| policy.status_unavailable()))
+                .await?;
             assert!(
                 records(&status)?.is_empty(),
                 "owned cat unexpectedly reported an agent"
             );
-            let effect = policy.before_paste(None)?;
+            let effect = policy.before_paste(None).await?;
             Ok::<_, SendError>((Attempt { control, target }, effect))
         }
         .await;
@@ -72,7 +73,6 @@ async fn target(live: &LiveServer, route: &Route) -> ResolvedTarget {
     let mut control = Control::open(live.clone(), RexAdapter::deadline())
         .await
         .unwrap();
-    control.attach(route).await.unwrap();
     let root = pin_root(&control.block(route, "process").await.unwrap(), live)
         .unwrap()
         .unwrap();

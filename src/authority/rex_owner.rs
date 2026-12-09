@@ -116,6 +116,17 @@ fn owner_pid(record: &Value) -> Option<u32> {
         .filter(|pid| *pid > 0)
 }
 
+pub(crate) fn has_live_agent_report(reports: &Value) -> Result<bool, SendError> {
+    Ok(records(reports)?.iter().any(|record| {
+        record.get("source").is_none()
+            && record
+                .get("program")
+                .and_then(Value::as_str)
+                .and_then(AgentKind::reported)
+                .is_some()
+    }))
+}
+
 pub(crate) fn reported_session(
     agent: AgentKind,
     expected_owner: u32,

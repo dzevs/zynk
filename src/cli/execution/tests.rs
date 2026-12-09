@@ -65,6 +65,32 @@ fn m2_mach_approval_refusal_explains_known_no_dispatch_without_asserting_earlier
 }
 
 #[test]
+fn g2_m5_mach_pre_dispatch_overload_with_issued_id_is_not_submitted() {
+    let id = crate::core::request_id::Epoch::random()
+        .unwrap()
+        .issue()
+        .unwrap();
+    let args = [
+        "send",
+        "host/rex/target",
+        "--request-id",
+        id.as_str(),
+        "--",
+        "body",
+    ]
+    .map(str::to_owned);
+    let action = crate::cli::parse(&args).unwrap();
+    let value =
+        serde_json::json!({"command":"zynk protocol","result":"failed","code":"overloaded"});
+    let error = super::super::client::mach_overload(&value).unwrap();
+    let result = failure(&action, error);
+    let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(value["request_id"], id.as_str());
+    assert_eq!(value["error"]["code"], "overloaded");
+    assert_eq!(value["error"]["context"]["effect"], "not_submitted");
+}
+
+#[test]
 fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discovery() {
     let strings = |args: &[&str]| args.iter().map(|s| (*s).into()).collect::<Vec<String>>();
     let output = run(&strings(&["--default-config"]));

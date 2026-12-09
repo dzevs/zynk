@@ -74,6 +74,12 @@ pub(crate) struct PinnedTerminal {
     pub owner: Classification,
 }
 
+pub(crate) enum RootObservation {
+    Proven(Snapshot),
+    NoChild,
+    Unproven(u32),
+}
+
 pub(crate) fn endpoint_key(epoch: &wire::Epoch, route: &Route, root: Snapshot) -> EndpointKey {
     EndpointKey {
         backend_host_id: epoch.host_id.clone(),
@@ -121,7 +127,10 @@ impl RexAdapter {
     pub(crate) async fn startup(&self) -> Result<LiveServer, SendError> {
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
-        control::Control::open(live.clone(), deadline).await?;
+        control::Control::open(live.clone(), deadline)
+            .await?
+            .close()
+            .await;
         Ok(live)
     }
 
@@ -198,6 +207,27 @@ impl RexAdapter {
             .read(Read::Process(route), deadline)
             .await?;
         pin_root(&read, server)
+    }
+
+    pub(crate) async fn observe_root(
+        &self,
+        route: &Route,
+        server: &LiveServer,
+        deadline: Instant,
+    ) -> Result<RootObservation, SendError> {
+        let read = self
+            .cli(deadline)
+            .await?
+            .read(Read::Process(route), deadline)
+            .await?;
+        let Some(root) = reported_root(&read)? else {
+            return Ok(RootObservation::NoChild);
+        };
+        let pid = root.pid;
+        Ok(match pin_reported_root(root, server) {
+            Ok(fact) => RootObservation::Proven(fact),
+            Err(_) => RootObservation::Unproven(pid),
+        })
     }
 
     pub(crate) async fn program_status(
@@ -324,15 +354,25 @@ impl RexAdapter {
     }
 }
 
-fn pin_root(read: &Value, server: &LiveServer) -> Result<Option<Snapshot>, SendError> {
+fn reported_root(read: &Value) -> Result<Option<ReportedRoot>, SendError> {
     if !read.is_object() {
         return Err(unavailable("invalid Rex process response"));
     }
     let Some(value) = read.get("child").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let root = ReportedRoot::deserialize(value)
-        .map_err(|_| unavailable("incomplete Rex terminal root"))?;
+    ReportedRoot::deserialize(value)
+        .map(Some)
+        .map_err(|_| unavailable("incomplete Rex terminal root"))
+}
+
+fn pin_root(read: &Value, server: &LiveServer) -> Result<Option<Snapshot>, SendError> {
+    reported_root(read)?
+        .map(|root| pin_reported_root(root, server))
+        .transpose()
+}
+
+fn pin_reported_root(root: ReportedRoot, server: &LiveServer) -> Result<Snapshot, SendError> {
     #[cfg(target_os = "macos")]
     let image = native::image;
     #[cfg(not(target_os = "macos"))]
@@ -345,7 +385,6 @@ fn pin_root(read: &Value, server: &LiveServer) -> Result<Option<Snapshot>, SendE
         native::snapshot,
         image,
     )
-    .map(Some)
 }
 
 impl DeliveryBackend for RexAdapter {
@@ -385,10 +424,12 @@ impl DeliveryBackend for RexAdapter {
             Ok(prepared) => prepared,
             Err(error) => return InputResult::BeforeInput(error),
         };
-        match policy.before_paste(status) {
+        let outcome = match policy.before_paste(status).await {
             Ok(effect) => fence::complete(&mut attempt, text, &effect).await,
             Err(error) => InputResult::BeforeInput(error),
-        }
+        };
+        attempt.close().await;
+        outcome
     }
 }
 

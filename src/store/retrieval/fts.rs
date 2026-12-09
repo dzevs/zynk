@@ -35,6 +35,7 @@ SELECT \
   fp.agent_label AS from_agent, \
   tp.agent_label AS to_agent, \
   json_extract(m.meta_json, '$.trace_id') AS trace_id, \
+  json_extract(m.meta_json, '$.v4_force_status') AS force_status, \
   bm25(messages_fts) AS bm25_score, \
   snippet(messages_fts, 0, '[', ']', '…', 12) AS snippet, \
   (SELECT de.event_type FROM delivery_events de WHERE de.message_id = m.id ORDER BY de.seq DESC LIMIT 1) AS delivery_status \
@@ -114,6 +115,7 @@ pub async fn bm25_search(
             vector_rank: None,
             snippet: row.try_get::<Option<String>, _>("snippet")?,
             delivery_status: row.try_get::<Option<String>, _>("delivery_status")?,
+            status_override: crate::store::force_audit::read(&row)?,
         };
         // Snippets can include large separators. Bound accumulation without
         // truncating the body or pretending an incomplete search succeeded.

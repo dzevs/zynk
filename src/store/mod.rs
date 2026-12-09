@@ -1,6 +1,7 @@
 pub(crate) mod cutover;
 pub mod db;
 pub mod embed;
+mod force_audit;
 pub mod history;
 pub mod indexing;
 mod lease;

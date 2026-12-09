@@ -119,6 +119,11 @@ enum Write {
     Ready(oneshot::Sender<Result<(), DbError>>),
     Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
+    ForceAudit(
+        String,
+        crate::adapters::ProgramStatus,
+        oneshot::Sender<Result<(), DbError>>,
+    ),
     ClaimEmbeddings(oneshot::Sender<Result<super::indexing::ModelBatch, DbError>>),
     BackfillEmbeddings(oneshot::Sender<Result<super::indexing::BackfillCounts, DbError>>),
     #[cfg(test)]
@@ -372,6 +377,21 @@ impl Writer {
                             let result = store.status().await;
                             let _ = reply.send(result);
                         }
+                        Write::ForceAudit(id, status, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    super::force_audit::persist(
+                                        store.connection()?,
+                                        &id,
+                                        &context.epoch.hex(),
+                                        status,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
                         Write::ClaimEmbeddings(reply) => {
                             if !reply.is_closed() {
                                 let result = async {
@@ -539,6 +559,23 @@ impl Writer {
             Write::Admit(send, reply)
         })
         .await
+    }
+
+    pub(crate) async fn persist_force_status(
+        &self,
+        attempt: &str,
+        status: crate::adapters::ProgramStatus,
+    ) -> Result<(), DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::ForceAudit(attempt.to_owned(), status, reply))
+            .map_err(queue_error)?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "force_audit_unavailable",
+                "writer did not confirm the force audit; nothing was typed",
+            )
+        })?
     }
 
     pub async fn import(
@@ -814,7 +851,7 @@ async fn admit_new(
             "local admission cannot assert a sender from another host",
         ));
     }
-    let recorded = sqlx::query("SELECT fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+    let recorded = sqlx::query("SELECT fingerprint,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
         .bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).fetch_optional(&mut *conn).await?;
     let matches = recorded
         .as_ref()
@@ -848,7 +885,9 @@ async fn admit_new(
                 .cloned()
                 .ok_or_else(|| DbError::new("db_error", "attempt has no recovery envelope"))?,
             };
-            return Ok(Admission::Existing(value));
+            return Ok(Admission::Existing(super::force_audit::project(
+                &row, value,
+            )?));
         }
         ReplayDecision::Unknown => {
             return Ok(Admission::Existing(unknown_outcome(send, None, namespace)?))
@@ -926,15 +965,19 @@ async fn commit_admission(
 async fn complete_attempt(
     conn: &mut SqliteConnection,
     id: &str,
-    outcome: FinalOutcome,
+    mut outcome: FinalOutcome,
 ) -> Result<serde_json::Value, DbError> {
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let row =
-        sqlx::query("SELECT state,result_json,target_json,message_id FROM v4_attempts WHERE id=?")
+        sqlx::query("SELECT role,state,result_json,target_json,message_id,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE id=?")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
     let current: String = row.try_get("state")?;
+    let origin = row.try_get::<String, _>("role")? == "origin";
+    if !origin {
+        outcome.audit.status_override = super::force_audit::read(&row)?;
+    }
     let prior = row
         .try_get::<Option<String>, _>("result_json")?
         .map(|stored| serde_json::from_str::<serde_json::Value>(&stored))
@@ -970,9 +1013,17 @@ async fn complete_attempt(
         .as_object_mut()
         .ok_or_else(|| DbError::new("db_error", "attempt recovery envelope is not an object"))?;
     object.entry("attempt_id").or_insert_with(|| id.into());
-    for field in ["status_override", "context"] {
-        if let Some(previous) = prior.as_ref().and_then(|prior| prior.get(field)) {
-            object.insert(field.into(), previous.clone());
+    if let Some(previous) = prior.as_ref().and_then(|prior| prior.get("context")) {
+        object.insert("context".into(), previous.clone());
+    }
+    // An origin result retains the receiver's audit from the existing peer
+    // contract. It is not a local pre-input decision or audit.
+    if origin {
+        if let Some(previous) = prior
+            .as_ref()
+            .and_then(|prior| prior.get("status_override"))
+        {
+            object.insert("status_override".into(), previous.clone());
         }
     }
     let code = outcome.error_code();
@@ -1372,6 +1423,124 @@ mod tests {
                 .unwrap();
         assert_eq!(state, ("unknown".into(), "delivery_unknown".into()));
         read.close().await.unwrap();
+        drop(writer);
+        task.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn g2_m7_write_once_force_audit_survives_recovery_and_preserves_body_and_index() {
+        use crate::adapters::ProgramStatus;
+        use crate::core::embedding::EmbeddingProvider;
+        use crate::store::retrieval::{query, QueryFilters, QueryMode};
+        let tmp = temp();
+        let path = tmp.path().join("force-audit.db");
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let status = ProgramStatus {
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            msg: Some("owned dialog".into()),
+        };
+        let mut ordinary = bound(&writer);
+        ordinary.input.trace = Some(TraceSpec::Explicit("other-trace".into()));
+        let Admission::New(other) = writer.fixture_admit(Arc::new(ordinary)).await.unwrap() else {
+            panic!()
+        };
+        assert!(writer
+            .persist_force_status(&other.attempt_id, status.clone())
+            .await
+            .is_err());
+        let mut forced = bound(&writer);
+        forced.input.force = true;
+        let original = forced.clone();
+        let Admission::New(record) = writer.fixture_admit(Arc::new(forced)).await.unwrap() else {
+            panic!()
+        };
+        writer.fixture_sql("UPDATE messages SET meta_json=json_set(meta_json,'$.additive',json('{ \"retain\": [7, true] }')) WHERE id=(SELECT message_id FROM v4_attempts WHERE force=1)").await.unwrap();
+        let mut read = crate::store::db::open_query_readonly_at(&path)
+            .await
+            .unwrap();
+        let query_data="SELECT body,body_hash,protocol_json,json_extract(meta_json,'$.trace_id'),json_extract(meta_json,'$.additive') FROM messages WHERE id=?";
+        let before: (String, String, String, String, String) = sqlx::query_as(query_data)
+            .bind(&record.persisted.message_id)
+            .fetch_one(&mut read)
+            .await
+            .unwrap();
+        writer
+            .persist_force_status(&record.attempt_id, status.clone())
+            .await
+            .unwrap();
+        assert!(writer
+            .persist_force_status(
+                &record.attempt_id,
+                ProgramStatus {
+                    msg: Some("changed".into()),
+                    ..status.clone()
+                }
+            )
+            .await
+            .is_err());
+        let after: (String, String, String, String, String) = sqlx::query_as(query_data)
+            .bind(&record.persisted.message_id)
+            .fetch_one(&mut read)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        let projected = serde_json::to_value(&status).unwrap();
+        let Admission::Existing(pending) = writer
+            .fixture_admit(Arc::new(original.clone()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(pending["status_override"], projected);
+        let thread = crate::store::history::thread(&mut read, "ns", &record.persisted.message_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            thread
+                .messages
+                .unwrap()
+                .iter()
+                .find(|entry| entry.message_id == record.persisted.message_id)
+                .unwrap()
+                .status_override
+                .as_ref(),
+            Some(&status)
+        );
+        let found = query(
+            &mut read,
+            "pure",
+            QueryFilters {
+                trace_id: Some("trace-A".into()),
+                ..Default::default()
+            },
+            QueryMode::Fts,
+            EmbeddingProvider::Off,
+            None,
+        )
+        .await
+        .results
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message_id, record.persisted.message_id);
+        assert_eq!(found[0].status_override.as_ref(), Some(&status));
+        read.close().await.unwrap();
+        // Deliberately never complete the attempt. The normal open path
+        // records an unknown transition from the durable pre-input audit.
+        drop(writer);
+        task.join().await.unwrap();
+        let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
+        let retry = writer
+            .reconciliation(original.source, original.input.request_id)
+            .await
+            .unwrap();
+        assert_eq!(retry.value["error"]["code"], "delivery_unknown");
+        assert_eq!(retry.value["status_override"], projected);
+        assert!(writer
+            .persist_force_status(&record.attempt_id, status)
+            .await
+            .is_err());
         drop(writer);
         task.join().await.unwrap();
     }

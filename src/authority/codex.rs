@@ -27,6 +27,7 @@ struct Entry {
     owner: Snapshot,
     high_water: ProcessPrincipal,
     session: Option<String>,
+    suspended: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +123,7 @@ impl Bindings {
                 owner,
                 high_water: helper,
                 session: Some(session.into()),
+                suspended: false,
             },
         );
         Ok(())
@@ -134,6 +136,9 @@ impl Bindings {
     ) -> Result<Witness, SendError> {
         let table = self.0.lock().map_err(|_| unverified())?;
         let entry = table.entry(endpoint, owner).ok_or_else(unverified)?;
+        if entry.suspended {
+            return Err(unverified());
+        }
         self.witness(entry).ok_or_else(unverified)
     }
 
@@ -190,11 +195,11 @@ impl Witness {
         self.table.0.lock().is_ok_and(|table| {
             table
                 .entry(&self.endpoint, self.owner)
-                .is_some_and(|entry| self.matches(entry))
+                .is_some_and(|entry| !entry.suspended && self.matches(entry))
         })
     }
 
-    pub(super) fn revoke(&self) {
+    fn mutate(&self, action: impl FnOnce(&mut Entry)) {
         if let Ok(mut table) = self.table.0.lock() {
             if !table.epoch_matches(&self.endpoint) {
                 return;
@@ -208,9 +213,21 @@ impl Witness {
                         && self.matches(entry)
                 })
             {
-                entry.session = None;
+                action(entry);
             }
         }
+    }
+
+    pub(super) fn suspend(&self) {
+        self.mutate(|entry| entry.suspended = true)
+    }
+
+    pub(super) fn confirm(&self) {
+        self.mutate(|entry| entry.suspended = false)
+    }
+
+    pub(super) fn revoke(&self) {
+        self.mutate(|entry| entry.session = None)
     }
 }
 

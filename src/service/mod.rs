@@ -206,6 +206,7 @@ impl<A: DeliveryBackend> Engine<A> {
         let recovery = record.recovery.clone();
         let worker_observation = observed.clone();
         let peer = self.peer.clone();
+        let writer = self.writer.clone();
         let stopped = {
             let mut supervisor = self.supervisor.lock().map_err(|_| internal())?;
             if !supervisor.accepting {
@@ -220,12 +221,15 @@ impl<A: DeliveryBackend> Engine<A> {
                         deadline,
                         catch_action(deliver(
                             adapter,
-                            send,
                             text,
-                            observed.clone(),
-                            deadline,
+                            EffectGate {
+                                send: &send,
+                                record: &record,
+                                observed: &observed,
+                                deadline,
+                                writer: &writer,
+                            },
                             peer,
-                            &record,
                         )),
                     )
                     .await
@@ -281,20 +285,24 @@ fn internal() -> DbError {
 
 async fn deliver<A: DeliveryBackend>(
     adapter: Arc<A>,
-    send: Arc<peers::Work>,
     text: String,
-    observed: Arc<Mutex<Observation>>,
-    deadline: Instant,
+    policy: EffectGate<'_>,
     peer: Option<Arc<dyn crate::bridge::PeerClient>>,
-    record: &AttemptRecord,
 ) -> FinalOutcome {
+    let EffectGate {
+        send,
+        observed,
+        deadline,
+        ..
+    } = &policy;
+    let (send, observed, deadline) = (*send, *observed, *deadline);
     if Instant::now() >= deadline {
         return expired();
     }
     if let Err(error) = send.revalidate(&*adapter).await {
         return FinalOutcome::engine_refused(error);
     }
-    if let peers::Work::Origin(_, copy) = &*send {
+    if let peers::Work::Origin(_, copy) = send {
         let Some(peer) = peer else {
             return FinalOutcome::engine_refused(SendError {
                 code: "backend_host_unsupported".into(),
@@ -313,17 +321,11 @@ async fn deliver<A: DeliveryBackend>(
             }
         };
         let copy = (**copy).clone();
-        if !start_effect(&observed, deadline, None) {
+        if !start_effect(observed, deadline, None) {
             return expired();
         }
         return peers::outcome(peer.deliver(copy).await, &query);
     }
-    let policy = EffectGate {
-        send: &send,
-        record,
-        observed: &observed,
-        deadline,
-    };
     let outcome = match adapter
         .attempt(send.source(), send.target(), text, &policy, deadline)
         .await
@@ -336,7 +338,7 @@ async fn deliver<A: DeliveryBackend>(
         InputResult::UnsubmittedText => FinalOutcome::unsubmitted_text(),
         _ => FinalOutcome::unknown(),
     };
-    outcome.with_audit(audit(&observed))
+    outcome.with_audit(audit(observed))
 }
 
 struct EffectGate<'a> {
@@ -344,6 +346,7 @@ struct EffectGate<'a> {
     record: &'a AttemptRecord,
     observed: &'a Mutex<Observation>,
     deadline: Instant,
+    writer: &'a Writer,
 }
 
 impl InputPolicy for EffectGate<'_> {
@@ -355,21 +358,22 @@ impl InputPolicy for EffectGate<'_> {
             .status_unavailable = true;
     }
 
-    fn before_paste(&self, status: Option<ProgramStatus>) -> Result<InputEffect, SendError> {
+    async fn before_paste(&self, status: Option<ProgramStatus>) -> Result<InputEffect, SendError> {
         let send = self.send;
         let record = self.record;
         if Instant::now() >= self.deadline {
             return Err(deadline_error());
         }
-        let blocked = status.filter(|status| status.state == "blocked");
+        let mut blocked = status.filter(|status| status.state == "blocked");
         if let Some(status) = &blocked {
             const STATUS_AUDIT_BYTES: usize = 4096;
+            const STATUS_KIND_BYTES: usize = 128;
+            let kind = status
+                .kind
+                .as_deref()
+                .map(escape_metadata)
+                .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
             if !send.force() {
-                const STATUS_KIND_BYTES: usize = 128;
-                let kind = status
-                    .kind
-                    .as_deref()
-                    .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
                 let detail = match status.msg.as_deref() {
                     Some(msg)
                         if crate::core::frame::encode_json(&msg, STATUS_AUDIT_BYTES).is_ok() =>
@@ -384,7 +388,7 @@ impl InputPolicy for EffectGate<'_> {
                     message: format!(
                         "{} is blocked ({}): {}; retry once the user has answered",
                         send.target().key().address(),
-                        escape_metadata(kind.unwrap_or("unspecified")),
+                        kind.as_deref().unwrap_or("unspecified"),
                         escape_metadata(detail)
                     ),
                     context: Some(
@@ -392,9 +396,14 @@ impl InputPolicy for EffectGate<'_> {
                     ),
                 });
             }
-            let bounded = crate::core::frame::encode_json(status, STATUS_AUDIT_BYTES).is_ok();
+            let safe = ProgramStatus {
+                state: "blocked".into(),
+                kind,
+                msg: status.msg.as_deref().map(escape_metadata),
+            };
+            let bounded = crate::core::frame::encode_json(&safe, STATUS_AUDIT_BYTES).is_ok();
             let audit = AttemptAudit {
-                status_override: bounded.then(|| status.clone()),
+                status_override: bounded.then(|| safe.clone()),
                 ..audit(self.observed)
             };
             if !bounded
@@ -414,6 +423,15 @@ impl InputPolicy for EffectGate<'_> {
                     ),
                 });
             }
+            self.writer
+                .persist_force_status(&record.attempt_id, safe.clone())
+                .await
+                .map_err(|error| SendError {
+                    code: error.code.into(),
+                    message: error.message,
+                    context: None,
+                })?;
+            blocked = Some(safe);
         }
         let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
         if Instant::now() >= self.deadline {

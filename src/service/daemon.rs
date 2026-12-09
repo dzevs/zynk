@@ -100,7 +100,7 @@ struct Envelope {
 }
 
 enum Ingress<'a> {
-    Unix(&'a UnixStream),
+    Unix(&'a crate::authority::UnixCaller),
     #[cfg(target_os = "macos")]
     Mach(&'a mut crate::authority::darwin::MachCall),
 }
@@ -312,9 +312,10 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                             continue;
                         }
                     };
+                    let peer = crate::authority::UnixCaller::capture(&stream);
                     connections.spawn_local(async move {
                         let _permit=permit;
-                        let _=service.connection(stream).await;
+                        let _=service.connection(stream, peer).await;
                     });
                 }
             }
@@ -577,7 +578,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         }
     }
 
-    async fn connection(&self, mut stream: UnixStream) -> Result<(), FrameError> {
+    async fn connection(
+        &self,
+        mut stream: UnixStream,
+        peer: crate::authority::UnixCaller,
+    ) -> Result<(), FrameError> {
         let mut handshake = false;
         let mut stop = self.stop.subscribe();
         loop {
@@ -673,9 +678,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             if matches!(method, Method::Hello) {
                 handshake = true;
             }
-            let data = self
-                .dispatch(method, Ingress::Unix(&stream), deadline)
-                .await;
+            let data = self.dispatch(method, Ingress::Unix(&peer), deadline).await;
             self.respond_admitted(&mut stream, data, &mut stop, deadline)
                 .await?;
             if matches!(method, Method::Stop) {
@@ -715,7 +718,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         method: &Method,
     ) -> Result<crate::authority::VerifiedSender, SendError> {
         match origin {
-            Ingress::Unix(stream) => self.ingress.caller(stream, method).await,
+            Ingress::Unix(peer) => self.ingress.caller(peer, method).await,
             #[cfg(target_os = "macos")]
             Ingress::Mach(call) => self.ingress.mach_caller(call, method).await,
         }

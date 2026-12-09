@@ -66,9 +66,16 @@ pub(crate) fn snapshot(pid: u32) -> Option<Snapshot> {
             None
         };
     }
-    let value = unsafe { value.assume_init() };
+    bsd_snapshot(pid, unsafe { value.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_snapshot(pid: u32, value: libc::proc_bsdinfo) -> Option<Snapshot> {
     if value.pbi_pid != pid
         || pid == 0
+        // UID 0 may be a separately proven Rex system root, never a caller
+        // or agent owner. A normal process must not borrow an effective UID.
+        || (value.pbi_uid != 0 && value.pbi_uid != value.pbi_ruid)
         || value.pbi_ppid == 0
         || value.pbi_status == 5
         || value.pbi_start_tvsec == 0
@@ -162,5 +169,20 @@ mod tests {
         assert_eq!(super::snapshot(pid), super::sysctl_snapshot(pid));
         assert!(super::sysctl_snapshot(0).is_none());
         assert!(super::sysctl_snapshot(u32::MAX).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn g2_m3_darwin_rejects_a_process_with_different_real_and_effective_uid() {
+        let mut status = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
+        status.pbi_pid = 19;
+        status.pbi_ppid = 10;
+        status.pbi_start_tvsec = 100;
+        status.pbi_uid = 501;
+        status.pbi_ruid = 502;
+        assert!(
+            super::bsd_snapshot(19, status).is_none(),
+            "mismatched real UID still established native authority"
+        );
     }
 }

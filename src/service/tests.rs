@@ -412,12 +412,15 @@ async fn engine_expired_unstarted_action_never_reaches_the_input_path() {
     };
     let outcome = deliver(
         adapter.clone(),
-        Arc::new(super::peers::Work::Local(input)),
         "not dispatched".into(),
-        Arc::new(Mutex::new(Observation::default())),
-        Instant::now() - std::time::Duration::from_secs(1),
+        EffectGate {
+            send: &super::peers::Work::Local(input),
+            record: &record,
+            observed: &Mutex::new(Observation::default()),
+            deadline: Instant::now() - std::time::Duration::from_secs(1),
+            writer: &engine.writer,
+        },
         None,
-        &record,
     )
     .await;
     assert_eq!(outcome.error_code(), Some("deadline_exceeded"));
@@ -613,6 +616,48 @@ async fn engine_explicit_force_overrides_only_blocked_and_is_audited() {
         "sender_identity_unverified"
     );
     assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn g2_m7_forced_status_is_committed_before_input_and_reconciles_consistently() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
+        state: "blocked".into(),
+        kind: Some("question".into()),
+        msg: Some("owned blocked dialog".into()),
+    }));
+    *adapter.behavior.lock().unwrap() = Behavior::LostAck;
+    let mut bound = send(&engine);
+    bound.input.force = true;
+    let id = bound.input.request_id.clone();
+    let source = bound.source.clone();
+    let worker = engine.clone();
+    let pending = tokio::spawn(async move { worker.submit(bound).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(2), adapter.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut reader = crate::store::db::open_query_readonly_at(&adapter.path)
+        .await
+        .unwrap();
+    let committed: Option<String> = sqlx::query_scalar("SELECT json_extract(m.meta_json,'$.v4_force_status') FROM messages m JOIN v4_attempts a ON a.message_id=m.id WHERE a.request_id=? AND a.state='in_flight'")
+        .bind(id.as_str()).fetch_one(&mut reader).await.unwrap();
+    let status = committed
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    assert_eq!(
+        status.as_ref().map(|s| &s["kind"]),
+        Some(&serde_json::json!("question")),
+        "forced input started without a committed status override"
+    );
+    let retry = engine.reconcile(source, id).await.unwrap();
+    assert_eq!(retry["status_override"], status.unwrap());
+    let outcome = pending.await.unwrap();
+    assert_eq!(outcome["status_override"], retry["status_override"]);
+    reader.close().await.unwrap();
     drop(engine);
     task.join().await.unwrap();
 }

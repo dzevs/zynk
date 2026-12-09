@@ -43,6 +43,14 @@ impl Agent {
             Self::Pi => ".pi/agent/skills",
         }
     }
+
+    fn profile_env(self) -> &'static str {
+        match self {
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Codex => "CODEX_HOME",
+            Self::Pi => "PI_CODING_AGENT_DIR",
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -84,6 +92,31 @@ fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+// Accept only the exact single-word encoding emitted by shell_word; this
+// identifies an asset without executing or inspecting the old executable.
+fn quoted_binary(input: &str) -> Option<(&str, &str)> {
+    let mut rest = input.strip_prefix('\'')?;
+    let mut path = String::new();
+    loop {
+        let (part, after) = rest.split_once('\'')?;
+        path.push_str(part);
+        if let Some(next) = after.strip_prefix("\"'\"'") {
+            path.push('\'');
+            rest = next;
+        } else {
+            let word = &input[..input.len() - after.len()];
+            return (quoted(Path::new(&path)).ok()?.as_str() == word).then_some((word, after));
+        }
+    }
+}
+
+fn skill_stub(binary: &str) -> String {
+    format!(
+        "---\nname: zynk-v4\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\n\
+         Run the installed binary's guide:\n\n```sh\n{binary} --skill\n```\n"
+    )
+}
+
 fn invocation() -> Result<String, DbError> {
     let binary = std::env::current_exe()
         .map_err(|error| DbError::new("integration_io", format!("current executable: {error}")))?;
@@ -112,6 +145,7 @@ pub(super) fn guide() -> Result<String, DbError> {
 pub(super) struct Assets<'a> {
     locations: &'a Locations,
     home: PathBuf,
+    profiles: [Option<PathBuf>; 3],
     binary: String,
     stub: String,
 }
@@ -122,25 +156,46 @@ impl<'a> Assets<'a> {
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
             .ok_or_else(|| conflict("integration commands require an absolute HOME"))?;
+        quoted(&home)?;
+        let mut profiles = [None, None, None];
+        for agent in Agent::ALL {
+            if let Some(value) =
+                std::env::var_os(agent.profile_env()).filter(|value| !value.is_empty())
+            {
+                let path = PathBuf::from(value);
+                let path = path
+                    .strip_prefix("~")
+                    .map_or_else(|_| path.clone(), |suffix| home.join(suffix));
+                quoted(&path)?;
+                profiles[agent as usize] = Some(path);
+            }
+        }
         let binary = invocation()?;
-        let stub = format!(
-            "---\nname: zynk-v4\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\n\
-             Run the installed binary's guide:\n\n```sh\n{binary} --skill\n```\n"
-        );
+        let stub = skill_stub(&binary);
         Ok(Self {
             locations,
             home,
+            profiles,
             binary,
             stub,
         })
     }
 
     fn skill(&self, agent: Agent) -> PathBuf {
-        self.home.join(agent.skill_dir()).join("zynk-v4/SKILL.md")
+        self.profiles[agent as usize]
+            .as_ref()
+            .map_or_else(
+                || self.home.join(agent.skill_dir()),
+                |base| base.join("skills"),
+            )
+            .join("zynk-v4/SKILL.md")
     }
 
     fn hooks(&self) -> PathBuf {
-        self.home.join(".codex/hooks.json")
+        self.profiles[Agent::Codex as usize].as_ref().map_or_else(
+            || self.home.join(".codex/hooks.json"),
+            |base| base.join("hooks.json"),
+        )
     }
 
     fn hook(&self) -> Result<Value, DbError> {
@@ -162,21 +217,55 @@ impl<'a> Assets<'a> {
         match file {
             None => "missing",
             Some(image) if image.bytes == self.stub.as_bytes() => "installed",
+            Some(image)
+                if std::str::from_utf8(&image.bytes)
+                    .ok()
+                    .and_then(|text| {
+                        text.split_once("```sh\n")
+                            .and_then(|(_, line)| quoted_binary(line))
+                            .map(|(binary, _)| text == skill_stub(binary))
+                    })
+                    .unwrap_or(false) =>
+            {
+                "stale"
+            }
             Some(_) => "modified",
         }
     }
 
-    fn hook_state(&self) -> Result<&'static str, DbError> {
+    fn classify_hook(&self, actual: &Value, expected: &Value) -> &'static str {
+        if actual == expected {
+            return "installed";
+        }
+        let Some((_, args)) = actual
+            .pointer("/hooks/0/command")
+            .and_then(Value::as_str)
+            .and_then(quoted_binary)
+        else {
+            return "modified";
+        };
+        let mut rewritten = actual.clone();
+        rewritten["hooks"][0]["command"] = format!("{}{args}", self.binary).into();
+        if &rewritten == expected {
+            "stale"
+        } else {
+            "modified"
+        }
+    }
+
+    fn hook_state(&self) -> Result<(&'static str, bool), DbError> {
         let Some(file) = files::read(&self.hooks())? else {
-            return Ok("missing");
+            return Ok(("missing", true));
         };
         let config = parse_hooks(Some(&file))?;
-        let ours = managed_group(groups(&config)?)?;
-        match ours {
-            None => Ok("missing"),
-            Some((_, installed)) if installed == &self.hook()? => Ok("installed"),
-            Some(_) => Ok("modified"),
-        }
+        let current = groups(&config)?;
+        let Some((index, installed)) = managed_group(current)? else {
+            return Ok(("missing", true));
+        };
+        Ok((
+            self.classify_hook(installed, &self.hook()?),
+            index + 1 == current.len(),
+        ))
     }
 
     pub(super) fn status(&self, skill_only: bool) -> Value {
@@ -190,17 +279,21 @@ impl<'a> Assets<'a> {
             let mut row = json!({"skill":skill,"skill_path":path});
             if skill == "installed" {
                 row["skill_sha256"] = hash(self.stub.as_bytes()).into();
+            } else if skill == "modified" {
+                row["skill_fix"] = "Review the modified zynk-v4 skill file and move it aside manually before installing; zynk will not overwrite it.".into();
             } else {
                 row["skill_fix"] = format!("{} skill install {}", self.binary, agent.name()).into();
             }
             if !skill_only {
                 if matches!(agent, Agent::Codex) {
-                    let hook = self.hook_state().unwrap_or("modified");
+                    let (hook, movable) = self.hook_state().unwrap_or(("modified", false));
                     row["hook"] = hook.into();
                     row["hook_path"] = json!(self.hooks());
                     row["trust"] = "unknown".into();
                     row["trust_fix"] = TRUST_FIX.into();
-                    if hook != "installed" {
+                    if hook == "modified" || (hook == "stale" && !movable) {
+                        row["hook_fix"] = "Review the zynk-v4 SessionStart group in hooks.json; leave other groups and trust indices intact. Resolve the local edit or later group manually before using integration install.".into();
+                    } else if hook != "installed" {
                         row["hook_fix"] =
                             format!("{} integration install codex", self.binary).into();
                     }
@@ -221,7 +314,8 @@ impl<'a> Assets<'a> {
         };
         let path = self.skill(agent);
         let file = files::read(&path)?;
-        if self.skill_state(file.as_ref()) == "modified" {
+        let skill = self.skill_state(file.as_ref());
+        if skill == "modified" {
             return Err(conflict(format!(
                 "{} has local changes; left alone",
                 path.display()
@@ -232,11 +326,19 @@ impl<'a> Assets<'a> {
         } else {
             None
         };
-        match (install, file.as_ref()) {
-            (true, None) => files::write(&path, None, self.stub.as_bytes())?,
-            (false, Some(file)) => files::remove(&path, file)?,
-            _ => {}
-        }
+        let skill_change = match (install, file.as_ref(), skill) {
+            (true, previous, "missing" | "stale") => {
+                files::write(&path, previous, self.stub.as_bytes())
+            }
+            (false, Some(file), _) => {
+                files::remove(&path, file).and_then(|()| files::remove_managed_skill_dir(&path))
+            }
+            _ => Ok(()),
+        };
+        skill_change.map_err(|error| match &hook_change {
+            Some(change)=>DbError::new(error.code,format!("partial integration edit: Codex hook change committed ({change}); skill step failed: {}",error.message)),
+            None=>error,
+        })?;
         let mut result = json!({
             "result": "ok", "command": action.command(), "agent": agent.name(),
             "skill": if install {"installed"} else {"missing"}, "skill_path": path,
@@ -255,28 +357,37 @@ impl<'a> Assets<'a> {
         let before = files::read(&path)?;
         let mut config = parse_hooks(before.as_ref())?;
         let current = groups(&config)?;
-        let found = managed_group(current)?;
-        match (found, install) {
-            (None, false) => return Ok(None),
-            (Some((_, installed)), true) if installed == &self.hook()? => return Ok(None),
-            (Some((index, installed)), false) if installed == &self.hook()? => {
-                if index + 1 != current.len() {
-                    return Err(conflict("a later Codex SessionStart group exists; removing ours would shift its trust index"));
-                }
+        let mut updated = current.to_vec();
+        if let Some((index, installed)) = managed_group(current)? {
+            let expected = self.hook()?;
+            let state = self.classify_hook(installed, &expected);
+            if state == "installed" && install {
+                return Ok(None);
             }
-            (None, true) => {}
-            _ => {
+            if state == "modified" {
                 return Err(conflict(
                     "the managed Codex SessionStart group was modified; left alone",
-                ))
+                ));
             }
-        }
-        if install {
-            let mut updated = current.to_vec();
+            if index + 1 != current.len() {
+                return Err(conflict("a later Codex SessionStart group exists; removing or replacing ours is a positional trust conflict"));
+            }
+            if install {
+                updated[index] = expected;
+            } else {
+                updated.remove(index);
+            }
+        } else if install {
             updated.push(self.hook()?);
-            config["hooks"]["SessionStart"] = Value::Array(updated);
         } else {
-            config["hooks"]["SessionStart"] = Value::Array(current[..current.len() - 1].to_vec());
+            return Ok(None);
+        }
+        if updated.is_empty() {
+            if let Some(hooks) = config.get_mut("hooks").and_then(Value::as_object_mut) {
+                hooks.remove("SessionStart");
+            }
+        } else {
+            config["hooks"]["SessionStart"] = Value::Array(updated);
         }
         let mut next = serde_json::to_vec_pretty(&config)
             .map_err(|error| conflict(format!("cannot encode hooks.json: {error}")))?;
@@ -285,12 +396,26 @@ impl<'a> Assets<'a> {
             .as_ref()
             .map(|image| files::backup(&self.locations.state, &image.bytes))
             .transpose()?;
-        files::write(&path, before.as_ref(), &next)?;
+        files::write(&path, before.as_ref(), &next).map_err(|error| {
+            if let Some(backup) = &backup {
+                DbError::new(
+                    error.code,
+                    format!(
+                        "hook was not changed; backup kept at {}: {}",
+                        backup.display(),
+                        error.message
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
         Ok(Some(json!({
             "path": path,
             "backup": backup,
             "before_sha256": before.as_ref().map(|image| hash(&image.bytes)),
             "after_sha256": hash(&next),
+            "json_format": "normalized",
         })))
     }
 }

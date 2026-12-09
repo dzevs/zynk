@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cleanGitEnvironment } from './git-env.mjs';
 
 const privatePaths = [
@@ -38,10 +39,13 @@ const m2CarryVerdict = 'msg_ce1a672c91e8caf0';
 
 function validM0Provenance(row, history, artifact) {
   if (artifact) {
-    return row.classification === 'CARRIED_M0_ARTIFACT'
-      && history.archive === 'M0-SOURCE-V1.tar' && history.approval === m2CarryVerdict
+    const original = history.archive === 'M0-SOURCE-V1.tar' && history.approval === m2CarryVerdict
       && row.source_artifact === 'native/proc_facts.c' && row.destination === row.source_artifact
       && row.source_sha256 === '87eb6ed16efc0850da1a8e0153363ba821d264b8a26e67128afedda3184f7b07';
+    return original && (row.classification === 'CARRIED_M0_ARTIFACT'
+      || (row.classification === 'CARRIED_M0_ARTIFACT_BOUNDARY'
+        && history.change_approval === 'msg_66f90ef677eb4d69'
+        && history.destination_sha256 === 'db0b19764d16fad7cfedf5330a4f94188f807b508211f32fb32b032dbb996e72'));
   }
   const range = typeof history.lines === 'string' && /^([1-9]\d{0,4})-([1-9]\d{0,4})$/.exec(history.lines);
   if (!range || Number(range[1]) > Number(range[2]) || typeof history.lineage !== 'string'
@@ -53,7 +57,7 @@ function validM0Provenance(row, history, artifact) {
   return ['CARRIED_M0', 'CARRIED_M0_BOUNDARY'].includes(row.classification) && row.destination !== '-';
 }
 
-export function inspectManifest(text, artifact = false) {
+export function inspectManifest(text, artifact = false, contentFor) {
   const rows = text.trimEnd().split('\n').map(line => line.split('\t'));
   const header = artifact
     ? ['source_sha', 'source_artifact', 'source_sha256', 'destination', 'classification', 'history', 'change']
@@ -71,13 +75,22 @@ export function inspectManifest(text, artifact = false) {
       failures.push(`manifest-row-${index + 2}`);
       continue;
     }
-    if (row.source_sha === m0Archive) {
-      if (!validM0Provenance(row, history, artifact)) failures.push(`manifest-row-${index + 2}`);
-    } else if (!/^[a-f0-9]{40}$/.test(row.source_sha)
-        || (artifact ? row.classification !== 'CARRIED_OWNER_ARTIFACT'
-          : !['CARRIED_OWNER_CODE', 'NOT_SELECTED_CURRENT'].includes(row.classification)
-            || !/^[a-f0-9]{40}$/.test(row.first_commit))) {
+    const valid = row.source_sha === m0Archive ? validM0Provenance(row, history, artifact)
+      : /^[a-f0-9]{40}$/.test(row.source_sha)
+        && (artifact ? row.classification === 'CARRIED_OWNER_ARTIFACT'
+          : ['CARRIED_OWNER_CODE', 'NOT_SELECTED_CURRENT'].includes(row.classification)
+            && /^[a-f0-9]{40}$/.test(row.first_commit));
+    if (!valid) {
       failures.push(`manifest-row-${index + 2}`);
+      continue;
+    }
+    if (artifact && contentFor) {
+      const expected = row.classification === 'CARRIED_M0_ARTIFACT_BOUNDARY'
+        ? history.destination_sha256 : row.source_sha256;
+      const bytes = contentFor(row.destination);
+      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expected) {
+        failures.push(`carried-artifact-hash:${row.destination}`);
+      }
     }
   }
   return failures;

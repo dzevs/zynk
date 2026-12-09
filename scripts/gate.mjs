@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -28,13 +27,8 @@ if (mode === '--commit-message' || mode === '--subject') {
   const history = scanHistory(root);
   failures.push(...history.failures);
   for (const [path, artifact] of [['docs/EXTRACTION.tsv', false], ['docs/EXTRACTION-ARTIFACTS.tsv', true]]) {
-    failures.push(...inspectManifest(readFileSync(path, 'utf8'), artifact).map(rule => ({ path, rule })));
-  }
-  for (const row of readFileSync('docs/EXTRACTION-ARTIFACTS.tsv', 'utf8').trimEnd().split('\n').slice(1)) {
-    const fields = row.split('\t');
-    if (createHash('sha256').update(readFileSync(fields[3])).digest('hex') !== fields[2]) {
-      failures.push({ path: fields[3], rule: 'carried-artifact-hash' });
-    }
+    failures.push(...inspectManifest(readFileSync(path, 'utf8'), artifact, name => contents.get(name))
+      .map(rule => ({ path, rule })));
   }
   if (!readFileSync('LICENSE', 'utf8').includes('Apache License')) failures.push({ rule: 'app-license' });
   if (failures.length) throw new Error(JSON.stringify(failures, null, 2));

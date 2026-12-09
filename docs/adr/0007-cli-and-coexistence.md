@@ -41,6 +41,25 @@ sends. Status itself never gates message delivery.
 
 `skill install AGENT` only installs the stub; `integration install AGENT`
 also appends the managed Codex SessionStart group when applicable.
+`CLAUDE_CONFIG_DIR` and `PI_CODING_AGENT_DIR` select explicit profiles;
+`CODEX_HOME` overrides the Codex hook file and selects that explicit
+profile's compatible skills directory. The defaults remain the measured user
+paths above.
+
+A byte-exact managed asset with only an old quoted binary path is
+`stale`, not `modified`. Install repairs it atomically by file; a stale
+Codex hook is replaced at its existing position only when still last.
+Modified entries and later positional conflicts give manual custody
+instructions instead of a futile install command. Existing group order and
+unrelated JSON values are retained. Edits normalize JSON object key order
+and whitespace, not array order; F4 reports the normalization and backup.
+Multi-file edits report any partial state; failures clean up only empty
+directories created by that operation. Uninstall removes an empty managed
+skill directory and does not leave an empty managed SessionStart array.
+Unix permission denial reports an approval/permissions hint without
+claiming the daemon is absent. Invalid non-UTF-8 profile paths fail with
+complete F4 and cannot panic in status rendering.
+
 `integration uninstall AGENT` removes only assets that still match their
 expected bytes or exact group, refuses if another group's trust position would
 shift, and never edits Codex trust configuration. Shared-file edits save a

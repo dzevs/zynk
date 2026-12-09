@@ -251,13 +251,17 @@ pub(in crate::adapters) fn event(value: &Value) -> Result<Event, SendError> {
                         .ok_or_else(invalid)?;
                     Ok(Event::Block(block.into()))
                 }
-                "block_created" | "block_closed" | "session_view_changed" | "creator_changed" => {
-                    Ok(Event::Catalog)
-                }
+                "block_created"
+                | "block_closed"
+                | "session_view_changed"
+                | "creator_changed"
+                | "event_dropped" => Ok(Event::Catalog),
                 _ => Ok(Event::Ignore),
             }
         }
-        "session_created" | "session_destroyed" | "keymap_changed" => Ok(Event::Catalog),
+        "session_created" | "session_destroyed" | "keymap_changed" | "event_dropped" => {
+            Ok(Event::Catalog)
+        }
         // Scope and presentation changes (including the reader's own client
         // lifetime) cannot start another reconciliation.
         _ => Ok(Event::Ignore),

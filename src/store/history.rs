@@ -168,6 +168,8 @@ pub struct ThreadMessage {
     /// `None` when no event has landed yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_override: Option<crate::adapters::ProgramStatus>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -287,6 +289,7 @@ SELECT \
   fp.agent_label AS from_agent, \
   tp.agent_label AS to_agent, \
   json_extract(m.meta_json, '$.trace_id') AS trace_id, \
+  json_extract(m.meta_json, '$.v4_force_status') AS force_status, \
   (SELECT de.event_type FROM delivery_events de WHERE de.message_id = m.id ORDER BY de.seq DESC LIMIT 1) AS delivery_status \
 FROM messages m \
 JOIN conversation_participants fp ON fp.id = m.from_participant_id \
@@ -310,6 +313,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbErro
         body: row.try_get("body")?,
         trace_id: row.try_get::<Option<String>, _>("trace_id")?,
         delivery_status: row.try_get::<Option<String>, _>("delivery_status")?,
+        status_override: super::force_audit::read(row)?,
     })
 }
 

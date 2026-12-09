@@ -21,6 +21,55 @@ struct Socket {
     thread: Option<std::thread::JoinHandle<()>>,
     calls: Arc<Mutex<Vec<Method>>>,
 }
+
+#[test]
+fn g2_m5_unix_pre_dispatch_refusal_keeps_its_code_and_no_effect() {
+    let dir = TestTempDir::new();
+    let path = dir.path().join("owned-api.sock");
+    let locations = Locations {
+        config: dir.path().join("missing-config.toml"),
+        state: dir.path().join("state"),
+        socket: Ok(path.clone()),
+    };
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let data = read_frame(&mut socket, MAX_REQUEST_BYTES).unwrap();
+        let request: Request = serde_json::from_slice(&data).unwrap();
+        assert!(matches!(request.method, Method::Hello));
+        let reply = Response::for_exchange(
+            "default",
+            path.to_str().unwrap(),
+            serde_json::json!({
+                "command":"zynk protocol","result":"failed","code":"overloaded","message":"no dispatch"
+            }),
+        );
+        let bytes = encode_json(&reply, MAX_REPLY_BYTES).unwrap();
+        write_frame(&mut socket, &bytes, MAX_REPLY_BYTES).unwrap();
+    });
+    let id = Epoch::random().unwrap().issue().unwrap();
+    let args = [
+        "send",
+        "host/rex/block:test",
+        "--request-id",
+        id.as_str(),
+        "--",
+        "owned body",
+    ]
+    .map(str::to_owned);
+    let out = run_with(&args, &locations);
+    server.join().unwrap();
+    let f4: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(f4["request_id"], id.as_str());
+    assert_eq!(f4["error"]["code"], "overloaded");
+    assert_eq!(
+        f4["error"]["context"]["effect"], "not_submitted",
+        "pre-dispatch refusal was treated as unknown"
+    );
+}
 impl Drop for Socket {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);

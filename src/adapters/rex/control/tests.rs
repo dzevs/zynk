@@ -19,6 +19,7 @@ use tokio::{
 use tokio_tungstenite::accept_hdr_async;
 
 mod engine_contract;
+mod gate2;
 
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
@@ -391,7 +392,6 @@ async fn native_cases(fixture: &mut OwnedRex) {
         let mut control = Control::open(before.clone(), control_deadline)
             .await
             .unwrap();
-        control.attach(&route).await.unwrap();
         let process = control.block(&route, "process").await.unwrap();
         let root = pin_root(&process, &before).unwrap().unwrap();
         let owner = if at == BreakAt::OwnerBeforeEnter {
@@ -462,7 +462,6 @@ async fn native_cases(fixture: &mut OwnedRex) {
             let mut control = Control::open(after.clone(), RexAdapter::deadline())
                 .await
                 .unwrap();
-            control.attach(&route).await.unwrap();
             let process = control.block(&route, "process").await.unwrap();
             let new_root = pin_root(&process, &after).unwrap().unwrap();
             assert_ne!(root, new_root);

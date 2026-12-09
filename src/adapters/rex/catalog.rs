@@ -99,6 +99,15 @@ pub(in crate::adapters) fn blocks(
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub(crate) fn fixture(server: Server, routes: Vec<Route>) -> Self {
+        Self {
+            server,
+            routes,
+            sessions: BTreeMap::new(),
+        }
+    }
+
     pub(in crate::adapters) fn complete(
         server: Server,
         sessions: BTreeMap<String, String>,

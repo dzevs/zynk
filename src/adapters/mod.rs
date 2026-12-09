@@ -52,7 +52,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramStatus {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,7 +85,10 @@ impl InputEffect {
 /// The engine owns policy and the ledger; the adapter owns connection and bytes.
 pub trait InputPolicy: Sync {
     fn status_unavailable(&self);
-    fn before_paste(&self, status: Option<ProgramStatus>) -> Result<InputEffect, SendError>;
+    fn before_paste(
+        &self,
+        status: Option<ProgramStatus>,
+    ) -> impl Future<Output = Result<InputEffect, SendError>> + Send;
 }
 
 /// Composes authority revalidation and provided input/status operations. These
@@ -138,7 +141,7 @@ pub trait DeliveryBackend: Send + Sync + 'static {
                 if let Err(error) = checked {
                     return InputResult::BeforeInput(error);
                 }
-                match policy.before_paste(status) {
+                match policy.before_paste(status).await {
                     Err(error) => InputResult::BeforeInput(error),
                     Ok(effect) => {
                         effect.mark_written();

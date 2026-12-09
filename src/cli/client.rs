@@ -18,6 +18,8 @@ pub(crate) struct CallError {
     pub code: Cow<'static, str>,
     pub message: String,
     pub reached: bool,
+    pub dispatched: bool,
+    pub approval_transport: Option<&'static str>,
     reported: bool,
 }
 impl CallError {
@@ -26,6 +28,8 @@ impl CallError {
             code: code.into(),
             message: message.into(),
             reached: false,
+            dispatched: false,
+            approval_transport: None,
             reported: false,
         }
     }
@@ -93,7 +97,7 @@ pub(super) fn call(
                         .get_ref()
                         .is_some_and(|cause| cause.is::<crate::authority::darwin::LookupDenied>())
                     {
-                        CallError::new("authority_approval_required", error.to_string())
+                        approval_needed("darwin_mach", error.to_string())
                     } else {
                         CallError::new(
                             "local_zynk_unavailable",
@@ -103,12 +107,9 @@ pub(super) fn call(
                 })?;
             // The Unix handshake and any ID allocation are read-only.
             // Caller-bound methods on Darwin never dispatch over Unix.
-            let mut socket = tokio::net::UnixStream::connect(path).await.map_err(|e| {
-                DbError::new(
-                    "local_zynk_unavailable",
-                    format!("connect {}: {e}; no daemon was autostarted", path.display()),
-                )
-            })?;
+            let mut socket = tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(|e| unix_connect_error(path, e))?;
             reached = true;
             let hello = exchange(&mut socket, &request(Method::Hello)).await?;
             if hello["result"] != "ok" {
@@ -134,30 +135,23 @@ pub(super) fn call(
             let encoded =
                 encode_json(&request(method.clone()), MAX_REQUEST_BYTES).map_err(frame_error)?;
             let outbound = request(method.clone());
+            let message_request = matches!(method, Method::Submit(_) | Method::Reconcile { .. });
             #[cfg(target_os = "macos")]
             let reply = match native {
                 Some(client) => {
                     let bytes = client
                         .request_authority(&outbound, deadline.into_std())
                         .map_err(|failure| {
-                            dispatched = failure.uncertain && matches!(method, Method::Submit(_));
+                            dispatched = failure.uncertain && message_request;
                             CallError::new(
                                 "local_zynk_unavailable",
                                 format!("Darwin authority: {}", failure.error),
                             )
                         })?;
-                    dispatched = matches!(method, Method::Submit(_));
+                    dispatched = message_request;
                     let value = decode_response(&bytes, &outbound)?;
-                    if value["command"] == "zynk protocol"
-                        && value["result"] == "failed"
-                        && value["code"] == "overloaded"
-                    {
+                    if let Some(error) = mach_overload(&value) {
                         dispatched = false;
-                        let mut error = CallError::new(
-                            "overloaded",
-                            "Mach authority connection limit reached; nothing was dispatched",
-                        );
-                        error.reported = true;
                         return Err(error);
                     }
                     Some(value)
@@ -169,7 +163,7 @@ pub(super) fn call(
             let value = match reply {
                 Some(value) => value,
                 None => {
-                    dispatched = matches!(method, Method::Submit(_));
+                    dispatched = message_request;
                     write_frame_async(&mut socket, &encoded, MAX_REQUEST_BYTES)
                         .await
                         .map_err(frame_error)?;
@@ -199,7 +193,7 @@ pub(super) fn call(
     });
     runtime.shutdown_timeout(TARGET_SLOT_LIMIT);
     result.map_err(|mut error| {
-        if dispatched {
+        if dispatched && matches!(method, Method::Submit(_)) {
             error = CallError::new(
                 "delivery_unknown",
                 format!(
@@ -211,8 +205,43 @@ pub(super) fn call(
             error.code = "daemon_disconnected".into();
         }
         error.reached = reached;
+        error.dispatched = dispatched;
         error
     })
+}
+
+fn approval_needed(transport: &'static str, message: String) -> CallError {
+    let mut error = CallError::new("authority_approval_required", message);
+    error.approval_transport = Some(transport);
+    error
+}
+
+fn unix_connect_error(path: &std::path::Path, error: std::io::Error) -> CallError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return approval_needed("unix_socket", format!("permission denied for the local zynk Unix socket {}; check path permissions or approve this exact command in the sandbox",path.display()));
+    }
+    CallError::new(
+        "local_zynk_unavailable",
+        format!(
+            "connect {}: {error}; no daemon was autostarted",
+            path.display()
+        ),
+    )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn mach_overload(value: &serde_json::Value) -> Option<CallError> {
+    (value["command"] == "zynk protocol"
+        && value["result"] == "failed"
+        && value["code"] == "overloaded")
+        .then(|| {
+            let mut error = CallError::new(
+                "overloaded",
+                "Mach authority connection limit reached; nothing was dispatched",
+            );
+            error.reported = true;
+            error
+        })
 }
 
 pub(super) fn codex_session_start(path: &std::path::Path, instance: &str) {

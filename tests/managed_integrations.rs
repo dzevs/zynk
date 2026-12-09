@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{symlink, PermissionsExt},
+    },
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -31,7 +34,10 @@ impl Fixture {
             .env("HOME", self.path(""))
             .env("ZYNK_V4_CONFIG", self.path("config.toml"))
             .env("ZYNK_V4_STATE", self.path("v4"))
-            .env("ZYNK_V4_SOCKET", self.path("v4/api.sock"));
+            .env("ZYNK_V4_SOCKET", self.path("v4/api.sock"))
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("PI_CODING_AGENT_DIR");
         command
     }
 
@@ -57,6 +63,174 @@ impl Fixture {
 
 fn group(command: &str) -> Value {
     json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+}
+
+#[test]
+fn g2_m4_stale_assets_have_a_working_fix_and_user_edits_do_not() {
+    let f = Fixture::new();
+    let old = f.path("another binary's directory/zynk");
+    fs::create_dir(old.parent().unwrap()).unwrap();
+    fs::copy(f.command().get_program(), &old).unwrap();
+    let old_install = f
+        .command()
+        .env("HOME", f.path(""))
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+        .collect::<Vec<_>>();
+    assert!(Command::new(&old)
+        .envs(old_install)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .args(["integration", "install", "codex"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let stale = f.json(&["integration", "status", "--json"]);
+    assert_eq!(
+        stale["integrations"]["codex"]["skill"], "stale",
+        "managed binary relocation is not a user edit"
+    );
+    assert_eq!(stale["integrations"]["codex"]["hook"], "stale");
+    f.ok(&["integration", "install", "codex"]);
+    let installed = f.json(&["integration", "status", "--json"]);
+    assert_eq!(installed["integrations"]["codex"]["skill"], "installed");
+    assert_eq!(installed["integrations"]["codex"]["hook"], "installed");
+    let path = ".agents/skills/zynk-v4/SKILL.md";
+    f.write(path, "user-owned adjustment");
+    let changed = f.json(&["integration", "status", "--json"]);
+    assert_eq!(changed["integrations"]["codex"]["skill"], "modified");
+    assert!(!changed["integrations"]["codex"]["skill_fix"]
+        .as_str()
+        .unwrap()
+        .contains("skill install"));
+    assert_eq!(fs::read(f.path(path)).unwrap(), b"user-owned adjustment");
+}
+
+#[test]
+fn g2_m8_agent_profile_overrides_are_used_by_status_and_install() {
+    let f = Fixture::new();
+    let scoped = || {
+        let mut command = f.command();
+        command
+            .env("CODEX_HOME", f.path("agents/codex"))
+            .env("CLAUDE_CONFIG_DIR", f.path("agents/claude"))
+            .env("PI_CODING_AGENT_DIR", f.path("agents/pi"));
+        command
+    };
+    for name in ["codex", "claude", "pi"] {
+        let result = scoped()
+            .args(["integration", "install", name])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(
+            f.path(&format!("agents/{name}/skills/zynk-v4/SKILL.md"))
+                .is_file(),
+            "custom {name} profile was ignored"
+        );
+    }
+    let status = scoped()
+        .args(["integration", "status", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(f.path("agents/codex/hooks.json").is_file());
+    assert!(!f.path(".codex").exists() && !f.path(".agents").exists());
+    assert_eq!(value["integrations"]["codex"]["hook"], "installed");
+    assert_eq!(value["integrations"]["pi"]["skill"], "installed");
+}
+
+#[test]
+fn g2_m9_permission_denied_status_does_not_claim_the_daemon_is_absent() {
+    let f = Fixture::new();
+    let dir = f.path("v4");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let read = f.command().args(["status", "--json"]).output().unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let value: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(
+        value["code"], "authority_approval_required",
+        "permission denial is not service absence"
+    );
+    assert!(value["running"].is_null());
+    assert!(value["next"].as_str().unwrap().contains("approval"));
+}
+
+#[test]
+fn g2_m10_hook_edit_reports_documented_json_normalisation() {
+    let f = Fixture::new();
+    f.write(
+        ".codex/hooks.json",
+        b"{\"hooks\":{\"SessionStart\":[]},\"unknown\": 123}",
+    );
+    let result = f.json(&["integration", "install", "codex"]);
+    assert_eq!(
+        result["hook_change"]["json_format"], "normalized",
+        "hook edit did not disclose normalization"
+    );
+    let value: Value =
+        serde_json::from_slice(&fs::read(f.path(".codex/hooks.json")).unwrap()).unwrap();
+    assert_eq!(value["unknown"], 123);
+}
+
+#[test]
+fn g2_m11_uninstall_has_no_empty_managed_skill_or_session_start() {
+    let f = Fixture::new();
+    f.ok(&["integration", "install", "codex"]);
+    f.ok(&["integration", "uninstall", "codex"]);
+    assert!(
+        !f.path(".agents/skills/zynk-v4").exists(),
+        "empty managed skill directory was left behind"
+    );
+    let hooks = f.path(".codex/hooks.json");
+    if hooks.exists() {
+        let value: Value = serde_json::from_slice(&fs::read(hooks).unwrap()).unwrap();
+        assert!(value.pointer("/hooks/SessionStart").is_none());
+    }
+}
+
+#[test]
+fn g2_m11_partial_install_discloses_the_committed_hook_and_preserves_the_failed_skill() {
+    let f = Fixture::new();
+    let dir = f.path(".agents/skills/zynk-v4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = f.run(&["integration", "install", "codex"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(failure["message"]
+        .as_str()
+        .unwrap()
+        .contains("partial integration edit: Codex hook change committed"));
+    assert!(f.path(".codex/hooks.json").exists());
+    assert!(!dir.join("SKILL.md").exists());
+    f.ok(&["integration", "uninstall", "codex"]);
+}
+
+#[test]
+fn g2_m12_non_utf8_home_returns_complete_status_error() {
+    let f = Fixture::new();
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = f.path("").as_os_str().as_bytes().to_vec();
+    bytes.extend_from_slice(b"/\xff");
+    let result = f
+        .command()
+        .env("HOME", std::ffi::OsString::from_vec(bytes))
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "non-UTF-8 home panicked");
+    let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["result"], "failed");
+    assert_eq!(value["code"], "integration_conflict");
 }
 
 #[test]

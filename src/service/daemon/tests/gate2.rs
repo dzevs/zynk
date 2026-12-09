@@ -330,8 +330,10 @@ async fn gate2_minor6_shutdown_refuses_buffered_submit_without_input() {
                 .unwrap();
             let (mut client, server) = UnixStream::pair().unwrap();
             let service = daemon.service.clone();
-            let connection =
-                tokio::task::spawn_local(async move { service.connection(server).await });
+            let connection = tokio::task::spawn_local(async move {
+                let peer = crate::authority::UnixCaller::capture(&server);
+                service.connection(server, peer).await
+            });
             let issued = daemon.service.engine.writer.epoch().issue().unwrap();
             assert_eq!(
                 exchange(&mut client, &request(&options, Method::Hello)).await["result"],
@@ -397,8 +399,10 @@ async fn gate2_minor6_shutdown_does_not_wait_for_partial_or_idle_peer() {
             ] {
                 let (mut client, server) = UnixStream::pair().unwrap();
                 let service = daemon.service.clone();
-                let task =
-                    tokio::task::spawn_local(async move { service.connection(server).await });
+                let task = tokio::task::spawn_local(async move {
+                    let peer = crate::authority::UnixCaller::capture(&server);
+                    service.connection(server, peer).await
+                });
                 assert_eq!(
                     exchange(&mut client, &request(&options, Method::Hello)).await["result"],
                     "ok"

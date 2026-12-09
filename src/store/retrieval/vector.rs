@@ -53,6 +53,7 @@ fn provenance_sql(placeholders: &str) -> String {
            fp.agent_label AS from_agent, \
            tp.agent_label AS to_agent, \
            json_extract(m.meta_json, '$.trace_id') AS trace_id, \
+           json_extract(m.meta_json, '$.v4_force_status') AS force_status, \
            (SELECT de.event_type FROM delivery_events de WHERE de.message_id = m.id ORDER BY de.seq DESC LIMIT 1) AS delivery_status \
          FROM messages m \
          JOIN conversation_participants fp ON fp.id = m.from_participant_id \
@@ -291,6 +292,7 @@ fn build_hit(row: &sqlx::sqlite::SqliteRow, score: f64) -> Option<QueryHit> {
         vector_rank: None, // set by Step C among the survivors
         snippet: None,
         delivery_status: row.try_get::<Option<String>, _>("delivery_status").ok()?,
+        status_override: crate::store::force_audit::read(row).ok()?,
     })
 }
 

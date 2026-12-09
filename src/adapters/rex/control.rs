@@ -6,13 +6,13 @@ use crate::{
     adapters::{InputEffect, InputPolicy, ProgramStatus},
     authority::{
         native,
-        placement::unverified,
-        rex_owner::{classify, records, reported_session, Classification},
+        placement::{is_native_descendant, unverified},
+        rex_owner::{classify, has_live_agent_report, records, reported_session, Classification},
         VerifiedSender,
     },
     core::{endpoint::ResolvedTarget, frame::encode_json, message::SendError, MAX_REQUEST_BYTES},
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     io,
@@ -87,6 +87,9 @@ pub(super) struct Control {
     next_id: usize,
     limit: usize,
     deadline: Instant,
+    closed: bool,
+    close_safe: bool,
+    scoped: bool,
 }
 
 fn native_peer_unchanged(stream: &UnixStream, live: &LiveServer, peer: native::Snapshot) -> bool {
@@ -181,6 +184,9 @@ impl Control {
             next_id: 0,
             limit: MAX_REQUEST_BYTES,
             deadline,
+            closed: false,
+            close_safe: true,
+            scoped: false,
         };
         control.write(json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API,"client":{"kind":"cli","name":"zynk"}}), None).await?;
         let welcome = control.receive().await?;
@@ -220,8 +226,10 @@ impl Control {
                 .map_err(|_| wire::unavailable("Rex control socket closed before paste"))?;
         }
         self.stream.get_mut().paste_effect = effect.cloned();
+        self.close_safe = false;
         let result = self.stream.send(Message::Text(text.into())).await;
         self.stream.get_mut().paste_effect = None;
+        self.close_safe = result.is_ok();
         result.map_err(|_| wire::unavailable("Rex control write did not complete"))
     }
 
@@ -306,13 +314,25 @@ impl Control {
         Ok(())
     }
 
-    async fn attach(&mut self, route: &Route) -> Result<(), SendError> {
-        self.call("session.attach", json!({"session_id":route.session}))
-            .await
-            .map(|_| ())
+    pub(super) async fn close(&mut self) {
+        if !self.close_safe {
+            // Closing can flush an outstanding paste or key. Never flush
+            // cancelled native input during cleanup.
+            return;
+        }
+        let deadline = self
+            .deadline
+            .min(Instant::now() + std::time::Duration::from_millis(100));
+        self.closed = timeout_at(deadline, self.stream.close(None)).await.is_ok();
     }
 
     async fn block(&mut self, route: &Route, method: &'static str) -> Result<Value, SendError> {
+        if !self.scoped {
+            // Rex requires a request scope without a per-session attachment.
+            self.call("session.attach_all", json!({"event_scope":"session"}))
+                .await?;
+            self.scoped = true;
+        }
         self.call(
             "block.method",
             json!({"session_id":route.session,"block_id":route.block,"method":method,"args":{}}),
@@ -324,21 +344,29 @@ impl Control {
         &mut self,
         terminal: &PinnedTerminal,
         caller: Option<native::Snapshot>,
-        policy: Option<&dyn InputPolicy>,
+        on_status_unavailable: Option<&(dyn Fn() + Sync)>,
     ) -> Result<Value, SendError> {
         let process = self.block(&terminal.route, "process").await?;
+        let failed_proof = || {
+            if caller.is_some() {
+                unverified()
+            } else {
+                target_error(
+                    "target_not_found",
+                    "the pinned Rex target root or owner is no longer proven",
+                )
+            }
+        };
         if process.get("last_exit") != Some(&Value::Null)
-            || pin_root(&process, &self.live)? != Some(terminal.root)
+            || pin_root(&process, &self.live).map_err(|_| failed_proof())? != Some(terminal.root)
         {
-            return Err(wire::unavailable(
-                "the pinned Rex terminal root is missing or changed",
-            ));
+            return Err(failed_proof());
         }
         let status = match self.block(&terminal.route, "program_status").await {
             Ok(status) => status,
             Err(error) => {
-                if let Some(policy) = policy {
-                    policy.status_unavailable();
+                if let Some(note) = on_status_unavailable {
+                    note();
                 }
                 return Err(error);
             }
@@ -349,11 +377,22 @@ impl Control {
             self.live.native.uid,
             &status,
             native::snapshot,
-        )?;
+        )
+        .map_err(|_| failed_proof())?;
         if owner != terminal.owner {
-            return Err(wire::unavailable(
-                "the pinned Rex terminal program owner changed",
-            ));
+            return Err(failed_proof());
+        }
+        if let (None, Classification::Agent(agent)) = (caller, &owner) {
+            let foreground = process.get("foreground").and_then(|record| {
+                let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
+                let fact = native::snapshot(pid)?;
+                (fact.uid == agent.native.uid
+                    && record.get("user_id")?.as_u64()? == u64::from(fact.uid))
+                .then_some(fact)
+            });
+            if !foreground.is_some_and(|fact| is_native_descendant(fact, agent.native)) {
+                return Err(target_error("target_not_foreground", "the Rex target agent does not own the foreground job; bring it to the foreground before retrying"));
+            }
         }
         Ok(status)
     }
@@ -370,6 +409,24 @@ impl Control {
             return Err(wire::unavailable("unexpected Rex input acknowledgement"));
         }
         Ok(())
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        if !self.closed && self.close_safe {
+            // There are no session attachments. On cancellation try one
+            // nonblocking Close before dropping the pinned connection.
+            let _ = self.stream.close(None).now_or_never();
+        }
+    }
+}
+
+fn target_error(code: &'static str, message: &'static str) -> SendError {
+    SendError {
+        code: code.into(),
+        message: message.into(),
+        context: None,
     }
 }
 
@@ -399,22 +456,15 @@ impl<'a> Attempt<'a> {
             ));
         }
         let mut control = Control::open(live, deadline).await?;
-        control.attach(&from.terminal.route).await?;
-        if from.terminal.route.session != to.route.session {
-            control.attach(&to.route).await?;
-        }
         control
-            .validate(&from.terminal, Some(from.caller), Some(policy))
+            .validate(&from.terminal, Some(from.caller), None)
             .await?;
         let resume = control
             .block(&from.terminal.route, "program_resume_records")
             .await?;
         match &from.terminal.owner {
             Classification::Plain => {
-                if records(&resume)?
-                    .iter()
-                    .any(|entry| entry.get("source").is_none())
-                {
+                if has_live_agent_report(&resume)? {
                     return Err(unverified());
                 }
             }
@@ -439,12 +489,12 @@ impl<'a> Attempt<'a> {
             }
         }
         control
-            .validate(&from.terminal, Some(from.caller), Some(policy))
+            .validate(&from.terminal, Some(from.caller), None)
             .await?;
         control.check_instance().await?;
-        let modes = control.block(&to.route, "modes").await?;
-        wire::paste_mode(&modes)?;
-        let status = control.validate(to, None, Some(policy)).await?;
+        let status = control
+            .validate(to, None, Some(&|| policy.status_unavailable()))
+            .await?;
         if from
             .codex
             .as_ref()
@@ -468,10 +518,20 @@ impl<'a> Attempt<'a> {
             blocked,
         ))
     }
+
+    pub(super) async fn close(&mut self) {
+        self.control.close().await;
+    }
 }
 
 impl FencedInput for Attempt<'_> {
     async fn paste(&mut self, text: String, effect: &InputEffect) -> Result<(), SendError> {
+        self.control.check_instance().await?;
+        self.control.validate(self.target, None, None).await?;
+        let modes = self.control.block(&self.target.route, "modes").await?;
+        if !wire::paste_mode(&modes)? && text.contains(['\n', '\r']) {
+            return Err(target_error("target_bracketed_paste_required", "Rex bracketed paste is disabled; use a single-line message (including any header) or enable bracketed paste in the target program"));
+        }
         self.control
             .event(
                 &self.target.route,

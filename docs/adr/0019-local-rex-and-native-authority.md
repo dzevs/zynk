@@ -23,18 +23,28 @@ Codex bindings. Client/presentation notifications do not cause reconciliation.
 Events never create identity or supply current status in place of a direct
 read. Claude and Pi reports are not cached: the next admission reads the
 current `program_resume_records`, including after `program_resume_changed`.
-An unconfirmed observation or lost subscriber revokes the affected Codex
-bindings. Restoring the stream preserves no old authority; a fresh real hook
-must run. A late invalidation only applies to the exact helper generation
-observed; even the same session ID from a later hook cannot revive old proof.
+A dropped-event notice makes the full catalog dirty. A transient failed
+read suspends the affected Codex binding, which is unusable while unconfirmed.
+Recheck up to three sweeps (four seconds per sweep, 150 ms between retries).
+Reconfirm only with unchanged epoch, root, native owner and exact helper
+generation. A positive change, exhausted retry bound or subscriber loss
+revokes. A new subscription cannot restore revoked proof; a fresh real hook
+must run. A delayed check cannot overwrite a newer hook or revive old proof,
+even when the session ID is unchanged.
 
-Linux SO_PEERCRED and native birth identify the accepted caller. Darwin uses
+Linux captures SO_PEERCRED, the original connector's SO_PEERPIDFD (Linux
+6.5+) and native birth once at accept. A readable/failed process descriptor
+or any changed native snapshot refuses on each caller-bound request. If the
+kernel cannot supply the descriptor, caller-bound methods refuse; explicit
+historical reads can still work. Darwin uses
 the Mach message's kernel audit token and pidversion, with the SDK-typed
 denied-only native fallback from ADR 0006. Unix never proves a Darwin
 caller-bound method. Reread native ancestry links, not just endpoints, before
 treating a walk as evidence. Only the same block's reported UID 0 root and its
 native ancestry to the same-user Rex server can establish a system helper;
-the caller and agent owner must remain the nonzero execution UID.
+the caller and agent owner must each have equal real and effective UIDs,
+both the nonzero execution UID. The ordinary Mac login helper was observed
+with effective UID 0 and real UID 501 and remains only a scoped system root.
 
 Agent kind and owner come from `program_status`; only live owner-scoped
 `program_resume_records` establish Claude/Pi sessions. Pi before its first
@@ -61,7 +71,35 @@ Validate instance, live root PID/birth and the target owner on this connection
 before paste, before Enter, and after the Enter press/release acknowledgements.
 An agent owner must still match the proven agent's native process. Missing
 authority cannot be repaired by force. The positive blocked policy and its
-force audit apply before paste; bracketed paste is handled by Rex.
+force audit apply before paste. The agent owner or its native descendant
+must also be the Rex-reported foreground process. Suspending an ordinary
+Claude, Codex or Pi tab leaves its reported owner intact but returns the
+foreground to a shell. A pre-paste loss is `target_not_foreground` (or
+`target_not_found` if the target proof disappeared), not an identity error
+about the sender. After paste, lost target proof withholds Enter.
+
+Classification itself comes from `program_status`. A failed target read
+does not establish target identity, even though absence of a positive
+blocked record is not a guard. A failed sender read does not set the
+target's status-unavailable audit. Live resume records for programs other
+than the supported agents do not disqualify a proven plain shell.
+
+Use the documented `session.attach_all` read scope without a session
+attachment, so a delivery never leaves a presentation client in a session.
+Send a bounded WebSocket Close on normal completion; never flush a possibly
+pending paste or key during error/timeout cleanup. The installed `modes`
+read precedes paste on the same pinned connection. A rendered header/body
+containing a line break requires bracketed paste; when off, return
+`target_bracketed_paste_required` without writing. Single-line delivery
+does not require that mode.
+
+On explicit force, the sole writer conditionally commits the bounded
+`v4_force_status` key in the attempt's linked message metadata before paste.
+The full foreground/root/instance/mode gate runs again after the commit.
+Force never bypasses that gate. Local completion, crash recovery, dedup,
+thread and query use the same committed status, independent of the body,
+hash, protocol JSON and FTS. This is not extra power-loss durability.
+Authority: msg_572df46f2f09daf4 and msg_66f90ef677eb4d69.
 
 No paste bytes accepted means definite no input. Once paste bytes may have
 reached Rex, loss of certainty is unknown. If a check after paste fails before

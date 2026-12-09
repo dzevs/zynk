@@ -313,7 +313,26 @@ fn json_output(value: serde_json::Value) -> Output {
     text(code, format!("{}\n", value))
 }
 fn read_error_value(command: &str, error: &super::client::CallError) -> serde_json::Value {
-    serde_json::json!({"result":"failed","command":command,"code":error.code,"message":error.message,"context":{},"next":"check the v4 config/service; no v3 fallback or automatic resend occurs"})
+    let (context, next) = if let Some(transport) = error.approval_transport {
+        (
+            serde_json::json!({"approval_required":true,"transport":transport}),
+            approval_hint(transport),
+        )
+    } else {
+        (
+            serde_json::json!({}),
+            "check the v4 config/service; no v3 fallback or automatic resend occurs",
+        )
+    };
+    serde_json::json!({"result":"failed","command":command,"code":error.code,"message":error.message,"context":context,"next":next})
+}
+
+fn approval_hint(transport: &str) -> &'static str {
+    if transport == "unix_socket" {
+        "Request one-time approval for this zynk command to reach its local Unix socket, or check socket permissions; this call did not submit input"
+    } else {
+        "Request one-time approval for this zynk command to reach its local Mach service; this call did not submit input"
+    }
 }
 fn read_failure(command: &str, error: impl Into<super::client::CallError>) -> Output {
     json_output(read_error_value(command, &error.into()))
@@ -327,6 +346,16 @@ fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations
             human
         }
         Err(error) => {
+            // Paths from an invalid profile cannot be encoded as JSON. Do
+            // not let integration decoration turn status into a panic.
+            if error.code == "integration_conflict" {
+                let mut failure = read_error_value("zynk status", &error.into());
+                if let Some(running) = value.get("running") {
+                    failure["running"] = running.clone();
+                }
+                failure["ready"] = false.into();
+                return render(&Method::Status, failure, json);
+            }
             let human = (!json).then(|| {
                 format!(
                     "integrations: {}\n",
@@ -491,17 +520,16 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
         };
         if let Some((command, message_type, request_id)) = submit {
             let approval = error.code == "authority_approval_required";
-            let effect = if approval {
-                "not_submitted"
-            } else if request_id.is_some() || error.code == "delivery_unknown" {
+            let effect = if error.dispatched || error.code == "delivery_unknown" {
                 "unknown"
             } else {
                 "not_submitted"
             };
             let mut context = serde_json::json!({"effect":effect});
+            let transport = error.approval_transport.unwrap_or("darwin_mach");
             if approval {
                 context["approval_required"] = true.into();
-                context["transport"] = "darwin_mach".into();
+                context["transport"] = transport.into();
                 if request_id.is_some() {
                     context["earlier_attempt_unverified"] = true.into();
                 }
@@ -521,7 +549,7 @@ fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Outpu
             );
             outcome.request_id = request_id;
             if approval {
-                outcome.next = "Request one-time approval for this zynk command to reach its local Mach service; this call did not submit input".into();
+                outcome.next = approval_hint(transport).into();
             }
             return match serde_json::to_value(outcome) {
                 Ok(value) => json_output(value),

@@ -21,6 +21,8 @@ int zynk_m0_sysctl_snapshot(int pid, struct zynk_m0_proc_snapshot *out) {
     int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
     if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) return -1;
     if (size != sizeof(info) || info.kp_proc.p_pid != pid ||
+        (info.kp_eproc.e_ucred.cr_uid != 0 &&
+         info.kp_eproc.e_ucred.cr_uid != info.kp_eproc.e_pcred.p_ruid) ||
         info.kp_eproc.e_ppid <= 0 || info.kp_proc.p_stat == SZOMB ||
         info.kp_proc.p_starttime.tv_sec <= 0 ||
         (uint64_t)info.kp_proc.p_starttime.tv_sec > (UINT64_MAX - 999999) / 1000000 ||

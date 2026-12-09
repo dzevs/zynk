@@ -2,7 +2,10 @@ use super::native::{self, Snapshot};
 use std::{
     fs,
     io::{self, Read},
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
 };
 use tokio::net::UnixStream;
@@ -148,6 +151,72 @@ fn require_listener_fd(pid: u32, inode: u64) -> io::Result<()> {
 }
 
 pub(super) fn kernel_peer(stream: &tokio::net::UnixStream) -> io::Result<Snapshot> {
+    kernel_peer_with(stream, native::snapshot)
+}
+
+pub(super) struct PinnedPeer {
+    snapshot: Snapshot,
+    pidfd: OwnedFd,
+}
+
+impl PinnedPeer {
+    pub(super) fn capture(stream: &UnixStream) -> io::Result<Self> {
+        let mut fd: libc::c_int = -1;
+        let mut size = std::mem::size_of_val(&fd) as libc::socklen_t;
+        // Unlike pidfd_open on a numeric PID, the socket supplies the
+        // original connector's process, even if it exited before accept.
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&mut fd as *mut libc::c_int).cast(),
+                &mut size,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if fd < 0 {
+            return Err(custody_error("kernel returned no peer process descriptor"));
+        }
+        // getsockopt returned ownership of this descriptor.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if size as usize != std::mem::size_of_val(&fd) || !Self::live_fd(&pidfd) {
+            return Err(custody_error("Unix peer process exited before capture"));
+        }
+        let snapshot = kernel_peer(stream)?;
+        let peer = Self { snapshot, pidfd };
+        peer.current()
+            .ok_or_else(|| custody_error("Unix peer changed during capture"))?;
+        Ok(peer)
+    }
+
+    fn live_fd(fd: &OwnedFd) -> bool {
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+    }
+
+    pub(super) fn current(&self) -> Option<Snapshot> {
+        self.current_with(native::snapshot)
+    }
+
+    fn current_with(&self, inspect: impl FnOnce(u32) -> Option<Snapshot>) -> Option<Snapshot> {
+        (Self::live_fd(&self.pidfd)
+            && inspect(self.snapshot.principal.pid) == Some(self.snapshot)
+            && Self::live_fd(&self.pidfd))
+        .then_some(self.snapshot)
+    }
+}
+
+fn kernel_peer_with(
+    stream: &UnixStream,
+    inspect: impl FnOnce(u32) -> Option<Snapshot>,
+) -> io::Result<Snapshot> {
     let mut value = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let result = unsafe {
@@ -167,7 +236,7 @@ pub(super) fn kernel_peer(stream: &tokio::net::UnixStream) -> io::Result<Snapsho
     }
     let peer = unsafe { value.assume_init() };
     let pid = u32::try_from(peer.pid).map_err(io::Error::other)?;
-    native::snapshot(pid)
+    inspect(pid)
         .filter(|fact| {
             fact.uid == peer.uid && peer.uid != 0 && peer.uid == unsafe { libc::geteuid() }
         })
@@ -177,4 +246,21 @@ pub(super) fn kernel_peer(stream: &tokio::net::UnixStream) -> io::Result<Snapsho
                 "kernel peer is foreign or no longer provable",
             )
         })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn g2_b1_accepted_connection_never_adopts_a_different_process_birth() {
+    let (_peer, accepted) = UnixStream::pair().unwrap();
+    let peer = PinnedPeer::capture(&accepted).unwrap();
+    let initial = peer.current().unwrap();
+    let mut changed = initial;
+    changed.principal.start_time += 1;
+    let later = peer.current_with(|_| Some(changed));
+    assert!(
+        later.is_none(),
+        "the old connection adopted a different process birth"
+    );
+    assert!(peer.current_with(|_| None).is_none());
+    assert_eq!(peer.current(), Some(initial));
 }

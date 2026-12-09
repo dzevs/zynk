@@ -1,23 +1,103 @@
 use super::{
     codex::{self, Bindings},
     native::{self, Snapshot},
-    placement::{select_root, unverified, Candidate},
-    rex_owner::{classify, records, reported_session, AgentKind, Classification},
+    placement::{excludes_unproven_root, select_root, unverified, Candidate},
+    rex_owner::{classify, has_live_agent_report, reported_session, AgentKind, Classification},
     LocalIngress, VerifiedSender,
 };
 #[cfg(target_os = "linux")]
 use crate::core::protocol::CODEX_HOOK_LIMIT;
 use crate::{
-    adapters::rex::{endpoint_key, PinnedTerminal, RexAdapter, RexChange, RexChanges},
+    adapters::rex::{
+        catalog::{Catalog, Route},
+        endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RexChange, RexChanges,
+        RootObservation,
+    },
     core::{message::SendError, protocol::Method},
 };
 use serde_json::{json, Value};
-use std::time::Duration;
-use tokio::{net::UnixStream, sync::watch, time::Instant};
+use std::{future::Future, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
-pub struct RexIngress {
-    backend: RexAdapter,
+pub struct RexIngress(IngressState<RexAdapter>);
+
+struct IngressState<B> {
+    backend: B,
     bindings: Bindings,
+}
+
+trait ChangeStream: Send {
+    fn next_change(&mut self) -> impl Future<Output = Result<RexChange, SendError>> + Send;
+    fn close(self) -> impl Future<Output = Result<(), SendError>> + Send;
+}
+
+trait Observations: Send + Sync {
+    type Changes: ChangeStream;
+    fn changes(&self) -> Result<Self::Changes, SendError>;
+    fn observe_server(
+        &self,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<LiveServer, SendError>> + Send;
+    fn inventory(
+        &self,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<(LiveServer, Catalog), SendError>> + Send;
+    fn root(
+        &self,
+        route: &Route,
+        server: &LiveServer,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<RootObservation, SendError>> + Send;
+    fn program_status(
+        &self,
+        route: &Route,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Value, SendError>> + Send;
+    fn resume_records(
+        &self,
+        route: &Route,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Value, SendError>> + Send;
+    fn native(&self, pid: u32) -> Option<Snapshot>;
+}
+
+impl ChangeStream for RexChanges {
+    async fn next_change(&mut self) -> Result<RexChange, SendError> {
+        RexChanges::next_change(self).await
+    }
+    async fn close(self) -> Result<(), SendError> {
+        RexChanges::close(self).await
+    }
+}
+
+impl Observations for RexAdapter {
+    type Changes = RexChanges;
+    fn changes(&self) -> Result<Self::Changes, SendError> {
+        RexAdapter::changes(self)
+    }
+    async fn observe_server(&self, deadline: Instant) -> Result<LiveServer, SendError> {
+        RexAdapter::observe_server(self, deadline).await
+    }
+    async fn inventory(&self, deadline: Instant) -> Result<(LiveServer, Catalog), SendError> {
+        RexAdapter::inventory(self, deadline).await
+    }
+    async fn root(
+        &self,
+        route: &Route,
+        server: &LiveServer,
+        deadline: Instant,
+    ) -> Result<RootObservation, SendError> {
+        RexAdapter::observe_root(self, route, server, deadline).await
+    }
+    async fn program_status(&self, route: &Route, deadline: Instant) -> Result<Value, SendError> {
+        RexAdapter::program_status(self, route, deadline).await
+    }
+    async fn resume_records(&self, route: &Route, deadline: Instant) -> Result<Value, SendError> {
+        RexAdapter::resume_records(self, route, deadline).await
+    }
+    fn native(&self, pid: u32) -> Option<Snapshot> {
+        native::snapshot(pid)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -29,59 +109,135 @@ pub(crate) struct RexSenderPin {
 
 impl RexIngress {
     pub fn new(backend: RexAdapter) -> Self {
-        Self {
+        Self(IngressState {
             backend,
             bindings: Bindings::default(),
-        }
+        })
     }
 
+    pub(super) async fn prove(
+        &self,
+        caller: Snapshot,
+        method: &Method,
+        deadline: Instant,
+    ) -> Result<VerifiedSender, SendError> {
+        self.0.prove(caller, method, deadline).await
+    }
+}
+
+impl<B: Observations> IngressState<B> {
     async fn reconcile_bindings(&self, change: RexChange) {
         let block = match &change {
             RexChange::Inventory => None,
             RexChange::Block(id) => Some(id.as_str()),
         };
-        let bindings = self.bindings.active(block);
-        if bindings.is_empty() {
-            return;
+        let mut pending = self.bindings.active(block);
+        const SWEEPS: usize = 3;
+        for sweep in 0..SWEEPS {
+            if pending.is_empty() {
+                return;
+            }
+            if sweep != 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            let deadline = RexAdapter::deadline();
+            match self.backend.inventory(deadline).await {
+                Ok((server, catalog)) => {
+                    let mut retry = Vec::new();
+                    for binding in pending {
+                        match self
+                            .compare_binding(&binding, &server, &catalog, deadline)
+                            .await
+                        {
+                            Ok(true) => binding.confirm(),
+                            Ok(false) => binding.revoke(),
+                            Err(_) => {
+                                binding.suspend();
+                                retry.push(binding);
+                            }
+                        }
+                    }
+                    pending = retry;
+                }
+                Err(_) => {
+                    for binding in &pending {
+                        binding.suspend();
+                    }
+                }
+            }
         }
-        let deadline = RexAdapter::deadline();
-        let Ok((server, catalog)) = self.backend.inventory(deadline).await else {
-            for binding in bindings {
-                binding.revoke();
-            }
-            return;
-        };
-        for binding in bindings {
-            let retained = async {
-                let route = catalog
-                    .routes()
-                    .iter()
-                    .find(|route| route.block == binding.endpoint.endpoint_id)?;
-                let root = self.backend.root(route, &server, deadline).await.ok()??;
-                if endpoint_key(&server.record.epoch, route, root) != binding.endpoint {
-                    return None;
-                }
-                let status = self.backend.program_status(route, deadline).await.ok()?;
-                let owner =
-                    classify(None, root, server.native.uid, &status, native::snapshot).ok()?;
-                let Classification::Agent(owner) = owner else {
-                    return None;
-                };
-                if owner.agent != AgentKind::Codex || owner.native != binding.owner {
-                    return None;
-                }
-                let reports = self.backend.resume_records(route, deadline).await.ok()?;
-                reported_session(owner.agent, owner.native.principal.pid, &reports).ok()?;
-                Some(())
-            }
-            .await;
-            if retained.is_none() {
-                binding.revoke();
-            }
+        for binding in pending {
+            binding.revoke();
         }
     }
 
-    async fn open_changes(&self) -> Result<RexChanges, SendError> {
+    async fn compare_binding(
+        &self,
+        binding: &codex::Witness,
+        server: &LiveServer,
+        catalog: &Catalog,
+        deadline: Instant,
+    ) -> Result<bool, SendError> {
+        if binding.endpoint.backend_host_id != server.record.epoch.host_id
+            || binding.endpoint.backend_instance_id != server.record.epoch.instance_id
+        {
+            return Ok(false);
+        }
+        let Some(route) = catalog
+            .routes()
+            .iter()
+            .find(|route| route.block == binding.endpoint.endpoint_id)
+        else {
+            return Ok(false);
+        };
+        let root = match self.backend.root(route, server, deadline).await? {
+            RootObservation::Proven(root) => root,
+            RootObservation::NoChild => return Ok(false),
+            RootObservation::Unproven(_) => return Err(unverified()),
+        };
+        if endpoint_key(&server.record.epoch, route, root) != binding.endpoint {
+            return Ok(false);
+        }
+        let status = self.backend.program_status(route, deadline).await?;
+        if self
+            .backend
+            .native(binding.owner.principal.pid)
+            .is_some_and(|owner| owner != binding.owner)
+        {
+            return Ok(false);
+        }
+        let Classification::Agent(owner) =
+            classify(None, root, server.native.uid, &status, |pid| {
+                self.backend.native(pid)
+            })?
+        else {
+            return Ok(false);
+        };
+        if owner.agent != AgentKind::Codex || owner.native != binding.owner {
+            return Ok(false);
+        }
+        let reports = self.backend.resume_records(route, deadline).await?;
+        match reported_session(owner.agent, owner.native.principal.pid, &reports) {
+            Err(error) if error.code == "backend_unsupported" => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let observed = self.backend.observe_server(deadline).await?;
+        if observed != *server {
+            return Ok(false);
+        }
+        match self.backend.root(route, server, deadline).await? {
+            RootObservation::Proven(current) if current == root => {}
+            RootObservation::Unproven(_) => return Err(unverified()),
+            _ => return Ok(false),
+        }
+        if self.backend.native(owner.native.principal.pid) != Some(owner.native) {
+            return Err(unverified());
+        }
+        Ok(true)
+    }
+
+    async fn open_changes(&self) -> Result<B::Changes, SendError> {
         let deadline = RexAdapter::deadline();
         let first = self.backend.observe_server(deadline).await?;
         let changes = self.backend.changes()?;
@@ -157,25 +313,21 @@ impl RexIngress {
             _ => None,
         };
         let uid = unsafe { libc::geteuid() };
-        if caller.uid != uid || uid == 0 || native::snapshot(caller.principal.pid) != Some(caller) {
+        let inspect = |pid| self.backend.native(pid);
+        if caller.uid != uid || uid == 0 || inspect(caller.principal.pid) != Some(caller) {
             return Err(unverified());
         }
         let (server, catalog) = self.backend.inventory(deadline).await?;
         let mut roots = Vec::new();
-        let mut missing = false;
         for (index, route) in catalog.routes().iter().enumerate() {
             match self.backend.root(route, &server, deadline).await? {
-                Some(root) => roots.push(Candidate { index, fact: root }),
-                None => missing = true,
+                RootObservation::Proven(root) => roots.push(Candidate { index, fact: root }),
+                RootObservation::NoChild => {}
+                RootObservation::Unproven(pid) if excludes_unproven_root(caller, pid, inspect) => {}
+                RootObservation::Unproven(_) => return Err(unverified()),
             }
         }
-        let index = select_root(caller, &roots, uid, native::snapshot).map_err(|e| {
-            if missing {
-                unverified()
-            } else {
-                e
-            }
-        })?;
+        let index = select_root(caller, &roots, uid, inspect)?;
         let root = roots
             .iter()
             .find(|entry| entry.index == index)
@@ -191,7 +343,7 @@ impl RexIngress {
 
         if !scope_only {
             let status = self.backend.program_status(route, deadline).await?;
-            let class = classify(Some(caller), root, uid, &status, native::snapshot)?;
+            let class = classify(Some(caller), root, uid, &status, inspect)?;
             let observed = match &class {
                 Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
                     Some(owner.native)
@@ -205,9 +357,7 @@ impl RexIngress {
                 Classification::Plain => {
                     // Missing owner metadata cannot downgrade an endpoint that
                     // still has a backend-reported agent session.
-                    if hook_session.is_some()
-                        || records(&reports)?.iter().any(|r| r.get("source").is_none())
-                    {
+                    if hook_session.is_some() || has_live_agent_report(&reports)? {
                         return Err(unverified());
                     }
                 }
@@ -246,7 +396,7 @@ impl RexIngress {
                 }
             }
             let current = self.backend.program_status(route, deadline).await?;
-            let current_class = classify(None, root, uid, &current, native::snapshot)?;
+            let current_class = classify(None, root, uid, &current, inspect)?;
             let observed = match &current_class {
                 Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
                     Some(owner.native)
@@ -257,8 +407,8 @@ impl RexIngress {
             if current_class != class {
                 return Err(unverified());
             }
+            let current = self.backend.resume_records(route, deadline).await?;
             if let Classification::Agent(owner) = &class {
-                let current = self.backend.resume_records(route, deadline).await?;
                 let still_live =
                     reported_session(owner.agent, owner.native.principal.pid, &current)?;
                 if owner.agent != AgentKind::Codex
@@ -268,6 +418,8 @@ impl RexIngress {
                 {
                     return Err(unverified());
                 }
+            } else if has_live_agent_report(&current)? {
+                return Err(unverified());
             }
             pin = Some(RexSenderPin {
                 terminal: PinnedTerminal {
@@ -280,9 +432,9 @@ impl RexIngress {
             });
         }
 
-        if self.backend.root(route, &server, deadline).await? != Some(root)
+        if !matches!(self.backend.root(route, &server, deadline).await?,RootObservation::Proven(current) if current==root)
             || self.backend.observe_server(deadline).await? != server
-            || native::snapshot(caller.principal.pid) != Some(caller)
+            || inspect(caller.principal.pid) != Some(caller)
             || Instant::now() >= deadline
         {
             return Err(unverified());
@@ -297,7 +449,7 @@ impl RexIngress {
         };
         sender.validate_policy()?;
         if let Some((owner, id)) = new_binding {
-            if native::snapshot(owner.principal.pid) != Some(owner) {
+            if inspect(owner.principal.pid) != Some(owner) {
                 return Err(unverified());
             }
             self.bindings
@@ -320,28 +472,40 @@ fn same_backend_session(value: Option<&Value>, session: &super::rex_owner::Sessi
 
 impl LocalIngress for RexIngress {
     async fn observe_until(&self, stop: watch::Receiver<bool>) {
-        self.watch(stop).await;
+        self.0.watch(stop).await;
     }
 
     async fn caller(
         &self,
-        stream: &UnixStream,
+        peer: &super::UnixCaller,
         method: &Method,
     ) -> Result<VerifiedSender, SendError> {
         #[cfg(target_os = "linux")]
         {
-            let capture = super::linux::kernel_peer(stream).map_err(|_| unverified())?;
+            let current = || {
+                peer.peer
+                    .as_ref()
+                    .and_then(super::linux::PinnedPeer::current)
+            };
+            let capture = current().ok_or_else(unverified)?;
             let deadline = if matches!(method, Method::CodexSessionStart { .. }) {
                 Instant::now() + CODEX_HOOK_LIMIT
             } else {
                 RexAdapter::deadline()
             };
-            self.prove(capture, method, deadline).await
+            let sender = self.prove(capture, method, deadline).await?;
+            if current() != Some(capture) {
+                return Err(unverified());
+            }
+            Ok(sender)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (stream, method);
-            self.backend.observe_server(RexAdapter::deadline()).await?;
+            let _ = (peer, method);
+            self.0
+                .backend
+                .observe_server(RexAdapter::deadline())
+                .await?;
             Err(unverified())
         }
     }
@@ -355,3 +519,6 @@ impl LocalIngress for RexIngress {
         call.caller(self, method).await
     }
 }
+
+#[cfg(test)]
+mod tests;

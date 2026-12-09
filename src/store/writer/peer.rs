@@ -137,7 +137,7 @@ pub(super) async fn query_result(
 ) -> Result<Option<serde_json::Value>, DbError> {
     crate::core::request_id::RequestId::parse(&query.request_id)
         .map_err(|error| DbError::new("peer_record_invalid", error))?;
-    let row=sqlx::query("SELECT role,fingerprint,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+    let row=sqlx::query("SELECT role,fingerprint,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
         .bind(&query.origin_backend_host_id).bind(&query.origin_zynk_instance_id).bind(&query.request_id).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(None) };
     if row.try_get::<String, _>("role")? != "destination"
@@ -149,13 +149,18 @@ pub(super) async fn query_result(
         ));
     }
     if let Some(value) = row.try_get::<Option<String>, _>("result_json")? {
-        return Ok(Some(serde_json::from_str(&value).map_err(json_error)?));
+        return Ok(Some(super::super::force_audit::project(
+            &row,
+            serde_json::from_str(&value).map_err(json_error)?,
+        )?));
     }
     let target: serde_json::Value =
         serde_json::from_str(&row.try_get::<String, _>("target_json")?).map_err(json_error)?;
-    Ok(Some(target.get("recovery").cloned().ok_or_else(|| {
-        DbError::new("db_error", "destination attempt has no recovery outcome")
-    })?))
+    let recovery = target
+        .get("recovery")
+        .cloned()
+        .ok_or_else(|| DbError::new("db_error", "destination attempt has no recovery outcome"))?;
+    Ok(Some(super::super::force_audit::project(&row, recovery)?))
 }
 
 pub(super) async fn reconciliation(
@@ -194,7 +199,7 @@ pub(super) async fn recorded_request(
     context: &WriterContext,
     request_id: &crate::core::request_id::RequestId,
 ) -> Result<Option<RecordedRequest>, DbError> {
-    let row = sqlx::query("SELECT id,message_id,state,fingerprint,source_json,result_json,target_json FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=? AND role IN ('local','origin')")
+    let row = sqlx::query("SELECT id,message_id,state,fingerprint,source_json,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=? AND role IN ('local','origin')")
         .bind(&context.identity.backend_host_id).bind(&context.identity.zynk_instance_id).bind(request_id.as_str()).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(None) };
     let source =
@@ -221,7 +226,7 @@ pub(super) async fn recorded_request(
         fingerprint: row.try_get("fingerprint")?,
         state: row.try_get("state")?,
         source,
-        value,
+        value: super::super::force_audit::project(&row, value)?,
         unresolved: target
             .get("unresolved_selector")
             .is_some_and(serde_json::Value::is_string),

@@ -324,7 +324,7 @@ async fn writer_fault_surface_panic_completes_waiters_and_closed_is_not_queue_ov
 }
 
 #[tokio::test]
-async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_delivery_event() {
+async fn writer_unknown_reconciliation_keeps_the_pre_input_audit_without_another_event() {
     let temp = temp();
     let path = temp.path().join("messages.db");
     let (writer, task) = Writer::start(&path, identity(), "ns".into()).await.unwrap();
@@ -333,36 +333,40 @@ async fn writer_unknown_reconciliation_keeps_new_status_audit_without_another_de
     let Admission::New(record) = writer.fixture_admit(Arc::new(input)).await.unwrap() else {
         panic!()
     };
-    let old = writer
-        .complete(record.attempt_id.clone(), FinalOutcome::unknown())
-        .await
-        .unwrap();
-    assert!(old.get("status_override").is_none());
     let status = crate::adapters::ProgramStatus {
         state: "blocked".into(),
         kind: Some("permission".into()),
         msg: Some("the receiver observed this before input".into()),
     };
+    writer
+        .persist_force_status(&record.attempt_id, status.clone())
+        .await
+        .unwrap();
+    assert!(writer
+        .persist_force_status(&record.attempt_id, status.clone())
+        .await
+        .is_err());
     let known = writer
-        .complete(
-            record.attempt_id.clone(),
-            FinalOutcome::unknown().with_audit(AttemptAudit {
-                status_override: Some(status.clone()),
-                ..AttemptAudit::default()
-            }),
-        )
+        .complete(record.attempt_id.clone(), FinalOutcome::unknown())
         .await
         .unwrap();
     assert_eq!(known["error"]["code"], "delivery_unknown");
     assert!(known.get("proof").is_none());
     assert_eq!(known["status_override"]["state"], "blocked");
     assert_eq!(known["status_override"]["kind"], "permission");
+    assert!(writer
+        .persist_force_status(&record.attempt_id, status.clone())
+        .await
+        .is_err());
     assert_eq!(
         writer
             .complete(
                 record.attempt_id,
                 FinalOutcome::unknown().with_audit(AttemptAudit {
-                    status_override: Some(status),
+                    status_override: Some(crate::adapters::ProgramStatus {
+                        kind: Some("other".into()),
+                        ..status
+                    }),
                     ..AttemptAudit::default()
                 })
             )

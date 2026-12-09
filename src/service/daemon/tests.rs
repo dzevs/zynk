@@ -45,7 +45,7 @@ fn error(code: &str) -> SendError {
 impl LocalIngress for Ingress {
     async fn caller(
         &self,
-        _: &tokio::net::UnixStream,
+        _: &crate::authority::UnixCaller,
         _: &Method,
     ) -> Result<VerifiedSender, SendError> {
         if !self.online.load(Ordering::SeqCst) {

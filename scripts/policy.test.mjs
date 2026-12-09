@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -180,4 +180,28 @@ test('M2 archive carry validates the approved M0 archive without pretending it i
   assert.deepEqual(inspectManifest(text(artifacts, fact), true), []);
   fact[2] = 'b'.repeat(64);
   assert.ok(inspectManifest(text(artifacts, fact), true).length);
+});
+
+test('the approved Darwin snapshot adaptation pins both the archive and the destination', () => {
+  const header = 'source_sha\tsource_artifact\tsource_sha256\tdestination\tclassification\thistory\tchange';
+  const path = 'native/proc_facts.c';
+  const row = ['47c0a8e0d8b0f77f3e3f3c502ff0e213a420c86c77c308f92b568e30dce2249c', path,
+    '87eb6ed16efc0850da1a8e0153363ba821d264b8a26e67128afedda3184f7b07', path,
+    'CARRIED_M0_ARTIFACT_BOUNDARY'];
+  const history = { archive: 'M0-SOURCE-V1.tar', approval: 'msg_ce1a672c91e8caf0',
+    change_approval: 'msg_66f90ef677eb4d69',
+    destination_sha256: 'db0b19764d16fad7cfedf5330a4f94188f807b508211f32fb32b032dbb996e72' };
+  const manifest = (fields, disposition) => `${header}\n${[...fields, JSON.stringify(disposition), 'SDK UID check'].join('\t')}\n`;
+  const bytes = readFileSync(new URL('../' + path, import.meta.url));
+  const carried = manifest(row, history);
+  const correct = name => name === path ? bytes : undefined;
+  assert.deepEqual(inspectManifest(carried, true, correct), [], 'approved Darwin boundary edit must pass');
+  assert.ok(inspectManifest(carried, true, () => undefined).length);
+  assert.ok(inspectManifest(carried, true, () => Buffer.concat([bytes, Buffer.from('\n')])).length);
+  assert.ok(inspectManifest(manifest(row, { ...history, change_approval: 'other' }), true, correct).length);
+  assert.ok(inspectManifest(manifest(row, { ...history, destination_sha256: 'b'.repeat(64) }), true, correct).length);
+  assert.ok(inspectManifest(manifest(row.with(2, history.destination_sha256), history), true, correct).length);
+  assert.ok(inspectManifest(manifest(row.with(3, 'native/other.c'), history), true, correct).length);
+  const exact = manifest(row.with(4, 'CARRIED_M0_ARTIFACT'), { archive: history.archive, approval: history.approval });
+  assert.ok(inspectManifest(exact, true, correct).length, 'exact-carry still refuses changed bytes');
 });
