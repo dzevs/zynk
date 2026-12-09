@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { validateObservation } from './policy.mjs';
 
@@ -39,6 +39,34 @@ function snapshot(root) {
   }
   walk(root);
   return JSON.stringify(rows);
+}
+
+const forbiddenDependency = /(?:libsqlite|onnxruntime|target\/|cargo\/)/i;
+function systemLibrary(path, roots) {
+  return roots.some(root => path.startsWith(root)) && normalize(path) === path
+    && !path.endsWith('/') && !forbiddenDependency.test(path);
+}
+
+function standaloneDependencies(platform, binary, { exit, stdout }) {
+  if (exit !== 0) return false;
+  const lines = stdout.trimEnd().split(/\r?\n/);
+  if (platform === 'darwin') {
+    // otool labels the dependency list with the executable, not a library.
+    if (lines.shift() !== `${binary}:` || lines.length === 0) return false;
+    return lines.every(line => {
+      const row = line.match(/^[ \t]+(.+) \(compatibility version [\d.]+, current version [\d.]+(?:, [^()]*)?\)$/);
+      return row !== null && systemLibrary(row[1], ['/usr/lib/', '/System/Library/']);
+    });
+  }
+  if (platform !== 'linux') return false;
+  return lines.every(line => {
+    const row = line.trim().match(/^(?:(\S+)[ \t]+=>[ \t]+)?(\S+)[ \t]+\(0x[\da-f]+\)$/i);
+    if (row === null) return false;
+    const [, name, path] = row;
+    if (name === undefined && path === 'linux-vdso.so.1') return true;
+    return !forbiddenDependency.test(name ?? '')
+      && systemLibrary(path, ['/lib/', '/lib64/', '/usr/lib/', '/usr/lib64/']);
+  });
 }
 
 export async function observeArtifact(binary, expectedVersion, execute = run, platform = process.platform) {
@@ -95,9 +123,10 @@ export async function observeArtifact(binary, expectedVersion, execute = run, pl
         proofAbsent: !('proof' in sent), statusAbsent: !('delivery_status' in sent) && !('submitted_at' in sent) } };
     const file = await execute('/usr/bin/file', ['-b', binary], { cwd: root, env });
     if (file.exit !== 0) throw new Error('missing binary format evidence');
-    const dependency = await execute(platform === 'darwin' ? '/usr/bin/otool' : '/usr/bin/ldd',
-      platform === 'darwin' ? ['-L', binary] : [binary], { cwd: root, env });
-    o.standalone = dependency.exit === 0 && !/(?:libsqlite|onnxruntime|target\/|cargo\/)/i.test(dependency.stdout);
+    const tool = platform === 'darwin' ? '/usr/bin/otool' : '/usr/bin/ldd';
+    const dependency = await execute(tool, platform === 'darwin' ? ['-L', binary] : [binary], { cwd: root, env });
+    o.dependency = { tool, ...dependency };
+    o.standalone = standaloneDependencies(platform, binary, dependency);
     if (platform === 'darwin') {
       const build = await execute('/usr/bin/vtool', ['-show-build', binary], { cwd: root, env });
       if (build.exit !== 0) throw new Error('missing Mach-O build version');
