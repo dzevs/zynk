@@ -6,6 +6,7 @@ use crate::core::{
     request_id::Epoch,
     MAX_REPLY_BYTES,
 };
+use crate::test_support::TestTempDir;
 use std::{
     os::unix::net::UnixListener,
     sync::{
@@ -156,8 +157,8 @@ fn socket_with_success_change(
         calls,
     }
 }
-fn fixture() -> (tempfile::TempDir, Locations) {
-    let temp = tempfile::tempdir().unwrap();
+fn fixture() -> (TestTempDir, Locations) {
+    let temp = TestTempDir::new();
     let locations = Locations {
         config: temp.path().join("config.toml"),
         state: temp.path().join("state"),

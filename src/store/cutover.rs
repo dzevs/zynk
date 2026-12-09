@@ -402,19 +402,12 @@ impl BundleInspect<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tmp_home(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "zynk-cutover-{tag}-{}-{}",
-            std::process::id(),
-            crate::core::message::new_prefixed_id("h")
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
+    use crate::test_support::TestTempDir;
 
     #[test]
     fn concurrent_no_replace_moves_preserve_the_losing_source() {
-        let dir = tmp_home("move-contended");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let sources = [dir.join("first"), dir.join("second")];
         let to = dir.join("winner");
         for (index, from) in sources.iter().enumerate() {
@@ -445,7 +438,8 @@ mod tests {
 
     #[test]
     fn next_backup_path_is_deterministic_and_increments() {
-        let dir = tmp_home("backup-name");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
         std::fs::write(&db, b"x").unwrap();
         let first = next_backup_path(&db).unwrap();
@@ -501,9 +495,10 @@ mod tests {
         // unplanned `<backup>-wal` beside the moved main and adopt reported a complete backup that
         // was a mixed bundle. The slot is a reserved directory now; an entry that is not a moved
         // member is detected after the moves, the bundle rolls back and the command fails.
-        let dir = tmp_home("adopt-planted-member");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(&db, b"MAIN ONLY").unwrap();
         let slot = next_backup_path(&db).unwrap();
         let mut mover = |from: &Path, to: &Path| -> Result<(), String> {
@@ -537,9 +532,10 @@ mod tests {
         // Gate-3 round 4 (ARCH-CUTOVER-ATOMICITY-001): after a sidecar moved, a writer recreated
         // its original name; a later failure rolls back, the restore refuses to replace that file,
         // and the error names the member that now lives under the slot.
-        let dir = tmp_home("adopt-rollback-collision");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         plant_foreign_wal_pair(&db);
         let wal = bundle_member(&db, "-wal");
         let mut mover = |from: &Path, to: &Path| -> Result<(), String> {
@@ -579,9 +575,10 @@ mod tests {
     fn a_member_whose_metadata_cannot_be_read_refuses_the_relocation() {
         // Codex Gate-2 R20 on a3a71bc: EIO on the source `-wal` metadata read as "absent", so adopt
         // moved main + shm, left the data-bearing WAL behind and exited 0. Only NotFound is absent.
-        let dir = tmp_home("adopt-metadata-eio");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         plant_foreign_wal_pair(&db);
         let wal = bundle_member(&db, "-wal");
         let failing_entry = |path: &Path| -> std::io::Result<bool> {
@@ -618,9 +615,10 @@ mod tests {
             ("opendir", std::io::ErrorKind::PermissionDenied),
             ("readdir", std::io::ErrorKind::Other),
         ] {
-            let dir = tmp_home(&format!("adopt-slot-list-{label}"));
+            let temp = TestTempDir::new();
+            let dir = temp.path();
             let db = dir.join("zynk.db");
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(&db, b"MAIN ONLY").unwrap();
             let slot = next_backup_path(&db).unwrap();
             let failing_list = |_path: &Path| -> std::io::Result<Vec<PathBuf>> {
@@ -658,9 +656,10 @@ mod tests {
         // moved member inside the slot passed a name-only check and adopt claimed success with the
         // competitor's bytes as the backup. Identity is verified per member: the relocation fails,
         // the intact members move back, the displaced member is named and not moved back.
-        let dir = tmp_home("adopt-postmove-replace");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         plant_foreign_wal_pair(&db);
         let source_wal = std::fs::read(bundle_member(&db, "-wal")).unwrap();
         let competitor = dir.join("competitor.db");
@@ -701,9 +700,10 @@ mod tests {
         // after the plan was built and before the main moved; the main moved, the new WAL stayed
         // at the source, slot-only verification passed and adopt claimed a complete backup. The
         // source names are rescanned after the moves: any member left there fails the relocation.
-        let dir = tmp_home("adopt-late-source-wal");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(&db, b"MAIN ONLY AT SCAN TIME").unwrap();
         let wal = bundle_member(&db, "-wal");
         let mut mover = |from: &Path, to: &Path| -> Result<(), String> {
@@ -737,9 +737,10 @@ mod tests {
         // Gate-3 round 5 (SENT-R5-CUTOVER-001): verification is exact, not only "no extra": a moved
         // member that is gone by the time the slot is verified fails the relocation, is named, and
         // the intact members move back.
-        let dir = tmp_home("adopt-postmove-delete");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         plant_foreign_wal_pair(&db);
         let source_wal = std::fs::read(bundle_member(&db, "-wal")).unwrap();
         let mut mover = |from: &Path, to: &Path| -> Result<(), String> {
@@ -770,9 +771,10 @@ mod tests {
         // the source name during rollback. Two compound races: replacement + an unexpected slot
         // entry, and replacement + a sidecar created at the source after the plan.
         for variant in ["unexpected-slot-entry", "late-source-sidecar"] {
-            let dir = tmp_home(&format!("adopt-compound-{variant}"));
+            let temp = TestTempDir::new();
+            let dir = temp.path();
             let db = dir.join("zynk.db");
-            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
             plant_foreign_wal_pair(&db);
             let source_wal = std::fs::read(bundle_member(&db, "-wal")).unwrap();
             let competitor = dir.join("competitor.db");
@@ -818,9 +820,10 @@ mod tests {
     fn relocation_rolls_back_when_a_member_cannot_move() {
         // All-or-nothing: an injected failure on the last member (the main file) restores the
         // sidecars already moved and reports an error — no stranded members, no false success.
-        let dir = tmp_home("adopt-rollback");
+        let temp = TestTempDir::new();
+        let dir = temp.path();
         let db = dir.join("zynk.db");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         plant_foreign_wal_pair(&db);
         let before = (
             std::fs::read(&db).unwrap(),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::TestTempDir;
 use crate::{
     adapters::{InputProof, InputResult, ProgramStatus},
     authority::{fixture_sender, VerifiedSender},
@@ -11,7 +12,7 @@ use crate::{
     store::{writer::WriterTask, StoreIdentity},
 };
 use sqlx::Connection;
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
+use std::{path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
 mod gate2;
 mod gate3;
@@ -167,7 +168,7 @@ impl FakeAdapter {
 }
 
 async fn fixture() -> (
-    tempfile::TempDir,
+    TestTempDir,
     Arc<Engine<FakeAdapter>>,
     Arc<FakeAdapter>,
     WriterTask,
@@ -178,15 +179,12 @@ async fn fixture() -> (
 async fn fixture_for(
     host: &str,
 ) -> (
-    tempfile::TempDir,
+    TestTempDir,
     Arc<Engine<FakeAdapter>>,
     Arc<FakeAdapter>,
     WriterTask,
 ) {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let temp = TestTempDir::new();
     let path = temp.path().join("messages.db");
     let (writer, task) = Writer::start(
         &path,

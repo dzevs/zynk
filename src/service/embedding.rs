@@ -303,7 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_deadline_releases_waiter_without_piling_up_and_discards_late_result() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new();
         let release = Release(temp.path().join("release"));
         let calls = Arc::new(AtomicUsize::new(0));
         let executor = ModelExecutor::fixture(
@@ -437,7 +437,7 @@ mod tests {
             runtime.shutdown_timeout(Duration::from_millis(50));
             std::process::exit(0);
         }
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::test_support::TestTempDir::new();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "service::embedding::tests::model_runtime_shutdown_exits_bounded_with_an_unreleased_call", "--nocapture"])
             .env(CHILD, temp.path().join("never-released"))

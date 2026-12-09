@@ -10,20 +10,18 @@ use crate::{
         writer::{Admission, Writer, WriterTask},
         StoreIdentity,
     },
+    test_support::TestTempDir,
 };
 use sqlx::Connection;
-use std::{os::unix::fs::PermissionsExt, sync::Arc};
+use std::sync::Arc;
 
-async fn fixture(model: EmbeddingModel) -> (tempfile::TempDir, Writer, WriterTask) {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+async fn fixture(model: EmbeddingModel) -> (TestTempDir, Writer, WriterTask) {
+    let temp = TestTempDir::new();
     let (writer, task) = reopen(&temp, model).await;
     (temp, writer, task)
 }
 
-async fn reopen(temp: &tempfile::TempDir, model: EmbeddingModel) -> (Writer, WriterTask) {
+async fn reopen(temp: &TestTempDir, model: EmbeddingModel) -> (Writer, WriterTask) {
     Writer::start_with_model(
         &temp.path().join("messages.db"),
         StoreIdentity {
@@ -58,7 +56,7 @@ async fn seed(writer: &Writer, body: &str) -> String {
     record.persisted.message_id
 }
 
-async fn reader(temp: &tempfile::TempDir) -> SqliteConnection {
+async fn reader(temp: &TestTempDir) -> SqliteConnection {
     crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
         .await
         .unwrap()

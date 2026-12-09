@@ -8,6 +8,7 @@ use crate::{
         message::{Party, SendError},
         protocol::Method,
     },
+    test_support::TestTempDir,
 };
 use sqlx::Connection;
 use std::{
@@ -134,16 +135,13 @@ impl DeliveryBackend for Backend {
     }
 }
 fn fixture() -> (
-    tempfile::TempDir,
+    TestTempDir,
     ServiceOptions,
     Locations,
     Arc<Backend>,
     Arc<Ingress>,
 ) {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let temp = TestTempDir::new();
     let (options, locations, backend, ingress) = fixture_at(temp.path());
     (temp, options, locations, backend, ingress)
 }

@@ -10,15 +10,13 @@ use crate::{
         writer::{Admission, Writer, WriterTask},
         StoreIdentity,
     },
+    test_support::TestTempDir,
 };
 use sqlx::Connection;
-use std::{os::unix::fs::PermissionsExt, sync::Arc};
+use std::sync::Arc;
 
-async fn fixture() -> (tempfile::TempDir, Writer, WriterTask, SqliteConnection) {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+async fn fixture() -> (TestTempDir, Writer, WriterTask, SqliteConnection) {
+    let temp = TestTempDir::new();
     let path = temp.path().join("messages.db");
     let (writer, task) = Writer::start(
         &path,

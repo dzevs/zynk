@@ -1,6 +1,7 @@
 use super::*;
+use crate::test_support::TestTempDir;
 use std::{
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::net::UnixListener,
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -93,11 +94,8 @@ fn cli_v4_ignores_legacy_selectors_in_its_owned_child() {
         );
         return;
     }
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let temp = TestTempDir::new();
+    let root = temp.path();
     for name in ["home", "cfg", "run", "tmp"] {
         std::fs::create_dir(root.join(name)).unwrap();
     }
@@ -137,7 +135,7 @@ fn cli_v4_ignores_legacy_selectors_in_its_owned_child() {
         command
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env_clear()
-            .env("M1_ISOLATION_CHILD", &root)
+            .env("M1_ISOLATION_CHILD", root)
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("cfg"))
             .env("XDG_STATE_HOME", root.join("state"))
@@ -145,8 +143,8 @@ fn cli_v4_ignores_legacy_selectors_in_its_owned_child() {
             .env("TMPDIR", root.join("tmp"))
             .env("ZYNK_SOCKET_PATH", root.join("v3.sock"))
             .env("ZYNK_CONFIG_PATH", &paths[0])
-            .env("ZYNK_HOME", &root)
-            .env("ZYNK_SQLITE_HOME", &root)
+            .env("ZYNK_HOME", root)
+            .env("ZYNK_SQLITE_HOME", root)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         if explicit {

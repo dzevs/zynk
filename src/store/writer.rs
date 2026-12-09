@@ -1046,6 +1046,7 @@ mod tests {
         ));
         drop(writer);
     }
+    use crate::test_support::TestTempDir;
     use crate::{
         authority::fixture_sender,
         core::{
@@ -1055,13 +1056,9 @@ mod tests {
         },
     };
     use sqlx::{Connection, Row};
-    use std::os::unix::fs::PermissionsExt;
 
-    pub(super) fn temp() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap()
+    pub(super) fn temp() -> TestTempDir {
+        TestTempDir::new()
     }
     pub(super) fn identity() -> StoreIdentity {
         StoreIdentity {

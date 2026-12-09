@@ -108,11 +108,8 @@ mod tests {
     fn static_auto_extension_exposes_vec0_on_fresh_conn() {
         register_sqlite_vec();
 
-        let tmp = std::env::temp_dir().join(format!(
-            "zynk-vec0-reg-test-{}-{}.db",
-            std::process::id(),
-            crate::core::message::new_prefixed_id("test")
-        ));
+        let temp = crate::test_support::TestTempDir::new();
+        let tmp = temp.path().join("zynk-vec0-reg-test.db");
 
         let result = crate::store::db::block_on(async {
             // Mirror the db.rs test pattern: a fresh file-backed sqlx connection,

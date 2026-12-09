@@ -1,8 +1,9 @@
 use super::*;
+use crate::test_support::TestTempDir;
 
 #[test]
 fn gate2_minor1_unrecorded_cli_failure_omits_message_id() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = TestTempDir::new();
     let locations = Locations {
         config: temp.path().join("private.toml"),
         state: temp.path().join("state"),
@@ -37,10 +38,7 @@ fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discove
 
 #[test]
 fn cli_temporary_socket_canonicalizes_the_os_temp_prefix_before_private_namespace_binding() {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let temp = TestTempDir::new();
     let actual = temp.path().join("actual");
     std::fs::create_dir(&actual).unwrap();
     let alias = temp.path().join("alias");
@@ -83,15 +81,11 @@ fn cli_status_human_shows_namespace_db_epoch_adapter_and_model_without_hiding_ou
         .stdout
         .contains("adapter: unavailable [backend_unavailable]"));
 }
-use std::os::unix::fs::PermissionsExt;
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| (*v).into()).collect()
 }
-fn fixture() -> (tempfile::TempDir, Locations) {
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+fn fixture() -> (TestTempDir, Locations) {
+    let temp = TestTempDir::new();
     let locations = Locations {
         config: temp.path().join("config.toml"),
         state: temp.path().join("state"),

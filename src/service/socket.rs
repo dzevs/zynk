@@ -240,14 +240,12 @@ fn acquire_lease(path: &Path) -> Result<NamespaceLease, DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestTempDir;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     #[tokio::test]
     async fn namespace_live_listener_refusal_names_connect_success_and_keeps_the_socket() {
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let temp = TestTempDir::new();
         let path = temp.path().join("api.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -263,10 +261,7 @@ mod tests {
 
     #[tokio::test]
     async fn namespace_socket_is_private_single_owner_and_removed_on_owned_drop() {
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let temp = TestTempDir::new();
         let path = temp.path().join("ns/api.sock");
         let bound = BoundSocket::bind(&path).await.unwrap();
         assert_eq!(
@@ -317,10 +312,7 @@ mod tests {
             );
             return;
         }
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let temp = TestTempDir::new();
         let path = temp.path().join("api.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -336,10 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn namespace_unsafe_paths_refuse_without_repair_or_following_links() {
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let temp = TestTempDir::new();
         let sentinel = temp.path().join("sentinel");
         std::fs::write(&sentinel, "do not change").unwrap();
         let path = temp.path().join("api.sock");
@@ -372,5 +361,28 @@ mod tests {
                 .code,
             "config_invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_rejects_an_explicit_symlinked_parent_with_canonical_path_hint() {
+        let temp = TestTempDir::new();
+        let actual = temp.path().join("actual");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&actual)
+            .unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&actual, &alias).unwrap();
+
+        let error = BoundSocket::bind(&alias.join("api.sock"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "namespace_custody_error");
+        assert!(
+            error.message.contains("choose a private canonical v4 path"),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_link(&alias).unwrap(), actual);
+        assert!(!actual.join("api.sock").exists());
     }
 }

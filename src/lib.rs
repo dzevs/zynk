@@ -15,3 +15,6 @@ pub mod cli;
 pub mod core;
 pub mod service;
 pub mod store;
+
+#[cfg(test)]
+mod test_support;

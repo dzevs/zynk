@@ -131,15 +131,12 @@ async fn initialize(path: &Path, context: &WriterContext) -> Result<SqliteConnec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::TestTempDir;
 
     #[tokio::test]
     async fn fresh_initialization_failure_retains_the_backup_and_requires_restart_not_another_adopt(
     ) {
-        let temp = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let temp = TestTempDir::new();
         let path = temp.path().join("messages.db");
         let mut connection = SqliteConnection::connect_with(
             &sqlx::sqlite::SqliteConnectOptions::new()

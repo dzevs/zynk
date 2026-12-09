@@ -43,14 +43,11 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestTempDir;
     use sqlx::{Connection, Executor};
-    use std::os::unix::fs::PermissionsExt;
 
-    fn private_temp() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap()
+    fn private_temp() -> TestTempDir {
+        TestTempDir::new()
     }
 
     fn identity() -> StoreIdentity {
