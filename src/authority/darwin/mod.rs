@@ -118,6 +118,20 @@ mod tests {
         let wait = Duration::from_secs(1);
         mach::send(&destination, None, None, b"not a request", wait).unwrap();
         assert!(inbox.receive(wait).is_err());
+        let unexpected = Port::receive().unwrap();
+        // Rejecting a send-once right can notify its receiver. Keep the
+        // negative's reply port separate from the valid request.
+        let rejected_reply = Port::receive().unwrap();
+        mach::send(
+            &destination,
+            Some(&rejected_reply),
+            Some(unexpected),
+            b"frame",
+            wait,
+        )
+        .unwrap();
+        let rejected = inbox.receive(wait);
+        assert!(rejected.is_err_and(|error| error.kind() == io::ErrorKind::InvalidData));
         let reply = Port::receive().unwrap();
         mach::send(&destination, Some(&reply), None, b"frame", wait).unwrap();
         let request = inbox.receive(wait).unwrap();

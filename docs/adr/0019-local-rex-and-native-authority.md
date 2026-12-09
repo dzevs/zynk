@@ -16,8 +16,17 @@ Build the local catalog from `session.list` and explicit `session.list_blocks`.
 Compare bounded normalized complete reads; partial, duplicate or changing
 data is not a new target. Detached terminals remain valid routes. `process`
 and the native root birth pin bind generations, not labels or view revisions.
-`rex events --all --json` only invalidates observations. It does not create
-identity or supply a current status in place of a direct read.
+The foreground daemon owns one bounded `rex events --all --json` subscriber.
+[Topology and terminal lifecycle events](https://www.superlogical.com/rex/docs/reference/events)
+trigger fresh catalog, root, owner and resume-record reads for affected live
+Codex bindings. Client/presentation notifications do not cause reconciliation.
+Events never create identity or supply current status in place of a direct
+read. Claude and Pi reports are not cached: the next admission reads the
+current `program_resume_records`, including after `program_resume_changed`.
+An unconfirmed observation or lost subscriber revokes the affected Codex
+bindings. Restoring the stream preserves no old authority; a fresh real hook
+must run. A late invalidation only applies to the exact helper generation
+observed; even the same session ID from a later hook cannot revive old proof.
 
 Linux SO_PEERCRED and native birth identify the accepted caller. Darwin uses
 the Mach message's kernel audit token and pidversion, with the SDK-typed
@@ -102,7 +111,10 @@ with exit 1 and no fabricated live Rex instance. Caller-bound effects,
 `whoami` and the implicit inbox require live proof. Offline startup is not
 foreign-store administration and does not relocate or create a database.
 
-Before M2 integration acceptance, verify the actual Codex skill path on both
-installed versions, and run `hooks/list` only from an explicitly requested
-status path with a deadline and a no-write/no-login/no-session control.
-Record the exact permitted log exceptions. Unknown trust is not trusted.
+Both pinned Codex loaders read the managed stub from `~/.agents/skills`.
+Status reports the installed stub and hook entry separately. Trust is
+unknown: even an app-server started only for `hooks/list` writes profile
+state before receiving an RPC, and the trust keys are not a public interface.
+Approval happens in Codex's `/hooks` UI. Only an admitted live SessionStart
+proves that a hook ran for a current session. See ADR 0007 and
+msg_524ac023b939cb3e.

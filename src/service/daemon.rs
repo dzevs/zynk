@@ -238,6 +238,11 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         } = self;
         let mut stop = service.stop.subscribe();
         let permits = service.connections.clone();
+        let mut observation = tokio::task::spawn_local({
+            let ingress = service.ingress.clone();
+            let stop = service.stop.subscribe();
+            async move { ingress.observe_until(stop).await }
+        });
         let mut connections = JoinSet::new();
         let mut indexing = JoinSet::new();
         #[cfg(target_os = "macos")]
@@ -323,6 +328,10 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         while indexing.join_next().await.is_some() {}
         let deadline = Instant::now() + TARGET_SLOT_LIMIT;
         service.engine.shutdown().await?;
+        if timeout_at(deadline, &mut observation).await.is_err() {
+            observation.abort();
+            let _ = observation.await;
+        }
         while !connections.is_empty() {
             if timeout_at(deadline, connections.join_next()).await.is_err() {
                 connections.abort_all();

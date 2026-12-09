@@ -8,11 +8,12 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::core::protocol::CODEX_HOOK_LIMIT;
 use crate::{
-    adapters::rex::{endpoint_key, PinnedTerminal, RexAdapter},
+    adapters::rex::{endpoint_key, PinnedTerminal, RexAdapter, RexChange, RexChanges},
     core::{message::SendError, protocol::Method},
 };
 use serde_json::{json, Value};
-use tokio::{net::UnixStream, time::Instant};
+use std::time::Duration;
+use tokio::{net::UnixStream, sync::watch, time::Instant};
 
 pub struct RexIngress {
     backend: RexAdapter,
@@ -31,6 +32,107 @@ impl RexIngress {
         Self {
             backend,
             bindings: Bindings::default(),
+        }
+    }
+
+    async fn reconcile_bindings(&self, change: RexChange) {
+        let block = match &change {
+            RexChange::Inventory => None,
+            RexChange::Block(id) => Some(id.as_str()),
+        };
+        let bindings = self.bindings.active(block);
+        if bindings.is_empty() {
+            return;
+        }
+        let deadline = RexAdapter::deadline();
+        let Ok((server, catalog)) = self.backend.inventory(deadline).await else {
+            for binding in bindings {
+                binding.revoke();
+            }
+            return;
+        };
+        for binding in bindings {
+            let retained = async {
+                let route = catalog
+                    .routes()
+                    .iter()
+                    .find(|route| route.block == binding.endpoint.endpoint_id)?;
+                let root = self.backend.root(route, &server, deadline).await.ok()??;
+                if endpoint_key(&server.record.epoch, route, root) != binding.endpoint {
+                    return None;
+                }
+                let status = self.backend.program_status(route, deadline).await.ok()?;
+                let owner =
+                    classify(None, root, server.native.uid, &status, native::snapshot).ok()?;
+                let Classification::Agent(owner) = owner else {
+                    return None;
+                };
+                if owner.agent != AgentKind::Codex || owner.native != binding.owner {
+                    return None;
+                }
+                let reports = self.backend.resume_records(route, deadline).await.ok()?;
+                reported_session(owner.agent, owner.native.principal.pid, &reports).ok()?;
+                Some(())
+            }
+            .await;
+            if retained.is_none() {
+                binding.revoke();
+            }
+        }
+    }
+
+    async fn open_changes(&self) -> Result<RexChanges, SendError> {
+        let deadline = RexAdapter::deadline();
+        let first = self.backend.observe_server(deadline).await?;
+        let changes = self.backend.changes()?;
+        if !matches!(self.backend.observe_server(deadline).await, Ok(current) if current == first) {
+            changes.close().await?;
+            return Err(unverified());
+        }
+        Ok(changes)
+    }
+
+    async fn watch(&self, mut stop: watch::Receiver<bool>) {
+        while !*stop.borrow() {
+            let changes = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                changes = self.open_changes() => changes,
+            };
+            if let Ok(mut changes) = changes {
+                loop {
+                    let change = tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        change = changes.next_change() => change,
+                    };
+                    let Ok(change) = change else {
+                        break;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        _ = self.reconcile_bindings(change) => (),
+                    }
+                }
+                // A continuity loss never preserves stale hook evidence. Only
+                // the exact still-current witnesses can be invalidated.
+                for binding in self.bindings.active(None) {
+                    binding.revoke();
+                }
+                if let Err(error) = changes.close().await {
+                    tracing::warn!(code = %error.code, "could not close Rex event subscription");
+                }
+            } else {
+                for binding in self.bindings.active(None) {
+                    binding.revoke();
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => (),
+            }
         }
     }
 
@@ -217,6 +319,10 @@ fn same_backend_session(value: Option<&Value>, session: &super::rex_owner::Sessi
 }
 
 impl LocalIngress for RexIngress {
+    async fn observe_until(&self, stop: watch::Receiver<bool>) {
+        self.watch(stop).await;
+    }
+
     async fn caller(
         &self,
         stream: &UnixStream,

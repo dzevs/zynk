@@ -18,6 +18,8 @@ use tokio::{
 };
 use tokio_tungstenite::accept_hdr_async;
 
+mod engine_contract;
+
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
     let temp = TestTempDir::new();
@@ -332,7 +334,10 @@ async fn m2_rex_real_control_native_generation_fence() {
     let bin = PathBuf::from(std::env::var_os("ZYNK_M2_TEST_REX").expect("path to pinned Rex CLI"));
     assert!(bin.is_absolute());
     let mut fixture = OwnedRex::run(bin, false).await;
-    let scenarios = std::panic::AssertUnwindSafe(native_cases(&mut fixture));
+    let scenarios = std::panic::AssertUnwindSafe(async {
+        native_cases(&mut fixture).await;
+        engine_contract::check(&fixture).await;
+    });
     let result = futures_util::FutureExt::catch_unwind(scenarios).await;
     fixture.stop().await;
     if let Err(error) = result {

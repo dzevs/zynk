@@ -225,8 +225,6 @@ pub(in crate::adapters) fn event(value: &Value) -> Result<Event, SendError> {
             let e = value.pointer("/payload/event").ok_or_else(invalid)?;
             let kind = e.get("type").and_then(Value::as_str).ok_or_else(invalid)?;
             match kind {
-                // Each read-only CLI request can have its own client lifetime.
-                "client_connected" | "client_disconnected" | "client_changed" => Ok(Event::Ignore),
                 "block_event" => {
                     let p = e.get("payload").ok_or_else(invalid)?;
                     let creator = p
@@ -235,7 +233,14 @@ pub(in crate::adapters) fn event(value: &Value) -> Result<Event, SendError> {
                         .ok_or_else(invalid)?;
                     let name = p.get("name").and_then(Value::as_str).ok_or_else(invalid)?;
                     if creator != super::catalog::TERMINAL
-                        || matches!(name, "ports_changed" | "title_changed")
+                        || !matches!(
+                            name,
+                            "child_exited"
+                                | "process_changed"
+                                | "program_status_changed"
+                                | "program_status_removed"
+                                | "program_resume_changed"
+                        )
                     {
                         return Ok(Event::Ignore);
                     }
@@ -246,9 +251,15 @@ pub(in crate::adapters) fn event(value: &Value) -> Result<Event, SendError> {
                         .ok_or_else(invalid)?;
                     Ok(Event::Block(block.into()))
                 }
-                _ => Ok(Event::Catalog),
+                "block_created" | "block_closed" | "session_view_changed" | "creator_changed" => {
+                    Ok(Event::Catalog)
+                }
+                _ => Ok(Event::Ignore),
             }
         }
-        _ => Ok(Event::Catalog),
+        "session_created" | "session_destroyed" | "keymap_changed" => Ok(Event::Catalog),
+        // Scope and presentation changes (including the reader's own client
+        // lifetime) cannot start another reconciliation.
+        _ => Ok(Event::Ignore),
     }
 }

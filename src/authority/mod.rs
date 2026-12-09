@@ -26,6 +26,13 @@ pub trait LocalIngress: Send + Sync + 'static {
         method: &crate::core::protocol::Method,
     ) -> impl std::future::Future<Output = Result<VerifiedSender, crate::core::message::SendError>> + Send;
 
+    fn observe_until(
+        &self,
+        _stop: tokio::sync::watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = ()> {
+        async {}
+    }
+
     #[cfg(target_os = "macos")]
     fn mach_caller(
         &self,

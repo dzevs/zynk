@@ -102,6 +102,37 @@ fn m2_rex_events_invalidate_existing_proof_instead_of_supplying_identity() {
     assert!(event(&json!({"type":"session_event"})).is_err());
 }
 
+#[test]
+fn m2_observer_does_not_reconcile_its_own_client_or_presentation_events() {
+    for kind in [
+        "client_joined",
+        "client_left",
+        "client_changed",
+        "hosts_changed",
+    ] {
+        assert_eq!(
+            event(&json!({"type":kind})).unwrap(),
+            Event::Ignore,
+            "{kind}"
+        );
+    }
+    for kind in [
+        "block_owner_changed",
+        "active_window_changed",
+        "session_label_changed",
+        "client_connection_changed",
+    ] {
+        let observed = json!({"type":"session_event","payload":{"event":{"type":kind}}});
+        assert_eq!(event(&observed).unwrap(), Event::Ignore, "{kind}");
+    }
+    let view = json!({"type":"session_event","payload":{"event":{"type":"session_view_changed"}}});
+    assert_eq!(event(&view).unwrap(), Event::Catalog);
+    let bell = json!({"type":"session_event","payload":{"event":{
+        "type":"block_event", "payload":{"creator_name":"com.superlogical.terminal","name":"bell","block_id":"block:a"}
+    }}});
+    assert_eq!(event(&bell).unwrap(), Event::Ignore);
+}
+
 #[tokio::test]
 #[ignore = "requires an explicitly owned terminal on the pinned local Rex server"]
 async fn m2_rex_live_read_contract_uses_the_owned_local_terminal() {
