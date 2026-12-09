@@ -74,7 +74,8 @@ pub async fn open_query_readonly_at(path: &Path) -> Result<SqliteConnection, DbE
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false)
-        .read_only(true);
+        .read_only(true)
+        .row_buffer_size(1);
     let mut conn = SqliteConnection::connect_with(&options).await?;
     conn.execute("PRAGMA query_only = 1").await?;
     Ok(conn)

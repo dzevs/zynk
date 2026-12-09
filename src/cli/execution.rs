@@ -264,6 +264,33 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
                 ),
             }
         }
+        Method::Thread { .. } => {
+            match serde_json::from_value::<crate::store::history::ThreadResponse>(value) {
+                Ok(response) => text(code, format!("{}\n", response.to_human())),
+                Err(error) => read_failure(
+                    method.command(),
+                    DbError::new("invalid_response", error.to_string()),
+                ),
+            }
+        }
+        Method::Inbox { .. } => {
+            match serde_json::from_value::<crate::store::history::InboxResponse>(value) {
+                Ok(response) => text(code, format!("{}\n", response.to_human())),
+                Err(error) => read_failure(
+                    method.command(),
+                    DbError::new("invalid_response", error.to_string()),
+                ),
+            }
+        }
+        Method::Trace { .. } => {
+            match serde_json::from_value::<crate::store::history::TraceResponse>(value) {
+                Ok(response) => text(code, format!("{}\n", response.to_human())),
+                Err(error) => read_failure(
+                    method.command(),
+                    DbError::new("invalid_response", error.to_string()),
+                ),
+            }
+        }
         _ => text(
             code,
             format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),

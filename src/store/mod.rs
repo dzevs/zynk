@@ -1,5 +1,6 @@
 pub mod db;
 pub mod embed;
+pub mod history;
 pub mod indexing;
 mod lease;
 pub mod persistence;
