@@ -287,23 +287,45 @@ fn clear_program(service: &IngressState<Fake>) {
     });
 }
 
-pub(crate) async fn fixture_prove_cleared_owner(
+pub(crate) struct ClearedOwnerFixture(IngressState<Fake>, OwnerPin);
+
+impl ClearedOwnerFixture {
+    pub(crate) async fn has_owner_pin(&self) -> bool {
+        let mut found = false;
+        self.0
+            .pins
+            .check_plain(&pin_scope(&self.0), None, RexAdapter::deadline(), |pins| {
+                found |= pins.contains(&self.1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        found
+    }
+
+    pub(crate) async fn prove(&self) -> Result<VerifiedSender, SendError> {
+        self.0.admit(&send()).await
+    }
+}
+
+pub(crate) fn fixture_prove_cleared_owner(
     pins: PinStorage,
     server: LiveServer,
     route: Route,
     root: Snapshot,
+    owner: Snapshot,
     caller: Snapshot,
-) -> Result<VerifiedSender, SendError> {
+) -> ClearedOwnerFixture {
     let mut service = IngressState::fixture(None);
     service.pins = pins;
     service.edit(|facts| {
         facts.root = root;
         facts.caller = caller;
-        facts.snapshots = vec![server.native, root, caller];
+        facts.snapshots = vec![server.native, root, owner, caller];
         facts.server = server;
         facts.routes = vec![route];
     });
-    service.admit(&send()).await
+    ClearedOwnerFixture(service, OwnerPin::from_native(owner).unwrap())
 }
 
 async fn join_pin_store(actor: crate::store::writer::WriterTask) {

@@ -78,6 +78,69 @@ struct Scenario {
     expected: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
+struct Branch {
+    owner: native::Snapshot,
+    caller: native::Snapshot,
+}
+
+impl Branch {
+    fn direct(fact: native::Snapshot) -> Self {
+        Self {
+            owner: fact,
+            caller: fact,
+        }
+    }
+}
+
+async fn sibling_source_owners() -> (Child, native::Snapshot, [Branch; 2]) {
+    // Each caller reads the same pipe. Closing stdin releases both callers;
+    // their owners and the common root then reap their own children.
+    let mut shell = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"
+exec 3<&0
+branch='
+    /bin/sh -c "read -r end <&3 || :" &
+    caller=$!
+    printf "%s %s\n" "$$" "$caller"
+    wait "$caller"
+'
+/bin/sh -c "$branch" &
+/bin/sh -c "$branch" &
+wait
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+    let rows = timeout(Duration::from_secs(2), async {
+        [
+            lines.next_line().await.unwrap().unwrap(),
+            lines.next_line().await.unwrap().unwrap(),
+        ]
+    })
+    .await
+    .unwrap();
+    let root = native::snapshot(shell.id().unwrap()).unwrap();
+    let branches = rows.map(|line| {
+        let (owner, caller) = line.split_once(' ').unwrap();
+        let owner = native::snapshot(owner.parse().unwrap()).unwrap();
+        let caller = native::snapshot(caller.parse().unwrap()).unwrap();
+        assert_eq!(owner.parent, root.principal.pid);
+        assert_eq!(caller.parent, owner.principal.pid);
+        Branch { owner, caller }
+    });
+    let [a, b] = branches;
+    assert_ne!(a.owner.principal.pid, b.owner.principal.pid);
+    assert!(!is_native_descendant(a.caller, b.owner));
+    assert!(!is_native_descendant(b.caller, a.owner));
+    (shell, root, branches)
+}
+
 async fn scripted_check(case: Scenario) {
     let temp = TestTempDir::new();
     let socket = temp.path().join("owned-rex.sock");
@@ -104,33 +167,14 @@ async fn scripted_check(case: Scenario) {
         let fact = native::snapshot(owned.id().unwrap()).unwrap();
         (owned, fact)
     };
-    let (mut source_child, source_fact, replacement) = if case.fault == Some("new-source-owner") {
-        // Hold a replacement owner below the source root, but outside the old caller's ancestry.
-        let mut shell = Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#"sleep 20 & child=$!; printf '%s\n' "$child"; read -r done; kill "$child"; wait "$child" 2>/dev/null || true"#,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
-        let pid = timeout(Duration::from_secs(2), lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let root = native::snapshot(shell.id().unwrap()).unwrap();
-        let replacement = native::snapshot(pid).unwrap();
-        assert_eq!(replacement.parent, root.principal.pid);
-        (shell, root, Some(replacement))
-    } else {
-        let (shell, fact) = child();
-        (shell, fact, None)
-    };
+    let (mut source_child, source_fact, original, replacement) =
+        if case.fault == Some("new-source-owner") {
+            let (shell, root, [a, b]) = sibling_source_owners().await;
+            (shell, root, a, Some(b))
+        } else {
+            let (shell, fact) = child();
+            (shell, fact, Branch::direct(fact), None)
+        };
     let (mut target_child, target_fact) = child();
     let agent = if case.fault == Some("session") {
         AgentKind::Pi
@@ -168,14 +212,30 @@ async fn scripted_check(case: Scenario) {
         let other = endpoint_key(&live.record.epoch, &route("unrelated".into()), source_fact);
         (at, writer.clone(), refusal_store.clone(), other)
     });
-    let after_clear = if let Some(replacement) = replacement {
-        Some((source_route.clone(), source_fact, replacement))
-    } else {
-        new_target_owner.then(|| (target_route.clone(), target_fact, target_fact))
-    }
-    .map(|(route, root, caller)| (refusal_store.clone(), live.clone(), route, root, caller));
+    let after_clear = replacement
+        .map(|branch| (source_route.clone(), source_fact, branch))
+        .or_else(|| {
+            new_target_owner.then(|| {
+                (
+                    target_route.clone(),
+                    target_fact,
+                    Branch::direct(target_fact),
+                )
+            })
+        })
+        .map(|(route, root, branch)| {
+            Arc::new(fixture_prove_cleared_owner(
+                refusal_store.clone(),
+                live.clone(),
+                route,
+                root,
+                branch.owner,
+                branch.caller,
+            ))
+        });
+    let mut before_switch = replacement.and(after_clear.clone());
     let key = endpoint_key(&live.record.epoch, &source_route, source_fact);
-    let (witness, alter) = fixture_control_binding(&key, source_fact, SESSION);
+    let (witness, alter) = fixture_control_binding(&key, original.owner, SESSION);
     let source = fixture_control_sender(
         key,
         (!plain).then_some((agent.label(), SESSION)),
@@ -188,11 +248,11 @@ async fn scripted_check(case: Scenario) {
                 } else {
                     Classification::Agent(Owner {
                         agent,
-                        native: source_fact,
+                        native: original.owner,
                     })
                 },
             },
-            caller: source_fact,
+            caller: original.caller,
             codex: (!plain && agent == AgentKind::Codex).then_some(witness),
             refusal_store,
         },
@@ -269,8 +329,17 @@ async fn scripted_check(case: Scenario) {
                         json!({"records":[]})
                     }
                     "program_status" => {
-                        let owner = if source && moved.load(Ordering::Acquire) {
-                            replacement.unwrap_or(fact)
+                        let owner = if source {
+                            if moved.load(Ordering::Acquire) {
+                                if let Some(fixture) = before_switch.take() {
+                                    // The force barrier has released the writer, but Rex
+                                    // has not reported the replacement owner yet.
+                                    assert!(!fixture.has_owner_pin().await, "replacement B was already pinned before its status was reported");
+                                }
+                                replacement.unwrap_or(original).owner
+                            } else {
+                                original.owner
+                            }
                         } else {
                             fact
                         };
@@ -286,7 +355,7 @@ async fn scripted_check(case: Scenario) {
                         json!({"records":[status]})
                     }
                     "program_resume_records" if source && agent == AgentKind::Pi => {
-                        json!({"records":[{"program":"pi","owner":{"pid":fact.principal.pid},"command":["pi","--session",if moved.load(Ordering::Acquire){CHANGED}else{SESSION}]}]})
+                        json!({"records":[{"program":"pi","owner":{"pid":original.owner.principal.pid},"command":["pi","--session",if moved.load(Ordering::Acquire){CHANGED}else{SESSION}]}]})
                     }
                     "program_resume_records"
                         if source
@@ -313,6 +382,10 @@ async fn scripted_check(case: Scenario) {
             .await
             .unwrap();
         }
+        assert!(
+            before_switch.is_none(),
+            "the replacement status was never checked"
+        );
         if let Some((_, writer, _, _)) = churn {
             assert!(churned, "the intended post-paste phase was never reached");
             writer
@@ -380,10 +453,14 @@ async fn scripted_check(case: Scenario) {
         .await
         .unwrap()
         .unwrap();
-    if let Some((pins, server, route, root, caller)) = after_clear {
-        let error = fixture_prove_cleared_owner(pins, server, route, root, caller)
-            .await
-            .unwrap_err();
+    if let Some(fixture) = after_clear {
+        if replacement.is_some() {
+            assert!(
+                fixture.has_owner_pin().await,
+                "the source refusal did not pin replacement B"
+            );
+        }
+        let error = fixture.prove().await.unwrap_err();
         assert_eq!(error.code, "sender_identity_unverified");
         assert_eq!(
             error.context.unwrap()["reason"],
