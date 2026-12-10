@@ -61,6 +61,11 @@ attached side, use `peer::SELECTOR` for the one admitted channel.
 queries are local. Use explicit `--retry-request` to reconcile by the
 original ID; it never repeats a send.
 
+Use [the rollback runbook](docs/ROLLBACK.md) to rehearse the isolated native
+services, absolute CLI selection and preservation of both stores before a
+real cohort switch. `zynk db status --json` diagnoses the configured v4
+store only; it does not look for or open v3 history.
+
 Embedding is off by default: no model download, jobs or lazy vec table. Explicit
 fastembed/backfill is opt-in; vector/hybrid while off refuses embeddings_off.
 Query adds --mode auto|fts|vector|hybrid (default auto); --exact remains a lexical

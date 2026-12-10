@@ -17,11 +17,15 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::new_role(RexLinkRole::Holder).await
+    }
+
+    async fn new_role(role: RexLinkRole) -> Self {
         let temp = TestTempDir::new();
         let root = temp.path();
         let config = RexLinkConfig {
-            role: RexLinkRole::Holder,
-            label: Some(LABEL.into()),
+            role,
+            label: (role == RexLinkRole::Holder).then(|| LABEL.into()),
             peer_instance: "peer-store".into(),
             holder_dir: root.join("hold"),
             attached_dir: root.join("peer"),
@@ -84,7 +88,7 @@ case "$scope $*" in
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
   'linked api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{peer_status}';;
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
-  'linked forward ls -A --json')
+  *'forward ls -A --json')
     if [ -f "$root/active" ]; then printf '%s\n' '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
   'linked api call session.create -') /bin/cat >/dev/null; printf '%s\n' '{created}';;
   'linked api call session.list_blocks -')
@@ -279,4 +283,17 @@ async fn m3_link_latency_reports_the_linked_operation_not_a_local_read() {
     let context = error.context.unwrap();
     assert_eq!(context["rex_operation"], "hosts check");
     assert_eq!(context["rex_scope"], "linked");
+}
+
+#[tokio::test]
+async fn m3_last_slice_attached_empty_inventory_is_unregistered() {
+    let fixture = Fixture::new_role(RexLinkRole::Attached).await;
+    let error = fixture
+        .runtime
+        .outbound_to(Qualifier::Peer, RexAdapter::deadline())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "backend_host_unregistered", "{error:?}");
+    assert!(!fixture.temp.path().join("peer/peer-out.sock").exists());
 }

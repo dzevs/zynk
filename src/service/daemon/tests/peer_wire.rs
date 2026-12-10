@@ -71,6 +71,68 @@ async fn m3_peer_ingress_wrong_hello_leaves_no_attempt_or_input() {
 }
 
 #[tokio::test]
+async fn m3_last_slice_peer_refuses_bad_fingerprint_before_creating_a_copy() {
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, copy) = frame();
+    let (_streams, mut send, receive) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let (server, response) = tokio::join!(
+        daemon.service.engine.serve_peer(receive, context, deadline),
+        async {
+            send.write_request(&Request::Hello(hello), deadline)
+                .await
+                .unwrap();
+            assert!(matches!(
+                send.read_response(deadline).await.unwrap(),
+                Response::Hello(_)
+            ));
+            send.write_request(
+                &Request::Resolve {
+                    selector: copy.target.address(),
+                },
+                deadline,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                send.read_response(deadline).await.unwrap(),
+                Response::Resolved { .. }
+            ));
+            send.write_request(
+                &Request::Submit {
+                    remaining_ms: 2500,
+                    fingerprint: "0".repeat(64),
+                    copy: Box::new(copy),
+                },
+                deadline,
+            )
+            .await
+            .unwrap();
+            send.read_response(deadline).await.unwrap()
+        }
+    );
+    assert_eq!(server.unwrap_err().code, "peer_record_invalid");
+    let Response::Refused(error) = response else {
+        panic!("invalid copy did not get a refusal")
+    };
+    assert_eq!(error.code, "peer_record_invalid");
+    assert_eq!(error.context.unwrap()["effect"], "not_submitted");
+    assert!(backend.writes.lock().unwrap().is_empty());
+    let mut conn = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn m3_peer_ingress_commits_one_copy_and_query_returns_the_record_without_retyping() {
     let (_temp, options, _, backend, ingress) = fixture();
     let daemon = Daemon::open(options.clone(), backend.clone(), ingress)

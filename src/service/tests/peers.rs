@@ -284,6 +284,99 @@ async fn m3_peer_slot_destination_releases_at_the_earlier_deadline_before_input(
 }
 
 #[tokio::test]
+async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_queries() {
+    struct HoldFirstAck {
+        inner: FakePeer,
+        observed: Semaphore,
+        first: AtomicBool,
+    }
+    impl PeerClient for HoldFirstAck {
+        fn deliver(
+            &self,
+            copy: PeerMessage,
+            deadline: Instant,
+            effect: InputEffect,
+        ) -> PeerFuture<'_> {
+            Box::pin(async move {
+                let outcome = self.inner.deliver(copy, deadline, effect).await?;
+                if self.first.swap(false, Ordering::SeqCst) {
+                    self.observed.add_permits(1);
+                    std::future::pending().await
+                } else {
+                    Ok(outcome)
+                }
+            })
+        }
+        fn query(&self, key: PeerQuery) -> PeerFuture<'_> {
+            self.inner.query(key)
+        }
+    }
+    let (_ot, origin, ob, ow) = fixture().await;
+    let (_dt, destination, db, dw) = fixture_for("remote-host").await;
+    let peer = Arc::new(HoldFirstAck {
+        inner: FakePeer::new(destination.clone()),
+        observed: Semaphore::new(0),
+        first: AtomicBool::new(true),
+    });
+    let origin = Arc::new(
+        Arc::try_unwrap(origin)
+            .ok()
+            .unwrap()
+            .with_peer(peer.clone()),
+    );
+    let remote_send = || {
+        let mut input = send(&origin);
+        let mut key = crate::core::endpoint::fixture_key("b");
+        key.backend_host_id = "remote-host".into();
+        input.target =
+            ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+        input
+    };
+    let first = remote_send();
+    let (sender, id) = (first.source.clone(), first.input.request_id.clone());
+    let job = {
+        let origin = origin.clone();
+        tokio::spawn(async move { origin.submit(first).await })
+    };
+    let wait = std::time::Duration::from_secs(1);
+    tokio::time::timeout(wait, peer.observed.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let busy = origin.submit(remote_send()).await.unwrap();
+    assert_eq!(busy["error"]["code"], "overloaded");
+    assert_eq!(busy["error"]["context"]["effect"], "not_submitted");
+    assert_eq!(peer.inner.delivered.load(Ordering::SeqCst), 1);
+    tokio::time::pause();
+    tokio::time::advance(TARGET_SLOT_LIMIT + std::time::Duration::from_millis(1)).await;
+    tokio::time::resume();
+    let unknown = tokio::time::timeout(wait, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(unknown["error"]["code"], "delivery_unknown");
+    assert_eq!(unknown["error"]["context"]["effect"], "unknown");
+    assert!(unknown.get("proof").is_none());
+    let next = origin.submit(remote_send()).await.unwrap();
+    assert_eq!(next["delivery_status"], "submitted");
+    assert_ne!(next["message_id"], unknown["message_id"]);
+    let observed = origin.reconcile(sender, id).await.unwrap();
+    assert_eq!(observed["delivery_status"], "submitted");
+    assert_eq!(observed["message_id"], unknown["message_id"]);
+    assert_eq!(peer.inner.delivered.load(Ordering::SeqCst), 2);
+    assert_eq!(peer.inner.queries.load(Ordering::SeqCst), 1);
+    assert!(ob.writes.lock().unwrap().is_empty());
+    assert_eq!(db.writes.lock().unwrap().len(), 2);
+    drop(origin);
+    drop(peer);
+    drop(destination);
+    ow.join().await.unwrap();
+    dw.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
     let (_ot, origin, ob, ow) = fixture().await;
     let (_dt, destination, db, dw) = fixture_for("remote-host").await;

@@ -49,6 +49,41 @@ async fn m3_smoke_s3_attached_shutdown_releases_real_writer() {
 }
 
 #[tokio::test]
+async fn m3_last_slice_cli_status_and_db_status_show_migration_11() {
+    const CHECKSUM: &str = "e689e0110b476ccc738a1a041dc61dd45b6b49eccf19d20cc26943b5fa14001656a7fa82b54517abb41ca7c88e72cb86";
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let status = value(&cli(&locations, &["status", "--json"]).await);
+            let db = value(&cli(&locations, &["db", "status", "--json"]).await);
+            for reply in [status, db] {
+                assert_eq!(reply["db"]["migration_version"], 11);
+                assert_eq!(reply["db"]["migration_checksum"], CHECKSUM);
+            }
+            let ready = cli(&locations, &["status"]).await;
+            backend.online.store(false, Ordering::SeqCst);
+            let degraded = cli(&locations, &["status"]).await;
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(ready.code, 0);
+            assert_eq!(degraded.code, 1);
+            for output in [ready, degraded] {
+                assert!(
+                    output.stdout.contains("DB migration: 11"),
+                    "{}",
+                    output.stdout
+                );
+                assert!(output.stdout.contains(CHECKSUM), "{}", output.stdout);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn m3_link_cli_no_pair_records_an_origin_refusal_without_local_resolution() {
     tokio::task::LocalSet::new()
         .run_until(async {

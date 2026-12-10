@@ -380,7 +380,21 @@ fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations
             })
             .collect::<String>()
     });
+    let migration =
+        if json {
+            None
+        } else {
+            value["db"]["migration_version"]
+                .as_u64()
+                .zip(value["db"]["migration_checksum"].as_str().filter(|sum| {
+                    sum.len() == 96 && sum.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+                .map(|(version, sum)| format!("DB migration: {version} (SHA384 {sum})\n"))
+        };
     let mut output = render(&Method::Status, value, json);
+    if let Some(migration) = migration {
+        output.stdout.push_str(&migration);
+    }
     if let Some(links) = links {
         output.stdout.push_str(&links);
     }

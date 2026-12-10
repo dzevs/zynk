@@ -330,6 +330,14 @@ impl RexAdapter {
             return Err(route_read_error(wire::unsupported()));
         }
         let inventory = inventory.map_err(route_read_error)?;
+        if owned_session.is_none() && !inventory.forwards.iter().any(|row| row.touches(paths)) {
+            return Err(SendError {
+                code: "backend_host_unregistered".into(),
+                message: "the checked local Rex inventory has no carrier for this configured pair"
+                    .into(),
+                context: None,
+            });
+        }
         let pair = inventory.select(paths, owned_session)?;
         let ids = pair.ids();
         let (blocks, clients, dial, listen) = tokio::try_join!(

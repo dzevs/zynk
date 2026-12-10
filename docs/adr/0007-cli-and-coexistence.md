@@ -23,6 +23,14 @@ M3 adds Rex host links. Lifecycle remains `zynk server run --instance NAME`
 and `zynk server stop`. There is no `server status`, v3 client/server split
 or multiplexer client status.
 
+For store diagnosis use `zynk db status --json`. For a recognized, open
+store it and `zynk status --json` report the last successfully applied
+`db.migration_version` and `db.migration_checksum` (SHA384 over migration
+bytes). Human `zynk status` shows the same version and checksum, including
+when the adapter is down but the local store is available. M3 reports 11.
+Foreign or absent stores have no fabricated migration reading. There is
+no separate `doctor` subcommand.
+
 Operator follow-up msg_74242a345e318cac: M2 status reports each agent's
 v4 skill installation with the exact fix command. The short `zynk-v4` stub
 invokes the absolute installed binary with `--skill`. Its managed path is under
@@ -103,6 +111,28 @@ pre-dispatch submit with an explicit ID, not_submitted describes only this call
 and `earlier_attempt_unverified` marks the unverified earlier outcome. Explicit
 force bypasses only positive blocked, not proof, generation or limits.
 
+For the M3 peer path (V5 sections 21 and 56, msg_46422505744974c2), the
+failure is still one command-matching F4 on stdout, exit 1, without
+`delivery_status`, `proof` or `submitted_at`:
+
+| Code | Decisive observation |
+| --- | --- |
+| `local_zynk_unavailable` | No local app connection. No daemon admission, no row, zero input. Earlier attempts are not established by this result. |
+| `backend_host_unregistered` | No registered label or no matching carrier in the attached side's initial checked inventory. No peer admission. |
+| `backend_host_unsupported` | The registered peer fails the pinned Rex capability check. No peer admission. |
+| `backend_unavailable` | Local Rex is unavailable. A bound store can record a refusal-only native-account row with no message or participant; explicit local reads remain available. |
+| `backend_host_unreachable` | A known route cannot prove current or reachable Rex carrier custody, including a partial/orphaned pair or a pair lost during recheck. No peer admission if before Submit. |
+| `peer_zynk_unavailable` | A checked carrier cannot reach or finish handshaking with the peer application before Submit. No peer admission. |
+| `protocol_mismatch` | Wrong app, protocol, revision or Hello/scope. On a checked carrier a definite pre-admission refusal can carry this code. Wrong local CLI wire/namespace also refuses before dispatch. |
+| `peer_record_invalid` | A checked peer envelope or record fails validation (such as its body hash or immutable fingerprint). A definite refusal occurs before destination admission. |
+| `delivery_unknown` | Possible peer admission or input with no conclusive result. Keep original IDs, report `effect=unknown` and offer only explicit reconciliation. |
+
+Authenticated current-epoch origin requests record definite failures
+with `effect=not_submitted`. A validated pre-admission peer refusal is
+not the same as a missing or malformed response after Submit: the latter
+is unknown and never invites a blind resend. A failed reconciliation
+query cannot turn an earlier unknown into a definite no-input result.
+
 V4 uses zynk-v4 config/state/runtime names and only ZYNK_V4_* selectors. Ignore
 v3 ZYNK_SOCKET_PATH/ZYNK_HOME/ZYNK_SQLITE_HOME for discovery. Prove namespace and
 wire before effects; reject v3/foreign DB without migration. Do not overwrite
@@ -112,6 +142,8 @@ V3 and v4 cannot message each other. Move an operator-selected communicating
 cohort together; preserve v3 absolute CLI and history for rollback. M1 uses
 isolated foreground fixtures, M2 proves native user services, M3 proves the
 actual two-host migration and rollback before any gated main promotion.
+See [the rollback runbook](../ROLLBACK.md) for the owned phases and the
+separate gates for real cohorts, installs and promotion.
 
 M1 selector isolation is tested in owned exact-filtered child processes with
 private HOME/XDG/TMP paths and inherited-looking v3 selectors. Both default
