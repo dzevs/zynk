@@ -66,7 +66,7 @@ fn m3_g2_w3_peer_import_requires_a_canonical_creation_time() {
 #[tokio::test]
 async fn m3_g2_e5_idle_resolved_stream_releases_at_the_effect_window() {
     let (_temp, options, _, backend, ingress) = fixture();
-    let daemon = Daemon::open(options, backend.clone(), ingress)
+    let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
         .await
         .unwrap();
     let (context, hello, copy) = frame();
@@ -98,11 +98,24 @@ async fn m3_g2_e5_idle_resolved_stream_releases_at_the_effect_window() {
     tokio::time::advance(TARGET_SLOT_LIMIT + std::time::Duration::from_millis(1)).await;
     tokio::time::resume();
     let closed = tokio::time::timeout(std::time::Duration::from_millis(500), job).await;
-    assert!(
-        closed.is_ok(),
-        "idle peer still holds its stream after the complete effect window"
-    );
+    let finished = closed.expect("idle peer still holds the stream").unwrap();
+    let response = send.read_response(deadline).await;
     assert!(backend.writes.lock().unwrap().is_empty());
+    let mut read = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+        .fetch_one(&mut read)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    let Response::Refused(refusal) = response.expect("expired slot lost the definite refusal")
+    else {
+        panic!("expired slot returned a result other than refusal");
+    };
+    assert_eq!(refusal.code, "deadline_exceeded");
+    assert_eq!(refusal.context.unwrap()["effect"], "not_submitted");
+    assert_eq!(finished.unwrap_err().code, "deadline_exceeded");
 }
 
 #[tokio::test]

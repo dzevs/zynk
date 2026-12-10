@@ -9,7 +9,7 @@ use crate::{
     adapters::InputEffect,
     bridge::{
         addressing::{select_channel, Candidate, Qualifier},
-        channel::{Announcement, Context, OriginExchange},
+        channel::{Announcement, Context, OriginExchange, ResolvedExchange},
         PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerQuery, PeerReply,
     },
     core::{
@@ -75,10 +75,68 @@ pub(super) struct Runtime {
     rex: Arc<RexAdapter>,
     socket: BoundSocket,
     pin: CarrierListenerPin,
-    holder: tokio::sync::Mutex<Option<Result<HeldForward, SendError>>>,
+    holder: tokio::sync::Mutex<Holder>,
     foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
     inspections: AtomicU64,
+}
+
+enum Holder {
+    Away(Option<SendError>),
+    Refreshing(Option<String>),
+    Held(Box<HeldForward>, Option<SendError>),
+    Preserved(SendError),
+}
+
+impl Holder {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Self::Held(forward, _) => Some(forward.session()),
+            Self::Refreshing(session) => session.as_deref(),
+            Self::Away(Some(error)) | Self::Preserved(error) => {
+                let context = error.context.as_ref()?;
+                context["session_id"].as_str().or_else(|| {
+                    context["possible_owned_session"]
+                        .as_str()
+                        .filter(|id| crate::bridge::wire::rex_id(id, "session:"))
+                })
+            }
+            Self::Away(None) => None,
+        }
+    }
+
+    fn state(&mut self) -> &'static str {
+        match self {
+            Self::Refreshing(Some(_)) => "takeover_pending",
+            Self::Held(forward, _) => {
+                if forward.exited() {
+                    "orphaned"
+                } else if forward.takeover_pending() {
+                    "takeover_pending"
+                } else {
+                    "away"
+                }
+            }
+            _ => "away",
+        }
+    }
+
+    fn unavailable(&self) -> SendError {
+        match self {
+            Self::Away(Some(error)) | Self::Preserved(error) | Self::Held(_, Some(error)) => {
+                error.clone()
+            }
+            Self::Held(forward, None) => forward.retirement_conflict().unwrap_or_else(|| {
+                unreachable_link("the owned Rex child exited; exact orphan custody is pending")
+            }),
+            Self::Refreshing(Some(session)) => {
+                let mut error = unreachable_link("the owned Rex carrier takeover is pending");
+                error.message = format!("{} for session {session}", error.message);
+                error
+            }
+            _ => unreachable_link("the configured Rex carrier is away"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +148,33 @@ enum Inspection {
 }
 
 struct ForegroundRead<'a>(&'a watch::Sender<usize>);
+
+// Hello and Resolve include a Rex tunnel round trip as well as the peer's
+// own read budget. This margin never applies to Submit or to the receiver.
+const PEER_TRANSPORT_MARGIN: Duration = Duration::from_millis(500);
+
+struct CheckedRoute {
+    context: Context,
+    custody: CarrierIdentity,
+    announcement: Option<Announcement>,
+}
+
+async fn preflight<R>(
+    call_deadline: Instant,
+    selector: String,
+    inspect: impl AsyncFnOnce(Instant) -> Result<R, SendError>,
+    hello: impl AsyncFnOnce(R, Instant) -> Result<OriginExchange, SendError>,
+) -> Result<ResolvedExchange, SendError> {
+    let route = inspect(RexAdapter::deadline().min(call_deadline)).await?;
+    let peer_deadline = || (RexAdapter::deadline() + PEER_TRANSPORT_MARGIN).min(call_deadline);
+    let start = Instant::now();
+    let opened = hello(route, peer_deadline()).await;
+    tracing::debug!(target:"zynk::rex_link", phase="hello", elapsed_ms=start.elapsed().as_millis() as u64, ok=opened.is_ok(), "Rex peer preflight phase");
+    let start = Instant::now();
+    let resolved = opened?.resolve(selector, peer_deadline()).await;
+    tracing::debug!(target:"zynk::rex_link", phase="resolve", elapsed_ms=start.elapsed().as_millis() as u64, ok=resolved.is_ok(), "Rex peer preflight phase");
+    resolved
+}
 
 impl Drop for ForegroundRead<'_> {
     fn drop(&mut self) {
@@ -119,7 +204,7 @@ impl Runtime {
             rex,
             socket,
             pin,
-            holder: tokio::sync::Mutex::new(None),
+            holder: tokio::sync::Mutex::new(Holder::Away(None)),
             foreground: watch::channel(0).0,
             announced: Mutex::new(None),
             inspections: AtomicU64::new(1),
@@ -139,59 +224,102 @@ impl Runtime {
         if writer.ready().await.is_err() || *stop.borrow() {
             return;
         }
+        let mut failures = 0u32;
         while !*stop.borrow() {
             // The bounded lifecycle action owns any created session until it
             // can publish the new child or a refusal. Do not cancel midway.
-            if self.refresh_holder().await && !*stop.borrow() && *self.foreground.borrow() == 0 {
+            let ready = self.refresh_holder(&stop).await;
+            if ready && !*stop.borrow() && *self.foreground.borrow() == 0 {
                 let _ = self
                     .open(None, RexAdapter::deadline(), Inspection::Probe)
                     .await;
             }
+            let delay = if ready {
+                failures = 0;
+                Duration::from_secs(3)
+            } else {
+                let delay = holder_retry_delay(failures);
+                failures = failures.saturating_add(1);
+                delay
+            };
             tokio::select! {
                 biased;
                 _=stop.changed()=>break,
-                _=tokio::time::sleep(Duration::from_secs(3))=>{}
+                _=tokio::time::sleep(delay)=>{}
             }
         }
     }
 
-    async fn refresh_holder(&self) -> bool {
+    async fn refresh_holder(&self, stop: &watch::Receiver<bool>) -> bool {
         let previous = {
             let mut guard = self.holder.lock().await;
-            match guard.as_mut() {
-                Some(Ok(held)) => {
+            if *stop.borrow() {
+                return false;
+            }
+            match &mut *guard {
+                Holder::Held(held, _) => {
                     if !held.exited() {
                         return true;
                     }
                 }
-                Some(Err(error)) if possible_session(error) => return false,
+                Holder::Preserved(_) | Holder::Refreshing(_) => return false,
                 _ => {}
             }
-            guard.take()
+            let session = match &*guard {
+                Holder::Held(held, _) => Some(held.session().into()),
+                _ => None,
+            };
+            std::mem::replace(&mut *guard, Holder::Refreshing(session))
         };
         let started = Instant::now();
-        let ready = match previous {
-            Some(Ok(mut held)) => {
-                let result = held
-                    .take_over(&self.rex, &self.store, RexAdapter::deadline())
-                    .await;
-                tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64,
-                    reason=?result.as_ref().err().map(|error| &error.message), "Rex holder takeover");
-                *self.holder.lock().await = Some(Ok(held));
-                result.is_ok()
-            }
+        let next = match previous {
+            Holder::Held(held, _) => self.refresh_owned(held, stop).await,
             _ => {
                 let result = self
                     .rex
-                    .start_holder(&self.config, &self.store, RexAdapter::deadline())
+                    .start_holder(&self.config, &self.store, RexAdapter::deadline(), stop)
                     .await;
-                let ready = result.is_ok();
-                tracing::debug!(target:"zynk::rex_link", ok=ready, elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
-                *self.holder.lock().await = Some(result);
-                ready
+                tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
+                match result {
+                    Ok(held) => Holder::Held(Box::new(held), None),
+                    Err(error) if possible_session(&error) => Holder::Preserved(error),
+                    Err(error) => Holder::Away(Some(error)),
+                }
             }
         };
+        let ready = matches!(next, Holder::Held(_, None));
+        *self.holder.lock().await = next;
         ready
+    }
+
+    async fn refresh_owned(
+        &self,
+        mut held: Box<HeldForward>,
+        stop: &watch::Receiver<bool>,
+    ) -> Holder {
+        if let Some(mut conflict) = held.retirement_conflict() {
+            return match held.close(&self.rex, RexAdapter::deadline()).await {
+                Ok(()) => Holder::Away(Some(conflict)),
+                Err(cleanup) => {
+                    conflict.message = format!("{}; {}", conflict.message, cleanup.message);
+                    conflict.context = cleanup.context;
+                    Holder::Preserved(conflict)
+                }
+            };
+        }
+        let started = Instant::now();
+        let result = held
+            .take_over(&self.rex, &self.store, RexAdapter::deadline(), stop)
+            .await;
+        tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64,
+            reason=?result.as_ref().err().map(|error| &error.message), "Rex holder takeover");
+        match result {
+            Ok(()) => Holder::Held(held, None),
+            Err(error) => match held.unconfirmed_takeover(&error) {
+                Some(error) => Holder::Preserved(error),
+                None => Holder::Held(held, Some(error)),
+            },
+        }
     }
 
     async fn context(
@@ -223,8 +351,7 @@ impl Runtime {
         &self,
         deadline: Instant,
         wait: &mut Duration,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<Result<HeldForward, SendError>>>, SendError>
-    {
+    ) -> Result<tokio::sync::MutexGuard<'_, Holder>, SendError> {
         let start = Instant::now();
         let result = timeout_at(deadline, self.holder.lock()).await;
         *wait += start.elapsed();
@@ -257,20 +384,20 @@ impl Runtime {
             }
             RexLinkRole::Holder => {
                 let readback = {
-                    let holder = self.lock_holder(deadline, wait).await?;
-                    holder
-                        .as_ref()
-                        .ok_or_else(|| unreachable_link("the Rex holder has not started"))?
-                        .as_ref()
-                        .map_err(Clone::clone)?
-                        .readback()
+                    let mut holder = self.lock_holder(deadline, wait).await?;
+                    let Holder::Held(held, _) = &mut *holder else {
+                        return Err(holder.unavailable());
+                    };
+                    if held.exited() {
+                        return Err(holder.unavailable());
+                    }
+                    held.readback()
                 };
                 let facts = readback.inspect(&self.rex, deadline, probe).await?;
                 let mut holder = self.lock_holder(deadline, wait).await?;
-                let acquired = holder
-                    .as_mut()
-                    .ok_or_else(|| unreachable_link("the Rex holder stopped during inspection"))?;
-                let held = acquired.as_mut().map_err(|error| error.clone())?;
+                let Holder::Held(held, _) = &mut *holder else {
+                    return Err(holder.unavailable());
+                };
                 let custody = held.confirm_readback(&readback, &facts)?;
                 (facts, custody)
             }
@@ -288,12 +415,40 @@ impl Runtime {
             .await
     }
 
+    pub(super) async fn prepare_outbound(
+        &self,
+        qualifier: Qualifier<'_>,
+        selector: String,
+        call_deadline: Instant,
+    ) -> Result<ResolvedExchange, SendError> {
+        preflight(
+            call_deadline,
+            selector,
+            async |deadline| {
+                self.inspect_route(Some(qualifier), deadline, Inspection::Outbound)
+                    .await
+            },
+            async |route, deadline| self.hello_on_route(route, deadline).await,
+        )
+        .await
+    }
+
     async fn open(
         &self,
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
+        let route = self.inspect_route(qualifier, deadline, purpose).await?;
+        self.hello_on_route(route, deadline).await
+    }
+
+    async fn inspect_route(
+        &self,
+        qualifier: Option<Qualifier<'_>>,
+        deadline: Instant,
+        purpose: Inspection,
+    ) -> Result<CheckedRoute, SendError> {
         let holder = self.config.role == RexLinkRole::Holder;
         if qualifier.is_some_and(|name| match name {
             Qualifier::Peer => holder,
@@ -328,16 +483,39 @@ impl Runtime {
                 || matches!(qualifier, Qualifier::Name(name) if self.config.label.as_deref() == Some(name));
             select_channel(qualifier, holder, known, &candidates)?;
         }
+        Ok(CheckedRoute {
+            context,
+            custody,
+            announcement,
+        })
+    }
+
+    async fn hello_on_route(
+        &self,
+        route: CheckedRoute,
+        deadline: Instant,
+    ) -> Result<OriginExchange, SendError> {
+        let CheckedRoute {
+            context,
+            custody,
+            announcement,
+        } = route;
         let (socket, path_pin) = custody
             .dial_pinned(deadline)
             .await
             .map_err(|_| unreachable_link("cannot establish the native checked Rex stream"))?;
         let exchange =
             OriginExchange::open(socket, context, announcement.as_ref(), deadline).await?;
-        if holder {
-            if let Some(Ok(held)) = self.holder.lock().await.as_mut() {
-                held.remember_outbound(&custody, path_pin);
-            }
+        if self.config.role == RexLinkRole::Holder {
+            let mut holder = timeout_at(deadline, self.holder.lock())
+                .await
+                .map_err(|_| {
+                    unreachable_link("the checked Rex holder did not settle after Hello")
+                })?;
+            let Holder::Held(held, _) = &mut *holder else {
+                return Err(holder.unavailable());
+            };
+            held.remember_outbound(&custody, path_pin)?;
         }
         Ok(exchange)
     }
@@ -365,29 +543,50 @@ impl Runtime {
             RexLinkRole::Holder => "holder",
             RexLinkRole::Attached => "attached",
         };
-        match self
+        let paths = PairPaths::from(&self.config);
+        let outbound = if self.config.role == RexLinkRole::Holder {
+            paths.dial_listen
+        } else {
+            paths.reverse_listen
+        };
+        let result = self
             .open(None, RexAdapter::deadline(), Inspection::Status)
-            .await
-        {
+            .await;
+        match result {
             Ok(exchange) => serde_json::json!({
                 "role":role,"registered_label":self.config.label,"available":true,
+                "state":"live","session_id":exchange.session(),"outbound_path":outbound,
                 "peer":exchange.peer(),"peer_rex_independently_observed":self.config.role == RexLinkRole::Holder,
             }),
-            Err(error) => serde_json::json!({
-                "role":role,"registered_label":self.config.label,
-                "available":false,"code":error.code,"message":error.message
-            }),
+            Err(error) => {
+                let mut holder = self.holder.lock().await;
+                serde_json::json!({
+                    "role":role,"registered_label":self.config.label,
+                    "available":false,"state":holder.state(),"session_id":holder.session(),"outbound_path":outbound,
+                    "code":error.code,"message":error.message
+                })
+            }
         }
     }
 
     pub(super) async fn close(&self, deadline: Instant) -> Result<(), SendError> {
-        let owned = self.holder.lock().await.take();
+        let owned = {
+            let mut holder = self.holder.lock().await;
+            if matches!(*holder, Holder::Refreshing(_)) {
+                return Err(holder.unavailable());
+            }
+            std::mem::replace(&mut *holder, Holder::Away(None))
+        };
         match owned {
-            Some(Ok(held)) => held.close(&self.rex, deadline).await,
-            Some(Err(error)) if possible_session(&error) => Err(error),
+            Holder::Held(held, _) => held.close(&self.rex, deadline).await,
+            Holder::Preserved(error) => Err(error),
             _ => Ok(()),
         }
     }
+}
+
+fn holder_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.min(3))
 }
 
 fn possible_session(error: &SendError) -> bool {

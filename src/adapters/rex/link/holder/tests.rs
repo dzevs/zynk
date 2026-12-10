@@ -81,7 +81,7 @@ read -r stop
         native,
         observed: None,
         outbound: None,
-        new_owner_required: false,
+        takeover_from: None,
     };
     let deadline = if ignores_term {
         Instant::now() + Duration::from_millis(200)
@@ -120,4 +120,56 @@ async fn m3_smoke_s4_unremoved_endpoint_is_an_explicit_preserved_conflict() {
 #[tokio::test]
 async fn m3_g2_l2_term_timeout_still_reaps_and_cleans_the_owned_session() {
     stop_with_endpoint(true, true).await;
+}
+
+#[tokio::test]
+async fn m3_a6_prespawn_create_errors_do_not_report_a_possible_session() {
+    let temp = TestTempDir::new();
+    let cli_path = temp.path().join("rex-fixture");
+    let touched = temp.path().join("spawned");
+    fs::write(
+        &cli_path,
+        format!(
+            "#!/bin/sh\n: > '{}'\n/bin/cat >/dev/null\nprintf 'no receipt\\n'\n",
+            touched.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let cli = Cli::fixture_at(cli_path);
+    let registry: super::super::Registry = serde_json::from_value(serde_json::json!({
+        "hosts":[{"host":{"label":"owned"},"held":false}],"warnings":[]
+    }))
+    .unwrap();
+    let label = registry.exact("owned").unwrap();
+    let expired = create_owned_session(&cli, &label, "owned", Instant::now())
+        .await
+        .unwrap_err();
+    let permit = cli.fixture_full_requests();
+    let full = create_owned_session(&cli, &label, "owned", RexAdapter::deadline())
+        .await
+        .unwrap_err();
+    drop(permit);
+    assert!(!touched.exists());
+    let after_spawn = create_owned_session(&cli, &label, "owned", RexAdapter::deadline())
+        .await
+        .unwrap_err();
+    assert!(touched.exists());
+    assert_eq!(
+        after_spawn.context.unwrap()["possible_owned_session"],
+        "owned"
+    );
+    assert_eq!(
+        [expired.code.as_str(), full.code.as_str()],
+        ["backend_host_unreachable", "overloaded"]
+    );
+    for error in [expired, full] {
+        assert!(
+            !error
+                .context
+                .is_some_and(|ctx| ctx["possible_owned_session"].is_string()),
+            "pre-spawn error invented a leaked session: {}",
+            error.message
+        );
+    }
 }

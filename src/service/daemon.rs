@@ -850,7 +850,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         origin: Ingress<'_>,
         deadline: Instant,
     ) -> serde_json::Value {
-        match timeout_at(deadline, self.handle(method, origin)).await {
+        match timeout_at(deadline, self.handle(method, origin, deadline)).await {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => failure(method, error),
             Err(_) => failure(
@@ -884,6 +884,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         &self,
         method: &Method,
         origin: Ingress<'_>,
+        deadline: Instant,
     ) -> Result<serde_json::Value, Failure> {
         let namespace = self.options.socket.to_string_lossy();
         if !matches!(
@@ -971,7 +972,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 self.authenticated(origin, method).await?;
                 Ok(serde_json::json!({"result":"ok","command":method.command()}))
             }
-            Method::Submit(params) => self.submit(params, method, origin).await,
+            Method::Submit(params) => self.submit(params, method, origin, deadline).await,
             Method::Reconcile { request_id, .. } => {
                 let request_id = RequestId::parse(request_id)
                     .map_err(|error| DbError::new("invalid_request_id", error))?;
@@ -1053,6 +1054,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         params: &SubmitParams,
         method: &Method,
         mut origin: Ingress<'_>,
+        deadline: Instant,
     ) -> Result<serde_json::Value, Failure> {
         let id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
             .map_err(|message| DbError::new("invalid_request_id", message))?;
@@ -1149,14 +1151,16 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         let address = match address {
             Ok(address) => address,
             Err(invalid) => {
-                let locals = self.backend.literal_addresses(&params.target).await?;
-                let fail = match addressing::reject_literal_collision(&locals) {
-                    Ok(()) => Failure::from(invalid),
-                    Err(collision) => {
-                        let mut failure = Failure::from(collision);
-                        failure.target_resolution = TargetResolution::Ambiguous;
-                        failure
-                    }
+                let fail = match self.backend.literal_addresses(&params.target).await {
+                    Ok(locals) => match addressing::reject_literal_collision(&locals) {
+                        Ok(()) => Failure::from(invalid),
+                        Err(collision) => {
+                            let mut failure = Failure::from(collision);
+                            failure.target_resolution = TargetResolution::Ambiguous;
+                            failure
+                        }
+                    },
+                    Err(error) => Failure::from(error),
                 };
                 return Err(if recorded.is_some() {
                     fail.uncertain()
@@ -1171,7 +1175,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         } = address
         {
             return self
-                .submit_remote(source, input, &params.target, qualifier, selector)
+                .submit_remote(source, input, &params.target, qualifier, selector, deadline)
                 .await
                 .map_err(|error| {
                     if recorded.is_some() {
@@ -1260,6 +1264,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         raw: &str,
         qualifier: addressing::Qualifier<'_>,
         selector: &str,
+        call_deadline: Instant,
     ) -> Result<serde_json::Value, Failure> {
         use crate::store::writer::{OriginAdmission, OriginDraft};
         let prepared = match self
@@ -1295,11 +1300,8 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 )?;
             }
             let runtime = self.link.as_ref().ok_or_else(link::unregistered)?;
-            let deadline = RexAdapter::deadline();
             let exchange = runtime
-                .outbound_to(qualifier, deadline)
-                .await?
-                .resolve(selector.into(), deadline)
+                .prepare_outbound(qualifier, selector.into(), call_deadline)
                 .await?;
             preview_submission_reply(
                 prepared.source(),

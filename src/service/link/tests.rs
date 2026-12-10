@@ -4,9 +4,13 @@ use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::time::{sleep, timeout};
 
+mod loaded;
+mod recovery;
+
 const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
 const DIAL: &str = "block:00000000-0000-0000-0000-000000000001";
 const LISTEN: &str = "block:00000000-0000-0000-0000-000000000002";
+const OTHER_DIAL: &str = "block:00000000-0000-0000-0000-000000000003";
 const OWNER: &str = "client:00000000-0000-0000-0000-000000000001";
 const NEW_OWNER: &str = "client:00000000-0000-0000-0000-000000000002";
 const LABEL: &str = "owned-peer";
@@ -62,7 +66,7 @@ impl Fixture {
             forward.as_object_mut().unwrap().remove("client");
         }
         let mut changed = orphaned.clone();
-        changed["forwards"][0]["block_id"] = "block:00000000-0000-0000-0000-000000000003".into();
+        changed["forwards"][0]["block_id"] = OTHER_DIAL.into();
         let mut orphan_blocks = blocks.clone();
         for block in orphan_blocks["blocks"].as_array_mut().unwrap() {
             block.as_object_mut().unwrap().remove("owner");
@@ -90,13 +94,15 @@ case "$1 ${{2-}}" in
     if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
     exec /bin/sleep 30;;
 esac
-if [ -f "$root/hold-$scope" ] && /bin/mkdir "$root/claimed" 2>/dev/null; then
+if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 ${{2-}}" = 'hosts check' ]; }}; }} && /bin/mkdir "$root/claimed" 2>/dev/null; then
   : > "$root/entered"
   while [ ! -f "$root/release" ]; do /bin/sleep 0.01; done
 fi
 if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
 out() {{
-  if [ -f "$root/replaced" ] || [ -f "$root/restarted-rex" ]; then
+  if [ -f "$root/replaced" ] && [ -f "$root/replace-blocks" ]; then
+    printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g; s/{DIAL}/{OTHER_DIAL}/g'
+  elif {{ [ -f "$root/replaced" ] || [ -f "$root/restarted-rex" ]; }} && [ ! -f "$root/keep-old-owner" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g'
   else
     printf '%s\n' "$1"
@@ -122,22 +128,23 @@ case "$scope $*" in
     if orphan; then
       if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
     elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
-  'linked api call session.create -') /bin/cat >/dev/null; printf '%s\n' '{created}'
+  'linked api call session.create -') /bin/cat >/dev/null; : > "$root/created"; printf '%s\n' '{created}'
     if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
   'linked api call session.list_blocks -')
     /bin/cat >/dev/null
-    if [ -f "$root/closed" ]; then printf '%s\n' '{{"blocks":[]}}';
+    if [ -f "$root/closed" ] || [ -f "$root/empty-owned" ]; then printf '%s\n' '{{"blocks":[]}}';
     elif orphan; then printf '%s\n' '{orphan_blocks}'; else out '{blocks}'; fi;;
   'linked api call client.list -') /bin/cat >/dev/null
     if orphan; then printf '%s\n' '{{"clients":[]}}'; else out '{clients}'; fi;;
   'linked api call com.superlogical.tunnel.info -')
     case "$(/bin/cat)" in
       *'{DIAL}'*) out '{dial}';;
+      *'{OTHER_DIAL}'*) out '{dial}';;
       *'{LISTEN}'*) out '{listen}';;
       *) exit 2;;
     esac;;
   'linked forward close '*) : > "$root/closed";;
-  'linked api call session.destroy -') /bin/cat >/dev/null; printf '%s\n' '{{}}';;
+  'linked api call session.destroy -') /bin/cat > "$root/destroy-params"; printf '%s\n' '{{}}';;
   *) exit 2;;
 esac
 "#,
@@ -166,11 +173,17 @@ esac
 
     async fn boot(&self) {
         let runtime = &self.runtime;
+        let (_stop, receive) = watch::channel(false);
         let held = runtime
             .rex
-            .start_holder(&runtime.config, &runtime.store, RexAdapter::deadline())
+            .start_holder(
+                &runtime.config,
+                &runtime.store,
+                RexAdapter::deadline(),
+                &receive,
+            )
             .await;
-        *runtime.holder.lock().await = Some(Ok(held.unwrap()));
+        *runtime.holder.lock().await = Holder::Held(Box::new(held.unwrap()), None);
     }
 
     fn mark(&self, name: &str) {
@@ -261,7 +274,7 @@ async fn after_owned_child_loss(changed: bool) {
     let (stop, maintenance, actor) = f.maintain_job().await;
     assert!(f.wait_file("forward-pid", Duration::from_secs(5)).await);
     timeout(Duration::from_secs(1), async {
-        while f.runtime.holder.lock().await.is_none() {
+        while !matches!(&*f.runtime.holder.lock().await, Holder::Held(..)) {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -272,6 +285,7 @@ async fn after_owned_child_loss(changed: bool) {
         .context(RexAdapter::deadline(), Inspection::Outbound)
         .await
         .unwrap();
+    f.pin_then_remove_fixture_outbound().await;
     let old = f.pid();
     let parent = crate::authority::native::snapshot(old).unwrap();
     assert_eq!(parent.parent, std::process::id());
@@ -359,14 +373,20 @@ async fn m3_g2_l5_local_inventory_and_registry_errors_stay_local() {
 async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
     let f = Fixture::new().await;
     f.mark("break-after-create");
+    let (_stop, receive) = watch::channel(false);
     let error = f
         .runtime
         .rex
-        .start_holder(&f.runtime.config, &f.runtime.store, RexAdapter::deadline())
+        .start_holder(
+            &f.runtime.config,
+            &f.runtime.store,
+            RexAdapter::deadline(),
+            &receive,
+        )
         .await
         .err()
         .expect("launch and cleanup should fail");
-    *f.runtime.holder.lock().await = Some(Err(error.clone()));
+    *f.runtime.holder.lock().await = Holder::Preserved(error.clone());
     let close = f.runtime.close(RexAdapter::deadline()).await;
     assert!(error.message.contains(SESSION), "{}", error.message);
     assert!(
@@ -476,7 +496,7 @@ async fn m3_link_latency_reports_the_linked_operation_not_a_local_read() {
     let fixture = Fixture::new().await;
     fixture.boot().await;
     fixture.inspect().await.unwrap();
-    fixture.mark("hold-linked");
+    fixture.mark("hold-hosts-check");
     let error = fixture
         .runtime
         .context(

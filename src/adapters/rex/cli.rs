@@ -99,6 +99,31 @@ pub(super) struct Cli {
     link_scope: bool,
     probe: Option<watch::Receiver<usize>>,
     subscriber: Arc<Semaphore>,
+    #[cfg(test)]
+    timed_reads: Option<super::TimedRexRead>,
+}
+
+pub(super) struct CaptureFailure {
+    pub(super) error: SendError,
+    pub(super) started: bool,
+}
+
+impl From<SendError> for CaptureFailure {
+    fn from(error: SendError) -> Self {
+        Self {
+            error,
+            started: false,
+        }
+    }
+}
+
+impl CaptureFailure {
+    fn after_spawn(error: SendError) -> Self {
+        Self {
+            error,
+            started: true,
+        }
+    }
 }
 
 // This enum is the full read-only Rex request surface for the local adapter.
@@ -204,6 +229,8 @@ impl Cli {
             link_scope: false,
             probe: None,
             subscriber: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            timed_reads: None,
         }
     }
 
@@ -217,6 +244,26 @@ impl Cli {
     #[cfg(test)]
     pub(super) fn fixture_at(path: PathBuf) -> Self {
         Self::at(path)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_timed_reads(read: super::TimedRexRead) -> Self {
+        let mut cli = Self::at(PathBuf::new());
+        cli.timed_reads = Some(read);
+        cli
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_full_requests(&self) -> OwnedSemaphorePermit {
+        self.requests
+            .clone()
+            .try_acquire_many_owned(MAX_REQUESTS as u32)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_unconfirmed_kill(&self) -> bool {
+        self.path.with_file_name("unconfirmed-kill").is_file()
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -340,7 +387,7 @@ impl Cli {
         label: &super::link::RegisteredLabel,
         display: &str,
         deadline: Instant,
-    ) -> Result<Value, SendError> {
+    ) -> Result<Value, CaptureFailure> {
         self.link_session(label, "session.create", json!({"label":display}), deadline)
             .await
     }
@@ -359,6 +406,7 @@ impl Cli {
         )
         .await
         .map(|_| ())
+        .map_err(|failure| failure.error)
     }
 
     async fn link_session(
@@ -367,7 +415,7 @@ impl Cli {
         method: &'static str,
         input: Value,
         deadline: Instant,
-    ) -> Result<Value, SendError> {
+    ) -> Result<Value, CaptureFailure> {
         let bytes = serde_json::to_vec(&input).map_err(|_| {
             read_context(
                 method,
@@ -376,7 +424,7 @@ impl Cli {
             )
         })?;
         let response = self
-            .capture(
+            .capture_classified(
                 &["-S", label.as_str(), "api", "call", method, "-"],
                 Some(bytes),
                 deadline,
@@ -384,8 +432,13 @@ impl Cli {
                 Some(label),
             )
             .await?;
-        serde_json::from_slice(&response)
-            .map_err(|_| read_context(method, Some(label), unavailable("no valid receipt")))
+        serde_json::from_slice(&response).map_err(|_| {
+            CaptureFailure::after_spawn(read_context(
+                method,
+                Some(label),
+                unavailable("no valid receipt"),
+            ))
+        })
     }
 
     pub(super) fn spawn_link(
@@ -454,13 +507,29 @@ impl Cli {
         operation: &'static str,
         label: LinkLabel<'_>,
     ) -> Result<Vec<u8>, SendError> {
+        self.capture_classified(args, body, deadline, operation, label)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn capture_classified(
+        &self,
+        args: &[&str],
+        body: Option<Vec<u8>>,
+        deadline: Instant,
+        operation: &'static str,
+        label: LinkLabel<'_>,
+    ) -> Result<Vec<u8>, CaptureFailure> {
         let started = Instant::now();
         let outcome = self
             .capture_once(args, body, deadline, self.link_scope || label.is_some())
             .await;
         tracing::debug!(target: "zynk::rex_cli", operation, scope = if label.is_some() {"linked"} else {"local"},
             elapsed_ms = started.elapsed().as_millis() as u64, ok = outcome.is_ok(), "Rex subprocess");
-        outcome.map_err(|error| read_context(operation, label, error))
+        outcome.map_err(|mut failure| {
+            failure.error = read_context(operation, label, failure.error);
+            failure
+        })
     }
 
     async fn capture_once(
@@ -469,9 +538,9 @@ impl Cli {
         body: Option<Vec<u8>>,
         deadline: Instant,
         link: bool,
-    ) -> Result<Vec<u8>, SendError> {
+    ) -> Result<Vec<u8>, CaptureFailure> {
         if Instant::now() >= deadline {
-            return Err(unavailable("Rex read deadline elapsed"));
+            return Err(unavailable("Rex read deadline elapsed").into());
         }
         let _link_permit = if link {
             Some(
@@ -490,16 +559,21 @@ impl Cli {
             .as_ref()
             .is_some_and(|pending| *pending.borrow() != 0)
         {
-            return Err(unavailable(
-                "Rex readiness probe yielded to foreground reads",
-            ));
+            return Err(unavailable("Rex readiness probe yielded to foreground reads").into());
         }
         if Instant::now() >= deadline {
-            return Err(unavailable(
-                "Rex read deadline elapsed while acquiring capacity",
-            ));
+            return Err(unavailable("Rex read deadline elapsed while acquiring capacity").into());
         }
         let _permit = self.requests.try_acquire().map_err(|_| saturated())?;
+        #[cfg(test)]
+        if let Some(fixture) = &self.timed_reads {
+            let (cost, reply) = fixture(args, body.as_deref());
+            timeout_at(deadline, tokio::time::sleep(cost))
+                .await
+                .map_err(|_| unavailable("Rex read deadline elapsed"))?;
+            return serde_json::to_vec(&reply)
+                .map_err(|_| unavailable("invalid Rex fixture response").into());
+        }
         let stdin_mode = if body.is_some() {
             Stdio::piped()
         } else {
@@ -511,10 +585,9 @@ impl Cli {
             .spawn()
             .map_err(|_| unavailable("could not start the pinned Rex CLI"))?;
         let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| unavailable("Rex response pipe unavailable"))?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            CaptureFailure::after_spawn(unavailable("Rex response pipe unavailable"))
+        })?;
         let result = timeout_at(deadline, async {
             let request = async {
                 match (body, stdin) {
@@ -535,6 +608,7 @@ impl Cli {
             Ok(Err(_)) => Err(unavailable("Rex read was interrupted")),
             Err(_) => Err(unavailable("Rex read deadline elapsed")),
         }
+        .map_err(CaptureFailure::after_spawn)
     }
 
     pub(super) fn subscribe(&self) -> Result<(Child, OwnedSemaphorePermit), SendError> {

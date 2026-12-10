@@ -43,6 +43,7 @@ struct Backend {
     lose_ack: AtomicBool,
     resolve_override: Mutex<Option<Result<ResolvedTarget, SendError>>>,
     literal: Mutex<Option<(String, Vec<String>)>>,
+    fail_literal: AtomicBool,
     topology_bytes: std::sync::atomic::AtomicUsize,
     topology_calls: Semaphore,
 }
@@ -71,6 +72,9 @@ impl LocalIngress for Ingress {
 }
 impl LocalBackend for Backend {
     async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
+        if self.fail_literal.load(Ordering::SeqCst) {
+            return Err(error("backend_unavailable"));
+        }
         Ok(self
             .literal
             .lock()
@@ -205,6 +209,7 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
         lose_ack: AtomicBool::new(false),
         resolve_override: Mutex::new(None),
         literal: Mutex::new(None),
+        fail_literal: AtomicBool::new(false),
         topology_bytes: 0.into(),
         topology_calls: Semaphore::new(0),
     });

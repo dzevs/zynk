@@ -1148,6 +1148,11 @@ fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> DbError {
 }
 
 async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, DbError> {
+    const ORIGIN_SEAL: &str = if cfg!(target_os = "macos") {
+        "the origin seal commits with synchronous=FULL and fullfsync=ON before peer Submit"
+    } else {
+        "the origin seal commits with synchronous=FULL before peer Submit"
+    };
     let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&mut *conn)
         .await?;
@@ -1166,7 +1171,7 @@ async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, 
     let row = sqlx::query("SELECT format,format_version,backend_host_id,zynk_instance_id FROM v4_store_identity WHERE singleton=1").fetch_one(&mut *conn).await?;
     let (migration_version,migration_checksum):(i64,String)=sqlx::query_as("SELECT version,lower(hex(checksum)) FROM _sqlx_migrations WHERE success=1 ORDER BY version DESC LIMIT 1").fetch_one(&mut *conn).await?;
     Ok(
-        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"migration_version":migration_version,"migration_checksum":migration_checksum,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; ordinary acknowledged commits may be lost on power loss; the origin seal commits with FULL before peer Submit"}),
+        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"migration_version":migration_version,"migration_checksum":migration_checksum,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":format!("consistent across process crashes; ordinary acknowledged commits may be lost on power loss; {ORIGIN_SEAL}")}),
     )
 }
 

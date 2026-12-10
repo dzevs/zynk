@@ -458,10 +458,24 @@ pub(super) async fn publish(
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *conn)
         .await?;
-    let result = publish_durable(conn, context, prepared, target, cancelled).await;
+    let result = async {
+        #[cfg(target_os = "macos")]
+        sqlx::query("PRAGMA fullfsync=ON")
+            .execute(&mut *conn)
+            .await?;
+        publish_durable(conn, context, prepared, target, cancelled).await
+    }
+    .await;
     let restored = sqlx::query("PRAGMA synchronous=NORMAL")
         .execute(&mut *conn)
         .await;
+    #[cfg(target_os = "macos")]
+    let restored = {
+        let fullfsync = sqlx::query("PRAGMA fullfsync=OFF")
+            .execute(&mut *conn)
+            .await;
+        restored.and(fullfsync)
+    };
     if restored.is_err() {
         let reason = DbError::new(
             "db_settings_mismatch",

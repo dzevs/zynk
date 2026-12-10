@@ -8,7 +8,9 @@ msg_8b9a8961ef4cf5d3 (exact 0011 and collision rule), and
 msg_2e21a93f90071fbd (native carrier stop gate), and
 msg_602c606d730c1227 (owned smoke disposition),
 msg_55c89bd961c7ab98 (link readback budget), and
-msg_47ec370031bcdf15 (M3 Gate-2 batch).
+msg_47ec370031bcdf15 (M3 Gate-2 batch),
+msg_930d527f42751144 (loaded preflight and readback), and
+msg_de9bd9b6aa1654d7 (Gate-2 addendum).
 
 ## Before Contact
 
@@ -29,11 +31,14 @@ not body text or a delivery-capable job. The new owner gets a single-use
 handle and completion reserve only after commit. Duplicate calls return
 the original result or the pending, unknown-effect observation. Publication
 deletes the phase and inserts the original-ID origin attempt and immutable
-message in the same transaction, before any Submit. That seal runs under
-`synchronous=FULL` on the writer connection so a power loss cannot restore
-the pre-contact intent after sending the copy. It restores NORMAL before
-handing off the sealed attempt; ordinary acknowledgements and the final
-result can still be lost on power loss. A failed write cannot
+message in the same transaction, before any Submit. On Linux the writer
+seals with `synchronous=FULL` to sync its WAL commit. On macOS it also
+sets `fullfsync=ON`, asking SQLite's Darwin VFS to flush the device
+cache. This barrier prevents recovery of a pre-contact intent after
+Submit, assuming the storage honors the sync. It restores NORMAL and,
+on macOS, `fullfsync=OFF` before handing off the sealed attempt. This is
+not a power-loss guarantee for ordinary acknowledgements or the final
+result. A failed write cannot
 leave a message, a dedup alias or a copy to send. The origin target is a
 checked descriptor, never a local ResolvedTarget. If abandoned, the reserved
 completion path records definite no input without dispatch. On restart the
@@ -66,17 +71,31 @@ daemon owns an empty dedicated Rex session, visible as
 IDs and paths, not the display label. The other side uses the existing
 checked pair, never an inverse registration. Stop only the recorded owned
 child, session and blocks, after closing app streams. Orphans may retain
-sockets/IDs; they are not live. The maintenance loop retries safe startup
-errors and, after an owned child exits, checks the exact last-observed
-session, blocks, orphan paths and owner before starting the same forward
-argv. An existing local outbound inode must match the path proved on a
-previous native Hello; it is never unlinked by zynk. The new child is
-pinned by PID/birth/UID. Both Rex generation and the new current owner
-are read back, and the application still needs a fresh Hello before live.
+sockets/IDs; they are not live. Safe startup and takeover failures retry
+after 1, 2, 4 and then at most 8 seconds; a live child resets the backoff.
+The ready probe retains its three-second cadence. Status shows away,
+orphaned (an exited local child, not proof of the remote orphan), or
+takeover-pending, the exact session when known, and the outbound path.
+Keep the session ID in guarded state during a refresh. Stop is checked
+before creating a session and again before launching either forward child.
+
+After an owned child exits, check the exact last-observed session, block
+IDs, orphan paths and previous owner before starting the same forward
+argv. An earlier checked Hello is required; a stale local outbound
+socket must match the inode pinned by that Hello. A changed inode
+refuses and is never unlinked by zynk. The new child is pinned by
+PID/birth/UID. Both Rex generation and a new current owner of the same
+blocks are checked, and a fresh Hello pins the new path before live.
 A reconnect by the same child after Rex restarts also requires fresh facts.
-Do not guess or retry a possibly leaked startup creation; report both the
-startup and cleanup failure at shutdown. Never adopt an unproven session,
-act on non-owned sessions or replay an old send.
+If a child dies before its first proved readback or Hello, or a replacement
+dies before its own Hello, do not adopt it again. Retire only the exact
+owned session with the cleanup checks below. Report any retained
+session, custody conflict or preserved path. Unconfirmed shutdown of a
+startup or takeover child preserves the session and is reported both in
+status and at shutdown. Do not infer a leaked creation from a deadline,
+capacity refusal or any other failure before the create subprocess
+starts; an unconfirmed creation after it starts is preserved and not
+retried. Never act on non-owned sessions or replay an old send.
 Cold creation refuses an occupied forward tuple even if it is orphaned.
 The holder also requires its local outbound path to be absent in the
 owned directory. Cleanup checks the registered host again and operates
@@ -92,7 +111,11 @@ link's adapter and pin-writer owner before joining the database writer.
 Carrier cleanup uses its own bound and gives no attempt more input time.
 
 Use `zynk.v4.peer` revision 1, scoped Hello then Resolve/Submit or Query,
-with the 1 MiB request/8 MiB reply bounds including the envelope. Admit an
+with the 1 MiB request/8 MiB reply bounds including the envelope. Preflight
+reserves 64 KiB for the unresolved destination descriptor, plus the
+encoded envelope including worst-case parent and trace. Thus the remote
+body allowance is below 960 KiB on the wire, and raw body size depends on
+JSON escaping and metadata. Oversize refuses before peer contact. Admit an
 application frame only after local forwarder custody and Rex tunnel-info
 validation. C4 proved both native directions, EOF/EPIPE across installed
 Rex restart, and exact orphan takeover. It did not transfer kernel proof
@@ -109,9 +132,14 @@ The holder additionally reads the peer Rex scope through the verified
 label; that readback alone grants neither native stream nor app authority.
 
 Each exchange performs a fresh first/last Status-bracketed readback.
-Only independent read-only operations inside the bracket run together,
-on at most eight of the sixteen Rex subprocess slots. Local Rex callers
-retain capacity even under overlapping link inspections. Startup brackets its cold
+On the holder, local server authentication overlaps the linked bracket.
+An exact registered label is required before linked reads start. The first
+linked Status runs alongside `hosts check`, then both finish before the
+version, inventory, and dependent owner/tunnel reads. The last Status
+runs alongside the final pair, registry and local Status rechecks only
+after those middle reads finish. The attached side keeps its local proof
+on the same server. Readbacks use at most eight of the sixteen Rex
+subprocess slots, leaving capacity for local callers. Startup brackets its cold
 inventory read. The holder lock protects the exact owned snapshot and
 its recheck, never a Rex subprocess. Readiness probes yield their reads
 to foreground exchanges before starting a new subprocess, not by killing
@@ -160,6 +188,20 @@ force-kind checks before paste, then the same pre-Enter and post-ACK checks.
 The origin budgets the encoded Submit before contacting the peer, then
 bounds the resolved destination descriptor and projected reply before
 sealing. It cannot submit without its durable reservation transition and copy.
+New sends and replies have three pre-Submit phases: own readback (4 s),
+Hello including the peer's ingress readback (4 s + 500 ms), and Resolve
+(4 s + 500 ms). The fixed margins cover transport on the two peer-dependent
+phases. Each deadline starts with its own phase and is clipped to the
+existing 35 s call deadline. Their aggregate ceiling is 13 s, not a
+budget for input. Readiness and query-only reconciliation keep their
+existing bounds. Failed preflight retains the existing typed code and
+does not Submit; the receiver's action waits and deadline clamps and the
+5 s P9 slot after the durable seal are unchanged.
+An origin's Submit also expires five seconds from receiving Resolved;
+seal or revalidation time cannot extend that earlier bound. If the
+destination's post-Resolve action timer expires, it refuses
+`deadline_exceeded` / `not_submitted` under the enclosing call deadline.
+An EOF or a lost outcome after possible admission is not such a refusal.
 Resolve and Submit consume the same authenticated, non-reconnecting
 exchange. The effect flag is set only at the bounded Submit write,
 after encoding, deadline and custody checks. A missing, malformed or

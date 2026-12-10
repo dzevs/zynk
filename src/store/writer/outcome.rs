@@ -228,8 +228,14 @@ impl FinalOutcome {
                     } else {
                         "reply_too_large"
                     };
-                    json!({"code":code,"message":"refusal detail exceeds its reply budget",
-                        "context":{"effect":"not_submitted","details_omitted":true}})
+                    let mut bounded = json!({"effect":"not_submitted","details_omitted":true});
+                    if matches!(
+                        context["peer_code"].as_str(),
+                        Some("backend_unavailable" | "backend_unsupported")
+                    ) {
+                        bounded["peer_code"] = context["peer_code"].clone();
+                    }
+                    json!({"code":code,"message":"refusal detail exceeds its reply budget","context":bounded})
                 } else {
                     full
                 };

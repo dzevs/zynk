@@ -63,6 +63,12 @@ containing `::`, even if links are disabled.
 queries are local. Use explicit `--retry-request` to reconcile by the
 original ID; it never repeats a send.
 
+Remote messages must fit the 1 MiB encoded peer frame. Before contacting
+Rex, zynk reserves 64 KiB for the resolved destination plus the JSON
+envelope, frame header and worst-case parent and trace fields. The
+resulting body allowance is below 960 KiB and can shrink with JSON
+escaping and sender metadata. An oversized send refuses before contact.
+
 Use [the rollback runbook](docs/ROLLBACK.md) to rehearse the isolated native
 services, absolute CLI selection and preservation of both stores before a
 real cohort switch. `zynk db status --json` diagnoses the configured v4

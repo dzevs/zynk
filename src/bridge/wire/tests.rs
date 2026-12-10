@@ -51,6 +51,37 @@ fn m3_g2_w1_foreign_cli_and_unknown_frame_kind_are_protocol_mismatches() {
 }
 
 #[test]
+fn m3_a3_foreign_and_unknown_responses_are_protocol_mismatches() {
+    use serde_json::json;
+    let cli = crate::core::protocol::Response::for_exchange(
+        "owned",
+        "/owned/api.sock",
+        json!({"result":"ok","command":"zynk status"}),
+    );
+    let foreign = serde_json::to_vec(&cli).unwrap();
+    let frame = |method| {
+        serde_json::to_vec(&json!({
+            "app":APP,"protocol":PROTOCOL,"revision":REVISION,
+            "data":{"method":method,"data":{}}
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        [foreign, frame("future_response"), frame("outcome")].map(|bytes| decode::<Response>(
+            &bytes,
+            REPLY_LIMIT
+        )
+        .unwrap_err()
+        .code),
+        [
+            "protocol_mismatch",
+            "protocol_mismatch",
+            "peer_record_invalid"
+        ]
+    );
+}
+
+#[test]
 fn m3_peer_wire_app_protocol_revision_take_precedence_over_payload() {
     for (key, value) in [
         ("app", serde_json::json!("rex")),

@@ -31,6 +31,7 @@ pub struct OriginExchange {
 pub struct ResolvedExchange {
     link: OriginExchange,
     destination: PeerDestination,
+    resolved_at: Instant,
 }
 
 pub struct ReceivedEffect {
@@ -43,6 +44,10 @@ pub struct ReceivedEffect {
 impl OriginExchange {
     pub fn peer(&self) -> &Scope {
         &self.peer
+    }
+
+    pub(crate) fn session(&self) -> &str {
+        &self.context.carrier.session
     }
 
     pub async fn open(
@@ -101,7 +106,9 @@ impl OriginExchange {
         let request = Request::Resolve { selector };
         Phase::Ready.advance(&request)?;
         self.socket.write_request(&request, deadline).await?;
-        let destination = match self.socket.read_response(deadline).await? {
+        let response = self.socket.read_response(deadline).await?;
+        let resolved_at = Instant::now();
+        let destination = match response {
             Response::Resolved { key, party }
                 if key.backend == "rex"
                     && key.backend_host_id == self.peer.host_id
@@ -127,6 +134,7 @@ impl OriginExchange {
         Ok(ResolvedExchange {
             link: self,
             destination,
+            resolved_at,
         })
     }
 
@@ -155,6 +163,7 @@ impl ResolvedExchange {
         effect: InputEffect,
         deadline: Instant,
     ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+        let deadline = deadline.min(self.resolved_at + TARGET_SLOT_LIMIT);
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .min(TARGET_SLOT_LIMIT);

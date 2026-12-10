@@ -124,6 +124,39 @@ async fn m3_g2_w4_w5_cli_literal_collision_precedes_qualified_refusal() {
 }
 
 #[tokio::test]
+async fn m3_a2_failed_literal_read_does_not_claim_a_recorded_id_never_submitted() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let first = value(&cli(&locations, &["send", "host/rex/b", "owned"]).await);
+            assert_eq!(first["delivery_status"], "submitted");
+            let id = first["request_id"].as_str().unwrap();
+            backend.fail_literal.store(true, Ordering::SeqCst);
+            let retry = value(
+                &cli(
+                    &locations,
+                    &["send", "invalid left::owned", "--request-id", id, "owned"],
+                )
+                .await,
+            );
+            let new = value(&cli(&locations, &["send", "invalid left::owned", "owned"]).await);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(backend.writes.lock().unwrap().len(), 1);
+            assert_eq!(retry["request_id"], id);
+            assert_eq!(retry["error"]["code"], "backend_unavailable");
+            assert_eq!(retry["error"]["context"]["effect"], "unknown");
+            assert_eq!(new["error"]["code"], "backend_unavailable");
+            assert_eq!(new["error"]["context"]["effect"], "not_submitted");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn m3_g2_e4b_oversize_submit_wrapper_refuses_before_link_lookup() {
     tokio::task::LocalSet::new()
         .run_until(async {

@@ -208,12 +208,58 @@ async fn m3_g2_s4_seal_transaction_uses_full_and_restores_normal() {
     let record = writer.seal_origin(prepared, target()).await.unwrap();
     assert!(record.peer.is_some());
     assert_eq!(writer.status().await.unwrap()["synchronous"], "NORMAL");
-    writer.fixture_sql("CREATE TEMP TRIGGER fail_durable_seal BEFORE INSERT ON v4_attempts WHEN NEW.role='origin' AND NEW.state='in_flight' BEGIN SELECT RAISE(ABORT,'seal fixture'); END").await.unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER fail_durable_seal BEFORE INSERT ON v4_attempts WHEN NEW.role='origin' AND NEW.state='in_flight' AND (SELECT synchronous FROM pragma_synchronous)=2 BEGIN SELECT RAISE(ABORT,'seal fixture'); END").await.unwrap();
     let failed = prepare(&writer, draft(&writer)).await;
-    assert!(writer.seal_origin(failed, target()).await.is_err());
+    let error = writer.seal_origin(failed, target()).await.unwrap_err();
+    assert!(error.message.contains("seal fixture"), "{}", error.message);
     assert_eq!(writer.status().await.unwrap()["synchronous"], "NORMAL");
     drop((record, writer));
     task.join().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn m3_a1_native_origin_seal_enables_fullfsync() {
+    let temp = TestTempDir::new();
+    let (writer, task) = Writer::start(
+        &temp.path().join("origin.db"),
+        scope("host"),
+        "scope".into(),
+    )
+    .await
+    .unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER require_fullfsync BEFORE INSERT ON v4_attempts WHEN NEW.role='origin' AND NEW.state='in_flight' AND (SELECT fullfsync FROM pragma_fullfsync)<>1 BEGIN SELECT RAISE(ABORT,'seal did not enable fullfsync'); END").await.unwrap();
+    let prepared = prepare(&writer, draft(&writer)).await;
+    let result = writer.seal_origin(prepared, target()).await;
+    let status = writer.status().await.unwrap();
+    drop(writer);
+    let record = result.unwrap();
+    assert!(record.peer.is_some());
+    assert_eq!(status["synchronous"], "NORMAL");
+    assert!(status["durability"]
+        .as_str()
+        .unwrap()
+        .contains("fullfsync=ON"));
+    drop(record);
+    task.join().await.unwrap();
+}
+
+#[test]
+fn m3_a3_oversize_outcome_retains_bounded_peer_code() {
+    let mut value = json!({});
+    super::super::FinalOutcome::engine_refused(SendError {
+        code: "backend_host_unreachable".into(),
+        message: "x".repeat(16 * 1024),
+        context: Some(json!({"peer_code":"backend_unavailable"})),
+    })
+    .render(&mut value);
+    assert_eq!(value["error"]["code"], "backend_host_unreachable");
+    assert_eq!(
+        value["error"]["context"],
+        json!({
+            "effect":"not_submitted", "details_omitted":true, "peer_code":"backend_unavailable"
+        })
+    );
 }
 
 #[tokio::test]
@@ -253,6 +299,34 @@ async fn m3_g2_s5_delivery_event_alone_records_destination_attestation() {
         row,
         (crate::adapters::InputProof::REX_SUBMISSION.into(), Some(1))
     );
+    let local = draft(&writer);
+    let Admission::New(mut admitted) = writer
+        .admit(Arc::new(BoundSend {
+            source: local.source,
+            target: fixture_target("b"),
+            input: local.input,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("new local attempt was not admitted")
+    };
+    let proof = crate::adapters::InputProof::fake();
+    let local = admitted
+        .take_completion()
+        .unwrap()
+        .enqueue(
+            admitted.attempt_id.clone(),
+            FinalOutcome::submitted(proof.clone(), now_rfc3339()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(local["proof"]["proof_source"], proof.operation());
+    assert!(local["proof"].get("destination_attested").is_none());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_events WHERE event_type='submitted' AND proof_source=? AND json_type(payload_json,'$.proof.destination_attested') IS NULL")
+        .bind(proof.operation()).fetch_one(&mut read).await.unwrap();
+    assert_eq!(count, 1);
     drop((record, writer));
     task.join().await.unwrap();
 }

@@ -1,0 +1,438 @@
+use super::*;
+use crate::{
+    adapters::rex::link::{fixture_pair, LinkReadback},
+    bridge::wire::{Hello, Request, Response, Role, Scope},
+    core::endpoint::EndpointKey,
+};
+
+const LOCAL: Duration = Duration::from_millis(120);
+const LINKED: Duration = Duration::from_millis(450);
+const CALL: Duration = Duration::from_secs(35);
+const PEER_WINDOW: Duration = Duration::from_millis(4500);
+
+#[derive(Clone)]
+struct Read {
+    linked: bool,
+    op: String,
+    started: Instant,
+    cost: Duration,
+}
+
+struct Topology {
+    root: TestTempDir,
+    paths: PairPaths,
+}
+
+impl Topology {
+    fn new() -> Self {
+        let root = TestTempDir::new();
+        let endpoint = |side, name| root.path().join(side).join(name);
+        let paths = PairPaths {
+            dial_listen: endpoint("holder", "peer-out.sock"),
+            dial_target: endpoint("attached", "peer-in.sock"),
+            reverse_listen: endpoint("attached", "peer-out.sock"),
+            reverse_target: endpoint("holder", "peer-in.sock"),
+        };
+        Self { root, paths }
+    }
+
+    fn adapter(
+        &self,
+        role: Role,
+        costs: (Duration, Duration),
+    ) -> (RexAdapter, Arc<Mutex<Vec<Read>>>) {
+        let paths = self.paths.clone();
+        let local = scope(role);
+        let remote = scope(other(role));
+        let socket = self.root.path().join("rex-server.sock");
+        let read_log = Arc::new(Mutex::new(Vec::new()));
+        let trace = read_log.clone();
+        let adapter = RexAdapter::fixture_timed_reads(Arc::new(move |args, body| {
+            let (routed, args) = if args.first() == Some(&"-S") {
+                assert_eq!(args[1], LABEL);
+                (true, &args[2..])
+            } else {
+                (false, args)
+            };
+            let linked = routed || args.starts_with(&["hosts", "check"]);
+            let cost = if linked { costs.1 } else { costs.0 };
+            let op = if args.starts_with(&["api", "call"]) {
+                args[2].to_owned()
+            } else {
+                args[..2].join(" ")
+            };
+            trace.lock().unwrap().push(Read {
+                linked,
+                op,
+                started: Instant::now(),
+                cost,
+            });
+            let at = if routed { &remote } else { &local };
+            let value = match args {
+                ["api", "call", "server.status", "-"] => json!({
+                    "host_id":at.host_id,"instance_id":at.rex_instance_id,"pid":std::process::id(),
+                    "session_count":1,"api_revision":31,"listeners":[{"endpoint":format!("unix://{}",socket.display()),
+                      "transport":"unix","admission":"peer_credentials","primary":true,"addresses":[socket]}]
+                }),
+                ["api", "call", "server.whoami", "-"] => json!({"principal":{
+                    "kind":"peer","transport":"unix","uid":unsafe {libc::geteuid()}
+                }}),
+                ["api", "call", "server.version", "-"] => json!({
+                    "rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
+                }),
+                ["hosts", "list", "--json"] => {
+                    json!({"warnings":[],"hosts":[{"host":{"label":LABEL},"held":false}]})
+                }
+                ["hosts", "check", LABEL, "--json"] => {
+                    json!({"hosts":[{"label":LABEL,"status":"reachable"}]})
+                }
+                ["forward", "ls", "-A", "--json"] => json!({"forwards":[
+                  {"session_id":SESSION,"block_id":DIAL,"direction":"local","state":"active","client":OWNER,
+                    "listen":paths.dial_listen,"connect":paths.dial_target},
+                  {"session_id":SESSION,"block_id":LISTEN,"direction":"remote","state":"active","client":OWNER,
+                    "listen":paths.reverse_listen,"connect":paths.reverse_target}
+                ]}),
+                ["api", "call", "session.list_blocks", "-"] => json!({"blocks":[
+                  {"block_id":DIAL,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":OWNER},
+                  {"block_id":LISTEN,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":OWNER}
+                ]}),
+                ["api", "call", "client.list", "-"] => {
+                    json!({"clients":[{"client_id":OWNER,"connection_state":"connected"}]})
+                }
+                ["api", "call", "com.superlogical.tunnel.info", "-"] => {
+                    let params: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+                    match params["block_id"].as_str().unwrap() {
+                        DIAL => {
+                            json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER})
+                        }
+                        LISTEN => {
+                            json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER})
+                        }
+                        id => panic!("unexpected fixture block {id}"),
+                    }
+                }
+                _ => panic!("unexpected Rex read {args:?}"),
+            };
+            (cost, value)
+        }));
+        (adapter, read_log)
+    }
+
+    async fn inspect(
+        &self,
+        rex: &RexAdapter,
+        role: Role,
+        deadline: Instant,
+    ) -> Result<LinkReadback, SendError> {
+        let side = match role {
+            Role::Holder => LinkSide::Holder {
+                label: LABEL,
+                owned_session: SESSION,
+            },
+            Role::Attached => LinkSide::Attached,
+        };
+        rex.inspect_link(side, &self.paths, deadline, None).await
+    }
+}
+
+fn scope(role: Role) -> Scope {
+    let name = match role {
+        Role::Holder => "holder",
+        Role::Attached => "attached",
+    };
+    Scope {
+        host_id: format!("fixture-{name}"),
+        rex_instance_id: format!("{name}-run"),
+        zynk_instance_id: format!("{name}-store"),
+    }
+}
+
+fn other(role: Role) -> Role {
+    match role {
+        Role::Holder => Role::Attached,
+        Role::Attached => Role::Holder,
+    }
+}
+
+fn context(facts: &LinkReadback, role: Role) -> Context {
+    let local = scope(role);
+    let peer = scope(other(role));
+    Context::checked(
+        facts,
+        &StoreIdentity {
+            backend_host_id: local.host_id,
+            zynk_instance_id: local.zynk_instance_id,
+        },
+        &peer.zynk_instance_id,
+    )
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d2_loaded_holder_readback_has_half_budget_and_brackets_the_middle() {
+    let topology = Topology::new();
+    let (rex, log) = topology.adapter(Role::Holder, (LOCAL, LINKED));
+    let started = Instant::now();
+    let deadline = RexAdapter::deadline();
+    topology
+        .inspect(&rex, Role::Holder, deadline)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("loaded holder readback: {} ms", elapsed.as_millis());
+    assert!(
+        elapsed <= (deadline - started) / 2,
+        "loaded readback {elapsed:?} exceeded half the budget"
+    );
+    let log = log.lock().unwrap();
+    let linked: Vec<_> = log.iter().filter(|row| row.linked).collect();
+    let status: Vec<_> = linked
+        .iter()
+        .copied()
+        .filter(|row| row.op == "server.status")
+        .collect();
+    assert_eq!(status.len(), 2);
+    assert_eq!(linked.len(), 10);
+    let final_forward = *linked
+        .iter()
+        .rev()
+        .find(|row| row.op == "forward ls")
+        .unwrap();
+    for middle in linked.iter().copied().filter(|row| {
+        row.op != "server.status" && row.op != "hosts check" && !std::ptr::eq(*row, final_forward)
+    }) {
+        assert!(
+            middle.started >= status[0].started + status[0].cost,
+            "{} started before initial Status finished",
+            middle.op
+        );
+        assert!(
+            middle.started + middle.cost <= status[1].started,
+            "{} not inside the Status bracket",
+            middle.op
+        );
+    }
+    let local_last = log
+        .iter()
+        .rfind(|row| !row.linked && row.op == "server.status")
+        .unwrap();
+    assert!(local_last.started + local_last.cost >= status[0].started);
+    assert!(local_last.started <= status[1].started + status[1].cost);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overrun {
+    None,
+    Inspect,
+    Hello,
+    Resolve,
+    Outer,
+}
+
+async fn exercise(origin: Role, fault: Overrun) {
+    let topology = Topology::new();
+    // Bound failures separately from the loaded composition, so a failure
+    // earlier in the exchange cannot satisfy a later phase's assertion.
+    let costs = match fault {
+        Overrun::None => (LOCAL, LINKED),
+        Overrun::Inspect => (Duration::from_secs(5), LINKED),
+        _ => (Duration::from_millis(5), Duration::from_millis(5)),
+    };
+    let (origin_rex, _) = topology.adapter(origin, costs);
+    let (peer_rex, _) = topology.adapter(other(origin), costs);
+    let carrier = crate::bridge::wire::CarrierIds {
+        session: SESSION.into(),
+        dial: DIAL.into(),
+        listen: LISTEN.into(),
+        owner: OWNER.into(),
+    };
+    let (_paths, sender, mut receiver) = fixture_pair(carrier.clone()).await;
+    let (dialed, arrival) = tokio::sync::oneshot::channel();
+    let hello_started = std::cell::Cell::new(None);
+    let resolve_started = std::cell::Cell::new(None);
+    let peer_checked = std::cell::Cell::new(false);
+    let submit_frames = std::cell::Cell::new(0);
+    let peer_scope = scope(other(origin));
+    let target = EndpointKey {
+        backend_host_id: peer_scope.host_id.clone(),
+        backend_instance_id: peer_scope.rex_instance_id.clone(),
+        backend: "rex".into(),
+        endpoint_id: DIAL.into(),
+        generation: "7:32".into(),
+    };
+    let started = Instant::now();
+    let call_deadline = started
+        + if fault == Overrun::Outer {
+            Duration::from_secs(2)
+        } else {
+            CALL
+        };
+    let ((result, end), ()) = tokio::join!(
+        async {
+            let result = preflight(
+                call_deadline,
+                target.address(),
+                async |deadline| {
+                    let facts = topology.inspect(&origin_rex, origin, deadline).await?;
+                    Ok(context(&facts, origin))
+                },
+                async |context: Context, deadline| {
+                    hello_started.set(Some(Instant::now()));
+                    let announcement = if origin == Role::Attached {
+                        let incoming = Hello {
+                            from: peer_scope.clone(),
+                            to: context.local.clone(),
+                            role: Role::Holder,
+                            carrier: carrier.clone(),
+                        };
+                        let checked = context.observe_hello(&sender, incoming)?;
+                        Some(context.announcement(&checked))
+                    } else {
+                        None
+                    };
+                    dialed.send(()).unwrap();
+                    OriginExchange::open(sender, context, announcement.as_ref(), deadline).await
+                },
+            )
+            .await
+            .map(|exchange| exchange.destination().key().clone());
+            let end = Instant::now();
+            (result, end)
+        },
+        async {
+            if arrival.await.is_err() {
+                return;
+            }
+            let facts = topology
+                .inspect(&peer_rex, other(origin), RexAdapter::deadline())
+                .await
+                .unwrap();
+            peer_checked.set(true);
+            let receiver_scope = context(&facts, other(origin));
+            let limit = Instant::now() + CALL;
+            let Ok(Request::Hello(hello)) = receiver.read_request(limit).await else {
+                return;
+            };
+            let checked = receiver_scope.observe_hello(&receiver, hello).unwrap();
+            if fault == Overrun::Hello || fault == Overrun::Outer {
+                sleep(PEER_WINDOW + Duration::from_millis(40)).await;
+            }
+            if receiver
+                .write_response(
+                    &Response::Hello(receiver_scope.hello_to(checked.peer().clone())),
+                    limit,
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(Request::Resolve { selector }) = receiver.read_request(limit).await else {
+                return;
+            };
+            assert_eq!(selector, target.address());
+            resolve_started.set(Some(Instant::now()));
+            let work = if fault == Overrun::Resolve {
+                PEER_WINDOW + Duration::from_millis(40)
+            } else if fault == Overrun::None {
+                Duration::from_millis(2150)
+            } else {
+                Duration::ZERO
+            };
+            sleep(work).await;
+            if receiver
+                .write_response(
+                    &Response::Resolved {
+                        key: target.clone(),
+                        party: Box::new(target.party(None)),
+                    },
+                    limit,
+                )
+                .await
+                .is_ok()
+                && matches!(
+                    receiver.read_request(limit).await,
+                    Ok(Request::Submit { .. })
+                )
+            {
+                submit_frames.set(1);
+            }
+        }
+    );
+    let elapsed = end - started;
+    assert_eq!(
+        submit_frames.get(),
+        0,
+        "preflight alone must never dispatch"
+    );
+    eprintln!(
+        "{origin:?} {fault:?}: total={} ms, hello_at={:?}, resolve_at={:?}",
+        elapsed.as_millis(),
+        hello_started.get().map(|at| at - started),
+        resolve_started.get().map(|at| at - started)
+    );
+    match fault {
+        Overrun::None => {
+            assert_eq!(result.unwrap(), target);
+            assert!(peer_checked.get());
+            assert!(
+                elapsed > Duration::from_secs(4) && elapsed < Duration::from_secs(6),
+                "unexpected composition {elapsed:?}"
+            );
+        }
+        Overrun::Inspect => {
+            assert_eq!(result.err().unwrap().code, "backend_unavailable");
+            assert_eq!(elapsed, Duration::from_secs(4));
+            assert!(hello_started.get().is_none() && !peer_checked.get());
+        }
+        Overrun::Hello | Overrun::Resolve | Overrun::Outer => {
+            assert_eq!(result.err().unwrap().code, "peer_zynk_unavailable");
+            let phase_start = if fault == Overrun::Resolve {
+                resolve_started.get().unwrap()
+            } else {
+                hello_started.get().unwrap()
+            };
+            let until = if fault == Overrun::Outer {
+                call_deadline
+            } else {
+                phase_start + PEER_WINDOW
+            };
+            assert!(
+                end >= until && end <= until + Duration::from_millis(1),
+                "{fault:?} used {:?}, expected {:?}",
+                end - phase_start,
+                until - phase_start
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_loaded_full_preflight_composes_holder_to_attached() {
+    exercise(Role::Holder, Overrun::None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_loaded_full_preflight_composes_attached_to_holder() {
+    exercise(Role::Attached, Overrun::None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_inspection_overrun_contacts_no_peer() {
+    exercise(Role::Attached, Overrun::Inspect).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_hello_overrun_is_bounded_before_resolve() {
+    exercise(Role::Holder, Overrun::Hello).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_resolve_overrun_is_bounded_before_submit() {
+    exercise(Role::Attached, Overrun::Resolve).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_d3_outer_deadline_caps_a_peer_phase() {
+    exercise(Role::Holder, Overrun::Outer).await;
+}

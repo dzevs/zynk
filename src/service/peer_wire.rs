@@ -95,7 +95,7 @@ impl<A: LocalBackend> Engine<A> {
                 )
                 .await?;
             let action = socket
-                .read_request(deadline.min(anchor + crate::core::TARGET_SLOT_LIMIT))
+                .read_resolved_action(deadline.min(anchor + crate::core::TARGET_SLOT_LIMIT))
                 .await?;
             phase.advance(&action)?;
             (anchor, Some(target), action)

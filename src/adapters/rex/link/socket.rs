@@ -203,18 +203,19 @@ impl CarrierSocket {
         &mut self,
         limit: usize,
         deadline: Instant,
+        expired: fn() -> SendError,
     ) -> Result<T, SendError> {
         if !self.peer.current() {
             return Err(stale_forwarder());
         }
         if Instant::now() >= deadline {
-            return Err(unavailable());
+            return Err(expired());
         }
         let read = timeout_at(deadline, read_frame_async(&mut self.stream, limit)).await;
         if !self.peer.current() {
             return Err(stale_forwarder());
         }
-        let read = read.map_err(|_| unavailable())?;
+        let read = read.map_err(|_| expired())?;
         wire::decode(&read.map_err(read_failure)?, limit)
     }
 
@@ -237,11 +238,23 @@ impl CarrierSocket {
     }
 
     pub async fn read_response(&mut self, deadline: Instant) -> Result<Response, SendError> {
-        self.receive(REPLY_LIMIT, deadline).await
+        self.receive(REPLY_LIMIT, deadline, unavailable).await
     }
 
     pub async fn read_request(&mut self, deadline: Instant) -> Result<Request, SendError> {
-        self.receive(REQUEST_LIMIT, deadline).await
+        self.receive(REQUEST_LIMIT, deadline, unavailable).await
+    }
+
+    pub(crate) async fn read_resolved_action(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Request, SendError> {
+        self.receive(REQUEST_LIMIT, deadline, || SendError {
+            code: "deadline_exceeded".into(),
+            message: "destination slot expired waiting for Submit; no input was attempted".into(),
+            context: None,
+        })
+        .await
     }
 
     pub async fn write_response(

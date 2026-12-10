@@ -107,10 +107,10 @@ fn m3_g2_e2_resolved_peer_party_obeys_bounds_and_session_types() {
         .all(|party| PeerDestination::checked(copy.target.clone(), party).is_err()));
 }
 
-async fn run(lose_reply: bool) {
+async fn run(lose_reply: bool, expire_resolved: bool) {
     let (context, remote, copy) = exchange();
     let (_dir, dial, mut peer) = fixture_pair(context.carrier.clone()).await;
-    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT * 3;
     let sent = copy.clone();
     let effect = InputEffect::default();
     let (result, ()) = tokio::join!(
@@ -124,6 +124,9 @@ async fn run(lose_reply: bool) {
                 .unwrap();
             assert_eq!(resolved.destination().key(), &sent.target);
             assert!(!effect.has_written());
+            if expire_resolved {
+                tokio::time::sleep(TARGET_SLOT_LIMIT + std::time::Duration::from_millis(1)).await;
+            }
             resolved.submit(sent, effect.clone(), deadline).await
         },
         async {
@@ -155,11 +158,19 @@ async fn run(lose_reply: bool) {
             )
             .await
             .unwrap();
+            let request = peer.read_request(deadline).await;
+            if expire_resolved {
+                assert!(
+                    request.is_err(),
+                    "expired Resolve sent a new request: {request:?}"
+                );
+                return;
+            }
             let Request::Submit {
                 remaining_ms,
                 fingerprint,
                 copy: frame,
-            } = peer.read_request(deadline).await.unwrap()
+            } = request.unwrap()
             else {
                 panic!("expected a single submit on the resolved stream")
             };
@@ -187,6 +198,13 @@ async fn run(lose_reply: bool) {
             drop(peer);
         },
     );
+    if expire_resolved {
+        assert!(!effect.has_written());
+        assert!(
+            matches!(result, Err(PeerFailure::BeforeDispatch(err)) if err.code == "deadline_exceeded")
+        );
+        return;
+    }
     assert!(effect.has_written());
     if lose_reply {
         assert!(matches!(result, Err(PeerFailure::Unknown)));
@@ -199,10 +217,15 @@ async fn run(lose_reply: bool) {
 
 #[tokio::test]
 async fn m3_origin_wire_uses_the_checked_resolve_stream_and_accepts_only_a_bound_receipt() {
-    run(false).await;
+    run(false, false).await;
 }
 
 #[tokio::test]
 async fn m3_origin_wire_missing_reply_after_submit_is_unknown() {
-    run(true).await;
+    run(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_a4_expired_resolve_refuses_without_writing_submit() {
+    run(false, true).await;
 }

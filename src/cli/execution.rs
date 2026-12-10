@@ -374,7 +374,13 @@ fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations
                     };
                     format!("{} ({basis})", safe(&link["peer"]["host_id"]))
                 } else {
-                    format!("unavailable [{}]", safe(&link["code"]))
+                    format!(
+                        "{} [{}]: {} (outbound: {})",
+                        safe(&link["state"]).replace('_', "-"),
+                        safe(&link["code"]),
+                        safe(&link["message"]),
+                        safe(&link["outbound_path"])
+                    )
                 };
                 format!("Rex link ({}): {scope}\n", safe(&link["role"]))
             })

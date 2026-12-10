@@ -43,6 +43,10 @@ use tokio::{
 };
 
 const READ_LIMIT: Duration = Duration::from_secs(4);
+
+#[cfg(test)]
+pub(crate) type TimedRexRead =
+    Arc<dyn Fn(&[&str], Option<&[u8]>) -> (Duration, serde_json::Value) + Send + Sync>;
 const EVENT_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone)]
@@ -106,6 +110,13 @@ impl RexAdapter {
     pub(crate) fn fixture_cli(path: std::path::PathBuf) -> Self {
         let mut adapter = Self::new();
         adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(path))));
+        adapter
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_timed_reads(read: TimedRexRead) -> Self {
+        let mut adapter = Self::new();
+        adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_timed_reads(read))));
         adapter
     }
 

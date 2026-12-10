@@ -18,6 +18,7 @@ use crate::{
 };
 use tokio::{
     process::Child,
+    sync::watch,
     time::{timeout_at, Instant},
 };
 
@@ -37,7 +38,7 @@ pub struct HeldForward {
     native: Snapshot,
     observed: Option<CarrierIds>,
     outbound: Option<CheckedPath>,
-    new_owner_required: bool,
+    takeover_from: Option<String>,
 }
 
 /// Only immutable scope needed for a fresh inspection outside the holder lock.
@@ -74,6 +75,7 @@ impl RexAdapter {
         config: &RexLinkConfig,
         store: &StoreIdentity,
         deadline: Instant,
+        stop: &watch::Receiver<bool>,
     ) -> Result<HeldForward, SendError> {
         config.validate().map_err(|error| SendError {
             code: error.code.into(),
@@ -86,15 +88,18 @@ impl RexAdapter {
             .filter(|_| config.role == RexLinkRole::Holder)
             .ok_or_else(|| uncertain("an attached daemon cannot create a Rex carrier"))?;
         let cli = self.cli(deadline).await?.for_link(None);
-        let local = self.observe_server_with(&cli, deadline).await?;
+        let paths = PairPaths::from(config);
+        let (local, registered) = tokio::join!(
+            self.observe_server_with(&cli, deadline),
+            check_registered_scope(&cli, label, Some(&paths), deadline),
+        );
+        let local = local?;
         if local.record.epoch.host_id != store.backend_host_id
             || !crate::core::config::valid_instance(&store.zynk_instance_id)
         {
             return Err(uncertain("the configured holder does not match this store"));
         }
-        let paths = PairPaths::from(config);
-        let (registered, remote) =
-            check_registered_scope(&cli, label, Some(&paths), deadline).await?;
+        let (registered, remote) = registered?;
         if remote.host_id == local.record.epoch.host_id {
             return Err(uncertain("the holder cannot forward to its own Rex host"));
         }
@@ -107,16 +112,8 @@ impl RexAdapter {
             label.chars().take(40).collect::<String>(),
             new_prefixed_id("owned"),
         );
-        let created = cli
-            .create_link_session(&registered, &display, deadline)
-            .await
-            .map_err(|error| {
-                unconfirmed_session(
-                    route_read_error(error),
-                    &display,
-                    "creation was not confirmed",
-                )
-            })?;
+        require_launch(stop)?;
+        let created = create_owned_session(&cli, &registered, &display, deadline).await?;
         let session = created["session_id"]
             .as_str()
             .filter(|id| rex_id(id, "session:"))
@@ -134,11 +131,20 @@ impl RexAdapter {
                 )
             })?
             .to_owned();
-        let child_and_pin =
-            spawn_pinned(&cli, &registered, &session, &paths, local.native.uid).await;
+        let child_and_pin = match require_launch(stop) {
+            Ok(()) => spawn_pinned(&cli, &registered, &session, &paths, local.native.uid).await,
+            Err(error) => Err(error),
+        };
         let (child, native) = match child_and_pin {
             Ok(owned) => owned,
             Err(error) => {
+                if possible_child(&error) {
+                    return Err(unconfirmed_session(
+                        error,
+                        &session,
+                        "child shutdown was not confirmed; session preserved",
+                    ));
+                }
                 if let Err(cleanup) = cleanup_session(
                     &cli,
                     &registered,
@@ -155,17 +161,6 @@ impl RexAdapter {
                         &format!("cleanup failed: {}", cleanup.message),
                     ));
                 }
-                if error
-                    .context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx["possible_owned_child"] == true)
-                {
-                    return Err(unconfirmed_session(
-                        error,
-                        &session,
-                        "child shutdown was not confirmed",
-                    ));
-                }
                 return Err(error);
             }
         };
@@ -178,8 +173,36 @@ impl RexAdapter {
             native,
             observed: None,
             outbound: None,
-            new_owner_required: false,
+            takeover_from: None,
         })
+    }
+}
+
+async fn create_owned_session(
+    cli: &Cli,
+    label: &RegisteredLabel,
+    display: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, SendError> {
+    cli.create_link_session(label, display, deadline)
+        .await
+        .map_err(|failure| {
+            let error = route_read_error(failure.error);
+            if failure.started {
+                unconfirmed_session(error, display, "creation was not confirmed")
+            } else {
+                error
+            }
+        })
+}
+
+fn require_launch(stop: &watch::Receiver<bool>) -> Result<(), SendError> {
+    if *stop.borrow() {
+        Err(uncertain(
+            "daemon is stopping; no new Rex child was launched",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -190,14 +213,12 @@ async fn check_registered_scope(
     deadline: Instant,
 ) -> Result<(RegisteredLabel, ServerStamp), SendError> {
     let registered = cli.registry(deadline).await?.exact(label)?;
-    cli.check_label(&registered, deadline)
-        .await
-        .map_err(route_read_error)?
-        .require(&registered)?;
-    let first: ServerStamp = cli
-        .read_link(Some(&registered), LinkRead::Status, deadline)
-        .await
-        .map_err(route_read_error)?;
+    let (reachable, first) = tokio::join!(
+        cli.check_label(&registered, deadline),
+        cli.read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline),
+    );
+    reachable.map_err(route_read_error)?.require(&registered)?;
+    let first = first.map_err(route_read_error)?;
     let (version, cold) = tokio::join!(
         cli.read_link(Some(&registered), LinkRead::Version, deadline),
         async {
@@ -232,8 +253,18 @@ async fn check_registered_scope(
 
 fn unconfirmed_session(mut cause: SendError, session: &str, cleanup: &str) -> SendError {
     cause.message = format!("{}; owned Rex session {session}: {cleanup}", cause.message);
-    cause.context = Some(serde_json::json!({"possible_owned_session": session, "cleanup":cleanup}));
+    let child = possible_child(&cause);
+    cause.context = Some(serde_json::json!({
+        "possible_owned_session":session, "possible_owned_child":child, "cleanup":cleanup
+    }));
     cause
+}
+
+fn possible_child(error: &SendError) -> bool {
+    error
+        .context
+        .as_ref()
+        .is_some_and(|ctx| ctx["possible_owned_child"] == true)
 }
 
 async fn spawn_pinned(
@@ -243,6 +274,12 @@ async fn spawn_pinned(
     paths: &PairPaths,
     uid: u32,
 ) -> Result<(Child, Snapshot), SendError> {
+    #[cfg(test)]
+    if cli.fixture_unconfirmed_kill() {
+        let mut error = uncertain("could not prove the owned Rex forward child at launch");
+        error.context = Some(serde_json::json!({"possible_owned_child":true}));
+        return Err(error);
+    }
     let mut child = cli
         .spawn_link(label, session, paths)
         .map_err(route_read_error)?;
@@ -286,19 +323,58 @@ impl HeldForward {
         self.child.try_wait().is_ok_and(|status| status.is_some())
     }
 
+    pub(crate) fn takeover_pending(&self) -> bool {
+        self.takeover_from.is_some()
+    }
+
+    pub(crate) fn retirement_conflict(&self) -> Option<SendError> {
+        let message = if self.takeover_pending() {
+            "replacement exited before checked Hello; its owner transition is not proved"
+        } else if self.observed.is_none() {
+            "owned Rex child exited before first proved readback"
+        } else if self.outbound.is_none() {
+            "owned Rex child exited before first checked Hello; outbound inode is unproved"
+        } else {
+            return None;
+        };
+        let mut error = uncertain(message);
+        error.context = Some(serde_json::json!({
+            "session_id":self.session, "outbound_path":self.paths.dial_listen
+        }));
+        Some(error)
+    }
+
+    pub(crate) fn unconfirmed_takeover(&self, error: &SendError) -> Option<SendError> {
+        possible_child(error).then(|| {
+            unconfirmed_session(
+                error.clone(),
+                &self.session,
+                "takeover child shutdown was not confirmed; session preserved",
+            )
+        })
+    }
+
     pub(crate) async fn take_over(
         &mut self,
         rex: &RexAdapter,
         store: &StoreIdentity,
         deadline: Instant,
+        stop: &watch::Receiver<bool>,
     ) -> Result<(), SendError> {
+        if let Some(conflict) = self.retirement_conflict() {
+            return Err(conflict);
+        }
         let previous = self
             .observed
             .as_ref()
             .ok_or_else(|| uncertain("no proved owned pair remains for Rex takeover"))?;
         let cli = rex.cli(deadline).await?.for_link(None);
-        let local = rex.observe_server_with(&cli, deadline).await?;
-        let (label, before) = check_registered_scope(&cli, &self.label, None, deadline).await?;
+        let (local, registered) = tokio::join!(
+            rex.observe_server_with(&cli, deadline),
+            check_registered_scope(&cli, &self.label, None, deadline),
+        );
+        let local = local?;
+        let (label, before) = registered?;
         if local.record.epoch.host_id != store.backend_host_id || before.host_id != self.peer_host {
             return Err(uncertain("Rex takeover changed the bound host"));
         }
@@ -360,21 +436,22 @@ impl HeldForward {
                 "the saved Rex orphan has an unproved block or current owner",
             ));
         }
-        let repeated: Inventory = cli
-            .read_link(Some(&label), LinkRead::Forwards, deadline)
-            .await
-            .map_err(route_read_error)?;
-        repeated.require_orphan(&self.paths, previous)?;
-        let last = cli
-            .read_link(Some(&label), LinkRead::Status, deadline)
-            .await
-            .map_err(route_read_error)?;
-        cli.registry(deadline).await?.exact(label.as_str())?;
-        if before != last
-            || !local
-                .record
-                .epoch
-                .matches(&cli.read(super::super::Read::Status, deadline).await?)
+        let (repeated, last, registry, local_last) = tokio::join!(
+            cli.read_link::<Inventory>(Some(&label), LinkRead::Forwards, deadline),
+            cli.read_link::<ServerStamp>(Some(&label), LinkRead::Status, deadline),
+            cli.registry(deadline),
+            cli.read(super::super::Read::Status, deadline),
+        );
+        repeated
+            .map_err(route_read_error)?
+            .require_orphan(&self.paths, previous)?;
+        registry?.exact(label.as_str())?;
+        let local_last = local_last?;
+        let old_owner = previous.owner.clone();
+        if before != last.map_err(route_read_error)?
+            || !local.record.epoch.matches(&local_last)
+            || local_last["pid"].as_u64() != Some(u64::from(local.record.pid))
+            || native::snapshot(local.record.pid) != Some(local.native)
             || !self.exited()
         {
             return Err(uncertain(
@@ -393,11 +470,13 @@ impl HeldForward {
             ));
         }
         let old_pid = self.native.principal.pid;
+        require_launch(stop)?;
         let (child, native) =
             spawn_pinned(&cli, &label, &self.session, &self.paths, local.native.uid).await?;
         self.child = child;
         self.native = native;
-        self.new_owner_required = true;
+        self.takeover_from = Some(old_owner);
+        self.outbound = None;
         tracing::debug!(target:"zynk::rex_link", old_pid, pid = native.principal.pid,
             birth = native.principal.start_time, uid = native.uid, session = %self.session, "Rex holder pinned takeover child");
         Ok(())
@@ -413,15 +492,28 @@ impl HeldForward {
         }
         let custody = self.custody(facts)?;
         self.observed = Some(facts.carrier().clone());
-        self.new_owner_required = false;
         Ok(custody)
     }
 
-    pub(crate) fn remember_outbound(&mut self, custody: &CarrierIdentity, path_pin: CheckedPath) {
+    pub(crate) fn remember_outbound(
+        &mut self,
+        custody: &CarrierIdentity,
+        path_pin: CheckedPath,
+    ) -> Result<(), SendError> {
         let (native, ids) = custody.scope();
-        if native == self.native && self.observed.as_ref() == Some(ids) {
-            self.outbound = Some(path_pin);
+        if native != self.native
+            || self.observed.as_ref() != Some(ids)
+            || path_pin
+                .verify(&self.paths.dial_listen, self.native.uid)
+                .is_err()
+        {
+            return Err(uncertain(
+                "Rex holder or outbound path changed before recording Hello",
+            ));
         }
+        self.outbound = Some(path_pin);
+        self.takeover_from = None;
+        Ok(())
     }
 
     pub fn custody(&self, facts: &LinkReadback) -> Result<CarrierIdentity, SendError> {
@@ -434,14 +526,19 @@ impl HeldForward {
         if session != &self.session
             || facts.paths != self.paths
             || facts.independently_observed_peer().map(|(host, _)| host) != Some(&self.peer_host)
-            || self.observed.as_ref().is_some_and(|ids| {
-                &ids.dial != dial
-                    || &ids.listen != listen
-                    || self.new_owner_required && ids.owner == facts.ids.owner
-            })
             || native::snapshot(self.native.principal.pid) != Some(self.native)
         {
             return Err(uncertain("Rex carrier no longer belongs to this holder"));
+        }
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|ids| &ids.dial != dial || &ids.listen != listen)
+        {
+            return Err(uncertain("Rex takeover landed on different block IDs"));
+        }
+        if self.takeover_from.as_ref() == Some(&facts.ids.owner) {
+            return Err(uncertain("Rex takeover did not acquire a new Rex owner"));
         }
         Ok(CarrierIdentity::new(
             self.native,
@@ -479,6 +576,8 @@ impl HeldForward {
         if stopped.is_ok() && cleanup.is_ok() && !path_left {
             return Ok(());
         }
+        let child_stopped = stopped.is_ok();
+        let session_removed = cleanup.is_ok();
         let mut reasons = [stopped.err(), cleanup.err()]
             .into_iter()
             .flatten()
@@ -488,7 +587,16 @@ impl HeldForward {
             reasons.push("local outbound endpoint not confirmed absent; path preserved".into());
         }
         let mut error = uncertain("owned Rex session cleanup was not fully confirmed");
-        error.message = format!("owned Rex session {}: {}", self.session, reasons.join("; "));
+        error.message = format!(
+            "owned Rex session {}, path {}: {}",
+            self.session,
+            self.paths.dial_listen.display(),
+            reasons.join("; ")
+        );
+        error.context = Some(serde_json::json!({
+            "session_id":self.session, "outbound_path":self.paths.dial_listen,
+            "child_stopped":child_stopped,"session_removed":session_removed,"path_preserved":path_left
+        }));
         Err(error)
     }
 

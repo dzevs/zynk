@@ -294,80 +294,44 @@ impl RexAdapter {
         probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<LinkReadback, SendError> {
         let cli = self.cli(deadline).await?.for_link(probe);
-        let local = self.observe_server_with(&cli, deadline).await?;
-        let (label, owned_session) = match side {
-            LinkSide::Holder {
-                label,
-                owned_session,
-            } => {
-                let registered = cli.registry(deadline).await?.exact(label)?;
-                cli.check_label(&registered, deadline)
-                    .await
-                    .map_err(route_read_error)?
-                    .require(&registered)?;
-                (Some(registered), Some(owned_session))
-            }
-            LinkSide::Attached => (None, None),
+        let local = self.observe_server_with(&cli, deadline);
+        let pair = inspect_pair_middle(&cli, side, paths, deadline);
+        let (local, middle) = if matches!(side, LinkSide::Holder { .. }) {
+            // The pinned local server and the registered peer are independent.
+            // Let any issued read finish even if the other bracket fails.
+            let (local, middle) = tokio::join!(local, pair);
+            (local?, middle?)
+        } else {
+            (local.await?, pair.await?)
         };
-        let label = label.as_ref();
+        let label = middle.label.as_ref();
         let read_error = |error| scoped_read_error(label.is_some(), error);
-        let before: ServerStamp = cli
-            .read_link(label, LinkRead::Status, deadline)
-            .await
-            .map_err(read_error)?;
-        // Independent reads stay between the first Status and the final
-        // pair/Status check. Interpret the version before using the inventory.
-        let (version, inventory) = tokio::join!(
-            cli.read_link(label, LinkRead::Version, deadline),
+        // Once the middle reads finish, pair, generation and registry are
+        // independent final observations. None can authorize a carrier alone.
+        let (repeated, after, local_last, registered) = tokio::join!(
             cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
+            cli.read_link::<ServerStamp>(label, LinkRead::Status, deadline),
+            cli.read(super::Read::Status, deadline),
+            async {
+                if let Some(label) = label {
+                    cli.registry(deadline).await?.exact(label.as_str())?;
+                }
+                Ok::<_, SendError>(())
+            },
         );
-        pin_server_version(&version.map_err(read_error)?).map_err(read_error)?;
-        if !wire::id(&before.host_id)
-            || !wire::id(&before.instance_id)
-            || before.pid == 0
-            || before.api_revision != wire::API
-        {
-            return Err(read_error(wire::unsupported()));
-        }
-        let inventory = inventory.map_err(read_error)?;
-        if owned_session.is_none() && !inventory.forwards.iter().any(|row| row.touches(paths)) {
-            return Err(SendError {
-                code: "backend_host_unregistered".into(),
-                message: "the checked local Rex inventory has no carrier for this configured pair"
-                    .into(),
-                context: None,
-            });
-        }
-        let pair = inventory.select(paths, owned_session)?;
-        let ids = pair.ids();
-        let (blocks, clients, dial, listen) = tokio::join!(
-            cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
-            cli.read_link(label, LinkRead::Clients, deadline),
-            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
-            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
-        );
-        let ids = pair.confirm(
-            &blocks.map_err(read_error)?,
-            &clients.map_err(read_error)?,
-            &dial.map_err(read_error)?,
-            &listen.map_err(read_error)?,
-        )?;
-        let repeated: Inventory = cli
-            .read_link(label, LinkRead::Forwards, deadline)
-            .await
-            .map_err(read_error)?;
-        let after = cli
-            .read_link(label, LinkRead::Status, deadline)
-            .await
-            .map_err(read_error)?;
+        let owned_session = match side {
+            LinkSide::Holder { owned_session, .. } => Some(owned_session),
+            LinkSide::Attached => None,
+        };
+        let before = middle.before;
         let ids = confirm_unchanged(
             &before,
-            &after,
-            ids,
-            &repeated.select(paths, owned_session)?,
+            &after.map_err(read_error)?,
+            middle.ids,
+            &repeated.map_err(read_error)?.select(paths, owned_session)?,
         )?;
-        if let Some(label) = label {
-            cli.registry(deadline).await?.exact(label.as_str())?;
+        registered?;
+        if label.is_some() {
             if before.host_id == local.record.epoch.host_id {
                 return Err(uncertain(
                     "the registered Rex peer points back to this host",
@@ -379,7 +343,7 @@ impl RexAdapter {
         {
             return Err(uncertain("the local tunnel server changed during readback"));
         }
-        let local_last = cli.read(super::Read::Status, deadline).await?;
+        let local_last = local_last?;
         if !local.record.epoch.matches(&local_last)
             || local_last["pid"].as_u64() != Some(u64::from(local.record.pid))
             || native::snapshot(local.record.pid) != Some(local.native)
@@ -396,6 +360,88 @@ impl RexAdapter {
             paths: paths.clone(),
         })
     }
+}
+
+struct InspectedPair {
+    label: Option<RegisteredLabel>,
+    before: ServerStamp,
+    ids: CarrierIds,
+}
+
+async fn inspect_pair_middle(
+    cli: &super::cli::Cli,
+    side: LinkSide<'_>,
+    paths: &PairPaths,
+    deadline: Instant,
+) -> Result<InspectedPair, SendError> {
+    let (registered, owned_session) = match side {
+        LinkSide::Holder {
+            label,
+            owned_session,
+        } => (
+            Some(cli.registry(deadline).await?.exact(label)?),
+            Some(owned_session),
+        ),
+        LinkSide::Attached => (None, None),
+    };
+    let label = registered.as_ref();
+    let read_error = |error| scoped_read_error(label.is_some(), error);
+    let (first_status, reachable) = tokio::join!(
+        cli.read_link::<ServerStamp>(label, LinkRead::Status, deadline),
+        async {
+            if let Some(label) = label {
+                cli.check_label(label, deadline)
+                    .await
+                    .map_err(route_read_error)?
+                    .require(label)?;
+            }
+            Ok::<_, SendError>(())
+        },
+    );
+    reachable?;
+    let before = first_status.map_err(read_error)?;
+    // Independent reads stay between the first Status and the final
+    // pair/Status check. Interpret the version before using the inventory.
+    let (version, inventory) = tokio::join!(
+        cli.read_link(label, LinkRead::Version, deadline),
+        cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
+    );
+    pin_server_version(&version.map_err(read_error)?).map_err(read_error)?;
+    if !wire::id(&before.host_id)
+        || !wire::id(&before.instance_id)
+        || before.pid == 0
+        || before.api_revision != wire::API
+    {
+        return Err(read_error(wire::unsupported()));
+    }
+    let inventory = inventory.map_err(read_error)?;
+    if owned_session.is_none() && !inventory.forwards.iter().any(|row| row.touches(paths)) {
+        return Err(SendError {
+            code: "backend_host_unregistered".into(),
+            message: "the checked local Rex inventory has no carrier for this configured pair"
+                .into(),
+            context: None,
+        });
+    }
+    let pair = inventory.select(paths, owned_session)?;
+    let ids = pair.ids();
+    let (blocks, clients, dial, listen) = tokio::join!(
+        cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
+        cli.read_link(label, LinkRead::Clients, deadline),
+        cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
+        cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
+    );
+    let ids = pair.confirm(
+        &blocks.map_err(read_error)?,
+        &clients.map_err(read_error)?,
+        &dial.map_err(read_error)?,
+        &listen.map_err(read_error)?,
+    )?;
+    Ok(InspectedPair {
+        label: registered,
+        before,
+        ids,
+    })
 }
 
 impl Inventory {
