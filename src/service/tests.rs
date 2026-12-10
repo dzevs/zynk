@@ -685,11 +685,11 @@ async fn g2_delta_n2_committed_force_audit_survives_deadline_before_ack() {
         .unwrap();
     tokio::time::pause();
     tokio::time::advance(TARGET_SLOT_LIMIT).await;
+    tokio::time::resume();
     let expired = tokio::time::timeout(std::time::Duration::from_secs(1), job)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::resume();
     release.send(()).unwrap();
 
     assert!(adapter.writes.lock().unwrap().is_empty());
