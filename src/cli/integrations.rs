@@ -284,11 +284,13 @@ impl<'a> Assets<'a> {
             } else {
                 row["skill_fix"] = format!("{} skill install {}", self.binary, agent.name()).into();
             }
+            report_stash(&mut row, "skill", &path);
             if !skill_only {
                 if matches!(agent, Agent::Codex) {
                     let (hook, movable) = self.hook_state().unwrap_or(("modified", false));
                     row["hook"] = hook.into();
                     row["hook_path"] = json!(self.hooks());
+                    report_stash(&mut row, "hook", &self.hooks());
                     row["trust"] = "unknown".into();
                     row["trust_fix"] = TRUST_FIX.into();
                     if hook == "modified" || (hook == "stale" && !movable) {
@@ -411,11 +413,7 @@ impl<'a> Assets<'a> {
             if let Some(backup) = &backup {
                 DbError::new(
                     error.code,
-                    format!(
-                        "hook was not changed; backup kept at {}: {}",
-                        backup.display(),
-                        error.message
-                    ),
+                    format!("{}; backup kept at {}", error.message, backup.display()),
                 )
             } else {
                 error
@@ -428,6 +426,14 @@ impl<'a> Assets<'a> {
             "after_sha256": hash(&next),
             "json_format": "normalized",
         })))
+    }
+}
+
+fn report_stash(row: &mut Value, kind: &str, path: &std::path::Path) {
+    match files::leftover_stash(path) {
+        Ok(Some(stash)) => row[format!("{kind}_stash")] = json!(stash),
+        Ok(None) => {}
+        Err(error) => row[format!("{kind}_stash_error")] = error.message.into(),
     }
 }
 
@@ -542,6 +548,149 @@ pub(super) fn human_status(rows: &Value) -> String {
                 output.push_str(&format!("  {}\n", string(key)));
             }
         }
+        for kind in ["skill", "hook"] {
+            if let Some(path) = row[format!("{kind}_stash")].as_str() {
+                output.push_str(&format!(
+                    "  {kind} staging directory present at {}; inspect it before cleaning up\n",
+                    escape_metadata(path)
+                ));
+            } else if let Some(message) = row[format!("{kind}_stash_error")].as_str() {
+                output.push_str(&format!(
+                    "  {kind} staging check: {}\n",
+                    escape_metadata(message)
+                ));
+            }
+        }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTempDir;
+    use files::tests::{inject_write_race, WriteRace};
+    use std::fs;
+
+    fn assets<'a>(temp: &TestTempDir, locations: &'a Locations) -> Assets<'a> {
+        Assets {
+            locations,
+            home: temp.path().into(),
+            profiles: [None, None, None],
+            binary: "'/owned/zynk'".into(),
+            stub: "fixture".into(),
+        }
+    }
+
+    fn locations(temp: &TestTempDir) -> Locations {
+        Locations {
+            config: temp.path().join("config.toml"),
+            state: temp.path().join("state"),
+            socket: Ok(temp.path().join("zynk.sock")),
+        }
+    }
+
+    fn existing_hook(assets: &Assets<'_>) -> PathBuf {
+        let path = assets.hooks();
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"hooks\":{},\"keep\":true}").unwrap();
+        path
+    }
+
+    fn stash(path: &std::path::Path) -> PathBuf {
+        fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".zynk-integration-")
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn g3d_d6_new_hook_never_clobbers_a_concurrent_creation() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        inject_write_race(WriteRace::NewFile);
+        let error = assets.change_hook(true).unwrap_err();
+        assert_eq!(error.code, "integration_conflict");
+        assert_eq!(fs::read(assets.hooks()).unwrap(), b"new concurrent image");
+    }
+
+    #[test]
+    fn g3d_d6_deleted_after_compare_stays_deleted_and_backup_is_reported() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        let path = existing_hook(&assets);
+        inject_write_race(WriteRace::Deleted);
+        let error = assets.change_hook(true).unwrap_err();
+        assert_eq!(error.code, "integration_conflict");
+        assert!(error.message.contains("backup kept at"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn g3d_d6_preserved_exchange_names_both_images_without_claiming_no_change() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        let path = existing_hook(&assets);
+        inject_write_race(WriteRace::Preserve);
+        let error = assets.change_hook(true).unwrap_err();
+        assert_eq!(error.code, "integration_conflict");
+        assert_eq!(fs::read(&path).unwrap(), b"second concurrent image");
+        let stash = stash(&path);
+        let held = fs::read_dir(&stash)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&held).unwrap(), b"first concurrent image");
+        assert!(error.message.contains("backup kept at"));
+        assert!(error.message.contains(held.to_str().unwrap()));
+        assert!(!error.message.contains("was not changed"));
+    }
+
+    #[test]
+    fn g3d_d6_committed_exchange_reports_cleanup_failure_as_changed() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        let path = existing_hook(&assets);
+        inject_write_race(WriteRace::Cleanup);
+        let error = assets.change_hook(true).unwrap_err();
+        assert_eq!(error.code, "integration_io");
+        assert!(fs::read_to_string(&path).unwrap().contains(HOOK));
+        assert!(error.message.contains("updated"));
+        assert!(error.message.contains("cleanup failed"));
+        assert!(error.message.contains(stash(&path).to_str().unwrap()));
+        assert!(!error.message.contains("was not changed"));
+    }
+
+    #[test]
+    fn g3d_d8_status_reports_a_leftover_removal_stash_without_touching_it() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        let hook = existing_hook(&assets);
+        let holder = hook.parent().unwrap().join(".zynk-integration-owned");
+        fs::create_dir(&holder).unwrap();
+        let displaced = holder.join("displaced");
+        fs::rename(hook, &displaced).unwrap();
+        let rows = assets.status(false);
+        assert_eq!(rows["codex"]["hook_stash"], json!(holder));
+        assert!(human_status(&rows).contains(holder.to_str().unwrap()));
+        assert_eq!(
+            fs::read(displaced).unwrap(),
+            b"{\"hooks\":{},\"keep\":true}"
+        );
+    }
 }

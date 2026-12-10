@@ -49,6 +49,15 @@ pub(crate) enum OwnerPins {
     Remember(OwnerPin),
 }
 
+#[derive(Default)]
+pub(crate) struct Retirement(Vec<(String, String, String)>);
+
+impl Retirement {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 fn unavailable() -> DbError {
     DbError::new(
         "owner_pin_unavailable",
@@ -83,29 +92,59 @@ async fn remove(
     Ok(())
 }
 
+pub(super) async fn retirement_candidates(
+    conn: &mut SqliteConnection,
+    host: &str,
+    scope: &EndpointKey,
+) -> Result<Retirement, DbError> {
+    check_scope(host, scope)?;
+    let rows = sqlx::query_as("SELECT DISTINCT backend_instance_id,endpoint_id,root_generation FROM v4_rex_owner_pins WHERE backend_host_id=? AND (backend_instance_id!=? OR (endpoint_id=? AND root_generation!=?)) LIMIT ?")
+        .bind(host).bind(&scope.backend_instance_id).bind(&scope.endpoint_id).bind(&scope.generation)
+        .bind(PIN_LIMIT+1).fetch_all(&mut *conn).await?;
+    if rows.len() as i64 > PIN_LIMIT {
+        return Err(unavailable());
+    }
+    Ok(Retirement(rows))
+}
+
+fn check_scope(host: &str, scope: &EndpointKey) -> Result<(), DbError> {
+    if scope.backend_host_id != host || scope.backend != "rex" || scope.validate().is_err() {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 pub(super) async fn apply(
     conn: &mut SqliteConnection,
     host: &str,
     scope: EndpointKey,
     request: OwnerPins,
+    retired: Retirement,
 ) -> Result<Vec<OwnerPin>, DbError> {
-    if scope.backend_host_id != host || scope.backend != "rex" || scope.validate().is_err() {
-        return Err(unavailable());
-    }
+    check_scope(host, &scope)?;
     if matches!(request, OwnerPins::Lookup) {
         return read_scope(conn, &scope).await;
     }
-    if let OwnerPins::Remember(pin) = request {
-        if read_scope(conn, &scope).await?.contains(&pin) {
-            return Ok(Vec::new());
-        }
+    let has_pin = match request {
+        OwnerPins::Remember(pin) => read_scope(conn, &scope).await?.contains(&pin),
+        _ => false,
+    };
+    if has_pin && retired.is_empty() {
+        return Ok(Vec::new());
     }
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-    // Only fresh, serialized ingress observations can retire scopes.
-    // A read by an already-running attempt cannot retire newer rows.
-    sqlx::query("DELETE FROM v4_rex_owner_pins WHERE backend_host_id=? AND (backend_instance_id!=? OR (endpoint_id=? AND root_generation!=?))")
-        .bind(&scope.backend_host_id).bind(&scope.backend_instance_id).bind(&scope.endpoint_id).bind(&scope.generation)
-        .execute(&mut *tx).await?;
+    // Entries were captured before the fresh Rex recheck. Never delete an
+    // instance or generation which first appeared after that observation.
+    for (instance, endpoint, generation) in retired.0 {
+        if instance == scope.backend_instance_id
+            && (endpoint != scope.endpoint_id || generation == scope.generation)
+        {
+            return Err(unavailable());
+        }
+        sqlx::query("DELETE FROM v4_rex_owner_pins WHERE backend_host_id=? AND backend_instance_id=? AND endpoint_id=? AND root_generation=?")
+            .bind(host).bind(instance).bind(endpoint).bind(generation)
+            .execute(&mut *tx).await?;
+    }
     let mut observed = Vec::new();
     match request {
         OwnerPins::Lookup => return Err(unavailable()),
@@ -118,6 +157,7 @@ pub(super) async fn apply(
                 }
             }
         }
+        OwnerPins::Remember(_) if has_pin => {}
         OwnerPins::Remember(pin) => {
             let mut count: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_rex_owner_pins")
                 .fetch_one(&mut *tx)

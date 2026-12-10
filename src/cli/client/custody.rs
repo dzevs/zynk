@@ -123,7 +123,13 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
             )
         };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(invalid(
+                    "v4 socket path has a symlink or non-directory component",
+                ));
+            }
+            return Err(error);
         }
         let opened = unsafe { File::from_raw_fd(fd) };
         let id = directory(&opened, uid, last)?;
@@ -149,22 +155,18 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
 
 fn directory(file: &File, uid: u32, private: bool) -> io::Result<(u64, u64)> {
     let meta = file.metadata()?;
-    let mode = meta.mode() & 0o7777;
-    let owned_private = meta.uid() == uid && mode == 0o700;
-    let trusted_ancestor = (meta.uid() == uid || meta.uid() == 0)
-        && (mode & 0o022 == 0 || meta.uid() == 0 && mode & 0o1000 != 0);
-    if !meta.is_dir()
-        || !(if private {
-            owned_private
-        } else {
-            trusted_ancestor
-        })
-    {
+    if !meta.is_dir() || !directory_mode(meta.uid(), meta.mode(), uid, private) {
         return Err(invalid(
-            "v4 socket directory is not private or has an unsafe ancestor",
+            "v4 socket parent must be an owned, non-symlink 0700 directory",
         ));
     }
     Ok((meta.dev(), meta.ino()))
+}
+
+fn directory_mode(owner: u32, mode: u32, uid: u32, private: bool) -> bool {
+    // Only the immediate parent has an owner/mode contract. Ancestors
+    // still need a no-follow walk and matching inode on both sides of connect.
+    !private || owner == uid && mode & 0o7777 == 0o700
 }
 
 fn stat_at(dir: &File, name: &CString) -> io::Result<libc::stat> {
@@ -190,6 +192,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn g3d_d1_overflow_uid_is_allowed_only_on_an_ancestor() {
+        assert!(directory_mode(65534, 0o755, 1000, false));
+        assert!(!directory_mode(65534, 0o700, 1000, true));
+        assert!(!directory_mode(1000, 0o755, 1000, true));
+        assert!(directory_mode(1000, 0o700, 1000, true));
+    }
+
     #[tokio::test]
     async fn g3_r4_foreign_peer_uid_never_yields_a_stream_that_can_write() {
         let temp = crate::test_support::TestTempDir::new();
@@ -198,7 +208,9 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let result =
             connect_with_peer(&path, |_| Ok(unsafe { libc::geteuid() }.wrapping_add(1))).await;
-        assert!(matches!(result, Err(SocketError::Custody(_))));
+        assert!(
+            matches!(result, Err(SocketError::Custody(error)) if error.to_string().contains("peer UID"))
+        );
         let (mut socket, _) = listener.accept().await.unwrap();
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     }

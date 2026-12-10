@@ -294,7 +294,7 @@ async fn unverified_status(overload: bool) {
     assert_eq!(status["code"], expected);
     assert!(status.get("running").is_none());
     assert_eq!(status["ready"], false);
-    assert!(human.stdout.contains("daemon: not checked"));
+    assert!(human.stdout.contains("daemon: unknown"));
     assert!(human.stdout.contains(expected));
 }
 #[tokio::test]

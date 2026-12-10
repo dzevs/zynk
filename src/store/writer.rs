@@ -125,7 +125,12 @@ enum Write {
     OwnerPins(
         EndpointKey,
         super::owner_pins::OwnerPins,
+        super::owner_pins::Retirement,
         oneshot::Sender<Result<Vec<super::owner_pins::OwnerPin>, DbError>>,
+    ),
+    OwnerPinRetirement(
+        EndpointKey,
+        oneshot::Sender<Result<super::owner_pins::Retirement, DbError>>,
     ),
     ForceAudit(
         String,
@@ -405,7 +410,7 @@ impl Writer {
                             let result = store.status().await;
                             let _ = reply.send(result);
                         }
-                        Write::OwnerPins(scope, request, reply) => {
+                        Write::OwnerPins(scope, request, retired, reply) => {
                             if !reply.is_closed() {
                                 let result = async {
                                     super::owner_pins::apply(
@@ -413,6 +418,21 @@ impl Writer {
                                         &context.identity.backend_host_id,
                                         scope,
                                         request,
+                                        retired,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Write::OwnerPinRetirement(scope, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    super::owner_pins::retirement_candidates(
+                                        store.connection()?,
+                                        &context.identity.backend_host_id,
+                                        &scope,
                                     )
                                     .await
                                 }
@@ -751,14 +771,40 @@ impl Writer {
         scope: &EndpointKey,
         request: super::owner_pins::OwnerPins,
     ) -> Result<Vec<super::owner_pins::OwnerPin>, DbError> {
+        self.owner_pins_with_retirement(scope, request, Default::default())
+            .await
+    }
+
+    pub(crate) async fn owner_pins_with_retirement(
+        &self,
+        scope: &EndpointKey,
+        request: super::owner_pins::OwnerPins,
+        retired: super::owner_pins::Retirement,
+    ) -> Result<Vec<super::owner_pins::OwnerPin>, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .try_send(Write::OwnerPins(scope.clone(), request, reply))
+            .try_send(Write::OwnerPins(scope.clone(), request, retired, reply))
             .map_err(queue_error)?;
         receive.await.map_err(|_| {
             DbError::new(
                 "owner_pin_unavailable",
                 "the writer did not confirm local owner pin custody",
+            )
+        })?
+    }
+
+    pub(crate) async fn owner_pin_retirement(
+        &self,
+        scope: &EndpointKey,
+    ) -> Result<super::owner_pins::Retirement, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::OwnerPinRetirement(scope.clone(), reply))
+            .map_err(queue_error)?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "owner_pin_unavailable",
+                "the writer did not confirm owner pin retirement candidates",
             )
         })?
     }

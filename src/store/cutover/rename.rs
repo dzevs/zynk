@@ -52,6 +52,7 @@ pub(crate) fn atomic_rename_exchange(
     let (from, to) = (c_path(from)?, c_path(to)?);
     // The kernel exchanges both directory entries or leaves both intact.
     #[cfg(target_os = "linux")]
+    // SAFETY: both CString paths are NUL-terminated and live through the call.
     let rc = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -62,6 +63,7 @@ pub(crate) fn atomic_rename_exchange(
         )
     };
     #[cfg(target_os = "macos")]
+    // SAFETY: both CString paths are NUL-terminated and live through the call.
     let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
     if rc == 0 {
         Ok(())

@@ -5,7 +5,7 @@ use crate::{
         codex::fixture_control_binding,
         fixture_control_sender,
         rex_owner::{AgentKind, Owner},
-        RexSenderPin,
+        PinStorage, RexSenderPin,
     },
     core::{
         header_config::HeaderConfig,
@@ -13,7 +13,11 @@ use crate::{
         submission::{BoundSend, Submission},
     },
     service::Engine,
-    store::{writer::Writer, StoreIdentity},
+    store::{
+        owner_pins::{OwnerPin, OwnerPins},
+        writer::Writer,
+        StoreIdentity,
+    },
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -23,7 +27,7 @@ use std::sync::{
 const SESSION: &str = "ae89dd4d-bc0a-47dd-8e31-5b1cff8f9401";
 const CHANGED: &str = "524a2799-7664-4930-8045-23c958cf199c";
 
-struct Scripted(LiveServer);
+struct Scripted(LiveServer, Option<Writer>);
 
 impl DeliveryBackend for Scripted {
     async fn revalidate(&self, _: &VerifiedSender, _: &ResolvedTarget) -> Result<(), SendError> {
@@ -44,7 +48,20 @@ impl DeliveryBackend for Scripted {
             Err(error) => return InputResult::BeforeInput(error),
         };
         let result = match policy.before_paste(status).await {
-            Ok(effect) => fence::complete(&mut attempt, text, &effect).await,
+            Ok(effect) => {
+                if let Some(writer) = &self.1 {
+                    let source = source.unwrap();
+                    let native = source.rex_pin().unwrap().caller;
+                    writer
+                        .owner_pins(
+                            source.endpoint(),
+                            OwnerPins::Remember(OwnerPin::from_native(native).unwrap()),
+                        )
+                        .await
+                        .unwrap();
+                }
+                fence::complete(&mut attempt, text, &effect).await
+            }
             Err(error) => InputResult::BeforeInput(error),
         };
         attempt.close().await;
@@ -100,24 +117,41 @@ async fn scripted_check(case: Scenario) {
     };
     let source_route = route("source".to_owned());
     let target_route = route("target".to_owned());
+    let plain = case.fault == Some("pin-at-effect");
+    let db = temp.path().join("messages.db");
+    let (writer, actor) = Writer::start(
+        &db,
+        StoreIdentity {
+            backend_host_id: "host".into(),
+            zynk_instance_id: "owned".into(),
+        },
+        "owned".into(),
+    )
+    .await
+    .unwrap();
+    let refusal_store = PinStorage::default();
+    refusal_store.attach(writer.clone()).unwrap();
     let key = endpoint_key(&live.record.epoch, &source_route, source_fact);
     let (witness, alter) = fixture_control_binding(&key, source_fact, SESSION);
     let source = fixture_control_sender(
         key,
-        agent.label(),
-        SESSION,
+        (!plain).then_some((agent.label(), SESSION)),
         RexSenderPin {
             terminal: PinnedTerminal {
                 route: source_route,
                 root: source_fact,
-                owner: Classification::Agent(Owner {
-                    agent,
-                    native: source_fact,
-                }),
+                owner: if plain {
+                    Classification::Plain
+                } else {
+                    Classification::Agent(Owner {
+                        agent,
+                        native: source_fact,
+                    })
+                },
             },
             caller: source_fact,
-            codex: (agent == AgentKind::Codex).then_some(witness),
-            refusal_store: None,
+            codex: (!plain && agent == AgentKind::Codex).then_some(witness),
+            refusal_store,
         },
     );
     let key = endpoint_key(&live.record.epoch, &target_route, target_fact);
@@ -162,6 +196,7 @@ async fn scripted_check(case: Scenario) {
                     "process" => {
                         json!({"child":{"pid":fact.principal.pid,"user_id":fact.uid},"foreground":{"pid":fact.principal.pid,"user_id":fact.uid},"last_exit":null})
                     }
+                    "program_status" if source && plain => json!({"records":[]}),
                     "program_status" => {
                         let mut status = json!({"app":if source {agent.label()}else{"pi"},"owner":{"pid":fact.principal.pid},"state":"working"});
                         if !source {
@@ -176,6 +211,13 @@ async fn scripted_check(case: Scenario) {
                     }
                     "program_resume_records" if source && agent == AgentKind::Pi => {
                         json!({"records":[{"program":"pi","owner":{"pid":fact.principal.pid},"command":["pi","--session",if moved.load(Ordering::Acquire){CHANGED}else{SESSION}]}]})
+                    }
+                    "program_resume_records"
+                        if source
+                            && case.fault == Some("source-transport")
+                            && moved.load(Ordering::Acquire) =>
+                    {
+                        break
                     }
                     "program_resume_records" => json!({"records":[]}),
                     "modes" => {
@@ -197,22 +239,15 @@ async fn scripted_check(case: Scenario) {
         }
         events
     });
-    let db = temp.path().join("messages.db");
-    let (writer, actor) = Writer::start(
-        &db,
-        StoreIdentity {
-            backend_host_id: "host".into(),
-            zynk_instance_id: "owned".into(),
-        },
-        "owned".into(),
-    )
-    .await
-    .unwrap();
-    let barrier = case.fault.map(|_| writer.fixture_hold_force_ack());
+    let barrier = case
+        .fault
+        .filter(|_| !plain)
+        .map(|_| writer.fixture_hold_force_ack());
+    let pin_at_effect = plain.then(|| writer.clone());
     let id = writer.epoch().issue().unwrap();
     let engine = Arc::new(Engine::new(
         writer,
-        Arc::new(Scripted(live)),
+        Arc::new(Scripted(live, pin_at_effect)),
         HeaderConfig::default(),
     ));
     let sent = tokio::spawn({
@@ -248,6 +283,7 @@ async fn scripted_check(case: Scenario) {
             Some("revoked") => alter(false),
             Some("suspended") => alter(true),
             Some("session") => moved_session.store(true, Ordering::Release),
+            Some("source-transport") => moved_session.store(true, Ordering::Release),
             _ => unreachable!(),
         }
         release.send(()).unwrap();
@@ -289,6 +325,30 @@ async fn scripted_check(case: Scenario) {
     assert_eq!(outcome["status_override"], matching_row["status_override"]);
     drop(engine);
     actor.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn g3d_d4_real_store_pin_seen_only_at_effect_refuses_plain_with_no_input() {
+    scripted_check(Scenario {
+        before: Some("permission"),
+        after: Some("permission"),
+        force: true,
+        fault: Some("pin-at-effect"),
+        expected: Some("sender_identity_unverified"),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn g3d_d5_source_connection_loss_keeps_backend_unavailable() {
+    scripted_check(Scenario {
+        before: Some("permission"),
+        after: Some("permission"),
+        force: true,
+        fault: Some("source-transport"),
+        expected: Some("backend_unavailable"),
+    })
+    .await;
 }
 
 #[tokio::test]

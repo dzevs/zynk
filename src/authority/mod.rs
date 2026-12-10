@@ -12,7 +12,7 @@ mod principal;
 mod rex;
 pub(crate) mod rex_owner;
 pub use rex::RexIngress;
-pub(crate) use rex::RexSenderPin;
+pub(crate) use rex::{observe_rex_target, PinStorage, RexSenderPin};
 
 #[cfg(test)]
 mod native_contract_tests;
@@ -244,11 +244,14 @@ pub(crate) fn fixture_sender_from_key(
 #[cfg(test)]
 pub(crate) fn fixture_control_sender(
     endpoint: EndpointKey,
-    agent: &str,
-    session: &str,
+    agent_session: Option<(&str, &str)>,
     pin: RexSenderPin,
 ) -> VerifiedSender {
-    let mut sender = fixture_sender_from_key(endpoint, Some(agent), Some(session));
+    let mut sender = fixture_sender_from_key(
+        endpoint,
+        agent_session.map(|(agent, _)| agent),
+        agent_session.map(|(_, session)| session),
+    );
     sender.rex = Some(pin);
     sender
 }

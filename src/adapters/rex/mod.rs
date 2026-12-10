@@ -17,9 +17,10 @@ use super::{DeliveryBackend, InputPolicy, InputResult, LocalBackend};
 use crate::{
     authority::{
         native::{self, Snapshot},
+        observe_rex_target,
         placement::{self, ReportedRoot},
-        rex_owner::{classify, Classification},
-        VerifiedSender,
+        rex_owner::Classification,
+        PinStorage, VerifiedSender,
     },
     core::{
         endpoint::{EndpointKey, ResolvedTarget},
@@ -47,6 +48,7 @@ const EVENT_LIMIT: u64 = 1024 * 1024;
 pub struct RexAdapter {
     cli: Arc<OnceCell<Cli>>,
     bound_host: Arc<OnceLock<String>>,
+    pub(crate) pins: PinStorage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +97,7 @@ impl RexAdapter {
         Self {
             cli: Arc::new(OnceCell::new()),
             bound_host: Arc::new(OnceLock::new()),
+            pins: PinStorage::default(),
         }
     }
 
@@ -282,20 +285,9 @@ impl RexAdapter {
         live: &LiveServer,
         deadline: Instant,
     ) -> Result<ResolvedTarget, SendError> {
-        let root = self
-            .root(result, live, deadline)
-            .await?
-            .ok_or_else(|| unavailable("the selected Rex terminal has no current process root"))?;
-        let status = self.program_status(result, deadline).await?;
-        let classification = classify(None, root, live.native.uid, &status, native::snapshot)
-            .map_err(|_| {
-                unavailable("Rex could not establish the selected terminal's current owner")
-            })?;
-        if self.root(result, live, deadline).await? != Some(root) {
-            return Err(unavailable("the selected Rex terminal generation changed"));
-        }
-        let key = endpoint_key(&live.record.epoch, result, root);
-        let label = match &classification {
+        let terminal = observe_rex_target(self, result, live, deadline).await?;
+        let key = endpoint_key(&live.record.epoch, result, terminal.root);
+        let label = match &terminal.owner {
             Classification::Plain => None,
             Classification::Agent(owner) => Some(owner.agent.label().into()),
         };
@@ -303,11 +295,7 @@ impl RexAdapter {
         ResolvedTarget::from_rex(RexTargetProof {
             key,
             party,
-            terminal: PinnedTerminal {
-                route: result.clone(),
-                root,
-                owner: classification,
-            },
+            terminal,
         })
         .map_err(unavailable)
     }

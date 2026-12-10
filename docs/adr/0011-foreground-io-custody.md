@@ -59,6 +59,10 @@ directories by descriptor without following symlinks, hold the opened
 directories across connect, and verify the directory and socket inodes
 again before returning the stream. The immediate parent is owned 0700,
 the socket is owned 0600, and the kernel peer UID must equal the client's
-effective UID. Unsafe custody refuses before dispatch. This is not a trust
+effective UID. Higher ancestors have no UID predicate; an unprivileged
+user namespace can expose their owner as an unmapped overflow UID. They
+still undergo the same no-follow and inode checks. Unsafe custody refuses
+before dispatch. PermissionDenied from connect retains the one-time
+approval hint. This is not a trust
 boundary against the same UID. A valid response to the v4 Hello, not a
 connected socket, establishes that a v4 daemon is running.

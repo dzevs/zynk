@@ -51,22 +51,29 @@ A byte-exact managed asset with only an old quoted binary path is
 Codex hook is replaced at its existing position only when still last.
 Modified entries and later positional conflicts give manual custody
 instructions instead of a futile install command. Existing group order and
-unrelated JSON values are retained. Edits normalize JSON object key order
-and whitespace, not array order; F4 reports the normalization and backup.
+unrelated JSON values are retained. Edits normalize JSON object key order,
+whitespace and string escape spelling, not array order; F4 reports the
+normalization and backup.
 Duplicate keys and numeric spellings that do not round-trip byte-for-byte
 refuse before backup or edit; the user can resolve them manually.
 Replacement exchanges entries atomically and verifies the displaced bytes
 and inode. Removal moves the entry to a private name without replacing an
 existing file, then verifies it. A mismatch is restored when possible;
 otherwise both locations are reported and retained. An in-place writer
-holding an open descriptor across the exchange can write to the displaced
-inode after verification; it is not serialized by this protocol.
+holding an open descriptor across the exchange or removal move can write
+to the displaced inode after verification; this protocol does not serialize
+that writer. A crash after removal moves the file but before cleanup can
+leave it at `.zynk-integration-*/displaced` in the original parent.
+Integration status reports a staging directory that is still present (or
+reports an incomplete scan); it does not delete or restore its contents.
+Failures after a committed change report the change and cleanup error.
 Multi-file edits report any partial state; failures clean up only empty
 directories created by that operation. Uninstall removes an empty managed
 skill directory and does not leave an empty managed SessionStart array.
 Unix permission denial reports an approval/permissions hint without
 claiming the daemon is absent. Invalid profile paths produce an integration
 diagnostic without changing the daemon's status or exit code. Invalid
+status handshakes leave the daemon state unknown. Invalid
 non-UTF-8 backup state paths refuse before integration edits.
 
 `integration uninstall AGENT` removes only assets that still match their

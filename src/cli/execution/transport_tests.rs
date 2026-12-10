@@ -26,10 +26,10 @@ fn set_mode(path: &std::path::Path, mode: u32) {
 
 #[test]
 fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
-    for scenario in ["parent-mode", "symlink", "socket-mode"] {
+    for scenario in ["parent-mode", "symlink", "middle-symlink", "socket-mode"] {
         let dir = TestTempDir::new();
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
+        let real = dir.path().join("level/real");
+        std::fs::create_dir_all(&real).unwrap();
         set_mode(
             &real,
             if scenario == "parent-mode" {
@@ -48,12 +48,18 @@ fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
             },
         );
         listener.set_nonblocking(true).unwrap();
-        let path = if scenario == "symlink" {
-            let alias = dir.path().join("link");
-            symlink(&real, &alias).unwrap();
-            alias.join("api.sock")
-        } else {
-            real.join("api.sock")
+        let path = match scenario {
+            "symlink" => {
+                let alias = dir.path().join("link");
+                symlink(&real, &alias).unwrap();
+                alias.join("api.sock")
+            }
+            "middle-symlink" => {
+                let alias = dir.path().join("level-link");
+                symlink(real.parent().unwrap(), &alias).unwrap();
+                alias.join("real/api.sock")
+            }
+            _ => real.join("api.sock"),
         };
         let locations = Locations {
             config: dir.path().join("unused.toml"),
@@ -95,9 +101,43 @@ fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
         let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
         assert_eq!(output.code, 1);
         assert_eq!(result["error"]["code"], "local_zynk_unavailable");
+        let reason = result["error"]["message"].as_str().unwrap();
+        assert!(reason.contains("socket custody"), "{scenario}: {reason}");
+        assert!(
+            reason.contains("no request bytes sent"),
+            "{scenario}: {reason}"
+        );
+        if let Some(mode) = match scenario {
+            "parent-mode" | "symlink" => Some("0700"),
+            "middle-symlink" => Some("symlink"),
+            "socket-mode" => Some("0600"),
+            _ => None,
+        } {
+            assert!(reason.contains(mode), "{scenario}: {reason}");
+        }
         assert_eq!(result["error"]["context"]["effect"], "not_submitted");
         assert!(result.get("proof").is_none());
     }
+}
+
+#[test]
+fn g3d_d7_stale_socket_means_no_listener_not_unknown() {
+    let dir = TestTempDir::new();
+    let path = dir.path().join("stale.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    set_mode(&path, 0o600);
+    drop(listener);
+    let locations = Locations {
+        config: dir.path().join("unused.toml"),
+        state: dir.path().into(),
+        socket: Ok(path.clone()),
+    };
+    let output = run_with(&["status", "--json"].map(str::to_owned), &locations);
+    let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(output.code, 1);
+    assert_eq!(result["code"], "local_zynk_unavailable");
+    assert_eq!(result["running"], false);
+    assert!(path.exists(), "status must not remove stale sockets");
 }
 
 #[test]

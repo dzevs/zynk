@@ -505,12 +505,10 @@ impl Control {
     async fn validate_source(&mut self, source: &VerifiedSender) -> Result<(), SendError> {
         let from = source.rex_pin().ok_or_else(unverified)?;
         self.validate(&from.terminal, Some(from.caller), None)
-            .await
-            .map_err(|_| unverified())?;
+            .await?;
         let resume = self
             .block(&from.terminal.route, "program_resume_records")
-            .await
-            .map_err(|_| unverified())?;
+            .await?;
         match &from.terminal.owner {
             Classification::Plain => {
                 if has_live_agent_report(&resume)? {
@@ -539,8 +537,7 @@ impl Control {
             }
         }
         self.validate(&from.terminal, Some(from.caller), None)
-            .await
-            .map_err(|_| unverified())?;
+            .await?;
         if from
             .codex
             .as_ref()

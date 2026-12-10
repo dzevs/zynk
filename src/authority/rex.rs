@@ -17,12 +17,16 @@ use crate::{
     core::{endpoint::EndpointKey, message::SendError, protocol::Method},
     store::{
         db::DbError,
-        owner_pins::{OwnerPin, OwnerPins},
+        owner_pins::{OwnerPin, OwnerPins, Retirement},
         writer::Writer,
     },
 };
 use serde_json::{json, Value};
-use std::{future::Future, sync::OnceLock, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
 pub struct RexIngress(IngressState<RexAdapter>);
@@ -33,10 +37,100 @@ struct IngressState<B> {
     pins: PinStorage,
 }
 
-#[derive(Default)]
-struct PinStorage {
-    writer: OnceLock<Writer>,
-    observe_and_write: tokio::sync::Mutex<()>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PinStorage {
+    writer: Arc<OnceLock<Writer>>,
+    #[cfg(test)]
+    without_writer: bool,
+}
+
+impl PinStorage {
+    #[cfg(test)]
+    pub(crate) fn fixture_without_writer() -> Self {
+        Self {
+            without_writer: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn attach(&self, writer: Writer) -> Result<(), DbError> {
+        self.writer.set(writer).map_err(|_| {
+            DbError::new(
+                "owner_pin_unavailable",
+                "native owner custody writer already attached",
+            )
+        })
+    }
+
+    fn writer(&self) -> Result<Option<&Writer>, SendError> {
+        if let Some(writer) = self.writer.get() {
+            return Ok(Some(writer));
+        }
+        #[cfg(test)]
+        if self.without_writer {
+            return Ok(None);
+        }
+        Err(pin_error(DbError::new(
+            "owner_pin_unavailable",
+            "local owner pin writer is not attached",
+        )))
+    }
+
+    async fn retirement(
+        &self,
+        key: &EndpointKey,
+        deadline: Instant,
+    ) -> Result<Retirement, SendError> {
+        let Some(writer) = self.writer()? else {
+            return Ok(Retirement::default());
+        };
+        pin_deadline(deadline, writer.owner_pin_retirement(key)).await
+    }
+
+    async fn request(
+        &self,
+        key: &EndpointKey,
+        request: OwnerPins,
+        retired: Retirement,
+        deadline: Instant,
+    ) -> Result<Vec<OwnerPin>, SendError> {
+        let Some(writer) = self.writer()? else {
+            return Ok(Vec::new());
+        };
+        pin_deadline(
+            deadline,
+            writer.owner_pins_with_retirement(key, request, retired),
+        )
+        .await
+    }
+
+    async fn remember(
+        &self,
+        key: &EndpointKey,
+        owner: Snapshot,
+        retired: Retirement,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        let pin = OwnerPin::from_native(owner).map_err(pin_error)?;
+        self.request(key, OwnerPins::Remember(pin), retired, deadline)
+            .await?;
+        Ok(())
+    }
+}
+
+async fn pin_deadline<T>(
+    deadline: Instant,
+    task: impl Future<Output = Result<T, DbError>>,
+) -> Result<T, SendError> {
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| {
+            pin_error(DbError::new(
+                "owner_pin_unavailable",
+                "native owner custody did not finish before the proof deadline",
+            ))
+        })?
+        .map_err(pin_error)
 }
 
 enum BindingCheck {
@@ -124,12 +218,12 @@ pub(crate) struct RexSenderPin {
     pub terminal: PinnedTerminal,
     pub caller: Snapshot,
     pub codex: Option<codex::Witness>,
-    pub(crate) refusal_store: Option<Writer>,
+    pub(crate) refusal_store: PinStorage,
 }
 
 impl RexSenderPin {
     pub(crate) async fn check_plain_owner(&self, endpoint: &EndpointKey) -> Result<(), SendError> {
-        if let Some(writer) = &self.refusal_store {
+        if let Some(writer) = self.refusal_store.writer()? {
             let pins = writer
                 .owner_pins(endpoint, OwnerPins::Lookup)
                 .await
@@ -180,19 +274,14 @@ fn refuse_pinned_ancestor(
 impl RexIngress {
     pub fn new(backend: RexAdapter) -> Self {
         Self(IngressState {
+            pins: backend.pins.clone(),
             backend,
             bindings: Bindings::default(),
-            pins: PinStorage::default(),
         })
     }
 
     pub(crate) fn attach_writer(&self, writer: Writer) -> Result<(), DbError> {
-        self.0.pins.writer.set(writer).map_err(|_| {
-            DbError::new(
-                "owner_pin_unavailable",
-                "native owner custody writer already attached",
-            )
-        })
+        self.0.pins.attach(writer)
     }
 
     pub(super) async fn prove(
@@ -205,64 +294,68 @@ impl RexIngress {
     }
 }
 
-impl<B: Observations> IngressState<B> {
-    async fn confirm_owner_scope(
-        &self,
-        key: &EndpointKey,
-        server: &LiveServer,
-        terminal: &PinnedTerminal,
-        caller: Snapshot,
-        deadline: Instant,
-    ) -> Result<(), SendError> {
-        let Some(writer) = self.pins.writer.get() else {
-            #[cfg(test)]
-            return Ok(());
-            #[cfg(not(test))]
-            return Err(pin_error(DbError::new(
-                "owner_pin_unavailable",
-                "local owner pin writer is not attached",
-            )));
-        };
-        tokio::time::timeout_at(deadline, async {
-            let _serial = self.pins.observe_and_write.lock().await;
-            // Reconfirm *inside* the serialized section so a delayed proof
-            // cannot delete pins belonging to a newer observed Rex instance.
-            if self.backend.observe_server(deadline).await? != *server
-                || !matches!(self.backend.root(&terminal.route,server,deadline).await?,RootObservation::Proven(now) if now==terminal.root) {
-                return Err(unverified());
-            }
-            let request = match &terminal.owner {
-                Classification::Agent(owner) => {
-                    if self.backend.native(owner.native.principal.pid) != Some(owner.native) {
-                        return Err(unverified());
-                    }
-                    OwnerPins::Remember(OwnerPin::from_native(owner.native).map_err(pin_error)?)
-                }
-                Classification::Plain => OwnerPins::Refresh,
-            };
-            let pins = writer.owner_pins(key, request).await.map_err(pin_error)?;
-            if self.backend.native(terminal.root.principal.pid) != Some(terminal.root)
-                || self.backend.native(caller.principal.pid) != Some(caller)
-                || Instant::now() >= deadline
-            {
-                return Err(unverified());
-            }
-            match &terminal.owner {
-                Classification::Plain => refuse_pinned_ancestor(&pins, caller, terminal.root, |pid| {
-                    self.backend.native(pid)
-                }),
-                Classification::Agent(owner)
-                    if self.backend.native(owner.native.principal.pid) != Some(owner.native) =>
-                {
-                    Err(unverified())
-                }
-                Classification::Agent(_) => Ok(()),
-            }
-        }).await.map_err(|_| pin_error(DbError::new(
-            "owner_pin_unavailable", "native owner custody did not finish before the proof deadline"
-        )))?
-    }
+async fn same_root(
+    backend: &impl Observations,
+    route: &Route,
+    server: &LiveServer,
+    root: Snapshot,
+    deadline: Instant,
+) -> Result<bool, SendError> {
+    Ok(
+        matches!(backend.root(route, server, deadline).await?, RootObservation::Proven(now) if now == root),
+    )
+}
 
+pub(crate) async fn observe_rex_target(
+    backend: &RexAdapter,
+    route: &Route,
+    server: &LiveServer,
+    deadline: Instant,
+) -> Result<PinnedTerminal, SendError> {
+    observe_target(backend, &backend.pins, route, server, deadline).await
+}
+
+async fn observe_target(
+    backend: &impl Observations,
+    pins: &PinStorage,
+    route: &Route,
+    server: &LiveServer,
+    deadline: Instant,
+) -> Result<PinnedTerminal, SendError> {
+    let unavailable = || SendError {
+        code: "backend_unavailable".into(),
+        message: "Rex could not establish the selected terminal's current generation and owner"
+            .into(),
+        context: None,
+    };
+    let RootObservation::Proven(root) = backend.root(route, server, deadline).await? else {
+        return Err(unavailable());
+    };
+    let status = backend.program_status(route, deadline).await?;
+    let owner = classify(None, root, server.native.uid, &status, |pid| {
+        backend.native(pid)
+    })
+    .map_err(|_| unavailable())?;
+    if let Classification::Agent(agent) = &owner {
+        let key = endpoint_key(&server.record.epoch, route, root);
+        let retired = pins.retirement(&key, deadline).await?;
+        if !same_root(backend, route, server, root, deadline).await?
+            || (!retired.is_empty() && backend.observe_server(deadline).await? != *server)
+        {
+            return Err(unavailable());
+        }
+        pins.remember(&key, agent.native, retired, deadline).await?;
+    } else if !same_root(backend, route, server, root, deadline).await? {
+        return Err(unavailable());
+    }
+    Ok(PinnedTerminal {
+        route: route.clone(),
+        root,
+        owner,
+    })
+}
+
+impl<B: Observations> IngressState<B> {
     async fn reconcile_bindings(&self, change: RexChange) {
         let block = match &change {
             RexChange::Inventory => None,
@@ -357,6 +450,14 @@ impl<B: Observations> IngressState<B> {
                 },
             );
         };
+        self.pins
+            .remember(
+                &binding.endpoint,
+                owner.native,
+                Retirement::default(),
+                deadline,
+            )
+            .await?;
         if owner.agent != AgentKind::Codex || owner.native != binding.owner {
             return Ok(BindingCheck::Changed);
         }
@@ -484,10 +585,33 @@ impl<B: Observations> IngressState<B> {
         let mut owner_birth = None;
         let mut pin = None;
         let mut new_binding = None;
+        let mut retired = Retirement::default();
 
         if !scope_only {
+            // Capture retirement candidates before obtaining the fresh scope
+            // proof. The writer only prunes these exact scopes; no Rex RPC
+            // or proof for another block can hold an admission-wide lock.
+            retired = self.pins.retirement(&endpoint, deadline).await?;
             let status = self.backend.program_status(route, deadline).await?;
             let class = classify(Some(caller), root, uid, &status, inspect)?;
+            if let Classification::Agent(owner) = &class {
+                if !retired.is_empty()
+                    && (!same_root(&self.backend, route, &server, root, deadline).await?
+                        || self.backend.observe_server(deadline).await? != server)
+                {
+                    return Err(unverified());
+                }
+                // A missing resume record or hook binding must not erase the
+                // negative fact that this owner was already seen as an agent.
+                self.pins
+                    .remember(
+                        &endpoint,
+                        owner.native,
+                        std::mem::take(&mut retired),
+                        deadline,
+                    )
+                    .await?;
+            }
             let observed = match &class {
                 Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
                     Some(owner.native)
@@ -557,6 +681,11 @@ impl<B: Observations> IngressState<B> {
                 self.bindings.observe(&endpoint, observed)?;
             }
             if current_class != class {
+                if let Classification::Agent(owner) = &current_class {
+                    self.pins
+                        .remember(&endpoint, owner.native, Retirement::default(), deadline)
+                        .await?;
+                }
                 return Err(unverified());
             }
             let current = self.backend.resume_records(route, deadline).await?;
@@ -581,11 +710,11 @@ impl<B: Observations> IngressState<B> {
                 },
                 caller,
                 codex,
-                refusal_store: self.pins.writer.get().cloned(),
+                refusal_store: self.pins.clone(),
             });
         }
 
-        if !matches!(self.backend.root(route, &server, deadline).await?,RootObservation::Proven(current) if current==root)
+        if !same_root(&self.backend, route, &server, root, deadline).await?
             || self.backend.observe_server(deadline).await? != server
             || inspect(caller.principal.pid) != Some(caller)
             || Instant::now() >= deadline
@@ -593,8 +722,21 @@ impl<B: Observations> IngressState<B> {
             return Err(unverified());
         }
         if let Some(pin) = &pin {
-            self.confirm_owner_scope(&endpoint, &server, &pin.terminal, caller, deadline)
-                .await?;
+            match &pin.terminal.owner {
+                Classification::Plain => {
+                    let pins = self
+                        .pins
+                        .request(&endpoint, OwnerPins::Refresh, retired, deadline)
+                        .await?;
+                    refuse_pinned_ancestor(&pins, caller, root, inspect)?;
+                }
+                Classification::Agent(owner)
+                    if inspect(owner.native.principal.pid) != Some(owner.native) =>
+                {
+                    return Err(unverified())
+                }
+                Classification::Agent(_) => {}
+            }
         }
         let identity = json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,
             "tier":party.identity_tier,"provenance":party.session_provenance,"owner_generation":owner_birth});

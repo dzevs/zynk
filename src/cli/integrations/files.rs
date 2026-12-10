@@ -213,8 +213,10 @@ fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), D
         discard_verified(&stash, &held)?;
         return Err(race_or_io(path, error));
     }
+    #[cfg(test)]
+    tests::after_exchange(path, &stash);
     if matches_image(&held, before) {
-        return discard_verified(&stash, &held);
+        return cleanup_after_change(path, &stash, &held, "was updated");
     }
     if !matches_image(path, &staged)
         || atomic_rename_exchange(path, &held).is_err()
@@ -241,7 +243,7 @@ pub(super) fn remove(path: &Path, before: &Image) -> Result<(), DbError> {
     #[cfg(test)]
     tests::after_move(path);
     if matches_image(&held, before) {
-        return discard_verified(&stash, &held);
+        return cleanup_after_change(path, &stash, &held, "was removed");
     }
     if atomic_rename_noreplace(&held, path).is_err() {
         return Err(preserved(path, &held));
@@ -287,6 +289,55 @@ fn preserved(path: &Path, held: &Path) -> DbError {
 fn discard_verified(stash: &Path, held: &Path) -> Result<(), DbError> {
     fs::remove_file(held).map_err(|error| io(held, error))?;
     fs::remove_dir(stash).map_err(|error| io(stash, error))
+}
+
+fn cleanup_after_change(
+    path: &Path,
+    stash: &Path,
+    held: &Path,
+    outcome: &str,
+) -> Result<(), DbError> {
+    discard_verified(stash, held).map_err(|error| {
+        DbError::new(
+            error.code,
+            format!(
+                "{} {outcome}; staging cleanup failed at {}: {}",
+                path.display(),
+                stash.display(),
+                error.message
+            ),
+        )
+    })
+}
+
+pub(super) fn leftover_stash(path: &Path) -> Result<Option<PathBuf>, DbError> {
+    if !parent(path, None)? {
+        return Ok(None);
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| conflict("integration path needs a directory"))?;
+    for (index, entry) in fs::read_dir(dir)
+        .map_err(|error| io(dir, error))?
+        .enumerate()
+    {
+        if index == 1024 {
+            return Err(conflict(format!(
+                "integration staging scan limit reached at {}",
+                dir.display()
+            )));
+        }
+        let entry = entry.map_err(|error| io(dir, error))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".zynk-integration-"))
+            && entry.file_type().map_err(|error| io(dir, error))?.is_dir()
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn remove_managed_skill_dir(path: &Path) -> Result<(), DbError> {
@@ -335,12 +386,33 @@ fn backup_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::cell::Cell;
 
     thread_local! { static CHANGE: Cell<Option<bool>> = const {Cell::new(None)}; }
     thread_local! { static RECREATE: Cell<bool> = const { Cell::new(false) }; }
+    thread_local! { static WRITE_RACE: Cell<Option<WriteRace>> = const { Cell::new(None) }; }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::cli::integrations) enum WriteRace {
+        NewFile,
+        Deleted,
+        Preserve,
+        Cleanup,
+    }
+
+    pub(in crate::cli::integrations) fn inject_write_race(race: WriteRace) {
+        WRITE_RACE.set(Some(race));
+    }
+
+    pub(super) fn after_exchange(path: &Path, stash: &Path) {
+        match WRITE_RACE.take() {
+            Some(WriteRace::Preserve) => replace_with(path, b"second concurrent image"),
+            Some(WriteRace::Cleanup) => fs::write(stash.join("keeper"), b"fixture").unwrap(),
+            _ => {}
+        }
+    }
 
     pub(super) fn after_move(path: &Path) {
         if RECREATE.replace(false) {
@@ -349,16 +421,32 @@ mod tests {
         }
     }
     pub(super) fn after_compare(path: &Path) {
+        match WRITE_RACE.get() {
+            Some(WriteRace::NewFile) => {
+                WRITE_RACE.set(None);
+                fs::write(path, b"new concurrent image").unwrap();
+            }
+            Some(WriteRace::Deleted) => {
+                WRITE_RACE.set(None);
+                fs::remove_file(path).unwrap();
+            }
+            Some(WriteRace::Preserve) => replace_with(path, b"first concurrent image"),
+            _ => {}
+        }
         let Some(replace) = CHANGE.take() else {
             return;
         };
         if replace {
-            let new = path.with_extension("external");
-            fs::write(&new, b"concurrent bytes").unwrap();
-            fs::rename(&new, path).unwrap();
+            replace_with(path, b"concurrent bytes");
         } else {
             fs::write(path, b"concurrent bytes").unwrap();
         }
+    }
+
+    fn replace_with(path: &Path, bytes: &[u8]) {
+        let new = path.with_extension("external");
+        fs::write(&new, bytes).unwrap();
+        fs::rename(&new, path).unwrap();
     }
 
     fn concurrent_edit(remove_file: bool, replace: bool) {

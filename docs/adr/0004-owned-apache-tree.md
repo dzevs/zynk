@@ -20,7 +20,8 @@ counterpart/history and record the ownership evidence. Source paths, authorship,
 blame, hashes, approved contract edits and excluded helpers remain auditable.
 M0-authored glue is recorded separately from the owner code it carried.
 
-The gate verifies that each carried row points to a tracked Rust file that
+The gate scans tracked and untracked, non-ignored files. It verifies that
+each carried row points to a Rust file that
 declares its symbol, including its module, trait/impl or nested function
 scope. When a carried symbol moves or is renamed, the destination path
 and the `destination_symbol=...; ` prefix on its change note state the

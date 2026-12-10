@@ -57,12 +57,14 @@ substitute for current native facts.
 
 ### Refusal-only owner pins
 
-After live agent proof and before accepting it, the sole writer confirms a
-pin under the verified Rex host, Rex instance, block and kernel root
-generation. The pin contains only the owner PID, birth, UID and creation
-time. It stores no session, argv or credential and never participates in
-admission or session restoration. A cleared Codex status quarantines the
-existing witness; only a fresh real hook can establish a new binding.
+As soon as native owner classification succeeds, the sole writer confirms
+a pin under the verified Rex host, instance, block and kernel root
+generation, including before any session or hook check that can refuse the
+caller. Target resolution and the binding observer pin the owners they
+already verify. The pin holds only the owner PID, birth, UID and creation
+time. It stores no session, argv or credential and is never a positive
+admission or session-restore premise. A cleared Codex status quarantines
+the witness; only a fresh real hook can establish a new binding.
 
 A caller in a block that now reports Plain is still refused with
 `sender_identity_unverified` if its current native ancestry matches a live
@@ -71,12 +73,18 @@ An old Rex instance or root can neither match nor create authority. Linux
 birth is boot-relative, so the Rex instance scope also prevents an old
 boot's numeric PID and birth from matching. The writer prunes only after a
 positive instance or root change, or on a kernel-proven dead or replaced
-owner. Unreadable facts do not evict pins. The 1,024-row bound is enforced
+owner. It retires only exact older scopes captured before the fresh Rex
+recheck, so delayed observations cannot erase an independently recorded
+newer scope. No cross-block mutex is held over observations or writes.
+Unreadable facts do not evict pins. The 1,024-row bound is enforced
 inside the writer transaction; a needed slot fails with `owner_pin_limit`
 when all rows remain live. A read/write/custody error fails closed with
 `owner_pin_unavailable`. The existing `status --json` and
 `db status --json` diagnostics expose migration 10 and its checksum.
-Authority: msg_3287d1cdf6cc439e.
+Residual: if no running daemon verified an owner before its status was
+cleared, there is no earlier observation to pin. Zynk cannot infer the
+agent from argv or its executable. Authority: msg_3287d1cdf6cc439e and
+msg_1e21fbf85160ca59.
 
 ## Input generation fence
 
@@ -124,9 +132,10 @@ Cancellation observed before commit rolls back the update.
 The source's native ancestry, owner and live session (or current Codex
 witness) and the target's foreground/root/instance/mode gate run again after
 the commit, on the same connection. The final target status read decides
-the blocked policy. A newly blocked target refuses before paste, including
-on force if its blocked kind does not match the committed audit. A cleared
-dialog can proceed without erasing the committed audit. Force never
+the blocked policy. Force overrides exactly one blocked kind, as recorded
+in the committed audit. A newly blocked target with no matching audit or
+with several distinct blocked kinds refuses before paste. A cleared dialog
+can proceed without erasing the committed audit. Force never
 bypasses the native checks. Local completion, crash recovery, dedup,
 thread and query use the same committed status, independent of the body,
 hash, protocol JSON and FTS. This is not extra power-loss durability.

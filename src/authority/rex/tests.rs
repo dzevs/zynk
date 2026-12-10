@@ -24,6 +24,7 @@ struct Facts {
     routes: Vec<Route>,
     snapshots: Vec<Snapshot>,
     unproven_root: Option<u32>,
+    pause_root: Option<(String, usize, Arc<Notify>, Arc<Notify>)>,
     inventory_reads: usize,
     inventory_failures: usize,
     pause_inventory: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -105,12 +106,30 @@ impl Observations for Fake {
         _: &LiveServer,
         _: Instant,
     ) -> Result<RootObservation, SendError> {
-        let f = self.0.lock().unwrap();
-        if let (true, Some(pid)) = (route.block == "block:other", f.unproven_root) {
-            Ok(RootObservation::Unproven(pid))
-        } else {
-            Ok(RootObservation::Proven(f.root))
+        let (root, pause) = {
+            let mut f = self.0.lock().unwrap();
+            let pause = match &mut f.pause_root {
+                Some((block, reads, _, _)) if *block == route.block => {
+                    if *reads == 0 {
+                        f.pause_root.take()
+                    } else {
+                        *reads -= 1;
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let root = match (route.block.as_str(), f.unproven_root) {
+                ("block:other", Some(pid)) => RootObservation::Unproven(pid),
+                _ => RootObservation::Proven(f.root),
+            };
+            (root, pause)
+        };
+        if let Some((_, _, entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
         }
+        Ok(root)
     }
     async fn program_status(&self, _: &Route, _: Instant) -> Result<Value, SendError> {
         let mut facts = self.0.lock().unwrap();
@@ -173,6 +192,7 @@ impl IngressState<Fake> {
                 }],
                 snapshots: vec![server, root, owner, caller],
                 unproven_root: None,
+                pause_root: None,
                 inventory_reads: 0,
                 inventory_failures: 0,
                 pause_inventory: None,
@@ -184,7 +204,7 @@ impl IngressState<Fake> {
                 events: None,
             }))),
             bindings: Bindings::default(),
-            pins: PinStorage::default(),
+            pins: PinStorage::fixture_without_writer(),
         }
     }
     async fn admit(&self, method: &Method) -> Result<VerifiedSender, SendError> {
@@ -217,7 +237,8 @@ fn send() -> Method {
 }
 
 fn owner_pin_fixture(agent: &str, root: Snapshot, owner: Snapshot) -> IngressState<Fake> {
-    let service = IngressState::fixture(Some(agent));
+    let mut service = IngressState::fixture(Some(agent));
+    service.pins = PinStorage::default();
     service.edit(|s| {
         s.root=root;
         s.owner=owner;
@@ -261,6 +282,233 @@ async fn join_pin_store(actor: crate::store::writer::WriterTask) {
         .join_until(Instant::now() + Duration::from_secs(3))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn g3d_d2_unbound_agent_beneath_intermediate_shell_never_downgrades() {
+    for agent in ["codex", "claude", "pi"] {
+        let temp = crate::test_support::TestTempDir::new();
+        let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+        let owner = native::snapshot(std::process::id()).unwrap();
+        let service = owner_pin_fixture(agent, owner, owner);
+        service.edit(|s| {
+            let shell = record(41, owner.principal.start_time + 1, owner.principal.pid);
+            let caller = record(42, owner.principal.start_time + 2, shell.principal.pid);
+            s.caller = caller;
+            s.snapshots.extend([shell, caller]);
+            s.resumes.clear();
+        });
+        service.pins.writer.set(writer.clone()).unwrap();
+        assert_eq!(
+            service.admit(&send()).await.unwrap_err().code,
+            "sender_identity_unverified"
+        );
+        let scope = pin_scope(&service);
+        let pins = writer.owner_pins(&scope, OwnerPins::Lookup).await.unwrap();
+        clear_program(&service);
+        assert_eq!(
+            service.admit(&send()).await.unwrap_err().code,
+            "sender_identity_unverified"
+        );
+        assert_eq!(pins, [OwnerPin::from_native(owner).unwrap()]);
+        drop(service);
+        drop(writer);
+        join_pin_store(actor).await;
+    }
+}
+
+#[tokio::test]
+async fn g3d_d2_target_only_observed_owner_is_pinned_before_any_sender_proof() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let owner = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", owner, owner);
+    service.pins.attach(writer.clone()).unwrap();
+    let (server, route) = {
+        let facts = service.backend.0.lock().unwrap();
+        (facts.server.clone(), facts.routes[0].clone())
+    };
+    let target = observe_target(
+        &service.backend,
+        &service.pins,
+        &route,
+        &server,
+        RexAdapter::deadline(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(target.owner, Classification::Agent(_)));
+    assert!(service
+        .bindings
+        .lookup(&pin_scope(&service), owner)
+        .is_err());
+    clear_program(&service);
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "sender_identity_unverified"
+    );
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3d_d2_observer_pins_a_newly_observed_owner_even_without_a_binding() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let mut child = tokio::process::Command::new("/bin/sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let new_owner = native::snapshot(child.id().unwrap()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    service.start().await;
+    service.edit(|f| {
+        f.snapshots.push(new_owner);
+        f.caller = new_owner;
+        f.statuses = VecDeque::from([json!({"records":[{"app":"pi","owner":{"pid":new_owner.principal.pid},"state":"idle"}]})]);
+    });
+    service.reconcile_bindings(RexChange::Inventory).await;
+    clear_program(&service);
+    assert!(writer
+        .owner_pins(&pin_scope(&service), OwnerPins::Lookup)
+        .await
+        .unwrap()
+        .contains(&OwnerPin::from_native(new_owner).unwrap()));
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "sender_identity_unverified"
+    );
+    child.kill().await.unwrap();
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3d_d3_unrelated_slow_proof_does_not_starve_a_new_codex_hook() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut other = service.backend.0.lock().unwrap().routes[0].clone();
+    other.block = "block:slow".into();
+    service
+        .edit(|f| f.pause_root = Some((other.block.clone(), 1, entered.clone(), release.clone())));
+    let checked = tokio::spawn({
+        let facts = service.backend.clone();
+        let pins = service.pins.clone();
+        let server = service.backend.0.lock().unwrap().server.clone();
+        async move {
+            observe_target(&facts, &pins, &other, &server, RexAdapter::deadline())
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let hook = service
+        .prove(
+            root,
+            &Method::CodexSessionStart {
+                session_id: SESSION.into(),
+            },
+            Instant::now() + crate::core::protocol::CODEX_HOOK_LIMIT,
+        )
+        .await;
+    assert!(!checked.is_finished(), "unrelated proof was not still held");
+    release.notify_one();
+    drop(hook.unwrap());
+    checked.await.unwrap().unwrap();
+    assert!(service
+        .bindings
+        .lookup(&pin_scope(&service), root)
+        .unwrap()
+        .current());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3d_d3_delayed_retirement_does_not_remove_a_later_scope() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    let earlier = pin_scope(&service);
+    let mut current = earlier.clone();
+    current.backend_instance_id = "current".into();
+    let mut later = current.clone();
+    later.backend_instance_id = "later".into();
+    let pin = OwnerPin::from_native(root).unwrap();
+    writer
+        .owner_pins(&earlier, OwnerPins::Remember(pin))
+        .await
+        .unwrap();
+    let checked = writer.owner_pin_retirement(&current).await.unwrap();
+    writer
+        .owner_pins(&later, OwnerPins::Remember(pin))
+        .await
+        .unwrap();
+    writer
+        .owner_pins_with_retirement(&current, OwnerPins::Remember(pin), checked)
+        .await
+        .unwrap();
+    assert!(writer
+        .owner_pins(&earlier, OwnerPins::Lookup)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        writer.owner_pins(&later, OwnerPins::Lookup).await.unwrap(),
+        [pin]
+    );
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3d_d4_failed_codex_pin_write_never_creates_a_binding() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    let hook = Method::CodexSessionStart {
+        session_id: SESSION.into(),
+    };
+    assert_eq!(
+        service.admit(&hook).await.unwrap_err().code,
+        "owner_pin_unavailable"
+    );
+    service.pins.attach(writer.clone()).unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER fail_pins BEFORE INSERT ON main.v4_rex_owner_pins BEGIN SELECT RAISE(ABORT,'owned pin write fault'); END").await.unwrap();
+    assert_eq!(
+        service.admit(&hook).await.unwrap_err().code,
+        "owner_pin_unavailable"
+    );
+    assert!(service.bindings.lookup(&pin_scope(&service), root).is_err());
+    writer.fixture_sql("DROP TRIGGER fail_pins").await.unwrap();
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "sender_identity_unverified"
+    );
+    service.start().await;
+    assert!(service
+        .bindings
+        .lookup(&pin_scope(&service), root)
+        .unwrap()
+        .current());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
 }
 
 #[tokio::test]

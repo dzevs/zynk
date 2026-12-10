@@ -755,4 +755,15 @@ mod tests {
             data: serde_json::json!({"result":"failed","command":"zynk protocol","code":"overloaded","message":"connection capacity reached"}),
         }
     }
+    #[test]
+    fn g3d_d1_connect_permission_denied_retains_the_approval_path() {
+        let error = socket_error(
+            std::path::Path::new("/owned/fixture.sock"),
+            custody::SocketError::Connect(std::io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(error.code, "authority_approval_required");
+        assert_eq!(error.approval_transport, Some("unix_socket"));
+        assert!(!error.dispatched);
+        assert!(!error.absent);
+    }
 }

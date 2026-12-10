@@ -405,7 +405,7 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
         let state = match value["running"].as_bool() {
             Some(true) => "running, not ready",
             Some(false) => "not running",
-            None => "not checked",
+            None => "unknown",
         };
         return text(
             1,

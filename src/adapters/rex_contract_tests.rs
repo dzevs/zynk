@@ -146,7 +146,8 @@ fn m2_observer_does_not_reconcile_its_own_client_or_presentation_events() {
 #[ignore = "requires an explicitly owned terminal on the pinned local Rex server"]
 async fn m2_rex_live_read_contract_uses_the_owned_local_terminal() {
     let block = std::env::var("ZYNK_TEST_OWNED_REX_BLOCK").unwrap();
-    let adapter = super::rex::RexAdapter::local().await.unwrap();
+    let mut adapter = super::rex::RexAdapter::local().await.unwrap();
+    adapter.pins = crate::authority::PinStorage::fixture_without_writer();
     let health = adapter.health().await.unwrap();
     assert_eq!(health["api_revision"], 31);
     assert!(adapter.local_terminal_count().await.unwrap() >= 1);
