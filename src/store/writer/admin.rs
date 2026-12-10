@@ -36,7 +36,7 @@ impl ActorStore {
             db::open_bound_at_without_recovery(lease.path(), instance).await?;
         Ok((
             Self {
-                connection: Some(recover(connection, epoch).await?),
+                connection: Some(recover(connection, &identity, epoch).await?),
                 lease,
                 initialization_error: None,
             },
@@ -146,6 +146,7 @@ async fn initialize(
 ) -> Result<SqliteConnection, DbError> {
     recover(
         db::open_migrated_at_without_recovery(path, identity).await?,
+        identity,
         epoch,
     )
     .await
@@ -153,6 +154,7 @@ async fn initialize(
 
 async fn recover(
     mut connection: SqliteConnection,
+    identity: &StoreIdentity,
     epoch: &Epoch,
 ) -> Result<SqliteConnection, DbError> {
     sqlx::query("INSERT INTO v4_recovery_epochs (id,started_at) VALUES (?,?)")
@@ -160,6 +162,7 @@ async fn recover(
         .bind(now_rfc3339())
         .execute(&mut connection)
         .await?;
+    origin::recover(&mut connection, identity).await?;
     recover_interrupted(&mut connection).await?;
     crate::store::indexing::recover(&mut connection).await?;
     Ok(connection)

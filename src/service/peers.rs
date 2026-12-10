@@ -18,44 +18,69 @@ pub(super) fn outcome(
 pub(super) enum Work {
     Local(Arc<BoundSend>),
     Destination(Arc<AdmittedPeer>),
-    Origin(Arc<BoundSend>, Arc<crate::bridge::PeerMessage>),
+    Origin(
+        Arc<crate::authority::VerifiedSender>,
+        Arc<crate::bridge::PeerMessage>,
+    ),
 }
 
 impl Work {
     pub(super) fn source(&self) -> Option<&crate::authority::VerifiedSender> {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => Some(&send.source),
+            Self::Local(send) => Some(&send.source),
+            Self::Origin(source, _) => Some(source),
             Self::Destination(_) => None,
         }
     }
 
-    pub(super) fn target(&self) -> &ResolvedTarget {
+    pub(super) fn local_target(&self) -> Option<&ResolvedTarget> {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => &send.target,
-            Self::Destination(copy) => &copy.target,
+            Self::Local(send) => Some(&send.target),
+            Self::Destination(copy) => Some(&copy.target),
+            Self::Origin(..) => None,
+        }
+    }
+
+    pub(super) fn target_slot_key(&self) -> String {
+        match self {
+            Self::Local(send) => send.target.key().anchor_id(),
+            Self::Destination(copy) => copy.target.key().anchor_id(),
+            Self::Origin(_, copy) => copy.target.address(),
+        }
+    }
+
+    pub(super) fn target_party(&self) -> &Party {
+        match self {
+            Self::Local(send) => send.target.party(),
+            Self::Destination(copy) => copy.target.party(),
+            Self::Origin(_, copy) => &copy.to,
         }
     }
     pub(super) fn from(&self) -> &Party {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => send.source.party(),
+            Self::Local(send) => send.source.party(),
+            Self::Origin(_, copy) => &copy.from,
             Self::Destination(copy) => &copy.message.from,
         }
     }
     pub(super) fn body(&self) -> &str {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => &send.input.body,
+            Self::Local(send) => &send.input.body,
+            Self::Origin(_, copy) => &copy.body,
             Self::Destination(copy) => &copy.message.body,
         }
     }
     pub(super) fn message_type(&self) -> Option<&str> {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => send.input.message_type.as_deref(),
+            Self::Local(send) => send.input.message_type.as_deref(),
+            Self::Origin(_, copy) => copy.message_type.as_deref(),
             Self::Destination(copy) => copy.message.message_type.as_deref(),
         }
     }
     pub(super) fn force(&self) -> bool {
         match self {
-            Self::Local(send) | Self::Origin(send, _) => send.input.force,
+            Self::Local(send) => send.input.force,
+            Self::Origin(_, copy) => copy.force,
             Self::Destination(copy) => copy.message.force,
         }
     }
@@ -66,7 +91,7 @@ impl Work {
         match self {
             Self::Local(send) => adapter.revalidate(&send.source, &send.target).await,
             Self::Destination(copy) => adapter.revalidate_target(&copy.target).await,
-            Self::Origin(send, _) => adapter.revalidate_source(&send.source).await,
+            Self::Origin(source, _) => adapter.revalidate_source(source).await,
         }
     }
 }

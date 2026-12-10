@@ -1,0 +1,80 @@
+# ADR 0020: Rex Links and Origin Intents
+
+Status: M3 Gate-1 approved. Store landed first; real peer wire, CLI, and
+two-host acceptance are separate M3 slices. V5 sections 53-59 and 68, the
+request-epoch/header/DB-admin decisions, and M2 authority still bind.
+Authority: msg_5c61fd41b499335f (C1-C11), msg_c58d02d481b9b8c8 (D-D),
+msg_8b9a8961ef4cf5d3 (exact 0011 and collision rule), and
+msg_2e21a93f90071fbd (native carrier stop gate).
+
+## Before Contact
+
+0011 adds a bounded pre-contact origin phase. Only the sole writer admits
+it, under an immediate transaction, after verifying source, request epoch
+and key. One phase is one logical attempt. At most 32 rows including
+abandoned ones. A full bound refuses overloaded with no remote contact.
+The sealed tables exclude one another by exact origin host, zynk store
+instance and request ID. Tests exercise both trigger directions, all
+attempt roles and rollback. Carry raw SHA384 checksums for 0001-0010
+unchanged. Status and db status show migration 11 and its checksum.
+
+The request stores an intent digest, source snapshot and selector metadata,
+not body text or a delivery-capable job. The new owner gets a single-use
+handle and completion reserve only after commit. Duplicate calls return
+the original result or the pending, unknown-effect observation. Publication
+deletes the phase and inserts the original-ID origin attempt and immutable
+message in the same transaction, before any Submit. A failed write cannot
+leave a message, a dedup alias or a copy to send. The origin target is a
+checked descriptor, never a local ResolvedTarget. If abandoned, the reserved
+completion path records definite no input without dispatch. On restart the
+same ID/epoch/time become failed/shutting_down without contacting Rex.
+The committed-message in_flight recovery remains unknown when needed.
+
+The failure-only offline projection requires an already bound store and
+native local account custody, on Linux via the accepted PIDFD proof and
+on Darwin only via the existing Mach audit proof. This is not placement.
+It records no agent, session, endpoint, participant, message or inbox anchor.
+An old or absent ID cannot gain delivery rights, nor can a previously
+failed offline row be upgraded after Rex comes back.
+
+Destination inputs remain on the existing local target fence and use the
+destination writer. Its copy/dedup transaction precedes any input, and
+its order is independent of the origin's. Body, hash, trace, effective
+parent and canonical identities agree across both copies. No global
+order, sync, replay worker or deferred jobs. Only explicit same-ID
+reconciliation can query the peer's recorded result.
+
+## Carrier Lifecycle
+
+Link configuration is disabled by default. With it enabled, the holder
+daemon owns an empty dedicated Rex session, visible as
+`zynk-v4-link-INSTANCE-LABEL`, and a pinned foreground paired
+`rex forward new -L ... -R ...` child. Match exact session/block/owner
+IDs and paths, not the display label. The other side uses the existing
+checked pair, never an inverse registration. Stop only the recorded owned
+child, session and blocks, after closing app streams. Orphans may retain
+sockets/IDs; they are not live. The documented same-forward takeover needs
+fresh instance, current-owner, native fd and Hello checks. Never adopt
+an unproven session, act on non-owned sessions or replay an old send.
+
+Use `zynk.v4.peer` revision 1, scoped Hello then Resolve/Submit or Query,
+with the 1 MiB request/8 MiB reply bounds including the envelope. Admit an
+application frame only after local forwarder custody and Rex tunnel-info
+validation. C4 proved both native directions, EOF/EPIPE across installed
+Rex restart, and exact orphan takeover. It did not transfer kernel proof
+across hosts. The label-less side's origin host ID is announced rather
+than independently authenticated. That is accepted (G12, same uid trusted).
+No alternate transport, credentials or registry writes by the product.
+
+## Addressing and Errors
+
+Canonical address first. `LABEL::SELECTOR` uses the exact registered
+label; `peer::SELECTOR` means the admitted channel on the label-less
+side, never a registry entry. Host ID and canonical address forms remain
+available. `peer` is reserved in any case. If a qualified string is also
+a live literal local label, report target_ambiguous and canonical
+addresses; failed link lookup never falls through. History remains
+visibly local. Invalid peer records use peer_record_invalid; a wrong peer
+app/protocol/scope uses protocol_mismatch on a verified channel. Missing
+prerequisites use the section 56 codes, not fabricated submitted proof.
+Real cohort movement, promotion and installs remain separately gated.

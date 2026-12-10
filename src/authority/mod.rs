@@ -29,7 +29,41 @@ pub struct UnixCaller {
     peer: Option<linux::PinnedPeer>,
 }
 
+/// Native local account custody, usable only to record a definite refusal.
+/// It makes no placement, endpoint, or session assertion.
+#[derive(Debug)]
+pub struct RefusalAccount(u32);
+
+impl RefusalAccount {
+    fn from_native(snapshot: native::Snapshot) -> Option<Self> {
+        let uid = unsafe { libc::geteuid() };
+        (uid != 0 && snapshot.uid == uid).then_some(Self(uid))
+    }
+
+    pub(crate) fn uid(&self) -> u32 {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self(unsafe { libc::geteuid() })
+    }
+}
+
 impl UnixCaller {
+    pub fn refusal_account(&self) -> Option<RefusalAccount> {
+        #[cfg(target_os = "linux")]
+        {
+            self.peer
+                .as_ref()?
+                .current()
+                .and_then(RefusalAccount::from_native)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
     pub(crate) fn capture(stream: &tokio::net::UnixStream) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = stream;

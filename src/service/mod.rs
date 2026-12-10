@@ -144,16 +144,43 @@ impl<A: DeliveryBackend> Engine<A> {
                 "daemon is not accepting new attempts",
             ));
         }
+        if send.source.endpoint().backend_host_id != send.target.key().backend_host_id {
+            use crate::{
+                bridge::PeerDestination,
+                store::writer::{OriginAdmission, OriginDraft},
+            };
+            let target =
+                PeerDestination::checked(send.target.key().clone(), send.target.party().clone())
+                    .map_err(|message| DbError::new("target_identity_unverified", message))?;
+            let selector = target.key().address();
+            let draft = OriginDraft {
+                source: send.source,
+                selector,
+                input: send.input,
+            };
+            return match self.writer.prepare_origin(draft).await? {
+                OriginAdmission::Existing(value) => Ok(value),
+                OriginAdmission::New(prepared) => self.submit_prepared(prepared, target).await,
+            };
+        }
         let send = Arc::new(send);
         let record = match self.writer.admit(send.clone()).await? {
             Admission::Existing(value) => return Ok(value),
             Admission::New(record) => record,
         };
-        let work = match record.peer.clone() {
-            Some(copy) => peers::Work::Origin(send, copy),
-            None => peers::Work::Local(send),
-        };
-        self.execute(work, record).await
+        self.execute(peers::Work::Local(send), record).await
+    }
+
+    pub(crate) async fn submit_prepared(
+        &self,
+        prepared: crate::store::writer::PreparedOrigin,
+        target: crate::bridge::PeerDestination,
+    ) -> Result<serde_json::Value, DbError> {
+        let source = Arc::new(prepared.source().clone());
+        let record = self.writer.seal_origin(prepared, target).await?;
+        let copy = record.peer.clone().ok_or_else(internal)?;
+        self.execute(peers::Work::Origin(source, copy), record)
+            .await
     }
 
     async fn execute(
@@ -180,7 +207,7 @@ impl<A: DeliveryBackend> Engine<A> {
                 return Ok(pending.finish(record.recovery, busy(), deadline).await);
             }
         };
-        let key = send.target().key().anchor_id();
+        let key = send.target_slot_key();
         let slot = {
             let mut active = self.active.lock().map_err(|_| internal())?;
             if active.insert(key.clone()) {
@@ -199,10 +226,10 @@ impl<A: DeliveryBackend> Engine<A> {
         let adapter = self.adapter.clone();
         let text = if matches!(&*send, peers::Work::Origin(..)) {
             String::new()
-        } else if is_agent_target(send.target().party()) {
+        } else if is_agent_target(send.target_party()) {
             let header = render_message_header(
                 send.from(),
-                send.target().party(),
+                send.target_party(),
                 &record.persisted,
                 send.message_type(),
                 &self.header,
@@ -336,8 +363,11 @@ async fn deliver<A: DeliveryBackend>(
         }
         return peers::outcome(peer.deliver(copy).await, &query);
     }
+    let Some(target) = send.local_target() else {
+        return unavailable_before_input();
+    };
     let outcome = match adapter
-        .attempt(send.source(), send.target(), text, &policy, deadline)
+        .attempt(send.source(), target, text, &policy, deadline)
         .await
     {
         InputResult::Accepted(proof) => FinalOutcome::submitted(proof, now_rfc3339()),

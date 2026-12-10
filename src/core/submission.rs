@@ -40,7 +40,7 @@ impl Submission {
         self.fingerprint(source, serde_json::json!({"unresolved_selector":selector}))
     }
 
-    fn fingerprint(
+    pub(crate) fn fingerprint(
         &self,
         source: &VerifiedSender,
         target: serde_json::Value,

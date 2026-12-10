@@ -48,6 +48,8 @@ mod tests {
     use crate::test_support::TestTempDir;
     use sqlx::{Connection, Executor};
 
+    mod origin_migration;
+
     fn private_temp() -> TestTempDir {
         TestTempDir::new()
     }
@@ -294,7 +296,7 @@ mod tests {
             .fetch_one(&mut store.connection)
             .await
             .unwrap();
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
     }
 
     #[tokio::test]
@@ -314,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn g3_r3_0010_appends_and_status_reports_version_and_raw_checksum() {
+    async fn g3_r3_0010_keeps_its_recorded_version_and_raw_checksum() {
         use sqlx::migrate::Migrate;
         let temp = private_temp();
         let path = temp.path().join("messages.db");
@@ -337,7 +339,6 @@ mod tests {
         let (writer, task) = writer::Writer::start(&path, identity(), "scope".into())
             .await
             .unwrap();
-        let status = writer.status().await.unwrap();
         let mut reader = db::open_query_readonly_at(&path).await.unwrap();
         let after = migrations().fetch_all(&mut reader).await.unwrap();
         assert_eq!(
@@ -346,8 +347,7 @@ mod tests {
             "0010 cannot alter existing recorded checksums"
         );
         assert_eq!(
-            after.len(),
-            10,
+            after[9].0, 10,
             "the refusal-only migration was not appended"
         );
         let expected="750d8f0115ae51cca8c8af2a49895ba666df8a75e6a17531ac70dff9888aa779dce0f15a4e2353e4b43c04bc87790d8d";
@@ -357,8 +357,6 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         assert_eq!(actual, expected);
-        assert_eq!(status["migration_version"], 10);
-        assert_eq!(status["migration_checksum"], expected);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM v4_rex_owner_pins")
                 .fetch_one(&mut reader)
@@ -543,7 +541,7 @@ mod tests {
                 expected
             );
         }
-        for prefix in 0..=10 {
+        for prefix in 0..=11 {
             let temp = private_temp();
             let path = temp.path().join("messages.db");
             bootstrap(&path, &identity()).await;
@@ -563,7 +561,7 @@ mod tests {
             assert_eq!(state.0, db::DbClassification::Native, "prefix {prefix}");
             assert_eq!(
                 state.1,
-                if prefix == 10 {
+                if prefix == 11 {
                     db::MigrationState::Current
                 } else {
                     db::MigrationState::Pending
@@ -574,7 +572,7 @@ mod tests {
                 .fetch_one(&mut store.connection)
                 .await
                 .unwrap();
-            assert_eq!(versions, 10);
+            assert_eq!(versions, 11);
             store.close().await.unwrap();
         }
     }
@@ -593,6 +591,7 @@ mod tests {
             "140ac686e44a56a601405a93da80de3f83f08083bb8bf741be73bde38e3f1b61abdc2d8a5f2a83e6f7d13e6e2d051428",
             "16dc07f58b5e6cf6db71c2d016ee27aee9a831293aaf0b57f7b70645e2cb72dda7d9e88e99f3d36e88c18f4cf0f2ea12",
             "750d8f0115ae51cca8c8af2a49895ba666df8a75e6a17531ac70dff9888aa779dce0f15a4e2353e4b43c04bc87790d8d",
+            "e689e0110b476ccc738a1a041dc61dd45b6b49eccf19d20cc26943b5fa14001656a7fa82b54517abb41ca7c88e72cb86",
         ];
         let migrator = sqlx::migrate!("migrations/zynk");
         assert_eq!(migrator.iter().count(), expected.len());

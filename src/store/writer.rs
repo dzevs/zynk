@@ -30,11 +30,13 @@ use tokio::{
 const QUEUE_CAPACITY: usize = 64;
 const MAX_TRACKED_MODEL_CLAIMS: usize = 2;
 mod admin;
+mod origin;
 mod outcome;
 pub(crate) mod peer;
 mod unresolved;
 #[cfg(test)]
 use super::Store;
+pub use origin::{OriginAdmission, OriginDraft, PreparedOrigin};
 pub(crate) use outcome::AttemptAudit;
 pub use outcome::FinalOutcome;
 pub(crate) use unresolved::UnresolvedAttempt;
@@ -163,6 +165,20 @@ enum Write {
     #[cfg(test)]
     FixturePanic,
     Admit(Arc<BoundSend>, AdmissionReply),
+    PrepareOrigin(
+        Box<OriginDraft>,
+        mpsc::Sender<Completion>,
+        oneshot::Sender<Result<OriginAdmission, DbError>>,
+    ),
+    SealOrigin(
+        Box<PreparedOrigin>,
+        Box<crate::bridge::PeerDestination>,
+        oneshot::Sender<Result<AttemptRecord, DbError>>,
+    ),
+    OfflineOrigin(
+        Box<origin::OfflineDraft>,
+        oneshot::Sender<Result<serde_json::Value, DbError>>,
+    ),
     Import(Arc<crate::bridge::AdmittedPeer>, AdmissionReply),
     PeerResult(
         crate::bridge::PeerQuery,
@@ -185,10 +201,14 @@ enum Write {
 
 type CompletionReply = oneshot::Receiver<Result<serde_json::Value, DbError>>;
 struct Completion(
-    String,
-    FinalOutcome,
+    CompletionWork,
     oneshot::Sender<Result<serde_json::Value, DbError>>,
 );
+
+enum CompletionWork {
+    Attempt(String, FinalOutcome),
+    Origin(String, TargetResolution, SendError),
+}
 
 struct EmbeddingCompletion(
     super::indexing::ModelBatch,
@@ -223,8 +243,21 @@ impl Drop for AdmissionCustody {
 
 impl CompletionSlot {
     pub fn enqueue(self, id: String, outcome: FinalOutcome) -> CompletionReply {
+        self.enqueue_work(CompletionWork::Attempt(id, outcome))
+    }
+
+    fn enqueue_origin(
+        self,
+        id: String,
+        target: TargetResolution,
+        error: SendError,
+    ) -> CompletionReply {
+        self.enqueue_work(CompletionWork::Origin(id, target, error))
+    }
+
+    fn enqueue_work(self, work: CompletionWork) -> CompletionReply {
         let (reply, receive) = oneshot::channel();
-        self.0.send(Completion(id, outcome, reply));
+        self.0.send(Completion(work, reply));
         receive
     }
 }
@@ -257,6 +290,7 @@ pub(crate) struct RecordedRequest {
     pub fingerprint: String,
     pub value: serde_json::Value,
     pub unresolved: bool,
+    intent_fingerprint: Option<String>,
     state: String,
     source: serde_json::Value,
     query: Option<crate::bridge::PeerQuery>,
@@ -265,6 +299,14 @@ pub(crate) struct RecordedRequest {
 impl RecordedRequest {
     pub fn is_from(&self, source: &crate::authority::VerifiedSender) -> bool {
         self.source.get("identity") == Some(source.identity())
+    }
+
+    fn is_offline_refusal(&self) -> bool {
+        self.state == "failed"
+            && self.query.is_none()
+            && self.message_id.is_none()
+            && self.source["refusal_only"] == "backend_unavailable"
+            && self.value["error"]["code"] == "backend_unavailable"
     }
 
     pub fn effect(&self) -> &'static str {
@@ -412,8 +454,14 @@ impl Writer {
                 loop {
                     let command = tokio::select! {
                         biased;
-                        Some(Completion(id, outcome, reply)) = finish.recv() => {
-                            let result = async { complete_attempt(store.connection()?, &id, outcome).await }.await;
+                        Some(Completion(work, reply)) = finish.recv() => {
+                            let result = async {
+                                let conn = store.connection()?;
+                                match work {
+                                    CompletionWork::Attempt(id, outcome) => complete_attempt(conn, &id, outcome).await,
+                                    CompletionWork::Origin(id, target, error) => origin::refuse(conn, &context.identity, &id, target, error).await,
+                                }
+                            }.await;
                             let _ = reply.send(result);
                             continue;
                         }
@@ -579,6 +627,62 @@ impl Writer {
                             .await;
                             reply.finish(result);
                         }
+                        Write::PrepareOrigin(draft, slots, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    origin::reserve(
+                                        store.connection()?,
+                                        &context,
+                                        *draft,
+                                        slots,
+                                        || reply.is_closed(),
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Write::SealOrigin(mut prepared, target, reply) => {
+                            if !reply.is_closed() {
+                                let mut result = async {
+                                    origin::publish(
+                                        store.connection()?,
+                                        &context,
+                                        &prepared,
+                                        &target,
+                                        || reply.is_closed(),
+                                    )
+                                    .await
+                                }
+                                .await;
+                                match &mut result {
+                                    Ok(record) => {
+                                        record.custody = Some(Box::new(AdmissionCustody {
+                                            id: record.attempt_id.clone(),
+                                            slot: prepared.take_slot(),
+                                        }));
+                                    }
+                                    Err(error) => prepared.publication_failed(error),
+                                }
+                                let _ = reply.send(result);
+                            }
+                        }
+                        Write::OfflineOrigin(draft, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    origin::record_offline(
+                                        store.connection()?,
+                                        &context,
+                                        *draft,
+                                        || reply.is_closed(),
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
+                        }
                         Write::Import(copy, reply) => {
                             if !reply.reply.is_closed() {
                                 let result = async {
@@ -684,6 +788,63 @@ impl Writer {
             Write::Admit(send, reply)
         })
         .await
+    }
+
+    pub async fn prepare_origin(&self, draft: OriginDraft) -> Result<OriginAdmission, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::PrepareOrigin(
+                Box::new(draft),
+                self.completions.clone(),
+                reply,
+            ))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "origin reservation outcome lost"))?
+    }
+
+    pub async fn refuse_offline_origin(
+        &self,
+        account: crate::authority::RefusalAccount,
+        selector: String,
+        input: crate::core::submission::Submission,
+    ) -> Result<serde_json::Value, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::OfflineOrigin(
+                Box::new(origin::OfflineDraft {
+                    account,
+                    selector,
+                    input,
+                }),
+                reply,
+            ))
+            .map_err(queue_error)?;
+        receive
+            .await
+            .map_err(|_| DbError::new("writer_unavailable", "offline refusal was not confirmed"))?
+    }
+
+    pub async fn seal_origin(
+        &self,
+        prepared: PreparedOrigin,
+        target: crate::bridge::PeerDestination,
+    ) -> Result<AttemptRecord, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::SealOrigin(
+                Box::new(prepared),
+                Box::new(target),
+                reply,
+            ))
+            .map_err(queue_error)?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "writer_unavailable",
+                "origin publication outcome lost; no request replayed",
+            )
+        })?
     }
 
     pub(crate) async fn persist_force_status(
@@ -990,8 +1151,26 @@ fn json_error(e: serde_json::Error) -> DbError {
     DbError::new("json_encode_failed", e.to_string())
 }
 
-pub(crate) fn unknown_outcome(
-    send: &BoundSend,
+struct Outbound<'a> {
+    source: &'a crate::authority::VerifiedSender,
+    key: &'a EndpointKey,
+    party: &'a crate::core::message::Party,
+    input: &'a crate::core::submission::Submission,
+}
+
+impl<'a> From<&'a BoundSend> for Outbound<'a> {
+    fn from(send: &'a BoundSend) -> Self {
+        Self {
+            source: &send.source,
+            key: send.target.key(),
+            party: send.target.party(),
+            input: &send.input,
+        }
+    }
+}
+
+fn unknown_outcome(
+    send: &Outbound<'_>,
     record: Option<&PersistedSend>,
     namespace: &str,
 ) -> Result<serde_json::Value, DbError> {
@@ -999,7 +1178,7 @@ pub(crate) fn unknown_outcome(
         send.input.command,
         record.map(|r| r.message_id.clone()),
         send.source.party().clone(),
-        send.target.party().clone(),
+        send.party.clone(),
         TargetResolution::Resolved,
         send.input.message_type.clone(),
         SendError {
@@ -1035,7 +1214,6 @@ async fn admit_new(
         identity,
         namespace,
         epoch,
-        model,
         ..
     } = context;
     let fingerprint = send.fingerprint().map_err(json_error)?;
@@ -1045,8 +1223,16 @@ async fn admit_new(
             "local admission cannot assert a sender from another host",
         ));
     }
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    origin::ensure_free(
+        &mut tx,
+        &identity.backend_host_id,
+        &identity.zynk_instance_id,
+        send.input.request_id.as_str(),
+    )
+    .await?;
     let recorded = sqlx::query("SELECT fingerprint,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
-        .bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).fetch_optional(&mut *conn).await?;
+        .bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).fetch_optional(&mut *tx).await?;
     let matches = recorded
         .as_ref()
         .map(|row| {
@@ -1084,20 +1270,55 @@ async fn admit_new(
             )?));
         }
         ReplayDecision::Unknown => {
-            return Ok(Admission::Existing(unknown_outcome(send, None, namespace)?))
+            return Ok(Admission::Existing(unknown_outcome(
+                &send.into(),
+                None,
+                namespace,
+            )?))
         }
         ReplayDecision::New => {}
     }
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let record = publish_message(&mut tx, context, &send.into(), at, None).await?;
+    #[cfg(test)]
+    context.fixture_before_commit().await;
+    commit_admission(tx, cancelled).await?;
+    Ok(Admission::New(record))
+}
+
+async fn publish_message(
+    conn: &mut SqliteConnection,
+    context: &WriterContext,
+    send: &Outbound<'_>,
+    at: &str,
+    reservation: Option<(&str, &str)>,
+) -> Result<AttemptRecord, DbError> {
+    let WriterContext {
+        identity,
+        namespace,
+        epoch,
+        model,
+        ..
+    } = context;
+    let remote = send.key.backend_host_id != identity.backend_host_id;
+    if remote != reservation.is_some() {
+        return Err(DbError::new(
+            "backend_host_unsupported",
+            "remote submission requires its committed origin reservation",
+        ));
+    }
+    let fingerprint = send
+        .input
+        .fingerprint(send.source, serde_json::json!(send.key))
+        .map_err(json_error)?;
     let message_id = new_message_id();
     let persisted = begin_send_attempt_in_transaction(
-        &mut tx,
+        conn,
         SendAttempt {
             command: send.input.command,
             message_id: &message_id,
-            target_arg: &send.target.key().address(),
+            target_arg: &send.key.address(),
             from: send.source.party(),
-            to: send.target.party(),
+            to: send.party,
             message_type: send.input.message_type.as_deref(),
             body: &send.input.body,
             created_at: at,
@@ -1108,33 +1329,35 @@ async fn admit_new(
         namespace.into(),
     )
     .await?;
-    let peer = peer::prepare_origin(&mut tx, identity, send, &persisted, at).await?;
+    let peer = peer::prepare_origin(conn, identity, send, &persisted, at).await?;
     let mut recovery = unknown_outcome(send, Some(&persisted), namespace)?;
     if let Some(parent) = peer.as_ref().and_then(|copy| copy.parent_id.as_ref()) {
         recovery["derived_parent_id"] = parent.clone().into();
     }
     let peer_query = peer.as_ref().map(|copy| copy.query()).transpose()?;
-    let attempt_id = new_prefixed_id("attempt");
+    let attempt_id = reservation
+        .map(|(id, _)| id.to_owned())
+        .unwrap_or_else(|| new_prefixed_id("attempt"));
     recovery["attempt_id"] = attempt_id.clone().into();
-    let source_anchor = anchor(&mut tx, send.source.endpoint(), at).await?;
-    let target_anchor = anchor(&mut tx, send.target.key(), at).await?;
+    let source_anchor = anchor(conn, send.source.endpoint(), at).await?;
+    let target_anchor = anchor(conn, send.key, at).await?;
     let source = serde_json::json!({"party":send.source.party(),"identity":send.source.identity()});
-    let target = serde_json::json!({"party":send.target.party(),"endpoint":send.target.key(),"recovery":recovery,"peer_query":peer_query});
+    let mut target = serde_json::json!({"party":send.party,"endpoint":send.key,"recovery":recovery,"peer_query":peer_query});
+    if let Some((_, digest)) = reservation {
+        target["origin_intent_fingerprint"] = digest.into();
+    }
     sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'in_flight',?,?,?)")
         .bind(&attempt_id).bind(&identity.backend_host_id).bind(&identity.zynk_instance_id).bind(send.input.request_id.as_str()).bind(send.input.request_id.epoch_hex()).bind(&fingerprint).bind(&message_id)
         .bind(if peer.is_some(){"origin"}else{"local"})
         .bind(source_anchor).bind(target_anchor).bind(source.to_string()).bind(target.to_string()).bind(send.input.force).bind(epoch.hex()).bind(at).bind(at)
-        .execute(&mut *tx).await?;
-    #[cfg(test)]
-    context.fixture_before_commit().await;
-    commit_admission(tx, cancelled).await?;
-    Ok(Admission::New(AttemptRecord {
+        .execute(conn).await.map_err(origin::key_insert_error)?;
+    Ok(AttemptRecord {
         attempt_id,
         persisted,
         recovery,
         peer,
         custody: None,
-    }))
+    })
 }
 
 fn admission_cancelled() -> DbError {

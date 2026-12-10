@@ -69,6 +69,11 @@ impl MachInbox {
 }
 
 impl MachCall {
+    pub fn refusal_account(&self) -> Option<super::RefusalAccount> {
+        self.proof
+            .validate()
+            .and_then(super::RefusalAccount::from_native)
+    }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }

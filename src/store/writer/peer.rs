@@ -15,6 +15,13 @@ pub(super) async fn admit(
     let request = crate::core::request_id::RequestId::parse(&m.request_id)
         .map_err(|error| DbError::new("peer_record_invalid", error))?;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    origin::ensure_free(
+        &mut tx,
+        &m.origin_backend_host_id,
+        &m.origin_zynk_instance_id,
+        &m.request_id,
+    )
+    .await?;
     if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
         .bind(&m.message_id)
         .fetch_one(&mut *tx)
@@ -62,7 +69,7 @@ pub(super) async fn admit(
     sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'destination',?,?,?,?,?,'in_flight',?,?,?)")
         .bind(&id).bind(&m.origin_backend_host_id).bind(&m.origin_zynk_instance_id).bind(&m.request_id).bind(request.epoch_hex()).bind(fingerprint).bind(&m.message_id)
         .bind(source).bind(target).bind(serde_json::json!({"party":m.from,"identity":m.source_identity,"assertion":"origin_host_not_remote_kernel"}).to_string())
-        .bind(serde_json::json!({"party":m.to,"endpoint":m.target,"recovery":recovery}).to_string()).bind(m.force).bind(context.epoch.hex()).bind(&at).bind(&at).execute(&mut *tx).await?;
+        .bind(serde_json::json!({"party":m.to,"endpoint":m.target,"recovery":recovery}).to_string()).bind(m.force).bind(context.epoch.hex()).bind(&at).bind(&at).execute(&mut *tx).await.map_err(origin::key_insert_error)?;
     #[cfg(test)]
     context.fixture_before_commit().await;
     super::commit_admission(tx, cancelled).await?;
@@ -78,11 +85,11 @@ pub(super) async fn admit(
 pub(super) async fn prepare_origin(
     conn: &mut SqliteConnection,
     identity: &StoreIdentity,
-    send: &BoundSend,
+    send: &Outbound<'_>,
     record: &PersistedSend,
     at: &str,
 ) -> Result<Option<Arc<crate::bridge::PeerMessage>>, DbError> {
-    if send.target.key().backend_host_id == identity.backend_host_id {
+    if send.key.backend_host_id == identity.backend_host_id {
         return Ok(None);
     }
     let parent_id: Option<String> =
@@ -99,8 +106,8 @@ pub(super) async fn prepare_origin(
         source: send.source.endpoint().clone(),
         from: send.source.party().clone(),
         source_identity: send.source.identity().clone(),
-        target: send.target.key().clone(),
-        to: send.target.party().clone(),
+        target: send.key.clone(),
+        to: send.party.clone(),
         body: send.input.body.clone(),
         body_hash: record.body_hash.clone(),
         parent_id,
@@ -180,7 +187,9 @@ pub(super) async fn reconciliation(
                 "the original request is absent; input was not replayed",
             )
         })?;
-    if !record.is_from(source) {
+    let account_only = record.is_offline_refusal()
+        && source.endpoint().backend_host_id == context.identity.backend_host_id;
+    if !account_only && !record.is_from(source) {
         return Err(DbError::new(
             "request_conflict",
             "request belongs to a different original identity; input was not replayed",
@@ -201,7 +210,9 @@ pub(super) async fn recorded_request(
 ) -> Result<Option<RecordedRequest>, DbError> {
     let row = sqlx::query("SELECT id,message_id,state,fingerprint,source_json,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=? AND role IN ('local','origin')")
         .bind(&context.identity.backend_host_id).bind(&context.identity.zynk_instance_id).bind(request_id.as_str()).fetch_optional(&mut *conn).await?;
-    let Some(row) = row else { return Ok(None) };
+    let Some(row) = row else {
+        return origin::recorded(conn, &context.identity, request_id).await;
+    };
     let source =
         serde_json::from_str(&row.try_get::<String, _>("source_json")?).map_err(json_error)?;
     let target: serde_json::Value =
@@ -230,6 +241,10 @@ pub(super) async fn recorded_request(
         unresolved: target
             .get("unresolved_selector")
             .is_some_and(serde_json::Value::is_string),
+        intent_fingerprint: target
+            .get("origin_intent_fingerprint")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         query,
     }))
 }

@@ -53,7 +53,8 @@ pub(super) async fn record(
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(recorded) = peer::recorded_request(&mut tx, context, &input.request_id).await? {
         tx.rollback().await?;
-        if !recorded.is_from(&source)
+        if recorded.intent_fingerprint.is_some()
+            || !recorded.is_from(&source)
             || (recorded.unresolved && fingerprint != recorded.fingerprint)
         {
             return Err(DbError::new(
@@ -117,7 +118,7 @@ pub(super) async fn record(
         .bind(input.request_id.as_str()).bind(input.request_id.epoch_hex()).bind(fingerprint)
         .bind(source_anchor).bind(source.to_string()).bind(target.to_string()).bind(input.force)
         .bind(code).bind(response.data.to_string()).bind(context.epoch.hex()).bind(&at).bind(&at)
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx).await.map_err(origin::key_insert_error)?;
     commit_admission(tx, cancelled).await?;
     Ok(Some(response.data))
 }

@@ -25,6 +25,27 @@ pub struct PeerMessage {
     pub(crate) created_at: String,
 }
 
+/// A destination's advertised address. This is not a local input capability.
+#[derive(Clone, Debug)]
+pub struct PeerDestination {
+    key: EndpointKey,
+    party: Party,
+}
+
+impl PeerDestination {
+    pub fn checked(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
+        key.validate()?;
+        key.validate_party(&party)?;
+        Ok(Self { key, party })
+    }
+    pub fn key(&self) -> &EndpointKey {
+        &self.key
+    }
+    pub fn party(&self) -> &Party {
+        &self.party
+    }
+}
+
 // Not a VerifiedSender and not Deserialize. No release producer in M1; M3
 // admits this only after its separately proven channel/misrouting boundary.
 #[derive(Clone, Debug)]
