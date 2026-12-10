@@ -32,6 +32,32 @@ pub struct HeldForward {
     blocks: Option<(String, String)>,
 }
 
+/// Only immutable scope needed for a fresh inspection outside the holder lock.
+pub(crate) struct HolderReadback {
+    label: String,
+    session: String,
+    paths: PairPaths,
+    native: Snapshot,
+}
+
+impl HolderReadback {
+    pub(crate) async fn inspect(
+        &self,
+        rex: &RexAdapter,
+        deadline: Instant,
+    ) -> Result<LinkReadback, SendError> {
+        rex.inspect_link(
+            LinkSide::Holder {
+                label: &self.label,
+                owned_session: &self.session,
+            },
+            &self.paths,
+            deadline,
+        )
+        .await
+    }
+}
+
 impl RexAdapter {
     pub async fn start_holder(
         &self,
@@ -56,16 +82,12 @@ impl RexAdapter {
             return Err(uncertain("the configured holder does not match this store"));
         }
         let cli = self.cli(deadline).await?;
-        let (registered, remote) = check_registered_scope(cli, label, deadline).await?;
+        let paths = PairPaths::from(config);
+        let (registered, remote) =
+            check_registered_scope(cli, label, Some(&paths), deadline).await?;
         if remote.host_id == local.record.epoch.host_id {
             return Err(uncertain("the holder cannot forward to its own Rex host"));
         }
-        let paths = PairPaths::from(config);
-        let inventory: Inventory = cli
-            .read_link(Some(&registered), LinkRead::Forwards, deadline)
-            .await
-            .map_err(route_read_error)?;
-        inventory.require_cold_pair(&paths)?;
         crate::authority::unix_path::require_absent_leaf(&paths.dial_listen, local.native.uid)
             .map_err(|_| uncertain("the local outbound Rex socket path is not free and private"))?;
 
@@ -78,10 +100,13 @@ impl RexAdapter {
         let created = cli
             .create_link_session(&registered, &display, deadline)
             .await
-            .map_err(|_| SendError {
+            .map_err(|error| SendError {
                 code: "backend_host_unreachable".into(),
-                message: format!("creation of the owned Rex session {display} was not confirmed"),
-                context: None,
+                message: format!(
+                    "creation of owned Rex session {display} was not confirmed: {}",
+                    error.message
+                ),
+                context: error.context,
             })?;
         let session = created["session_id"]
             .as_str()
@@ -130,6 +155,7 @@ impl RexAdapter {
 async fn check_registered_scope(
     cli: &Cli,
     label: &str,
+    cold_paths: Option<&PairPaths>,
     deadline: Instant,
 ) -> Result<(RegisteredLabel, ServerStamp), SendError> {
     let registered = cli
@@ -145,11 +171,20 @@ async fn check_registered_scope(
         .read_link(Some(&registered), LinkRead::Status, deadline)
         .await
         .map_err(route_read_error)?;
-    let version = cli
-        .read_link(Some(&registered), LinkRead::Version, deadline)
-        .await
-        .map_err(route_read_error)?;
-    super::pin_server_version(&version).map_err(route_read_error)?;
+    let (version, cold) = tokio::join!(
+        cli.read_link(Some(&registered), LinkRead::Version, deadline),
+        async {
+            if let Some(paths) = cold_paths {
+                let inventory: Inventory = cli
+                    .read_link(Some(&registered), LinkRead::Forwards, deadline)
+                    .await
+                    .map_err(route_read_error)?;
+                inventory.require_cold_pair(paths)?;
+            }
+            Ok::<_, SendError>(())
+        },
+    );
+    super::pin_server_version(&version.map_err(route_read_error)?).map_err(route_read_error)?;
     let last = cli
         .read_link(Some(&registered), LinkRead::Status, deadline)
         .await
@@ -164,6 +199,7 @@ async fn check_registered_scope(
             "registered Rex scope changed or could not be read",
         ));
     }
+    cold?;
     Ok((registered, first))
 }
 
@@ -176,31 +212,27 @@ impl HeldForward {
         &self.session
     }
 
-    pub async fn observe(
-        &mut self,
-        rex: &RexAdapter,
-        deadline: Instant,
-    ) -> Result<LinkReadback, SendError> {
-        let facts = rex
-            .inspect_link(
-                LinkSide::Holder {
-                    label: &self.label,
-                    owned_session: &self.session,
-                },
-                &self.paths,
-                deadline,
-            )
-            .await?;
-        self.custody(&facts)?;
-        let ids = facts.carrier();
-        let current = (ids.dial.clone(), ids.listen.clone());
-        if self.blocks.as_ref().is_some_and(|old| old != &current) {
-            return Err(uncertain(
-                "Rex offered new blocks instead of the exact owned pair",
-            ));
+    pub(crate) fn readback(&self) -> HolderReadback {
+        HolderReadback {
+            label: self.label.clone(),
+            session: self.session.clone(),
+            paths: self.paths.clone(),
+            native: self.native,
         }
-        self.blocks = Some(current);
-        Ok(facts)
+    }
+
+    pub(crate) fn confirm_readback(
+        &mut self,
+        readback: &HolderReadback,
+        facts: &LinkReadback,
+    ) -> Result<CarrierIdentity, SendError> {
+        if self.native != readback.native {
+            return Err(uncertain("Rex holder changed during inspection"));
+        }
+        let custody = self.custody(facts)?;
+        let ids = facts.carrier();
+        self.blocks = Some((ids.dial.clone(), ids.listen.clone()));
+        Ok(custody)
     }
 
     pub fn custody(&self, facts: &LinkReadback) -> Result<CarrierIdentity, SendError> {
@@ -262,7 +294,7 @@ impl HeldForward {
         }
         let session = async {
             let cli = rex.cli(deadline).await?;
-            let (label, _) = check_registered_scope(cli, &self.label, deadline).await?;
+            let (label, _) = check_registered_scope(cli, &self.label, None, deadline).await?;
             cleanup_session(
                 cli,
                 &label,

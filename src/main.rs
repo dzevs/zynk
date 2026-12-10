@@ -31,6 +31,17 @@ fn main() {
             eprintln!("arguments must be UTF-8; use zynk --help");
             std::process::exit(2);
         });
+    // Opt-in timing and refusal diagnostics belong to the foreground daemon,
+    // never the CLI response or the fail-open integration hook.
+    if matches!(args.as_slice(), [server, run, ..] if server == "server" && run == "run") {
+        if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+    }
     let output = zynk::cli::execution::run(&args);
     let stdout = std::io::stdout().lock().write_all(output.stdout.as_bytes());
     let stderr = std::io::stderr().lock().write_all(output.stderr.as_bytes());

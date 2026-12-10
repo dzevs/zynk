@@ -6,7 +6,8 @@ request-epoch/header/DB-admin decisions, and M2 authority still bind.
 Authority: msg_5c61fd41b499335f (C1-C11), msg_c58d02d481b9b8c8 (D-D),
 msg_8b9a8961ef4cf5d3 (exact 0011 and collision rule), and
 msg_2e21a93f90071fbd (native carrier stop gate), and
-msg_602c606d730c1227 (owned smoke disposition).
+msg_602c606d730c1227 (owned smoke disposition),
+msg_55c89bd961c7ab98 (link readback budget).
 
 ## Before Contact
 
@@ -86,6 +87,18 @@ session owner, connected client and tunnel.info, read back the pair and
 Rex instance again. The attached side checks these facts on its own Rex.
 The holder additionally reads the peer Rex scope through the verified
 label; that readback alone grants neither native stream nor app authority.
+
+Each exchange performs a fresh first/last Status-bracketed readback.
+Only independent read-only operations inside the bracket run together,
+on the existing Rex subprocess slots. Startup also brackets its cold
+inventory read. The holder lock protects the exact owned snapshot and
+its recheck, never a Rex subprocess. Readiness probes yield their reads
+to foreground exchanges; no probe result is reused as custody. The
+four-second read deadline and five-second input slot are unchanged.
+Read failures identify the local or registered-host operation without
+including backend output. Foreground daemon logging can opt in to timing
+with `RUST_LOG=zynk::rex_link=debug` (inspection and lock wait) and
+`zynk::rex_cli=debug` (per operation).
 
 The optional `[backend.rex.link]` table specifies `role` (holder or
 attached), `peer_instance`, `holder_dir` and `attached_dir`. Only a

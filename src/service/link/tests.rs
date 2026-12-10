@@ -1,0 +1,282 @@
+use super::*;
+use crate::test_support::TestTempDir;
+use serde_json::json;
+use std::{fs, os::unix::fs::PermissionsExt};
+use tokio::time::{sleep, timeout};
+
+const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
+const DIAL: &str = "block:00000000-0000-0000-0000-000000000001";
+const LISTEN: &str = "block:00000000-0000-0000-0000-000000000002";
+const OWNER: &str = "client:00000000-0000-0000-0000-000000000001";
+const LABEL: &str = "owned-peer";
+
+struct Fixture {
+    temp: TestTempDir,
+    runtime: Arc<Runtime>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let temp = TestTempDir::new();
+        let root = temp.path();
+        let config = RexLinkConfig {
+            role: RexLinkRole::Holder,
+            label: Some(LABEL.into()),
+            peer_instance: "peer-store".into(),
+            holder_dir: root.join("hold"),
+            attached_dir: root.join("peer"),
+        };
+        let paths = PairPaths::from(&config);
+        let pid = std::process::id();
+        let euid = unsafe { libc::geteuid() };
+        let local_socket = root.join("unused.sock");
+        let local_status = json!({"host_id":"fixture-local","instance_id":"local-run","pid":pid,
+            "session_count":1,"api_revision":31,"listeners":[{"endpoint":format!("unix://{}",local_socket.display()),
+                "transport":"unix","admission":"peer_credentials","primary":true,"addresses":[local_socket]}]});
+        let local_caller = json!({"principal":{"kind":"peer","transport":"unix","uid":euid}});
+        let peer_status =
+            json!({"host_id":"fixture-peer","instance_id":"peer-run","pid":123,"api_revision":31});
+        let version = json!({"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"});
+        let forwards = json!({"forwards":[
+            {"session_id":SESSION,"block_id":DIAL,"direction":"local","state":"active","client":OWNER,
+                "listen":paths.dial_listen,"connect":paths.dial_target},
+            {"session_id":SESSION,"block_id":LISTEN,"direction":"remote","state":"active","client":OWNER,
+                "listen":paths.reverse_listen,"connect":paths.reverse_target},
+        ]});
+        let blocks = json!({"blocks":[
+            {"block_id":DIAL,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":OWNER},
+            {"block_id":LISTEN,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":OWNER},
+        ]});
+        let clients = json!({"clients":[{"client_id":OWNER,"connection_state":"connected"}]});
+        let dial = json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER});
+        let listen = json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER});
+        let registry = json!({"warnings":[],"hosts":[{"host":{"label":LABEL},"held":false}]});
+        let reachable = json!({"hosts":[{"label":LABEL,"status":"reachable"}]});
+        let created = json!({"session_id":SESSION,"initial_windows":[]});
+        assert!(!root.display().to_string().contains('\''));
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+root='{root}'
+shift 5
+scope=local
+if [ "$1" = -S ]; then
+  [ "$2" = '{LABEL}' ] || exit 2
+  shift 2
+  scope=linked
+fi
+case "$1 ${{2-}}" in
+  'hosts check') scope=linked;;
+  'forward new')
+    : > "$root/active"
+    if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
+    exec /bin/sleep 30;;
+esac
+if [ -f "$root/hold-$scope" ] && /bin/mkdir "$root/claimed" 2>/dev/null; then
+  : > "$root/entered"
+  while [ ! -f "$root/release" ]; do /bin/sleep 0.01; done
+fi
+if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
+case "$scope $*" in
+  'local hosts list --json') printf '%s\n' '{registry}';;
+  'linked hosts check {LABEL} --json') printf '%s\n' '{reachable}';;
+  'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
+  'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
+  'linked api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{peer_status}';;
+  *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
+  'linked forward ls -A --json')
+    if [ -f "$root/active" ]; then printf '%s\n' '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
+  'linked api call session.create -') /bin/cat >/dev/null; printf '%s\n' '{created}';;
+  'linked api call session.list_blocks -')
+    /bin/cat >/dev/null
+    if [ -f "$root/closed" ]; then printf '%s\n' '{{"blocks":[]}}'; else printf '%s\n' '{blocks}'; fi;;
+  'linked api call client.list -') /bin/cat >/dev/null; printf '%s\n' '{clients}';;
+  'linked api call com.superlogical.tunnel.info -')
+    case "$(/bin/cat)" in
+      *'{DIAL}'*) printf '%s\n' '{dial}';;
+      *'{LISTEN}'*) printf '%s\n' '{listen}';;
+      *) exit 2;;
+    esac;;
+  'linked forward close '*) : > "$root/closed";;
+  'linked api call session.destroy -') /bin/cat >/dev/null; printf '%s\n' '{{}}';;
+  *) exit 2;;
+esac
+"#,
+            root = root.display()
+        );
+        let cli = root.join("latency-rex");
+        fs::write(&cli, script).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = Runtime::bind(
+            config,
+            StoreIdentity {
+                backend_host_id: "fixture-local".into(),
+                zynk_instance_id: "link-fixture".into(),
+            },
+            Arc::new(RexAdapter::fixture_cli(cli)),
+            &root.join("cli.sock"),
+            &root.join("ledger.db"),
+        )
+        .await
+        .unwrap();
+        Self {
+            temp,
+            runtime: Arc::new(runtime),
+        }
+    }
+
+    async fn boot(&self) {
+        let runtime = &self.runtime;
+        let held = runtime
+            .rex
+            .start_holder(&runtime.config, &runtime.store, RexAdapter::deadline())
+            .await;
+        *runtime.holder.lock().await = Some(Ok(held.unwrap()));
+    }
+
+    fn mark(&self, name: &str) {
+        fs::write(self.temp.path().join(name), b"").unwrap();
+    }
+
+    async fn entered(&self) {
+        timeout(Duration::from_secs(3), async {
+            while !self.temp.path().join("entered").exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn inspect(&self) -> Result<(), SendError> {
+        self.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound)
+            .await
+            .map(|_| ())
+    }
+
+    async fn close(&self) {
+        self.runtime.close(RexAdapter::deadline()).await.unwrap();
+    }
+}
+
+fn trace_reads() -> tracing::subscriber::DefaultGuard {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_test_writer()
+        .finish();
+    tracing::subscriber::set_default(subscriber)
+}
+
+async fn arrive_during_inspection(startup: bool) {
+    let _trace = trace_reads();
+    let fixture = Fixture::new().await;
+    let runtime = fixture.runtime.clone();
+    let mut actor = None;
+    let (stop, receiver) = watch::channel(false);
+    let probe = if startup {
+        // The CLI switches on the hold only after the dedicated forward starts.
+        fixture.mark("arm-at-forward");
+        let (writer, task) = Writer::start(
+            &fixture.temp.path().join("startup.db"),
+            runtime.store.clone(),
+            "latency".into(),
+        )
+        .await
+        .unwrap();
+        actor = Some(task);
+        tokio::spawn(async move {
+            runtime.maintain(writer, receiver).await;
+        })
+    } else {
+        fixture.boot().await;
+        fixture.mark("hold-linked");
+        tokio::spawn(async move {
+            let _ = runtime.status().await;
+        })
+    };
+    fixture.entered().await;
+    let started = Instant::now();
+    let (inspected, ()) = tokio::join!(fixture.inspect(), async {
+        // One poll of the foreground future occurs while the probe is barred.
+        sleep(Duration::from_millis(40)).await;
+        fixture.mark("release");
+    });
+    let elapsed = started.elapsed();
+    let _ = stop.send(true);
+    timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Some(actor) = actor {
+        actor.join_until(RexAdapter::deadline()).await.unwrap();
+    }
+    fixture.close().await;
+    assert!(
+        inspected.is_ok(),
+        "startup={startup} foreground={elapsed:?}: {inspected:?}"
+    );
+    eprintln!(
+        "startup={startup}, foreground inspection wall_ms={}",
+        elapsed.as_millis()
+    );
+}
+
+#[tokio::test]
+async fn m3_link_latency_foreground_does_not_pay_for_an_in_flight_inspection() {
+    arrive_during_inspection(false).await;
+}
+
+#[tokio::test]
+async fn m3_link_latency_first_probe_does_not_consume_startup_send_budget() {
+    arrive_during_inspection(true).await;
+}
+
+#[tokio::test]
+async fn m3_link_latency_link_readback_uses_less_than_half_the_read_budget() {
+    let _trace = trace_reads();
+    let fixture = Fixture::new().await;
+    fixture.boot().await;
+    let started = Instant::now();
+    let budget = RexAdapter::deadline() - started;
+    fixture.inspect().await.unwrap();
+    let elapsed = started.elapsed();
+    fixture.close().await;
+    assert!(
+        elapsed < budget / 2,
+        "inspection {elapsed:?}, budget {budget:?}"
+    );
+    eprintln!("single inspection wall_ms={}", elapsed.as_millis());
+}
+
+#[tokio::test]
+async fn m3_link_latency_reports_the_linked_operation_not_a_local_read() {
+    let _trace = trace_reads();
+    let fixture = Fixture::new().await;
+    fixture.boot().await;
+    fixture.inspect().await.unwrap();
+    fixture.mark("hold-linked");
+    let error = fixture
+        .runtime
+        .context(
+            Instant::now() + Duration::from_secs(1),
+            Inspection::Outbound,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(fixture.temp.path().join("entered").exists());
+    fixture.mark("release");
+    fixture.close().await;
+    assert_eq!(error.code, "backend_host_unreachable");
+    assert!(
+        error.message.contains("hosts check")
+            && error.message.contains(LABEL)
+            && !error.message.contains("local"),
+        "{error:?}"
+    );
+    let context = error.context.unwrap();
+    assert_eq!(context["rex_operation"], "hosts check");
+    assert_eq!(context["rex_scope"], "linked");
+}

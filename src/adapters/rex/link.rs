@@ -315,11 +315,13 @@ impl RexAdapter {
             .read_link(label, LinkRead::Status, deadline)
             .await
             .map_err(route_read_error)?;
-        let version = cli
-            .read_link(label, LinkRead::Version, deadline)
-            .await
-            .map_err(route_read_error)?;
-        pin_server_version(&version).map_err(route_read_error)?;
+        // Independent reads stay between the first Status and the final
+        // pair/Status check. Interpret the version before using the inventory.
+        let (version, inventory) = tokio::join!(
+            cli.read_link(label, LinkRead::Version, deadline),
+            cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
+        );
+        pin_server_version(&version.map_err(route_read_error)?).map_err(route_read_error)?;
         if !wire::id(&before.host_id)
             || !wire::id(&before.instance_id)
             || before.pid == 0
@@ -327,28 +329,16 @@ impl RexAdapter {
         {
             return Err(route_read_error(wire::unsupported()));
         }
-        let inventory: Inventory = cli
-            .read_link(label, LinkRead::Forwards, deadline)
-            .await
-            .map_err(route_read_error)?;
+        let inventory = inventory.map_err(route_read_error)?;
         let pair = inventory.select(paths, owned_session)?;
         let ids = pair.ids();
-        let blocks = cli
-            .read_link(label, LinkRead::Blocks(&ids.session), deadline)
-            .await
-            .map_err(route_read_error)?;
-        let clients = cli
-            .read_link(label, LinkRead::Clients, deadline)
-            .await
-            .map_err(route_read_error)?;
-        let dial = cli
-            .read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline)
-            .await
-            .map_err(route_read_error)?;
-        let listen = cli
-            .read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline)
-            .await
-            .map_err(route_read_error)?;
+        let (blocks, clients, dial, listen) = tokio::try_join!(
+            cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
+            cli.read_link(label, LinkRead::Clients, deadline),
+            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
+            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
+        )
+        .map_err(route_read_error)?;
         let ids = pair.confirm(&blocks, &clients, &dial, &listen)?;
         let repeated: Inventory = cli
             .read_link(label, LinkRead::Forwards, deadline)

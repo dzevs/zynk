@@ -67,9 +67,25 @@ fn block_method(route: &super::catalog::Route, method: &'static str) -> (&'stati
 fn saturated() -> SendError {
     SendError {
         code: "overloaded".into(),
-        message: "all local Rex adapter workers are busy".into(),
+        message: "all Rex adapter workers are busy".into(),
         context: None,
     }
+}
+
+type LinkLabel<'a> = Option<&'a super::link::RegisteredLabel>;
+
+fn read_context(operation: &str, label: LinkLabel<'_>, mut error: SendError) -> SendError {
+    let (scope, target) = match label {
+        Some(label) => ("linked", format!("registered Rex host {}", label.as_str())),
+        None => ("local", "the local Rex server".into()),
+    };
+    error.message = format!("{operation} on {target}: {}", error.message);
+    error.context = Some(json!({
+        "rex_operation":operation,
+        "rex_scope":scope,
+        "rex_label":label.map(super::link::RegisteredLabel::as_str),
+    }));
+    error
 }
 
 impl Cli {
@@ -91,7 +107,9 @@ impl Cli {
                 unavailable("the pinned Rex executable was not found in the service PATH")
             })?;
         let cli = Self::at(path);
-        let raw = cli.capture(&["version"], None, deadline).await?;
+        let raw = cli
+            .capture(&["version"], None, deadline, "version", None)
+            .await?;
         pin_cli_version(&raw)?;
         Ok(cli)
     }
@@ -130,10 +148,16 @@ impl Cli {
         let body = serde_json::to_vec(&body)
             .map_err(|_| unavailable("could not encode a local Rex request"))?;
         let response = self
-            .capture(&["api", "call", method, "-"], Some(body), deadline)
+            .capture(
+                &["api", "call", method, "-"],
+                Some(body),
+                deadline,
+                method,
+                None,
+            )
             .await?;
         serde_json::from_slice(&response)
-            .map_err(|_| unavailable("Rex returned an invalid JSON read response"))
+            .map_err(|_| read_context(method, None, unavailable("invalid JSON response")))
     }
 
     pub(super) async fn registry(
@@ -141,10 +165,16 @@ impl Cli {
         deadline: Instant,
     ) -> Result<super::link::Registry, SendError> {
         let response = self
-            .capture(&["hosts", "list", "--json"], None, deadline)
+            .capture(
+                &["hosts", "list", "--json"],
+                None,
+                deadline,
+                "hosts list",
+                None,
+            )
             .await?;
         serde_json::from_slice(&response)
-            .map_err(|_| unavailable("Rex host registry response is invalid"))
+            .map_err(|_| read_context("hosts list", None, unavailable("invalid registry response")))
     }
 
     pub(super) async fn check_label(
@@ -157,15 +187,22 @@ impl Cli {
                 &["hosts", "check", label.as_str(), "--json"],
                 None,
                 deadline,
+                "hosts check",
+                Some(label),
             )
             .await?;
-        serde_json::from_slice(&response)
-            .map_err(|_| unavailable("Rex host reachability response is invalid"))
+        serde_json::from_slice(&response).map_err(|_| {
+            read_context(
+                "hosts check",
+                Some(label),
+                unavailable("invalid reachability response"),
+            )
+        })
     }
 
     pub(super) async fn read_link<D: serde::de::DeserializeOwned>(
         &self,
-        label: Option<&super::link::RegisteredLabel>,
+        label: LinkLabel<'_>,
         read: LinkRead<'_>,
         deadline: Instant,
     ) -> Result<D, SendError> {
@@ -173,10 +210,10 @@ impl Cli {
         if let Some(label) = label {
             args.extend(["-S", label.as_str()]);
         }
-        let body = match read {
+        let (operation, body) = match read {
             LinkRead::Forwards => {
                 args.extend(["forward", "ls", "-A", "--json"]);
-                None
+                ("forward ls", None)
             }
             read => {
                 let (method, params) = match read {
@@ -191,15 +228,19 @@ impl Cli {
                     LinkRead::Forwards => return Err(unavailable("invalid Rex link read")),
                 };
                 args.extend(["api", "call", method, "-"]);
-                Some(
-                    serde_json::to_vec(&params)
-                        .map_err(|_| unavailable("could not encode a Rex link read"))?,
+                (
+                    method,
+                    Some(serde_json::to_vec(&params).map_err(|_| {
+                        read_context(method, label, unavailable("could not encode the request"))
+                    })?),
                 )
             }
         };
-        let response = self.capture(&args, body, deadline).await?;
+        let response = self
+            .capture(&args, body, deadline, operation, label)
+            .await?;
         serde_json::from_slice(&response)
-            .map_err(|_| unavailable("Rex link read response is invalid"))
+            .map_err(|_| read_context(operation, label, unavailable("invalid response")))
     }
 
     pub(super) async fn create_link_session(
@@ -235,17 +276,24 @@ impl Cli {
         input: Value,
         deadline: Instant,
     ) -> Result<Value, SendError> {
-        let bytes = serde_json::to_vec(&input)
-            .map_err(|_| unavailable("could not encode owned Rex session operation"))?;
+        let bytes = serde_json::to_vec(&input).map_err(|_| {
+            read_context(
+                method,
+                Some(label),
+                unavailable("could not encode the session operation"),
+            )
+        })?;
         let response = self
             .capture(
                 &["-S", label.as_str(), "api", "call", method, "-"],
                 Some(bytes),
                 deadline,
+                method,
+                Some(label),
             )
             .await?;
         serde_json::from_slice(&response)
-            .map_err(|_| unavailable("Rex session operation has no valid receipt"))
+            .map_err(|_| read_context(method, Some(label), unavailable("no valid receipt")))
     }
 
     pub(super) fn spawn_link(
@@ -279,7 +327,13 @@ impl Cli {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
-        .map_err(|_| unavailable("could not start the owned Rex forward child"))
+        .map_err(|_| {
+            read_context(
+                "forward new",
+                Some(label),
+                unavailable("could not start the owned Rex forward child"),
+            )
+        })
     }
 
     pub(super) async fn close_link_blocks(
@@ -294,7 +348,9 @@ impl Cli {
         }
         let mut args = vec!["-S", label.as_str(), "forward", "close", "-s", session];
         args.extend_from_slice(blocks);
-        self.capture(&args, None, deadline).await.map(|_| ())
+        self.capture(&args, None, deadline, "forward close", Some(label))
+            .await
+            .map(|_| ())
     }
 
     async fn capture(
@@ -302,9 +358,24 @@ impl Cli {
         args: &[&str],
         body: Option<Vec<u8>>,
         deadline: Instant,
+        operation: &'static str,
+        label: LinkLabel<'_>,
+    ) -> Result<Vec<u8>, SendError> {
+        let started = Instant::now();
+        let outcome = self.capture_once(args, body, deadline).await;
+        tracing::debug!(target: "zynk::rex_cli", operation, scope = if label.is_some() {"linked"} else {"local"},
+            elapsed_ms = started.elapsed().as_millis() as u64, ok = outcome.is_ok(), "Rex subprocess");
+        outcome.map_err(|error| read_context(operation, label, error))
+    }
+
+    async fn capture_once(
+        &self,
+        args: &[&str],
+        body: Option<Vec<u8>>,
+        deadline: Instant,
     ) -> Result<Vec<u8>, SendError> {
         if Instant::now() >= deadline {
-            return Err(unavailable("local Rex read deadline elapsed"));
+            return Err(unavailable("Rex read deadline elapsed"));
         }
         let _permit = self.requests.try_acquire().map_err(|_| saturated())?;
         let stdin_mode = if body.is_some() {
@@ -335,12 +406,12 @@ impl Cli {
         .await;
         match result {
             Ok(Ok(((), output, status))) if status.success() => Ok(output),
-            Ok(Ok(_)) => Err(unavailable("Rex refused a local API read")),
+            Ok(Ok(_)) => Err(unavailable("Rex refused the operation")),
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
                 Err(unavailable("Rex read exceeded the response budget"))
             }
-            Ok(Err(_)) => Err(unavailable("the local Rex read was interrupted")),
-            Err(_) => Err(unavailable("local Rex read deadline elapsed")),
+            Ok(Err(_)) => Err(unavailable("Rex read was interrupted")),
+            Err(_) => Err(unavailable("Rex read deadline elapsed")),
         }
     }
 

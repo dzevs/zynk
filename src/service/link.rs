@@ -33,6 +33,9 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn enabled(config: &Config) -> Option<&RexLinkConfig> {
     config.backend.rex.as_ref()?.link.as_ref()
 }
@@ -69,7 +72,24 @@ pub(super) struct Runtime {
     socket: BoundSocket,
     pin: CarrierListenerPin,
     holder: tokio::sync::Mutex<Option<Result<HeldForward, SendError>>>,
+    foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inspection {
+    Probe,
+    Status,
+    Outbound,
+    Inbound,
+}
+
+struct ForegroundRead<'a>(&'a watch::Sender<usize>);
+
+impl Drop for ForegroundRead<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl Runtime {
@@ -95,6 +115,7 @@ impl Runtime {
             socket,
             pin,
             holder: tokio::sync::Mutex::new(None),
+            foreground: watch::channel(0).0,
             announced: Mutex::new(None),
         })
     }
@@ -114,11 +135,14 @@ impl Runtime {
         }
         // Do not cancel a session creation half way through. The Rex
         // operation itself inherits the bounded local read deadline.
-        *self.holder.lock().await = Some(
-            self.rex
-                .start_holder(&self.config, &self.store, RexAdapter::deadline())
-                .await,
-        );
+        let started = Instant::now();
+        let held = self
+            .rex
+            .start_holder(&self.config, &self.store, RexAdapter::deadline())
+            .await;
+        tracing::debug!(target: "zynk::rex_link", elapsed_ms = started.elapsed().as_millis() as u64, ok = held.is_ok(), "Rex holder startup");
+        *self.holder.lock().await = Some(held);
+        let mut foreground = self.foreground.subscribe();
         let mut next = tokio::time::interval(Duration::from_secs(3));
         next.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -128,16 +152,62 @@ impl Runtime {
                 _=next.tick()=> {}
             }
             // A readiness Hello carries neither an intent nor a message.
-            // A new backend generation still requires a new checked fd.
+            // Cancel it as soon as a foreground readback needs the Rex slots.
+            // Dropping a probe does not cancel startup or any input attempt.
+            if *foreground.borrow_and_update() != 0 {
+                continue;
+            }
             tokio::select! {
                 biased;
                 _=stop.changed()=>break,
-                _=self.outbound(RexAdapter::deadline())=>{}
+                _=foreground.wait_for(|n| *n != 0)=>{
+                    tracing::debug!(target: "zynk::rex_link", "Rex readiness probe yielded to foreground");
+                }
+                _=self.open(None,RexAdapter::deadline(),Inspection::Probe)=>{}
             }
         }
     }
 
-    async fn context(&self, deadline: Instant) -> Result<(Context, CarrierIdentity), SendError> {
+    async fn context(
+        &self,
+        deadline: Instant,
+        purpose: Inspection,
+    ) -> Result<(Context, CarrierIdentity), SendError> {
+        let _foreground = (purpose != Inspection::Probe).then(|| {
+            self.foreground.send_modify(|n| *n += 1);
+            ForegroundRead(&self.foreground)
+        });
+        let start = Instant::now();
+        let mut holder_wait = Duration::ZERO;
+        let result = self.inspect_context(deadline, &mut holder_wait).await;
+        tracing::debug!(target: "zynk::rex_link", ?purpose, role = ?self.config.role,
+            inspection_ms = start.elapsed().saturating_sub(holder_wait).as_millis() as u64,
+            holder_wait_us = holder_wait.as_micros() as u64,
+            ok = result.is_ok(), "Rex link inspection");
+        result
+    }
+
+    async fn lock_holder(
+        &self,
+        deadline: Instant,
+        wait: &mut Duration,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Result<HeldForward, SendError>>>, SendError>
+    {
+        let start = Instant::now();
+        let result = timeout_at(deadline, self.holder.lock()).await;
+        *wait += start.elapsed();
+        result.map_err(|_| SendError {
+            code: "backend_host_unreachable".into(),
+            message: "the Rex holder did not settle in time".into(),
+            context: Some(serde_json::json!({"stage":"rex_holder_lock"})),
+        })
+    }
+
+    async fn inspect_context(
+        &self,
+        deadline: Instant,
+        wait: &mut Duration,
+    ) -> Result<(Context, CarrierIdentity), SendError> {
         let (facts, custody) = match self.config.role {
             RexLinkRole::Attached => {
                 let facts = self
@@ -148,15 +218,22 @@ impl Runtime {
                 (facts, custody)
             }
             RexLinkRole::Holder => {
-                let mut holder = timeout_at(deadline, self.holder.lock())
-                    .await
-                    .map_err(|_| unreachable_link("the Rex holder did not settle in time"))?;
+                let readback = {
+                    let holder = self.lock_holder(deadline, wait).await?;
+                    holder
+                        .as_ref()
+                        .ok_or_else(|| unreachable_link("the Rex holder has not started"))?
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .readback()
+                };
+                let facts = readback.inspect(&self.rex, deadline).await?;
+                let mut holder = self.lock_holder(deadline, wait).await?;
                 let acquired = holder
                     .as_mut()
-                    .ok_or_else(|| unreachable_link("the Rex holder has not started"))?;
+                    .ok_or_else(|| unreachable_link("the Rex holder stopped during inspection"))?;
                 let held = acquired.as_mut().map_err(|error| error.clone())?;
-                let facts = held.observe(&self.rex, deadline).await?;
-                let custody = held.custody(&facts)?;
+                let custody = held.confirm_readback(&readback, &facts)?;
                 (facts, custody)
             }
         };
@@ -164,22 +241,20 @@ impl Runtime {
         Ok((context, custody))
     }
 
-    pub(super) async fn outbound(&self, deadline: Instant) -> Result<OriginExchange, SendError> {
-        self.open(None, deadline).await
-    }
-
     pub(super) async fn outbound_to(
         &self,
         qualifier: Qualifier<'_>,
         deadline: Instant,
     ) -> Result<OriginExchange, SendError> {
-        self.open(Some(qualifier), deadline).await
+        self.open(Some(qualifier), deadline, Inspection::Outbound)
+            .await
     }
 
     async fn open(
         &self,
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
+        purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
         let holder = self.config.role == RexLinkRole::Holder;
         if qualifier.is_some_and(|name| match name {
@@ -191,7 +266,7 @@ impl Runtime {
         }) {
             return Err(unregistered());
         }
-        let (context, custody) = self.context(deadline).await?;
+        let (context, custody) = self.context(deadline, purpose).await?;
         let announcement = self.announced.lock().ok().and_then(|stored| stored.clone());
         if let Some(qualifier) = qualifier {
             let candidates: Vec<_> = context
@@ -227,7 +302,7 @@ impl Runtime {
         stream: UnixStream,
         deadline: Instant,
     ) -> Result<(Context, CarrierSocket), SendError> {
-        let (context, custody) = self.context(deadline).await?;
+        let (context, custody) = self.context(deadline, Inspection::Inbound).await?;
         let socket = custody.accept(&self.pin, stream).map_err(|_| {
             unreachable_link("incoming Unix stream is not from the checked Rex carrier")
         })?;
@@ -245,7 +320,10 @@ impl Runtime {
             RexLinkRole::Holder => "holder",
             RexLinkRole::Attached => "attached",
         };
-        match self.outbound(RexAdapter::deadline()).await {
+        match self
+            .open(None, RexAdapter::deadline(), Inspection::Status)
+            .await
+        {
             Ok(exchange) => serde_json::json!({
                 "role":role,"registered_label":self.config.label,"available":true,
                 "peer":exchange.peer(),"peer_rex_independently_observed":self.config.role == RexLinkRole::Holder,
