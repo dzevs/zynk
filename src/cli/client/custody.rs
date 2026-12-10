@@ -293,6 +293,103 @@ mod tests {
         );
     }
 
+    fn call_with_queued_hello(
+        mut method: crate::core::protocol::Method,
+        data: serde_json::Value,
+    ) -> crate::cli::client::CallError {
+        use crate::cli::execution::Locations;
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = crate::core::config::Config::default();
+        let reply = Response::for_exchange(&config.instance, path.to_str().unwrap(), data);
+        EARLY_REFUSAL.set(Some((
+            listener,
+            encode_json(&reply, MAX_REPLY_BYTES).unwrap(),
+        )));
+        let locations = Locations {
+            config: temp.path().join("config.toml"),
+            state: temp.path().join("state"),
+            socket: Ok(path),
+        };
+        let result = super::super::call(&mut method, &config, &locations);
+        assert!(EARLY_REFUSAL.take().is_none(), "UID lookup was not reached");
+        result.expect_err("peer closed before the Hello write")
+    }
+
+    fn is_original_write_error(error: &crate::cli::client::CallError) -> bool {
+        use super::super::{early_refusal_write_error, frame_error};
+        use crate::core::frame::FrameError;
+        error.code == "local_zynk_unavailable"
+            && !error.reached
+            && !error.dispatched
+            && !error.reported
+            && [libc::EPIPE, libc::ECONNRESET, libc::EPROTOTYPE]
+                .into_iter()
+                .map(io::Error::from_raw_os_error)
+                .filter(early_refusal_write_error)
+                .any(|original| error.message == frame_error(FrameError::Io(original)).message)
+    }
+
+    #[test]
+    fn hf1_unsolicited_hello_success_never_reaches_or_dispatches() {
+        use crate::core::{message::SendCommand, protocol::Method};
+        let error = call_with_queued_hello(
+            Method::Reconcile {
+                command: SendCommand::ZynkSend,
+                request_id: format!("req4.{}.{}", "1".repeat(64), "2".repeat(32)),
+            },
+            serde_json::json!({"command":"zynk protocol","result":"ok"}),
+        );
+        assert!(is_original_write_error(&error), "{error:?}");
+    }
+
+    #[test]
+    fn hf1_invalid_refusal_codes_preserve_the_write_error() {
+        use crate::core::protocol::Method;
+        let outcomes = [
+            (
+                "missing",
+                serde_json::json!({"command":"zynk protocol","result":"failed"}),
+            ),
+            (
+                "empty",
+                serde_json::json!({"command":"zynk protocol","result":"failed","code":""}),
+            ),
+            (
+                "non-string",
+                serde_json::json!({"command":"zynk protocol","result":"failed","code":17}),
+            ),
+        ]
+        .map(|(case, data)| (case, call_with_queued_hello(Method::Status, data)));
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, error)| is_original_write_error(error)),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn hf1_recovery_keeps_valid_refusals_without_an_allowlist() {
+        use crate::core::protocol::Method;
+        for code in ["overloaded", "future_explicit_refusal"] {
+            let error = call_with_queued_hello(
+                Method::Status,
+                serde_json::json!({"command":"zynk protocol","result":"failed","code":code,
+                    "message":"fixture refusal"}),
+            );
+            assert_eq!(error.code, code, "{error:?}");
+            assert_eq!(error.message, "fixture refusal");
+            assert!(
+                error.reported && !error.reached && !error.dispatched,
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn peer_uid_query_failure_sends_zero_request_bytes() {
         let temp = crate::test_support::TestTempDir::new();

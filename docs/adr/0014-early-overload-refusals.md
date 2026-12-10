@@ -11,8 +11,9 @@ Only a pre-dispatch exchange write with one of those two errors (or Darwin
 `EPROTOTYPE`, see ADR 0011) performs one response read. It uses the existing
 8 MiB decoder cap, protocol/major/instance/
 namespace/command validation and the enclosing call's remaining deadline.
-An absent, malformed, oversized or misrouted response preserves the original
-local_zynk_unavailable error. A valid refusal reports the daemon's actual code.
+Recovery keeps only a scope-, protocol- and command-validated `failed` refusal
+with a non-empty string `code`, and reports that code. Anything else, including
+a success reply, preserves the original `local_zynk_unavailable` write error.
 There is no resend, new timeout, server-side drain, peer wait or queue.
 The actual Submit write keeps its existing delivery_unknown handling.
 

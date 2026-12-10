@@ -508,7 +508,13 @@ async fn exchange_frame(
             // An early refusal can already be queued when the peer closes.
             // Read once under call()'s remaining deadline; never resend.
             match read_response(socket, request).await {
-                Ok(value) if value["command"] == request.method.command() => value,
+                Ok(value)
+                    if value["command"] == request.method.command()
+                        && value["result"] == "failed"
+                        && value["code"].as_str().is_some_and(|code| !code.is_empty()) =>
+                {
+                    value
+                }
                 _ => return Err(frame_error(FrameError::Io(error))),
             }
         }
