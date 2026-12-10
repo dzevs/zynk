@@ -2,6 +2,52 @@ use super::*;
 use crate::core::config::{RexConfig, RexLinkConfig, RexLinkRole};
 use std::os::unix::fs::MetadataExt;
 
+async fn stop_with_real_link_writer(role: RexLinkRole) {
+    let (temp, mut options, _, backend, ingress) = fixture();
+    let holder_dir = temp.path().join("holder");
+    let attached_dir = temp.path().join("attached");
+    let holder = role == RexLinkRole::Holder;
+    let inbound = (if holder { &holder_dir } else { &attached_dir }).join(RexLinkConfig::INBOUND);
+    options.config.backend.rex = Some(RexConfig {
+        link: Some(RexLinkConfig {
+            role,
+            label: holder.then(|| "owned-peer".into()),
+            peer_instance: "peer-store".into(),
+            holder_dir,
+            attached_dir,
+        }),
+    });
+    let mut daemon = Daemon::open(options.clone(), backend, ingress)
+        .await
+        .unwrap();
+    let rex = RexAdapter::fixture_cli("/usr/bin/false".into());
+    RexIngress::new(rex.clone())
+        .attach_writer(daemon.service.engine.writer.clone())
+        .unwrap();
+    daemon.attach_rex_link(Arc::new(rex)).await.unwrap();
+    assert!(inbound.exists());
+    assert!(options.socket.exists());
+    tokio::time::timeout(
+        TARGET_SLOT_LIMIT * 2,
+        daemon.run_until(std::future::ready(())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!inbound.exists());
+    assert!(!options.socket.exists());
+}
+
+#[tokio::test]
+async fn m3_smoke_s3_holder_shutdown_releases_real_writer() {
+    stop_with_real_link_writer(RexLinkRole::Holder).await;
+}
+
+#[tokio::test]
+async fn m3_smoke_s3_attached_shutdown_releases_real_writer() {
+    stop_with_real_link_writer(RexLinkRole::Attached).await;
+}
+
 #[tokio::test]
 async fn m3_link_cli_no_pair_records_an_origin_refusal_without_local_resolution() {
     tokio::task::LocalSet::new()

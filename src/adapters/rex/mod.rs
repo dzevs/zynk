@@ -102,6 +102,13 @@ impl RexAdapter {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_cli(path: std::path::PathBuf) -> Self {
+        let mut adapter = Self::new();
+        adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(path))));
+        adapter
+    }
+
     pub async fn local() -> Result<Self, SendError> {
         let adapter = Self::new();
         let server = adapter.observe_server(Self::deadline()).await?;
@@ -394,6 +401,21 @@ impl DeliveryBackend for RexAdapter {
         Ok(())
     }
 
+    async fn revalidate_source(&self, source: &VerifiedSender) -> Result<(), SendError> {
+        let deadline = Self::deadline();
+        let live = self.observe_server(deadline).await?;
+        control::Control::prove_source(live, source, deadline).await
+    }
+
+    async fn revalidate_target(&self, target: &ResolvedTarget) -> Result<(), SendError> {
+        // The peer path supplies a locally resolved proof. Recheck it on the
+        // same pinned Control connection that will carry the input attempt.
+        if target.rex_pin().is_none() {
+            return Err(unavailable("no pinned Rex target"));
+        }
+        Ok(())
+    }
+
     async fn attempt(
         &self,
         source: Option<&VerifiedSender>,
@@ -403,10 +425,23 @@ impl DeliveryBackend for RexAdapter {
         deadline: Instant,
     ) -> InputResult {
         let preflight = async {
-            let source = source
-                .ok_or_else(|| unavailable("the local Rex input path needs a local sender"))?;
             let live = self.observe_server(deadline).await?;
-            control::Attempt::prepare(live, source, target, deadline, policy).await
+            match source {
+                Some(source) => {
+                    control::Attempt::prepare(live, source, target, deadline, policy).await
+                }
+                // None is the already checked destination Work, not a caller proof.
+                None => {
+                    control::Attempt::prepare_destination(
+                        live,
+                        target,
+                        self.pins.clone(),
+                        deadline,
+                        policy,
+                    )
+                    .await
+                }
+            }
         }
         .await;
         let (mut attempt, status) = match preflight {

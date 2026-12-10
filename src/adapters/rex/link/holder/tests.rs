@@ -1,0 +1,95 @@
+use super::*;
+use crate::test_support::TestTempDir;
+use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::UnixListener,
+    process::Command,
+    time::timeout,
+};
+
+async fn stop_with_endpoint(leave_endpoint: bool) {
+    let temp = TestTempDir::new();
+    let path = temp.path().join("peer-out.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let helper = temp.path().join("read-peer");
+    fs::write(&helper, r#"#!/bin/sh
+shift 5
+case "$*" in
+  'hosts list --json') printf '%s\n' '{"hosts":[{"host":{"label":"peer"},"held":false}],"warnings":[]}' ;;
+  'hosts check peer --json') printf '%s\n' '{"hosts":[{"label":"peer","status":"reachable"}]}' ;;
+  '-S peer api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{"host_id":"peer-host","instance_id":"peer-instance","pid":62,"api_revision":31}' ;;
+  '-S peer api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}' ;;
+  '-S peer api call session.list_blocks -') /bin/cat >/dev/null; printf '%s\n' '{"blocks":[]}' ;;
+  '-S peer api call session.destroy -') /bin/cat >/dev/null; printf '%s\n' '{}' ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let rex = RexAdapter::fixture_cli(helper);
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"
+trap 'if [ "$2" = remove ]; then /bin/rm "$1"; fi; exit 0' TERM
+printf 'ready\n'
+read -r stop
+"#,
+            "owned-forward",
+        ])
+        .arg(&path)
+        .arg(if leave_endpoint { "preserve" } else { "remove" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(
+        timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("ready")
+    );
+    let native = native::snapshot(child.id().unwrap()).unwrap();
+    drop(listener);
+    let held = HeldForward {
+        label: "peer".into(),
+        session: "session:00000000-0000-0000-0000-000000000001".into(),
+        peer_host: "peer-host".into(),
+        paths: PairPaths {
+            dial_listen: path.clone(),
+            dial_target: temp.path().join("peer-in.sock"),
+            reverse_listen: temp.path().join("remote-out.sock"),
+            reverse_target: temp.path().join("remote-in.sock"),
+        },
+        child,
+        native,
+        blocks: None,
+    };
+    let result = held.close(&rex, RexAdapter::deadline()).await;
+    if leave_endpoint {
+        let error = result.unwrap_err();
+        assert!(error.message.contains("preserved"), "{}", error.message);
+        assert!(path.exists(), "unproved endpoint must be preserved");
+    } else {
+        result.unwrap();
+        assert!(
+            !path.exists(),
+            "graceful forward cleanup did not remove its endpoint"
+        );
+    }
+    assert!(native::snapshot(native.principal.pid).is_none());
+}
+
+#[tokio::test]
+async fn m3_smoke_s4_forward_stops_orderly_and_removes_its_path() {
+    stop_with_endpoint(false).await;
+}
+
+#[tokio::test]
+async fn m3_smoke_s4_unremoved_endpoint_is_an_explicit_preserved_conflict() {
+    stop_with_endpoint(true).await;
+}

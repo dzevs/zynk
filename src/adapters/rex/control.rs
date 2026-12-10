@@ -464,6 +464,7 @@ fn target_error(code: &'static str, message: &'static str) -> SendError {
 
 enum AttemptSource<'a> {
     Local(&'a VerifiedSender),
+    Destination,
     #[cfg(test)]
     Fixture,
 }
@@ -482,21 +483,57 @@ impl<'a> Attempt<'a> {
         deadline: Instant,
         policy: &impl InputPolicy,
     ) -> Result<(Self, Option<ProgramStatus>), SendError> {
-        let from = source.rex_pin().ok_or_else(unverified)?;
+        let pins = source_pins(&live, source)?;
+        Self::prepare_target(
+            live,
+            AttemptSource::Local(source),
+            target,
+            pins,
+            deadline,
+            policy,
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_destination(
+        live: LiveServer,
+        target: &'a ResolvedTarget,
+        pins: PinStorage,
+        deadline: Instant,
+        policy: &impl InputPolicy,
+    ) -> Result<(Self, Option<ProgramStatus>), SendError> {
+        Self::prepare_target(
+            live,
+            AttemptSource::Destination,
+            target,
+            pins,
+            deadline,
+            policy,
+        )
+        .await
+    }
+
+    async fn prepare_target(
+        live: LiveServer,
+        source: AttemptSource<'a>,
+        target: &'a ResolvedTarget,
+        pins: PinStorage,
+        deadline: Instant,
+        policy: &impl InputPolicy,
+    ) -> Result<(Self, Option<ProgramStatus>), SendError> {
         let to = target
             .rex_pin()
             .ok_or_else(|| wire::unavailable("no pinned Rex target"))?;
-        if endpoint_key(&live.record.epoch, &from.terminal.route, from.terminal.root)
-            != *source.endpoint()
-            || endpoint_key(&live.record.epoch, &to.route, to.root) != *target.key()
-        {
+        if endpoint_key(&live.record.epoch, &to.route, to.root) != *target.key() {
             return Err(wire::unavailable(
                 "Rex server or terminal generation changed before input",
             ));
         }
         let mut control = Control::open(live, deadline).await?;
-        control.pins = Some(from.refusal_store.clone());
-        control.validate_source(source).await?;
+        control.pins = Some(pins);
+        if let AttemptSource::Local(source) = source {
+            control.validate_source(source).await?;
+        }
         control.check_instance().await?;
         let status = control
             .validate_target_before_paste(to, Some(&|| policy.status_unavailable()))
@@ -506,7 +543,7 @@ impl<'a> Attempt<'a> {
             Self {
                 control,
                 target: to,
-                source: AttemptSource::Local(source),
+                source,
             },
             blocked,
         ))
@@ -526,6 +563,18 @@ impl<'a> Attempt<'a> {
     }
 }
 
+fn source_pins(live: &LiveServer, source: &VerifiedSender) -> Result<PinStorage, SendError> {
+    let from = source.rex_pin().ok_or_else(unverified)?;
+    if endpoint_key(&live.record.epoch, &from.terminal.route, from.terminal.root)
+        != *source.endpoint()
+    {
+        return Err(wire::unavailable(
+            "Rex server or terminal generation changed before input",
+        ));
+    }
+    Ok(from.refusal_store.clone())
+}
+
 fn blocked_status(state: &Value) -> Option<ProgramStatus> {
     (state["state"] == "blocked").then(|| ProgramStatus {
         state: "blocked".into(),
@@ -535,6 +584,19 @@ fn blocked_status(state: &Value) -> Option<ProgramStatus> {
 }
 
 impl Control {
+    pub(super) async fn prove_source(
+        live: LiveServer,
+        source: &VerifiedSender,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        let pins = source_pins(&live, source)?;
+        let mut control = Self::open(live, deadline).await?;
+        control.pins = Some(pins);
+        let validated = control.validate_source(source).await;
+        control.close().await;
+        validated
+    }
+
     async fn validate_source(&mut self, source: &VerifiedSender) -> Result<(), SendError> {
         let from = source.rex_pin().ok_or_else(unverified)?;
         self.validate(&from.terminal, Some(from.caller), None)
@@ -599,6 +661,7 @@ impl FencedInput for Attempt<'_> {
                 .validate_source(source)
                 .await
                 .map_err(PasteError::Gate)?,
+            AttemptSource::Destination => {}
             #[cfg(test)]
             AttemptSource::Fixture => {}
         }

@@ -104,6 +104,11 @@ impl Cli {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_at(path: PathBuf) -> Self {
+        Self::at(path)
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.path);
         command

@@ -444,7 +444,9 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             true
         };
         drop(service);
-        let result = writer_task.join_until(deadline).await;
+        let writer_budget = deadline.saturating_duration_since(Instant::now());
+        // The link owns the adapter's pin writer as well as its listening socket.
+        // Finish bounded carrier cleanup and drop that owner before joining SQL.
         let link_result = if let Some(link) = link {
             let cleanup_deadline = RexAdapter::deadline();
             timeout_at(cleanup_deadline, link.close(cleanup_deadline))
@@ -452,7 +454,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                 .map_err(|_| {
                     DbError::new(
                         "backend_host_unreachable",
-                        "Rex carrier teardown was not confirmed",
+                        "Rex carrier teardown was not confirmed; any remaining endpoint path was preserved",
                     )
                 })
                 .and_then(|outcome| {
@@ -461,6 +463,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         } else {
             Ok(())
         };
+        let result = writer_task.join_until(Instant::now() + writer_budget).await;
         #[cfg(target_os = "macos")]
         {
             if let Some(mut reader) = authority {

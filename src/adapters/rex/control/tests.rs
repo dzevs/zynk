@@ -21,6 +21,7 @@ use tokio_tungstenite::accept_hdr_async;
 mod engine_contract;
 mod gate2;
 mod gate3;
+mod peer_delivery;
 
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {

@@ -5,7 +5,8 @@ two-host acceptance are separate M3 slices. V5 sections 53-59 and 68, the
 request-epoch/header/DB-admin decisions, and M2 authority still bind.
 Authority: msg_5c61fd41b499335f (C1-C11), msg_c58d02d481b9b8c8 (D-D),
 msg_8b9a8961ef4cf5d3 (exact 0011 and collision rule), and
-msg_2e21a93f90071fbd (native carrier stop gate).
+msg_2e21a93f90071fbd (native carrier stop gate), and
+msg_602c606d730c1227 (owned smoke disposition).
 
 ## Before Contact
 
@@ -62,6 +63,13 @@ owned directory. Cleanup checks the registered host again and operates
 only on its exact session and observed block IDs; untracked blocks
 prevent deletion of the session.
 
+Shutdown drains admitted work first. Signal the pinned child with TERM
+and wait under the carrier cleanup deadline. Check that its local
+outbound path is absent; if that cannot be confirmed, preserve the path
+and report a custody conflict. Never unlink it in zynk. Release the
+link's adapter and pin-writer owner before joining the database writer.
+Carrier cleanup uses its own bound and gives no attempt more input time.
+
 Use `zynk.v4.peer` revision 1, scoped Hello then Resolve/Submit or Query,
 with the 1 MiB request/8 MiB reply bounds including the envelope. Admit an
 application frame only after local forwarder custody and Rex tunnel-info
@@ -105,6 +113,11 @@ Queries check the stable stores and immutable identifiers, not the
 obsolete Rex instance of a recorded send. They only read the result.
 Destination audit keeps the local forwarder, the Rex carrier and the
 origin announcement separate; none is a local sender proof.
+Immediately before Submit, the origin revalidates its existing native
+caller, root, owner and current session or Codex binding. The destination
+uses its own target proof and pin writer on a single native Control
+connection. It runs the same foreground, mode, final-status and committed
+force-kind checks before paste, then the same pre-Enter and post-ACK checks.
 
 The origin cannot submit without its committed reservation and copy.
 Resolve and Submit consume the same authenticated, non-reconnecting

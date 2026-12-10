@@ -17,6 +17,9 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// In-memory custody of the one dedicated session and child we actually
 /// created. The display name is never used to adopt or delete a session.
 pub struct HeldForward {
@@ -228,28 +231,54 @@ impl HeldForward {
 
     /// Call only after stopping admission and dropping application streams.
     pub async fn close(mut self, rex: &RexAdapter, deadline: Instant) -> Result<(), SendError> {
-        if self
+        let running = self
             .child
             .try_wait()
-            .map_err(|_| uncertain("could not inspect the owned Rex child"))?
-            .is_none()
-        {
-            timeout_at(deadline, self.child.kill())
+            .map_err(|_| uncertain("could not inspect the owned Rex child; endpoint preserved"))?
+            .is_none();
+        if running {
+            let pid = self.native.principal.pid;
+            let signal = self.child.id() == Some(pid)
+                && native::snapshot(pid) == Some(self.native)
+                && i32::try_from(pid).is_ok_and(|pid| {
+                    // SAFETY: the exact native child is still ours and unreaped.
+                    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+                });
+            if !signal && !self.child.try_wait().is_ok_and(|exit| exit.is_some()) {
+                return Err(uncertain(
+                    "could not stop the pinned Rex forward; endpoint preserved",
+                ));
+            }
+            timeout_at(deadline, self.child.wait())
                 .await
-                .map_err(|_| uncertain("owned Rex forward did not stop within the deadline"))?
-                .map_err(|_| uncertain("could not stop the owned Rex forward"))?;
+                .map_err(|_| {
+                    uncertain(
+                        "owned Rex forward did not stop within the deadline; endpoint preserved",
+                    )
+                })?
+                .map_err(|_| {
+                    uncertain("could not reap the owned Rex forward; endpoint preserved")
+                })?;
         }
-        let cli = rex.cli(deadline).await?;
-        let (label, _) = check_registered_scope(cli, &self.label, deadline).await?;
-        cleanup_session(
-            cli,
-            &label,
-            &self.peer_host,
-            &self.session,
-            self.blocks.as_ref(),
-            deadline,
-        )
-        .await
+        let session = async {
+            let cli = rex.cli(deadline).await?;
+            let (label, _) = check_registered_scope(cli, &self.label, deadline).await?;
+            cleanup_session(
+                cli,
+                &label,
+                &self.peer_host,
+                &self.session,
+                self.blocks.as_ref(),
+                deadline,
+            )
+            .await
+        }
+        .await;
+        crate::authority::unix_path::require_absent_leaf(&self.paths.dial_listen, self.native.uid)
+            .map_err(|_| {
+                uncertain("the local Rex outbound endpoint is not confirmed absent; path preserved")
+            })?;
+        session
     }
 }
 
