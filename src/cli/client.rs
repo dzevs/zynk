@@ -12,12 +12,14 @@ use crate::{
 use std::{borrow::Cow, time::Duration};
 
 const CALL_LIMIT: Duration = Duration::from_secs(35);
+mod custody;
 
 #[derive(Debug)]
 pub(crate) struct CallError {
     pub code: Cow<'static, str>,
     pub message: String,
     pub reached: bool,
+    pub absent: bool,
     pub dispatched: bool,
     pub issued_request_id: bool,
     pub approval_transport: Option<&'static str>,
@@ -29,6 +31,7 @@ impl CallError {
             code: code.into(),
             message: message.into(),
             reached: false,
+            absent: false,
             dispatched: false,
             issued_request_id: false,
             approval_transport: None,
@@ -110,14 +113,14 @@ pub(super) fn call(
                 })?;
             // The Unix handshake and any ID allocation are read-only.
             // Caller-bound methods on Darwin never dispatch over Unix.
-            let mut socket = tokio::net::UnixStream::connect(path)
+            let mut socket = custody::connect(path)
                 .await
-                .map_err(|e| unix_connect_error(path, e))?;
-            reached = true;
+                .map_err(|error| socket_error(path, error))?;
             let hello = exchange(&mut socket, &request(Method::Hello)).await?;
             if hello["result"] != "ok" {
                 return Err(CallError::new("protocol_mismatch", "v4 handshake refused"));
             }
+            reached = true;
             if matches!(method,Method::Submit(params) if params.request_id.is_none()) {
                 let issued = exchange(&mut socket, &request(Method::IssueId)).await?;
                 let id = issued["request_id"].as_str().ok_or_else(|| {
@@ -225,13 +228,32 @@ fn unix_connect_error(path: &std::path::Path, error: std::io::Error) -> CallErro
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return approval_needed("unix_socket", format!("permission denied for the local zynk Unix socket {}; check path permissions or approve this exact command in the sandbox",path.display()));
     }
-    CallError::new(
+    let absent = matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    );
+    let mut error = CallError::new(
         "local_zynk_unavailable",
         format!(
             "connect {}: {error}; no daemon was autostarted",
             path.display()
         ),
-    )
+    );
+    error.absent = absent;
+    error
+}
+
+fn socket_error(path: &std::path::Path, error: custody::SocketError) -> CallError {
+    match error {
+        custody::SocketError::Connect(error) => unix_connect_error(path, error),
+        custody::SocketError::Custody(error) => CallError::new(
+            "local_zynk_unavailable",
+            format!(
+                "v4 socket custody at {}: {error}; no request bytes sent",
+                path.display()
+            ),
+        ),
+    }
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -274,7 +296,7 @@ pub(super) fn codex_session_start(path: &std::path::Path, instance: &str) {
             let client = crate::authority::darwin::Client::connect(path).ok()?;
             #[cfg(target_os = "linux")]
             let mut socket = {
-                let mut socket = tokio::net::UnixStream::connect(path).await.ok()?;
+                let mut socket = custody::connect(path).await.ok()?;
                 if exchange(&mut socket, &request(Method::Hello)).await.ok()?["result"] != "ok" {
                     return None;
                 }

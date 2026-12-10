@@ -61,6 +61,21 @@ pub struct ProgramStatus {
     pub msg: Option<String>,
 }
 
+impl ProgramStatus {
+    pub(crate) const AUDIT_BYTES: usize = 4096;
+
+    pub(crate) fn bounded_kind(&self) -> Option<Option<String>> {
+        match self
+            .kind
+            .as_deref()
+            .map(crate::core::header::escape_metadata)
+        {
+            Some(value) if value.len() > 128 => None,
+            value => Some(value),
+        }
+    }
+}
+
 pub enum InputResult {
     Accepted(InputProof),
     BeforeInput(SendError),
@@ -70,15 +85,51 @@ pub enum InputResult {
 }
 
 #[derive(Clone, Default)]
-pub struct InputEffect(Arc<AtomicBool>);
+pub struct InputEffect {
+    written: Arc<AtomicBool>,
+    committed_override: Option<ProgramStatus>,
+}
 
 impl InputEffect {
     pub(crate) fn mark_written(&self) {
-        self.0.store(true, Ordering::Release);
+        self.written.store(true, Ordering::Release);
     }
 
     pub(crate) fn has_written(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.written.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn with_committed_override(mut self, status: Option<ProgramStatus>) -> Self {
+        self.committed_override = status;
+        self
+    }
+
+    fn verify_status(&self, target: &str, current: &ProgramStatus) -> Result<(), SendError> {
+        use crate::core::{frame::encode_json, header::escape_metadata};
+        if current.state != "blocked" {
+            return Ok(());
+        }
+        let kind = current.bounded_kind();
+        if self.committed_override.as_ref().is_some_and(|status| {
+            status.state == current.state && kind.as_ref() == Some(&status.kind)
+        }) {
+            return Ok(());
+        }
+        let kind = kind.flatten();
+        let detail = match current.msg.as_deref() {
+            Some(msg) if encode_json(&msg, ProgramStatus::AUDIT_BYTES).is_ok() => msg,
+            Some(_) => "waiting for the user; status detail exceeded its budget",
+            None => "waiting for the user",
+        };
+        Err(SendError {
+            code: "agent_blocked".into(),
+            message: format!(
+                "{target} is blocked ({}): {}; retry once the user has answered",
+                kind.as_deref().unwrap_or("unspecified"),
+                escape_metadata(detail)
+            ),
+            context: Some(serde_json::json!({"target":target,"kind":kind})),
+        })
     }
 }
 
@@ -141,9 +192,16 @@ pub trait DeliveryBackend: Send + Sync + 'static {
                 if let Err(error) = checked {
                     return InputResult::BeforeInput(error);
                 }
-                match policy.before_paste(status).await {
+                match policy.before_paste(status.clone()).await {
                     Err(error) => InputResult::BeforeInput(error),
                     Ok(effect) => {
+                        if let Some(status) = status {
+                            if let Err(error) =
+                                effect.verify_status(&target.key().address(), &status)
+                            {
+                                return InputResult::BeforeInput(error);
+                            }
+                        }
                         effect.mark_written();
                         self.input(target, text).await
                     }

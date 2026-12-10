@@ -1,0 +1,205 @@
+use std::{
+    ffi::CString,
+    fs::File,
+    io,
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Component, Path},
+};
+use tokio::net::UnixStream;
+
+pub(super) enum SocketError {
+    Connect(io::Error),
+    Custody(io::Error),
+}
+
+struct CheckedPath {
+    directories: Vec<(File, (u64, u64))>,
+    socket: (libc::dev_t, libc::ino_t),
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+pub(super) async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
+    connect_with_peer(path, |stream| {
+        stream.peer_cred().map(|credentials| credentials.uid())
+    })
+    .await
+}
+
+async fn connect_with_peer(
+    path: &Path,
+    peer_uid: impl FnOnce(&UnixStream) -> io::Result<u32>,
+) -> Result<UnixStream, SocketError> {
+    let uid = unsafe { libc::geteuid() };
+    let before = inspect(path, uid).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            SocketError::Connect(error)
+        } else {
+            SocketError::Custody(error)
+        }
+    })?;
+    let stream = UnixStream::connect(path)
+        .await
+        .map_err(SocketError::Connect)?;
+    if peer_uid(&stream).map_err(SocketError::Custody)? != uid {
+        return Err(SocketError::Custody(invalid(
+            "v4 socket peer UID differs from this effective UID",
+        )));
+    }
+    // Hold the original directory descriptors across connect. Rewalk from /
+    // before releasing the stream: neither path custody nor the leaf inode
+    // may change between inspection and connecting.
+    let after = inspect(path, uid).map_err(SocketError::Custody)?;
+    if before.socket != after.socket
+        || !before
+            .directories
+            .iter()
+            .map(|(_, id)| id)
+            .eq(after.directories.iter().map(|(_, id)| id))
+    {
+        return Err(SocketError::Custody(invalid(
+            "v4 socket or its directory changed while connecting",
+        )));
+    }
+    Ok(stream)
+}
+
+fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
+    let parent = path
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| invalid("v4 socket requires an absolute path"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("v4 socket requires a filename"))?;
+    let root = File::open("/")?;
+    let root_id = directory(&root, uid, parent == Path::new("/"))?;
+    let mut directories = vec![(root, root_id)];
+    let mut components = parent.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(invalid("expected an absolute v4 directory"));
+    }
+    let mut components = components.peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            return Err(invalid("v4 socket cannot traverse '..'"));
+        };
+        if directories.len() == 64 {
+            return Err(invalid("v4 socket directory traversal exceeds its bound"));
+        }
+        let (current, _) = directories
+            .last()
+            .ok_or_else(|| invalid("missing directory custody"))?;
+        let part = CString::new(part.as_bytes())?;
+        // Check the final directory's mode even when it cannot be opened for
+        // reading. openat(O_NOFOLLOW) then pins the actual directory.
+        let last = components.peek().is_none();
+        if last {
+            let entry = stat_at(current, &part)?;
+            if entry.st_mode & libc::S_IFMT != libc::S_IFDIR
+                || entry.st_uid != uid
+                || entry.st_mode & 0o7777 != 0o700
+            {
+                return Err(invalid(
+                    "v4 socket parent must be an owned, non-symlink 0700 directory",
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let access = libc::O_PATH;
+        #[cfg(target_os = "macos")]
+        let access = libc::O_RDONLY;
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                part.as_ptr(),
+                access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let opened = unsafe { File::from_raw_fd(fd) };
+        let id = directory(&opened, uid, last)?;
+        directories.push((opened, id));
+    }
+    let (parent, _) = directories
+        .last()
+        .ok_or_else(|| invalid("missing v4 socket parent"))?;
+    let leaf = stat_at(parent, &CString::new(name.as_bytes())?)?;
+    if leaf.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || leaf.st_uid != uid
+        || leaf.st_mode & 0o7777 != 0o600
+    {
+        return Err(invalid(
+            "v4 socket must be owned by this user, non-symlink and mode 0600",
+        ));
+    }
+    Ok(CheckedPath {
+        directories,
+        socket: (leaf.st_dev, leaf.st_ino),
+    })
+}
+
+fn directory(file: &File, uid: u32, private: bool) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    let mode = meta.mode() & 0o7777;
+    let owned_private = meta.uid() == uid && mode == 0o700;
+    let trusted_ancestor = (meta.uid() == uid || meta.uid() == 0)
+        && (mode & 0o022 == 0 || meta.uid() == 0 && mode & 0o1000 != 0);
+    if !meta.is_dir()
+        || !(if private {
+            owned_private
+        } else {
+            trusted_ancestor
+        })
+    {
+        return Err(invalid(
+            "v4 socket directory is not private or has an unsafe ancestor",
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn stat_at(dir: &File, name: &CString) -> io::Result<libc::stat> {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(unsafe { stat.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn g3_r4_foreign_peer_uid_never_yields_a_stream_that_can_write() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("safe.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let result =
+            connect_with_peer(&path, |_| Ok(unsafe { libc::geteuid() }.wrapping_add(1))).await;
+        assert!(matches!(result, Err(SocketError::Custody(_))));
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    }
+}

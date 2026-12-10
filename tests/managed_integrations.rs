@@ -148,7 +148,7 @@ fn g2_m8_agent_profile_overrides_are_used_by_status_and_install() {
 }
 
 #[test]
-fn g2_m9_permission_denied_status_does_not_claim_the_daemon_is_absent() {
+fn g2_m9_unsafe_parent_status_does_not_claim_the_daemon_is_absent() {
     let f = Fixture::new();
     let dir = f.path("v4");
     fs::create_dir(&dir).unwrap();
@@ -157,11 +157,11 @@ fn g2_m9_permission_denied_status_does_not_claim_the_daemon_is_absent() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let value: Value = serde_json::from_slice(&read.stdout).unwrap();
     assert_eq!(
-        value["code"], "authority_approval_required",
-        "permission denial is not service absence"
+        value["code"], "local_zynk_unavailable",
+        "a known unsafe parent must fail socket custody"
     );
     assert!(value["running"].is_null());
-    assert!(value["next"].as_str().unwrap().contains("approval"));
+    assert!(value["message"].as_str().unwrap().contains("0700"));
 }
 
 #[test]
@@ -179,6 +179,49 @@ fn g2_m10_hook_edit_reports_documented_json_normalisation() {
     let value: Value =
         serde_json::from_slice(&fs::read(f.path(".codex/hooks.json")).unwrap()).unwrap();
     assert_eq!(value["unknown"], 123);
+}
+
+#[test]
+fn g3_r6_lossy_numeric_values_refuse_before_writing() {
+    for number in ["18446744073709551617", "0.12345678901234567890123456789"] {
+        let f = Fixture::new();
+        let before = format!("{{\"hooks\":{{\"SessionStart\":[]}},\"unrelated\":{number}}}");
+        f.write(".codex/hooks.json", &before);
+        let output = f.run(&["integration", "install", "codex"]);
+        assert_eq!(
+            fs::read(f.path(".codex/hooks.json")).unwrap(),
+            before.as_bytes(),
+            "precision-losing edit modified hooks.json for {number}"
+        );
+        assert!(!f.path("v4/integration-backups").exists());
+        assert!(!f.path(".agents").exists());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(value["code"], "integration_conflict");
+        assert!(value["message"].as_str().unwrap().contains("manual"));
+    }
+}
+
+#[test]
+fn g3_r6_safe_numbers_survive_normalization_and_duplicate_keys_refuse() {
+    let f = Fixture::new();
+    f.write(
+        ".codex/hooks.json",
+        br#"{"hooks":{},"keep":[18446744073709551615,1.25,"quoted: 1e50"]}"#,
+    );
+    f.ok(&["integration", "install", "codex"]);
+    let got = fs::read_to_string(f.path(".codex/hooks.json")).unwrap();
+    assert!(got.contains("18446744073709551615") && got.contains("1.25"));
+    assert!(got.contains("quoted: 1e50"));
+    let duplicate = br#"{"hooks":{},"nested":{"key":1,"key":2}}"#;
+    f.write(".codex/hooks.json", duplicate);
+    let output = f.run(&["integration", "install", "codex"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "duplicate keys would be lost by normalization"
+    );
+    assert_eq!(fs::read(f.path(".codex/hooks.json")).unwrap(), duplicate);
 }
 
 #[test]
@@ -248,7 +291,9 @@ fn g2_delta_n3_bad_agent_profiles_do_not_hide_running_ready_status() {
     let f = Fixture::new();
     let path = f.path("v4/api.sock");
     fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
     let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let profiles = [
         ("HOME", None),
         ("HOME", Some("relative".into())),

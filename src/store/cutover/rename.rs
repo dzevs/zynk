@@ -44,3 +44,28 @@ fn c_path(path: &std::path::Path) -> std::io::Result<std::ffi::CString> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
     })
 }
+
+pub(crate) fn atomic_rename_exchange(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // The kernel exchanges both directory entries or leaves both intact.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}

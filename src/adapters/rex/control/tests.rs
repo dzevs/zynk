@@ -20,6 +20,7 @@ use tokio_tungstenite::accept_hdr_async;
 
 mod engine_contract;
 mod gate2;
+mod gate3;
 
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
@@ -287,7 +288,7 @@ async fn kill_root(root: native::Snapshot) {
 }
 
 impl FencedInput for Disturbed<'_> {
-    async fn paste(&mut self, text: String, effect: &InputEffect) -> Result<(), SendError> {
+    async fn paste(&mut self, text: String, effect: &InputEffect) -> Result<(), fence::PasteError> {
         if self.at == BreakAt::BeforePaste {
             self.fixture.restart().await;
         }
@@ -426,10 +427,7 @@ async fn native_cases(fixture: &mut OwnedRex) {
         };
         let effect = InputEffect::default();
         let mut input = Disturbed {
-            attempt: Attempt {
-                control,
-                target: &target,
-            },
+            attempt: Attempt::fixture(control, &target),
             fixture,
             at,
             keys: 0,

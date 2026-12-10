@@ -430,6 +430,10 @@ pub(crate) fn run_rex_foreground(
         backend
             .bind_host(daemon.service.options.identity.backend_host_id.clone())
             .map_err(|error| DbError::new("backend_unavailable", error.message))?;
+        daemon
+            .service
+            .ingress
+            .attach_writer(daemon.service.engine.writer.clone())?;
         #[cfg(target_os = "macos")]
         let daemon = {
             let mut daemon = daemon;

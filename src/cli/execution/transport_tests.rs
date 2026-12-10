@@ -8,13 +8,150 @@ use crate::core::{
 };
 use crate::test_support::TestTempDir;
 use std::{
-    os::unix::net::UnixListener,
+    io::Read,
+    os::unix::{
+        fs::{symlink, PermissionsExt},
+        net::UnixListener,
+    },
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
+    for scenario in ["parent-mode", "symlink", "socket-mode"] {
+        let dir = TestTempDir::new();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        set_mode(
+            &real,
+            if scenario == "parent-mode" {
+                0o755
+            } else {
+                0o700
+            },
+        );
+        let listener = UnixListener::bind(real.join("api.sock")).unwrap();
+        set_mode(
+            &real.join("api.sock"),
+            if scenario == "socket-mode" {
+                0o666
+            } else {
+                0o600
+            },
+        );
+        listener.set_nonblocking(true).unwrap();
+        let path = if scenario == "symlink" {
+            let alias = dir.path().join("link");
+            symlink(&real, &alias).unwrap();
+            alias.join("api.sock")
+        } else {
+            real.join("api.sock")
+        };
+        let locations = Locations {
+            config: dir.path().join("unused.toml"),
+            state: real,
+            socket: Ok(path),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let server = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    break socket.read(&mut [0]).unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopped.load(Ordering::Acquire) {
+                        break 0;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("owned accept: {error}"),
+            }
+        });
+        let output = run_with(
+            &["send", "host/rex/block:owned", "--", "body"].map(str::to_owned),
+            &locations,
+        );
+        #[cfg(target_os = "linux")]
+        crate::cli::client::codex_session_start(locations.socket.as_ref().unwrap(), "default");
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "untrusted {scenario} socket received a request byte"
+        );
+        let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(output.code, 1);
+        assert_eq!(result["error"]["code"], "local_zynk_unavailable");
+        assert_eq!(result["error"]["context"]["effect"], "not_submitted");
+        assert!(result.get("proof").is_none());
+    }
+}
+
+#[test]
+fn g3_r7_unverified_hello_does_not_claim_running() {
+    for scenario in ["EOF", "refused", "wrong protocol"] {
+        let dir = TestTempDir::new();
+        let path = dir.path().join("owned.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        set_mode(&path, 0o600);
+        let locations = Locations {
+            config: dir.path().join("unused.toml"),
+            state: dir.path().into(),
+            socket: Ok(path),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let bytes = read_frame(&mut stream, MAX_REQUEST_BYTES).unwrap();
+            let request: Request = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(request.method, Method::Hello));
+            if scenario == "EOF" {
+                return;
+            }
+            let mut reply = Response::for_exchange(
+                &request.instance,
+                &request.namespace,
+                if scenario == "refused" {
+                    serde_json::json!({"command":"zynk protocol","result":"failed","code":"overloaded"})
+                } else {
+                    serde_json::json!({"command":"zynk protocol","result":"ok"})
+                },
+            );
+            if scenario == "wrong protocol" {
+                reply.protocol = "unverified.fixture".into();
+            }
+            write_frame(
+                &mut stream,
+                &serde_json::to_vec(&reply).unwrap(),
+                MAX_REPLY_BYTES,
+            )
+            .unwrap();
+        });
+        let output = run_with(&["status", "--json"].map(str::to_owned), &locations);
+        server.join().unwrap();
+        let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(output.code, 1);
+        assert!(
+            result.get("running").is_none(),
+            "unverified Hello reported running ({scenario}): {result}"
+        );
+    }
+}
 
 struct Socket {
     stop: Arc<AtomicBool>,
@@ -32,6 +169,7 @@ fn g2_m5_unix_pre_dispatch_refusal_keeps_its_code_and_no_effect() {
         socket: Ok(path.clone()),
     };
     let listener = UnixListener::bind(&path).unwrap();
+    set_mode(&path, 0o600);
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket
@@ -123,6 +261,7 @@ fn socket_with_success_change(
     change: Option<SuccessChange>,
 ) -> Socket {
     let listener = UnixListener::bind(locations.socket.as_ref().unwrap()).unwrap();
+    set_mode(locations.socket.as_ref().unwrap(), 0o600);
     listener.set_nonblocking(true).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();

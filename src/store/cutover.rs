@@ -2,7 +2,7 @@
 use super::db::printable_path;
 use std::path::{Path, PathBuf};
 #[path = "cutover/rename.rs"]
-mod rename;
+pub(crate) mod rename;
 #[cfg(test)]
 use super::db::block_on;
 #[cfg(test)]

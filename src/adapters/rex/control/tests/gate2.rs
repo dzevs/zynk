@@ -83,23 +83,16 @@ async fn g2_m2_multiline_native_paste_requires_bracketed_mode() {
             let (mut control, target) = owned_target(rex, &route).await;
             assert!(!wire::paste_mode(&control.block(&route, "modes").await.unwrap()).unwrap());
             let effect = InputEffect::default();
-            let mut attempt = Attempt {
-                control,
-                target: &target,
-            };
+            let mut attempt = Attempt::fixture(control, &target);
             let result = attempt
                 .paste("G2_LINE_ONE\nG2_LINE_TWO".into(), &effect)
                 .await;
             assert!(
-                matches!(result,Err(ref error) if error.code=="target_bracketed_paste_required")
+                matches!(result,Err(fence::PasteError::Native(ref error)) if error.code=="target_bracketed_paste_required")
                     && !effect.has_written(),
                 "multiline mode-off paste reached the native input path"
             );
-            assert!(
-                result
-                    .unwrap_err()
-                    .message
-                    .contains("target program must enable bracketed paste"),
+            assert!(matches!(result, Err(fence::PasteError::Native(error)) if error.message.contains("target program must enable bracketed paste")),
                 "mode-off advice must apply to rendered agent headers"
             );
             rex.destroy(&route).await;
@@ -117,10 +110,7 @@ async fn g2_m2_multiline_native_paste_requires_bracketed_mode() {
             })
             .await
             .unwrap();
-            let mut attempt = Attempt {
-                control,
-                target: &target,
-            };
+            let mut attempt = Attempt::fixture(control, &target);
             let completed = fence::complete(
                 &mut attempt,
                 "G2_LINE_ONE\nG2_LINE_TWO".into(),
@@ -165,10 +155,7 @@ async fn g2_m5_local_input_does_not_attach_a_presentation_client() {
                 .read(&["api", "call", "session.list_clients", &list])
                 .await;
             let (control, target) = owned_target(rex, &route).await;
-            let mut attempt = Attempt {
-                control,
-                target: &target,
-            };
+            let mut attempt = Attempt::fixture(control, &target);
             assert!(matches!(
                 fence::complete(&mut attempt, "G2_NO_CLIENT".into(), &InputEffect::default()).await,
                 InputResult::Accepted(_)

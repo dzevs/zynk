@@ -53,6 +53,14 @@ Modified entries and later positional conflicts give manual custody
 instructions instead of a futile install command. Existing group order and
 unrelated JSON values are retained. Edits normalize JSON object key order
 and whitespace, not array order; F4 reports the normalization and backup.
+Duplicate keys and numeric spellings that do not round-trip byte-for-byte
+refuse before backup or edit; the user can resolve them manually.
+Replacement exchanges entries atomically and verifies the displaced bytes
+and inode. Removal moves the entry to a private name without replacing an
+existing file, then verifies it. A mismatch is restored when possible;
+otherwise both locations are reported and retained. An in-place writer
+holding an open descriptor across the exchange can write to the displaced
+inode after verification; it is not serialized by this protocol.
 Multi-file edits report any partial state; failures clean up only empty
 directories created by that operation. Uninstall removes an empty managed
 skill directory and does not leave an empty managed SessionStart array.

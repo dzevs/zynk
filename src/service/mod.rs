@@ -373,43 +373,15 @@ impl InputPolicy for EffectGate<'_> {
         if Instant::now() >= self.deadline {
             return Err(deadline_error());
         }
-        if let Some(status) = status.filter(|status| status.state == "blocked") {
-            const STATUS_AUDIT_BYTES: usize = 4096;
-            const STATUS_KIND_BYTES: usize = 128;
-            let kind = status
-                .kind
-                .as_deref()
-                .map(escape_metadata)
-                .filter(|kind| kind.len() <= STATUS_KIND_BYTES);
-            if !send.force() {
-                let detail = match status.msg.as_deref() {
-                    Some(msg)
-                        if crate::core::frame::encode_json(&msg, STATUS_AUDIT_BYTES).is_ok() =>
-                    {
-                        msg
-                    }
-                    Some(_) => "waiting for the user; status detail exceeded its budget",
-                    None => "waiting for the user",
-                };
-                return Err(SendError {
-                    code: "agent_blocked".into(),
-                    message: format!(
-                        "{} is blocked ({}): {}; retry once the user has answered",
-                        send.target().key().address(),
-                        kind.as_deref().unwrap_or("unspecified"),
-                        escape_metadata(detail)
-                    ),
-                    context: Some(
-                        serde_json::json!({"target":send.target().key().address(),"kind":kind}),
-                    ),
-                });
-            }
+        if let Some(status) = status.filter(|status| send.force() && status.state == "blocked") {
+            let kind = status.bounded_kind();
             let safe = ProgramStatus {
                 state: "blocked".into(),
-                kind,
+                kind: kind.clone().flatten(),
                 msg: status.msg.as_deref().map(escape_metadata),
             };
-            let bounded = crate::core::frame::encode_json(&safe, STATUS_AUDIT_BYTES).is_ok();
+            let bounded = kind.is_some()
+                && crate::core::frame::encode_json(&safe, ProgramStatus::AUDIT_BYTES).is_ok();
             let audit = AttemptAudit {
                 status_override: bounded.then(|| safe.clone()),
                 ..audit(self.observed)
@@ -427,7 +399,7 @@ impl InputPolicy for EffectGate<'_> {
                         "blocked status audit cannot fit the submission reply; nothing was typed"
                             .into(),
                     context: Some(
-                        serde_json::json!({"status_metadata_exceeded":true,"status_limit_bytes":STATUS_AUDIT_BYTES}),
+                        serde_json::json!({"status_metadata_exceeded":true,"status_limit_bytes":ProgramStatus::AUDIT_BYTES}),
                     ),
                 });
             }
@@ -450,7 +422,10 @@ impl InputPolicy for EffectGate<'_> {
         if Instant::now() >= self.deadline {
             return Err(deadline_error());
         }
-        Ok(observed.effect.clone())
+        Ok(observed
+            .effect
+            .clone()
+            .with_committed_override(observed.force_committed.get().cloned()))
     }
 }
 

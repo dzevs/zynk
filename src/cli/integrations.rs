@@ -361,6 +361,12 @@ impl<'a> Assets<'a> {
         let path = self.hooks();
         let before = files::read(&path)?;
         let mut config = parse_hooks(before.as_ref())?;
+        if before
+            .as_ref()
+            .is_some_and(|image| !lossless_normalization(&image.bytes, &config))
+        {
+            return Err(conflict("hooks.json has duplicate keys or numeric spelling that cannot be preserved; reconcile it manually before editing"));
+        }
         let current = groups(&config)?;
         let mut updated = current.to_vec();
         if let Some((index, installed)) = managed_group(current)? {
@@ -441,6 +447,52 @@ fn parse_hooks(image: Option<&Image>) -> Result<Value, DbError> {
         ));
     }
     Ok(value)
+}
+
+fn lossless_normalization(bytes: &[u8], parsed: &Value) -> bool {
+    fn key_count(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map.len() + map.values().map(key_count).sum::<usize>(),
+            Value::Array(items) => items.iter().map(key_count).sum(),
+            _ => 0,
+        }
+    }
+    // serde_json has already validated the grammar. Inspect only the scalar
+    // spellings and key count its Value representation could have lost.
+    let mut cursor = 0;
+    let mut keys = 0;
+    while let Some(&byte) = bytes.get(cursor) {
+        cursor += 1;
+        match byte {
+            b'"' => {
+                while let Some(&next) = bytes.get(cursor) {
+                    cursor += 1;
+                    match next {
+                        b'"' => break,
+                        b'\\' => cursor += 1,
+                        _ => {}
+                    }
+                }
+            }
+            b':' => keys += 1,
+            b'-' | b'0'..=b'9' => {
+                let start = cursor - 1;
+                while bytes.get(cursor).is_some_and(|byte| {
+                    matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                }) {
+                    cursor += 1;
+                }
+                let spelling = &bytes[start..cursor];
+                if !serde_json::from_slice::<serde_json::Number>(spelling)
+                    .is_ok_and(|number| number.to_string().as_bytes() == spelling)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    keys == key_count(parsed)
 }
 
 fn groups(config: &Value) -> Result<&[Value], DbError> {

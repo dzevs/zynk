@@ -28,6 +28,7 @@ struct Entry {
     high_water: ProcessPrincipal,
     session: Option<String>,
     suspended: bool,
+    status_cleared: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,18 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
 }
 
 impl Bindings {
+    pub(super) fn status_cleared(&self, endpoint: &EndpointKey) -> Result<(), SendError> {
+        let mut table = self.current_epoch(endpoint)?;
+        if let Some(entry) = table
+            .entries
+            .get_mut(&endpoint.endpoint_id)
+            .filter(|entry| entry.endpoint == *endpoint)
+        {
+            entry.status_cleared = true;
+        }
+        Ok(())
+    }
+
     fn current_epoch(&self, endpoint: &EndpointKey) -> Result<MutexGuard<'_, Table>, SendError> {
         let mut table = self.0.lock().map_err(|_| unverified())?;
         if !table.epoch_matches(endpoint) {
@@ -97,13 +110,14 @@ impl Bindings {
                 if row.endpoint == *endpoint
                     && row.owner == owner
                     && helper == row.high_water
+                    && !row.status_cleared
                     && row.session.as_deref() == Some(session)
                 {
                     return Ok(());
                 }
                 // On a kernel clock tick tie there is no defensible ordering.
                 // Never use the PID as a clock.
-                if helper.start_time == row.high_water.start_time {
+                if helper.start_time == row.high_water.start_time && !row.status_cleared {
                     row.session = None;
                 }
                 return Err(unverified());
@@ -124,6 +138,7 @@ impl Bindings {
                 high_water: helper,
                 session: Some(session.into()),
                 suspended: false,
+                status_cleared: false,
             },
         );
         Ok(())
@@ -136,13 +151,16 @@ impl Bindings {
     ) -> Result<Witness, SendError> {
         let table = self.0.lock().map_err(|_| unverified())?;
         let entry = table.entry(endpoint, owner).ok_or_else(unverified)?;
-        if entry.suspended {
+        if entry.suspended || entry.status_cleared {
             return Err(unverified());
         }
         self.witness(entry).ok_or_else(unverified)
     }
 
     fn witness(&self, entry: &Entry) -> Option<Witness> {
+        if entry.status_cleared {
+            return None;
+        }
         Some(Witness {
             table: self.clone(),
             endpoint: entry.endpoint.clone(),
@@ -195,7 +213,9 @@ impl Witness {
         self.table.0.lock().is_ok_and(|table| {
             table
                 .entry(&self.endpoint, self.owner)
-                .is_some_and(|entry| !entry.suspended && self.matches(entry))
+                .is_some_and(|entry| {
+                    !entry.suspended && !entry.status_cleared && self.matches(entry)
+                })
         })
     }
 
@@ -229,6 +249,31 @@ impl Witness {
     pub(super) fn revoke(&self) {
         self.mutate(|entry| entry.session = None)
     }
+
+    pub(super) fn quarantine_status_clear(&self) {
+        self.mutate(|entry| entry.status_cleared = true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_control_binding(
+    endpoint: &EndpointKey,
+    owner: Snapshot,
+    session: &str,
+) -> (Witness, impl Fn(bool)) {
+    let bindings = Bindings::default();
+    bindings
+        .record(endpoint, owner, owner.principal, session)
+        .unwrap();
+    let witness = bindings.lookup(endpoint, owner).unwrap();
+    let fault = witness.clone();
+    (witness, move |suspend| {
+        if suspend {
+            fault.suspend()
+        } else {
+            fault.revoke()
+        }
+    })
 }
 
 #[cfg(test)]

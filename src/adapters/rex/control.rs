@@ -430,9 +430,16 @@ fn target_error(code: &'static str, message: &'static str) -> SendError {
     }
 }
 
+enum AttemptSource<'a> {
+    Local(&'a VerifiedSender),
+    #[cfg(test)]
+    Fixture,
+}
+
 pub(super) struct Attempt<'a> {
     control: Control,
     target: &'a PinnedTerminal,
+    source: AttemptSource<'a>,
 }
 
 impl<'a> Attempt<'a> {
@@ -456,17 +463,60 @@ impl<'a> Attempt<'a> {
             ));
         }
         let mut control = Control::open(live, deadline).await?;
-        control
-            .validate(&from.terminal, Some(from.caller), None)
+        control.validate_source(source).await?;
+        control.check_instance().await?;
+        let status = control
+            .validate(to, None, Some(&|| policy.status_unavailable()))
             .await?;
-        let resume = control
+        let blocked = records(&status)?.iter().find_map(blocked_status);
+        Ok((
+            Self {
+                control,
+                target: to,
+                source: AttemptSource::Local(source),
+            },
+            blocked,
+        ))
+    }
+
+    #[cfg(test)]
+    fn fixture(control: Control, target: &'a PinnedTerminal) -> Self {
+        Self {
+            control,
+            target,
+            source: AttemptSource::Fixture,
+        }
+    }
+
+    pub(super) async fn close(&mut self) {
+        self.control.close().await;
+    }
+}
+
+fn blocked_status(state: &Value) -> Option<ProgramStatus> {
+    (state["state"] == "blocked").then(|| ProgramStatus {
+        state: "blocked".into(),
+        kind: state["kind"].as_str().map(str::to_owned),
+        msg: state["msg"].as_str().map(str::to_owned),
+    })
+}
+
+impl Control {
+    async fn validate_source(&mut self, source: &VerifiedSender) -> Result<(), SendError> {
+        let from = source.rex_pin().ok_or_else(unverified)?;
+        self.validate(&from.terminal, Some(from.caller), None)
+            .await
+            .map_err(|_| unverified())?;
+        let resume = self
             .block(&from.terminal.route, "program_resume_records")
-            .await?;
+            .await
+            .map_err(|_| unverified())?;
         match &from.terminal.owner {
             Classification::Plain => {
                 if has_live_agent_report(&resume)? {
                     return Err(unverified());
                 }
+                from.check_plain_owner(source.endpoint()).await?;
             }
             Classification::Agent(owner) => {
                 let session = reported_session(owner.agent, owner.native.principal.pid, &resume)?;
@@ -488,13 +538,9 @@ impl<'a> Attempt<'a> {
                 }
             }
         }
-        control
-            .validate(&from.terminal, Some(from.caller), None)
-            .await?;
-        control.check_instance().await?;
-        let status = control
-            .validate(to, None, Some(&|| policy.status_unavailable()))
-            .await?;
+        self.validate(&from.terminal, Some(from.caller), None)
+            .await
+            .map_err(|_| unverified())?;
         if from
             .codex
             .as_ref()
@@ -502,38 +548,45 @@ impl<'a> Attempt<'a> {
         {
             return Err(unverified());
         }
-        let blocked = records(&status)?
-            .iter()
-            .find(|state| state["state"] == "blocked")
-            .map(|state| ProgramStatus {
-                state: "blocked".into(),
-                kind: state["kind"].as_str().map(str::to_owned),
-                msg: state["msg"].as_str().map(str::to_owned),
-            });
-        Ok((
-            Self {
-                control,
-                target: to,
-            },
-            blocked,
-        ))
-    }
-
-    pub(super) async fn close(&mut self) {
-        self.control.close().await;
+        Ok(())
     }
 }
 
 impl FencedInput for Attempt<'_> {
-    async fn paste(&mut self, text: String, effect: &InputEffect) -> Result<(), SendError> {
+    async fn paste(
+        &mut self,
+        text: String,
+        effect: &InputEffect,
+    ) -> Result<(), super::fence::PasteError> {
+        use super::fence::PasteError;
         self.control.check_instance().await?;
-        self.control.validate(self.target, None, None).await?;
+        match self.source {
+            AttemptSource::Local(source) => self
+                .control
+                .validate_source(source)
+                .await
+                .map_err(PasteError::Gate)?,
+            #[cfg(test)]
+            AttemptSource::Fixture => {}
+        }
         let modes = self.control.block(&self.target.route, "modes").await?;
+        let status = self.control.validate(self.target, None, None).await?;
+        for blocked in records(&status)?.iter().filter_map(blocked_status) {
+            let target = endpoint_key(
+                &self.control.live.record.epoch,
+                &self.target.route,
+                self.target.root,
+            );
+            effect
+                .verify_status(&target.address(), &blocked)
+                .map_err(PasteError::Gate)?;
+        }
         if !wire::paste_mode(&modes)? && text.contains(['\n', '\r']) {
             return Err(target_error(
                 "target_bracketed_paste_required",
                 "the target program must enable bracketed paste before receiving this message",
-            ));
+            )
+            .into());
         }
         self.control
             .event(
@@ -543,6 +596,7 @@ impl FencedInput for Attempt<'_> {
                 Some(effect),
             )
             .await
+            .map_err(PasteError::Native)
     }
 
     async fn enter(&mut self) -> Result<(), SendError> {

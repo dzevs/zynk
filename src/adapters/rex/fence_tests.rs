@@ -1,4 +1,4 @@
-use super::fence::{complete, FencedInput};
+use super::fence::{complete, FencedInput, PasteError};
 use crate::adapters::{InputEffect, InputResult};
 use crate::core::message::SendError;
 
@@ -20,9 +20,9 @@ struct Wire {
 }
 
 impl FencedInput for Wire {
-    async fn paste(&mut self, _: String, effect: &InputEffect) -> Result<(), SendError> {
+    async fn paste(&mut self, _: String, effect: &InputEffect) -> Result<(), PasteError> {
         if self.fault == Fault::RestartBeforePaste {
-            return Err(super::wire::unavailable("socket closed before paste bytes"));
+            return Err(super::wire::unavailable("socket closed before paste bytes").into());
         }
         self.pastes += 1;
         effect.mark_written();

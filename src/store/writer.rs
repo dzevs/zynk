@@ -122,6 +122,11 @@ enum Write {
     Ready(oneshot::Sender<Result<(), DbError>>),
     Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
+    OwnerPins(
+        EndpointKey,
+        super::owner_pins::OwnerPins,
+        oneshot::Sender<Result<Vec<super::owner_pins::OwnerPin>, DbError>>,
+    ),
     ForceAudit(
         String,
         crate::adapters::ProgramStatus,
@@ -203,7 +208,7 @@ impl CompletionSlot {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Writer {
     tx: mpsc::Sender<Write>,
     completions: mpsc::Sender<Completion>,
@@ -399,6 +404,21 @@ impl Writer {
                         Write::Status(reply) => {
                             let result = store.status().await;
                             let _ = reply.send(result);
+                        }
+                        Write::OwnerPins(scope, request, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    super::owner_pins::apply(
+                                        store.connection()?,
+                                        &context.identity.backend_host_id,
+                                        scope,
+                                        request,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
                         }
                         Write::ForceAudit(id, status, committed, reply) => {
                             if !reply.is_closed() {
@@ -726,6 +746,23 @@ impl Writer {
             .map_err(|_| DbError::new("writer_unavailable", "writer status lost"))?
     }
 
+    pub(crate) async fn owner_pins(
+        &self,
+        scope: &EndpointKey,
+        request: super::owner_pins::OwnerPins,
+    ) -> Result<Vec<super::owner_pins::OwnerPin>, DbError> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .try_send(Write::OwnerPins(scope.clone(), request, reply))
+            .map_err(queue_error)?;
+        receive.await.map_err(|_| {
+            DbError::new(
+                "owner_pin_unavailable",
+                "the writer did not confirm local owner pin custody",
+            )
+        })?
+    }
+
     pub async fn claim_embeddings(&self) -> Result<super::indexing::ModelBatch, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -818,8 +855,9 @@ async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, 
         ));
     }
     let row = sqlx::query("SELECT format,format_version,backend_host_id,zynk_instance_id FROM v4_store_identity WHERE singleton=1").fetch_one(&mut *conn).await?;
+    let (migration_version,migration_checksum):(i64,String)=sqlx::query_as("SELECT version,lower(hex(checksum)) FROM _sqlx_migrations WHERE success=1 ORDER BY version DESC LIMIT 1").fetch_one(&mut *conn).await?;
     Ok(
-        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; acknowledged commits may be lost on power loss"}),
+        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"migration_version":migration_version,"migration_checksum":migration_checksum,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; acknowledged commits may be lost on power loss"}),
     )
 }
 

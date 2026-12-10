@@ -152,6 +152,36 @@ test('carry manifest requires per-symbol history, hashes and an explicit disposi
   assert.ok(inspectManifest('wrong\theader\n').length);
 });
 
+test('carry destinations must exist and declare the scoped symbol, not merely name it', () => {
+  const header = 'source_sha\tsource_file\tsource_symbol\tsource_fragment_sha256\tdestination\tclassification\tfirst_commit\tfirst_author\tblame\tapproved_change';
+  const path = 'src/destination.rs';
+  const text = (symbol, justification = 'boundary edit') => `${header}\n${[
+    'a'.repeat(40), 'src/original.rs', symbol, 'b'.repeat(64), path,
+    'CARRIED_OWNER_CODE', 'c'.repeat(40), 'Author', '{"commit":1}', justification,
+  ].join('\t')}\n`;
+  const contents = Buffer.from([
+    'pub struct TheType;',
+    'impl std::fmt::Display for TheType { fn fmt(&self) {} }',
+    'impl OtherType { fn absent(&self) {} }',
+    'mod tests { fn selected() { static LOCK: usize = 0; } }',
+    'mod other { fn outside() {} }',
+    '// fn comment_only() {}',
+    '/* nested /* fn commented() {} */ fn commented_again() {} */',
+    'const EXAMPLE: &str = r##"fn raw_only() {}"##;',
+    'const ESCAPED: &str = "quoted \\" fn quoted_only() {}";',
+  ].join('\n'));
+  const file = name => name === path ? contents : undefined;
+  assert.deepEqual(inspectManifest(text('impl TheType as std :: fmt :: Display::fmt'), false, file), []);
+  assert.deepEqual(inspectManifest(text('tests::selected::LOCK'), false, file), []);
+  assert.deepEqual(inspectManifest(text('old', 'destination_symbol=tests::selected; renamed helper'), false, file), []);
+  assert.ok(inspectManifest(text('TheType'), false, () => undefined).length, 'missing file');
+  for (const invalid of ['impl TheType::absent', 'tests::outside', 'selected', 'comment_only',
+    'commented', 'commented_again', 'raw_only', 'quoted_only']) {
+    assert.ok(inspectManifest(text(invalid), false, file).length, invalid);
+  }
+  assert.ok(inspectManifest(text('old', 'destination_symbol=tests::other; false alias'), false, file).length);
+});
+
 test('M2 archive carry validates the approved M0 archive without pretending it is a Git commit', () => {
   const archive = '47c0a8e0d8b0f77f3e3f3c502ff0e213a420c86c77c308f92b568e30dce2249c';
   const approval = 'msg_ce1a672c91e8caf0';

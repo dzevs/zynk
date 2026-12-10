@@ -263,7 +263,7 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                         let mut value = read_error_value(method.command(), &error);
                         if error.reached {
                             value["running"] = true.into();
-                        } else if error.code == "local_zynk_unavailable" {
+                        } else if error.absent {
                             value["running"] = false.into();
                         }
                         value["ready"] = false.into();

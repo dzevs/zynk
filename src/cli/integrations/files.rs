@@ -1,4 +1,10 @@
-use crate::{core::MAX_REQUEST_BYTES, store::db::DbError};
+use crate::{
+    core::MAX_REQUEST_BYTES,
+    store::{
+        cutover::rename::{atomic_rename_exchange, atomic_rename_noreplace},
+        db::DbError,
+    },
+};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{ErrorKind, Read, Write},
@@ -139,6 +145,8 @@ fn unchanged(path: &Path, before: Option<&Image>) -> Result<(), DbError> {
             path.display()
         )));
     }
+    #[cfg(test)]
+    tests::after_compare(path);
     Ok(())
 }
 
@@ -175,7 +183,9 @@ fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), D
     let dir = path
         .parent()
         .ok_or_else(|| conflict("integration path needs a directory"))?;
-    let mut scratch = tempfile::NamedTempFile::new_in(dir).map_err(|error| io(path, error))?;
+    let stash = private_stash(dir, path)?;
+    let mut scratch =
+        tempfile::NamedTempFile::new_in(stash.path()).map_err(|error| io(path, error))?;
     let mode = before.map_or(0o600, |prior| prior.mode);
     scratch
         .as_file()
@@ -184,18 +194,99 @@ fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), D
         .and_then(|()| scratch.as_file().sync_all())
         .map_err(|error| io(path, error))?;
     unchanged(path, before)?;
-    if before.is_some() {
-        scratch.persist(path)
-    } else {
-        scratch.persist_noclobber(path)
+    let Some(before) = before else {
+        return scratch
+            .persist_noclobber(path)
+            .map(|_| ())
+            .map_err(|error| race_or_io(path, error.error));
+    };
+    let staged =
+        read(scratch.path())?.ok_or_else(|| conflict("staged integration file disappeared"))?;
+    let held = scratch
+        .into_temp_path()
+        .keep()
+        .map_err(|error| io(path, error.error))?;
+    // From exchange onward the private path can contain the user's bytes.
+    // Do not let temporary-path Drop unlink an unverified displaced file.
+    let stash = stash.keep();
+    if let Err(error) = atomic_rename_exchange(path, &held) {
+        discard_verified(&stash, &held)?;
+        return Err(race_or_io(path, error));
     }
-    .map_err(|error| io(path, error.error))?;
-    Ok(())
+    if matches_image(&held, before) {
+        return discard_verified(&stash, &held);
+    }
+    if !matches_image(path, &staged)
+        || atomic_rename_exchange(path, &held).is_err()
+        || !matches_image(&held, &staged)
+    {
+        return Err(preserved(path, &held));
+    }
+    discard_verified(&stash, &held)?;
+    Err(conflict(format!(
+        "{} changed during the integration edit; concurrent bytes restored",
+        path.display()
+    )))
 }
 
 pub(super) fn remove(path: &Path, before: &Image) -> Result<(), DbError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| conflict("integration path needs a directory"))?;
+    let stash = private_stash(dir, path)?;
     unchanged(path, Some(before))?;
-    fs::remove_file(path).map_err(|error| io(path, error))
+    let held = stash.path().join("displaced");
+    atomic_rename_noreplace(path, &held).map_err(|error| race_or_io(path, error))?;
+    let stash = stash.keep();
+    #[cfg(test)]
+    tests::after_move(path);
+    if matches_image(&held, before) {
+        return discard_verified(&stash, &held);
+    }
+    if atomic_rename_noreplace(&held, path).is_err() {
+        return Err(preserved(path, &held));
+    }
+    fs::remove_dir(&stash).map_err(|error| io(&stash, error))?;
+    Err(conflict(format!(
+        "{} changed during removal; concurrent bytes restored",
+        path.display()
+    )))
+}
+
+fn private_stash(dir: &Path, path: &Path) -> Result<tempfile::TempDir, DbError> {
+    tempfile::Builder::new()
+        .prefix(".zynk-integration-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(dir)
+        .map_err(|error| io(path, error))
+}
+
+fn matches_image(path: &Path, image: &Image) -> bool {
+    read(path).is_ok_and(|actual| actual.as_ref() == Some(image))
+}
+
+fn race_or_io(path: &Path, error: std::io::Error) -> DbError {
+    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) {
+        conflict(format!(
+            "{} changed during the integration edit: {error}",
+            path.display()
+        ))
+    } else {
+        io(path, error)
+    }
+}
+
+fn preserved(path: &Path, held: &Path) -> DbError {
+    conflict(format!(
+        "concurrent change at {}; displaced entry preserved at {}; inspect both paths manually",
+        path.display(),
+        held.display()
+    ))
+}
+
+fn discard_verified(stash: &Path, held: &Path) -> Result<(), DbError> {
+    fs::remove_file(held).map_err(|error| io(held, error))?;
+    fs::remove_dir(stash).map_err(|error| io(stash, error))
 }
 
 pub(super) fn remove_managed_skill_dir(path: &Path) -> Result<(), DbError> {
@@ -241,4 +332,88 @@ fn backup_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
         .map_err(|error| io(dir, error))?;
     let (_, path) = file.keep().map_err(|error| io(dir, error.error))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! { static CHANGE: Cell<Option<bool>> = const {Cell::new(None)}; }
+    thread_local! { static RECREATE: Cell<bool> = const { Cell::new(false) }; }
+
+    pub(super) fn after_move(path: &Path) {
+        if RECREATE.replace(false) {
+            assert!(!path.exists());
+            fs::write(path, b"recreated").unwrap();
+        }
+    }
+    pub(super) fn after_compare(path: &Path) {
+        let Some(replace) = CHANGE.take() else {
+            return;
+        };
+        if replace {
+            let new = path.with_extension("external");
+            fs::write(&new, b"concurrent bytes").unwrap();
+            fs::rename(&new, path).unwrap();
+        } else {
+            fs::write(path, b"concurrent bytes").unwrap();
+        }
+    }
+
+    fn concurrent_edit(remove_file: bool, replace: bool) {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("owned.json");
+        fs::write(&path, b"original").unwrap();
+        let original = read(&path).unwrap().unwrap();
+        CHANGE.set(Some(replace));
+        let result = if remove_file {
+            remove(&path, &original)
+        } else {
+            write(&path, Some(&original), b"managed payload")
+        };
+        assert!(matches!(result, Err(ref error) if error.code == "integration_conflict"),
+            "concurrent edit after compare was not refused: remove={remove_file}, replace={replace}");
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent bytes");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn g3_r5_write_preserves_concurrent_replacement() {
+        concurrent_edit(false, true);
+    }
+    #[test]
+    fn g3_r5_write_preserves_concurrent_in_place_edit() {
+        concurrent_edit(false, false);
+    }
+    #[test]
+    fn g3_r5_remove_preserves_concurrent_replacement() {
+        concurrent_edit(true, true);
+    }
+    #[test]
+    fn g3_r5_remove_preserves_concurrent_in_place_edit() {
+        concurrent_edit(true, false);
+    }
+
+    #[test]
+    fn g3_r5_remove_preserves_both_images_when_restore_would_clobber() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("owned.json");
+        fs::write(&path, b"original").unwrap();
+        let original = read(&path).unwrap().unwrap();
+        CHANGE.set(Some(true));
+        RECREATE.set(true);
+        let error = remove(&path, &original).unwrap_err();
+        assert_eq!(error.code, "integration_conflict");
+        assert_eq!(fs::read(&path).unwrap(), b"recreated");
+        let stash = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.is_dir())
+            .unwrap();
+        assert_eq!(fs::metadata(&stash).unwrap().mode() & 0o777, 0o700);
+        let preserved = stash.join("displaced");
+        assert_eq!(fs::read(&preserved).unwrap(), b"concurrent bytes");
+        assert!(error.message.contains(preserved.to_str().unwrap()));
+    }
 }

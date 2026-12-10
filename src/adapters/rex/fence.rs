@@ -6,12 +6,24 @@ use std::future::Future;
 
 pub(in crate::adapters) struct RexSubmission(());
 
+#[derive(Debug)]
+pub(super) enum PasteError {
+    Gate(SendError),
+    Native(SendError),
+}
+
+impl From<SendError> for PasteError {
+    fn from(error: SendError) -> Self {
+        Self::Native(error)
+    }
+}
+
 pub(super) trait FencedInput: Send {
     fn paste(
         &mut self,
         text: String,
         effect: &InputEffect,
-    ) -> impl Future<Output = Result<(), SendError>> + Send;
+    ) -> impl Future<Output = Result<(), PasteError>> + Send;
     fn enter(&mut self) -> impl Future<Output = Result<(), SendError>> + Send;
     fn recheck(&mut self) -> impl Future<Output = Result<(), SendError>> + Send;
 }
@@ -25,7 +37,10 @@ pub(super) async fn complete(
         return if effect.has_written() {
             InputResult::Unknown
         } else {
-            InputResult::Refused(error)
+            match error {
+                PasteError::Gate(error) => InputResult::BeforeInput(error),
+                PasteError::Native(error) => InputResult::Refused(error),
+            }
         };
     }
     if input.recheck().await.is_err() {

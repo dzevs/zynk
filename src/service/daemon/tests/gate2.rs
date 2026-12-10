@@ -257,7 +257,7 @@ async fn gate2_m3_vector_names_unavailability_when_the_model_fails() {
     assert_eq!(q["code"], "vector_unavailable");
 }
 
-async fn reached_status(overload: bool) {
+async fn unverified_status(overload: bool) {
     let (_temp, mut options, locations, backend, ingress) = fixture();
     if !overload {
         options.config.instance = "other".into();
@@ -292,21 +292,21 @@ async fn reached_status(overload: bool) {
     };
     let status = value(&output);
     assert_eq!(status["code"], expected);
-    assert_eq!(status["running"], true);
+    assert!(status.get("running").is_none());
     assert_eq!(status["ready"], false);
-    assert!(!human.stdout.contains("daemon: not running"));
+    assert!(human.stdout.contains("daemon: not checked"));
     assert!(human.stdout.contains(expected));
 }
 #[tokio::test]
 async fn gate2_m4_overload_does_not_claim_daemon_absent() {
     tokio::task::LocalSet::new()
-        .run_until(reached_status(true))
+        .run_until(unverified_status(true))
         .await;
 }
 #[tokio::test]
 async fn gate2_m4_instance_mismatch_does_not_claim_daemon_absent() {
     tokio::task::LocalSet::new()
-        .run_until(reached_status(false))
+        .run_until(unverified_status(false))
         .await;
 }
 

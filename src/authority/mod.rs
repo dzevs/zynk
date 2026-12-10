@@ -242,6 +242,18 @@ pub(crate) fn fixture_sender_from_key(
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_control_sender(
+    endpoint: EndpointKey,
+    agent: &str,
+    session: &str,
+    pin: RexSenderPin,
+) -> VerifiedSender {
+    let mut sender = fixture_sender_from_key(endpoint, Some(agent), Some(session));
+    sender.rex = Some(pin);
+    sender
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_owner_observation(
     endpoint: EndpointKey,
     agent: &str,

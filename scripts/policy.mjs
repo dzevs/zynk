@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cleanGitEnvironment } from './git-env.mjs';
+import { rustDeclarations } from './rust-declarations.mjs';
 
 const privatePaths = [
   'CLAUDE.local.md', '.codex', '.pi', '.local', '.zed', 'backlog', 'website',
@@ -65,6 +66,7 @@ export function inspectManifest(text, artifact = false, contentFor) {
       'classification', 'first_commit', 'first_author', 'blame', 'approved_change'];
   if (JSON.stringify(rows[0]) !== JSON.stringify(header) || rows.length < 2) return ['manifest-header'];
   const failures = [];
+  const declarations = new Map();
   for (const [index, values] of rows.slice(1).entries()) {
     const row = Object.fromEntries(header.map((key, i) => [key, values[i]]));
     let history;
@@ -90,6 +92,20 @@ export function inspectManifest(text, artifact = false, contentFor) {
       const bytes = contentFor(row.destination);
       if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expected) {
         failures.push(`carried-artifact-hash:${row.destination}`);
+      }
+    }
+    if (!artifact && contentFor && row.classification.startsWith('CARRIED_')) {
+      if (!declarations.has(row.destination)) {
+        const bytes = contentFor(row.destination);
+        declarations.set(row.destination, bytes && row.destination.endsWith('.rs')
+          ? rustDeclarations(bytes.toString('utf8')) : null);
+      }
+      const index = declarations.get(row.destination);
+      const alias = /^destination_symbol=([^;]+); .+/.exec(row.approved_change);
+      const symbol = alias?.[1] ?? row.source_symbol;
+      if (!index) failures.push('carried-destination:' + row.destination + ':' + symbol);
+      else if ((row.approved_change.startsWith('destination_symbol=') && !alias) || !index.has(symbol)) {
+        failures.push('carried-symbol:' + row.destination + ':' + symbol);
       }
     }
   }

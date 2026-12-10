@@ -48,7 +48,7 @@ impl DeliveryBackend for OwnedInput {
                 "owned cat unexpectedly reported an agent"
             );
             let effect = policy.before_paste(None).await?;
-            Ok::<_, SendError>((Attempt { control, target }, effect))
+            Ok::<_, SendError>((Attempt::fixture(control, target), effect))
         }
         .await;
         let (mut input, effect) = match prepared {

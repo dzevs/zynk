@@ -55,6 +55,29 @@ producer. The captured caller and owner/root facts remain attached to the
 proof for pre-input revalidation; neither environment nor stored hints can
 substitute for current native facts.
 
+### Refusal-only owner pins
+
+After live agent proof and before accepting it, the sole writer confirms a
+pin under the verified Rex host, Rex instance, block and kernel root
+generation. The pin contains only the owner PID, birth, UID and creation
+time. It stores no session, argv or credential and never participates in
+admission or session restoration. A cleared Codex status quarantines the
+existing witness; only a fresh real hook can establish a new binding.
+
+A caller in a block that now reports Plain is still refused with
+`sender_identity_unverified` if its current native ancestry matches a live
+pin in that exact scope. A daemon restart cannot turn that owner into a shell.
+An old Rex instance or root can neither match nor create authority. Linux
+birth is boot-relative, so the Rex instance scope also prevents an old
+boot's numeric PID and birth from matching. The writer prunes only after a
+positive instance or root change, or on a kernel-proven dead or replaced
+owner. Unreadable facts do not evict pins. The 1,024-row bound is enforced
+inside the writer transaction; a needed slot fails with `owner_pin_limit`
+when all rows remain live. A read/write/custody error fails closed with
+`owner_pin_unavailable`. The existing `status --json` and
+`db status --json` diagnostics expose migration 10 and its checksum.
+Authority: msg_3287d1cdf6cc439e.
+
 ## Input generation fence
 
 At the exact Rex pin, ordinary clean exit retires the block. A kept-open or
@@ -98,8 +121,13 @@ On explicit force, the sole writer conditionally commits the bounded
 It publishes the committed value before acknowledging the write, so the
 deadline refusal still includes it if the attempt stops waiting for the ACK.
 Cancellation observed before commit rolls back the update.
-The full foreground/root/instance/mode gate runs again after the commit.
-Force never bypasses that gate. Local completion, crash recovery, dedup,
+The source's native ancestry, owner and live session (or current Codex
+witness) and the target's foreground/root/instance/mode gate run again after
+the commit, on the same connection. The final target status read decides
+the blocked policy. A newly blocked target refuses before paste, including
+on force if its blocked kind does not match the committed audit. A cleared
+dialog can proceed without erasing the committed audit. Force never
+bypasses the native checks. Local completion, crash recovery, dedup,
 thread and query use the same committed status, independent of the body,
 hash, protocol JSON and FTS. This is not extra power-loss durability.
 Authority: msg_572df46f2f09daf4 and msg_66f90ef677eb4d69.
