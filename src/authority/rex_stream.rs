@@ -14,35 +14,42 @@ impl RexStreamPeer {
         if expected.uid == 0 || expected.uid != unsafe { libc::geteuid() } {
             return Err(mismatch());
         }
+        #[cfg(target_os = "macos")]
+        {
+            let pid = expected.principal.pid;
+            if super::native::snapshot(pid) != Some(expected) {
+                return Err(mismatch());
+            }
+            let record = stream.peer_cred()?;
+            if record.uid() != expected.uid
+                || record.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(pid)
+            {
+                return Err(mismatch());
+            }
+        }
         let peer = Self {
             expected,
             #[cfg(target_os = "linux")]
             peer: super::linux::PinnedPeer::capture(stream)?,
         };
-        if peer.current(stream) {
+        if peer.current() {
             Ok(peer)
         } else {
             Err(mismatch())
         }
     }
 
-    pub(crate) fn current(&self, stream: &UnixStream) -> bool {
+    pub(crate) fn current(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let _ = stream;
             self.peer.current() == Some(self.expected)
         }
         #[cfg(target_os = "macos")]
         {
-            // Unlike normal CLI custody, the live carrier needs the native
-            // peer PID as well as its UID. A closed peer cannot be admitted.
-            let pid = self.expected.principal.pid;
-            super::native::snapshot(pid) == Some(self.expected)
-                && stream.peer_cred().is_ok_and(|record| {
-                    record.uid() == self.expected.uid
-                        && record.pid().and_then(|pid| u32::try_from(pid).ok()) == Some(pid)
-                })
-                && super::native::snapshot(pid) == Some(self.expected)
+            // CarrierSocket retains the same authenticated fd. Darwin may
+            // deny LOCAL_PEERPID once the peer closes that socket, even with
+            // a complete reply queued. The fd cannot acquire a new peer.
+            super::native::snapshot(self.expected.principal.pid) == Some(self.expected)
         }
     }
 }
@@ -73,12 +80,8 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut client = UnixStream::connect(&path).await.unwrap();
         let (mut accepted, _) = socket.accept().await.unwrap();
-        assert!(RexStreamPeer::capture(&client, actual)
-            .unwrap()
-            .current(&client));
-        assert!(RexStreamPeer::capture(&accepted, actual)
-            .unwrap()
-            .current(&accepted));
+        assert!(RexStreamPeer::capture(&client, actual).unwrap().current());
+        assert!(RexStreamPeer::capture(&accepted, actual).unwrap().current());
         client.write_all(b"ok").await.unwrap();
         let mut positive = [0; 2];
         accepted.read_exact(&mut positive).await.unwrap();

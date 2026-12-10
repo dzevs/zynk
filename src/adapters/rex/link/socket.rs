@@ -4,7 +4,7 @@ use crate::{
         rex_stream::RexStreamPeer,
         unix_path::{inspect, CheckedPath},
     },
-    bridge::wire::{self, Request, Response, REPLY_LIMIT, REQUEST_LIMIT},
+    bridge::wire::{self, CarrierIds, Request, Response, REPLY_LIMIT, REQUEST_LIMIT},
     core::{
         frame::{read_frame_async, write_frame_async, FrameError},
         message::SendError,
@@ -24,6 +24,7 @@ pub struct CarrierIdentity {
     native: Snapshot,
     inbound: PathBuf,
     outbound: PathBuf,
+    carrier: CarrierIds,
 }
 
 /// Capture just after binding the dedicated local ingress and hold its
@@ -36,6 +37,9 @@ pub struct CarrierListenerPin {
 pub struct CarrierSocket {
     stream: UnixStream,
     peer: RexStreamPeer,
+    carrier: CarrierIds,
+    native: Snapshot,
+    path: PathBuf,
 }
 
 fn uid() -> u32 {
@@ -83,11 +87,17 @@ impl CarrierListenerPin {
 }
 
 impl CarrierIdentity {
-    pub(super) fn new(native: Snapshot, inbound: PathBuf, outbound: PathBuf) -> Self {
+    pub(super) fn new(
+        native: Snapshot,
+        inbound: PathBuf,
+        outbound: PathBuf,
+        carrier: CarrierIds,
+    ) -> Self {
         Self {
             native,
             inbound,
             outbound,
+            carrier,
         }
     }
 
@@ -104,7 +114,7 @@ impl CarrierIdentity {
         }
         let peer = RexStreamPeer::capture(&stream, self.native)?;
         path_pin.verify(&self.outbound, uid())?;
-        Ok(CarrierSocket { stream, peer })
+        Ok(self.bind(stream, peer, &self.outbound))
     }
 
     pub fn accept(
@@ -119,11 +129,34 @@ impl CarrierIdentity {
         }
         let peer = RexStreamPeer::capture(&stream, self.native)?;
         listener.path_pin.verify(&listener.path, uid())?;
-        Ok(CarrierSocket { stream, peer })
+        Ok(self.bind(stream, peer, &self.inbound))
+    }
+
+    fn bind(&self, stream: UnixStream, peer: RexStreamPeer, path: &Path) -> CarrierSocket {
+        CarrierSocket {
+            stream,
+            peer,
+            carrier: self.carrier.clone(),
+            native: self.native,
+            path: path.to_owned(),
+        }
     }
 }
 
 impl CarrierSocket {
+    pub fn carrier(&self) -> &CarrierIds {
+        &self.carrier
+    }
+
+    pub(crate) fn native_audit(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pid":self.native.principal.pid,
+            "birth": self.native.principal.start_time,
+            "uid": self.native.uid,
+            "path": self.path
+        })
+    }
+
     async fn send<T: serde::Serialize>(
         &mut self,
         value: &T,
@@ -132,7 +165,7 @@ impl CarrierSocket {
     ) -> Result<(), SendError> {
         let bytes = wire::encode(value, limit)?;
         // Do not poll the socket even once once this exchange has expired.
-        if Instant::now() >= deadline || !self.peer.current(&self.stream) {
+        if Instant::now() >= deadline || !self.peer.current() {
             return Err(unavailable());
         }
         timeout_at(deadline, write_frame_async(&mut self.stream, &bytes, limit))
@@ -146,13 +179,13 @@ impl CarrierSocket {
         limit: usize,
         deadline: Instant,
     ) -> Result<T, SendError> {
-        if Instant::now() >= deadline || !self.peer.current(&self.stream) {
+        if Instant::now() >= deadline || !self.peer.current() {
             return Err(unavailable());
         }
         let read = timeout_at(deadline, read_frame_async(&mut self.stream, limit))
             .await
             .map_err(|_| unavailable())?;
-        if !self.peer.current(&self.stream) {
+        if !self.peer.current() {
             return Err(unavailable());
         }
         wire::decode(&read.map_err(read_failure)?, limit)
@@ -184,11 +217,36 @@ impl CarrierSocket {
 }
 
 #[cfg(test)]
+pub(crate) async fn fixture_pair(
+    carrier: CarrierIds,
+) -> (
+    crate::test_support::TestTempDir,
+    CarrierSocket,
+    CarrierSocket,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_support::TestTempDir::new();
+    let path = dir.path().join("peer.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pin = CarrierListenerPin::capture(&path).unwrap();
+    let native = crate::authority::native::snapshot(std::process::id()).unwrap();
+    let identity = CarrierIdentity::new(native, path.clone(), path, carrier);
+    let dial = identity
+        .dial(Instant::now() + crate::core::TARGET_SLOT_LIMIT)
+        .await
+        .unwrap();
+    let (incoming, _) = listener.accept().await.unwrap();
+    let receive = identity.accept(&pin, incoming).unwrap();
+    (dir, dial, receive)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         authority::native,
-        bridge::wire::{CarrierIds, Hello, Role, Scope},
+        bridge::wire::{Hello, Role, Scope},
         test_support::TestTempDir,
     };
     use std::{os::unix::fs::PermissionsExt, time::Duration};
@@ -208,6 +266,12 @@ mod tests {
             native::snapshot(std::process::id()).unwrap(),
             path.to_owned(),
             path.to_owned(),
+            CarrierIds {
+                session: "session:00000000-0000-0000-0000-000000000001".into(),
+                dial: "block:00000000-0000-0000-0000-000000000001".into(),
+                listen: "block:00000000-0000-0000-0000-000000000002".into(),
+                owner: "client:00000000-0000-0000-0000-000000000001".into(),
+            },
         )
     }
 
@@ -224,6 +288,32 @@ mod tests {
         let _replacement = bind(&path);
         assert!(identity.accept(&path_pin, stream).is_err());
         assert_eq!(connector.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn m3_native_carrier_reads_a_queued_reply_after_socket_close_not_process_exit() {
+        let carrier = identity(Path::new("/unused")).carrier;
+        let (_dir, mut client, mut server) = fixture_pair(carrier).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        server
+            .write_response(
+                &Response::Refused(SendError {
+                    code: "peer_record_invalid".into(),
+                    message: "fixture refusal".into(),
+                    context: None,
+                }),
+                deadline,
+            )
+            .await
+            .unwrap();
+        drop(server);
+        let peer_pid_readback = client.stream.peer_cred().map(|cred| cred.pid());
+        eprintln!("after socket close, native peer PID readback: {peer_pid_readback:?}");
+        assert_eq!(native::snapshot(std::process::id()), Some(client.native));
+        assert!(matches!(
+            client.read_response(deadline).await,
+            Ok(Response::Refused(error)) if error.code == "peer_record_invalid"
+        ));
     }
 
     #[tokio::test]
@@ -251,12 +341,7 @@ mod tests {
             from,
             to,
             role: Role::Holder,
-            carrier: CarrierIds {
-                session: "session:00000000-0000-0000-0000-000000000001".into(),
-                dial: "block:00000000-0000-0000-0000-000000000001".into(),
-                listen: "block:00000000-0000-0000-0000-000000000002".into(),
-                owner: "client:00000000-0000-0000-0000-000000000001".into(),
-            },
+            carrier: identity.carrier.clone(),
         };
         assert!(dial
             .write_request(&Request::Hello(hello.clone()), Instant::now())

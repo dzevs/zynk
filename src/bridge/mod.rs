@@ -5,6 +5,7 @@ use crate::core::{
 };
 
 pub mod addressing;
+pub mod channel;
 pub mod wire;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -69,14 +70,15 @@ impl PeerDestination {
     }
 }
 
-// Not a VerifiedSender and not Deserialize. No release producer in M1; M3
-// admits this only after its separately proven channel/misrouting boundary.
+// Not a VerifiedSender and not Deserialize. The carrier's checked scope
+// and locally resolved target are the only release producer.
 #[derive(Clone, Debug)]
 pub struct AdmittedPeer {
     pub(crate) message: PeerMessage,
     pub(crate) target: ResolvedTarget,
     pub(crate) peer_host_id: String,
     pub(crate) peer_zynk_instance_id: String,
+    channel_audit: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -212,6 +214,10 @@ impl PeerMessage {
 }
 
 impl AdmittedPeer {
+    pub(crate) fn channel_audit(&self) -> Option<&serde_json::Value> {
+        self.channel_audit.as_ref()
+    }
+
     pub(crate) fn validate(
         &self,
         local: &crate::store::StoreIdentity,
@@ -298,6 +304,7 @@ impl AdmittedPeer {
             peer_host_id: message.origin_backend_host_id.clone(),
             peer_zynk_instance_id: message.origin_zynk_instance_id.clone(),
             message,
+            channel_audit: None,
         }
     }
 }

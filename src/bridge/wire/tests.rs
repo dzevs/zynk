@@ -135,6 +135,7 @@ fn m3_peer_exchange_requires_hello_binds_a_single_action_and_never_reopens() {
     };
     let submit = Request::Submit {
         remaining_ms: 500,
+        fingerprint: copy.fingerprint().unwrap(),
         copy: Box::new(copy),
     };
     assert_eq!(
@@ -184,6 +185,68 @@ fn m3_peer_exchange_copy_scope_checks_announced_source_generation_and_destinatio
         }
         assert_eq!(
             check_copy_scope(&bad, &source, &target).unwrap_err().code,
+            "peer_record_invalid"
+        );
+    }
+}
+
+#[test]
+fn m3_wire_submit_binds_the_entire_copy_to_the_announced_fingerprint() {
+    let mut copy = crate::store::writer::peer::tests::message();
+    copy.destination_zynk_instance_id = Some("dest-store".into());
+    let origin = Scope {
+        host_id: copy.source.backend_host_id.clone(),
+        rex_instance_id: copy.source.backend_instance_id.clone(),
+        zynk_instance_id: copy.origin_zynk_instance_id.clone(),
+    };
+    let target = Scope {
+        host_id: copy.target.backend_host_id.clone(),
+        rex_instance_id: copy.target.backend_instance_id.clone(),
+        zynk_instance_id: "dest-store".into(),
+    };
+    let original = copy.query().unwrap();
+    assert_eq!(
+        check_submit(&copy, &original.fingerprint, &origin, &target).unwrap(),
+        original,
+    );
+    let mut changed = copy;
+    changed.body.push_str(" changed");
+    changed.body_hash = crate::core::message::body_hash(&changed.body);
+    assert_eq!(
+        check_submit(&changed, &original.fingerprint, &origin, &target)
+            .unwrap_err()
+            .code,
+        "peer_record_invalid",
+        "a recomputed body hash does not attest the old immutable copy",
+    );
+}
+
+#[test]
+fn m3_wire_submit_query_keeps_exact_store_scope_but_survives_rex_restart() {
+    let mut copy = crate::store::writer::peer::tests::message();
+    copy.destination_zynk_instance_id = Some("dest-store".into());
+    let origin = Scope {
+        host_id: copy.source.backend_host_id.clone(),
+        rex_instance_id: "new-origin-rex".into(),
+        zynk_instance_id: copy.origin_zynk_instance_id.clone(),
+    };
+    let target = Scope {
+        host_id: copy.target.backend_host_id.clone(),
+        rex_instance_id: "new-destination-rex".into(),
+        zynk_instance_id: "dest-store".into(),
+    };
+    let query = copy.query().unwrap();
+    check_query(&query, &origin, &target).unwrap();
+    for mutate in 0..4 {
+        let mut bad = query.clone();
+        match mutate {
+            0 => bad.origin_zynk_instance_id.push('x'),
+            1 => bad.target_zynk_instance_id = Some("substitute".into()),
+            2 => bad.origin_backend_host_id.push('x'),
+            _ => bad.fingerprint = "not-the-fingerprint".into(),
+        }
+        assert_eq!(
+            check_query(&bad, &origin, &target).unwrap_err().code,
             "peer_record_invalid"
         );
     }

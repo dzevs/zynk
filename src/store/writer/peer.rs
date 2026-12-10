@@ -1,6 +1,13 @@
 use super::*;
 use crate::bridge::AdmittedPeer;
 
+pub(crate) fn deadline_elapsed() -> DbError {
+    DbError::new(
+        "deadline_exceeded",
+        "peer deadline elapsed before destination admission; nothing was typed",
+    )
+}
+
 pub(super) async fn admit(
     conn: &mut SqliteConnection,
     context: &WriterContext,
@@ -66,9 +73,15 @@ pub(super) async fn admit(
     let id = new_prefixed_id("attempt");
     recovery["attempt_id"] = id.clone().into();
     let at = now_rfc3339();
+    let mut source_json = serde_json::json!({
+        "party":m.from,"identity":m.source_identity,"assertion":"origin_host_not_remote_kernel"
+    });
+    if let Some(audit) = copy.channel_audit() {
+        source_json["peer_channel"] = audit.clone();
+    }
     sqlx::query("INSERT INTO v4_attempts (id,origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,created_epoch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'destination',?,?,?,?,?,'in_flight',?,?,?)")
         .bind(&id).bind(&m.origin_backend_host_id).bind(&m.origin_zynk_instance_id).bind(&m.request_id).bind(request.epoch_hex()).bind(fingerprint).bind(&m.message_id)
-        .bind(source).bind(target).bind(serde_json::json!({"party":m.from,"identity":m.source_identity,"assertion":"origin_host_not_remote_kernel"}).to_string())
+        .bind(source).bind(target).bind(source_json.to_string())
         .bind(serde_json::json!({"party":m.to,"endpoint":m.target,"recovery":recovery}).to_string()).bind(m.force).bind(context.epoch.hex()).bind(&at).bind(&at).execute(&mut *tx).await.map_err(origin::key_insert_error)?;
     #[cfg(test)]
     context.fixture_before_commit().await;

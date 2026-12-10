@@ -27,6 +27,7 @@ use tokio::{
 };
 
 pub mod daemon;
+mod peer_wire;
 mod socket;
 
 const MAX_ACTIVE: usize = 32;
@@ -186,16 +187,28 @@ impl<A: DeliveryBackend> Engine<A> {
     async fn execute(
         &self,
         work: peers::Work,
+        record: AttemptRecord,
+    ) -> Result<serde_json::Value, DbError> {
+        self.execute_until(work, record, Instant::now() + TARGET_SLOT_LIMIT)
+            .await
+    }
+
+    async fn execute_until(
+        &self,
+        work: peers::Work,
         mut record: AttemptRecord,
+        deadline: Instant,
     ) -> Result<serde_json::Value, DbError> {
         let send = Arc::new(work);
-        let deadline = Instant::now() + TARGET_SLOT_LIMIT;
         let observed = Arc::new(Mutex::new(Observation::default()));
         let pending = PendingCompletion {
             slot: Some(record.take_completion()?),
             attempt_id: record.attempt_id.clone(),
             observed: observed.clone(),
         };
+        if Instant::now() >= deadline {
+            return Ok(pending.finish(record.recovery, expired(), deadline).await);
+        }
         let permit = match self.workers.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) => {

@@ -25,6 +25,7 @@ use std::{
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
+    time::Instant,
 };
 
 const QUEUE_CAPACITY: usize = 64;
@@ -179,7 +180,11 @@ enum Write {
         Box<origin::OfflineDraft>,
         oneshot::Sender<Result<serde_json::Value, DbError>>,
     ),
-    Import(Arc<crate::bridge::AdmittedPeer>, AdmissionReply),
+    Import(
+        Arc<crate::bridge::AdmittedPeer>,
+        Option<Instant>,
+        AdmissionReply,
+    ),
     PeerResult(
         crate::bridge::PeerQuery,
         oneshot::Sender<Result<Option<serde_json::Value>, DbError>>,
@@ -683,13 +688,24 @@ impl Writer {
                                 let _ = reply.send(result);
                             }
                         }
-                        Write::Import(copy, reply) => {
+                        Write::Import(copy, deadline, reply) => {
                             if !reply.reply.is_closed() {
+                                let expired = || deadline.is_some_and(|end| Instant::now() >= end);
                                 let result = async {
+                                    if expired() {
+                                        return Err(peer::deadline_elapsed());
+                                    }
                                     peer::admit(store.connection()?, &context, &copy, || {
-                                        reply.reply.is_closed()
+                                        reply.reply.is_closed() || expired()
                                     })
                                     .await
+                                    .map_err(|error| {
+                                        if error.code == "request_cancelled" && expired() {
+                                            peer::deadline_elapsed()
+                                        } else {
+                                            error
+                                        }
+                                    })
                                 }
                                 .await;
                                 reply.finish(result);
@@ -874,8 +890,19 @@ impl Writer {
         &self,
         copy: Arc<crate::bridge::AdmittedPeer>,
     ) -> Result<Admission, DbError> {
+        self.import_before(copy, None).await
+    }
+
+    pub(crate) async fn import_before(
+        &self,
+        copy: Arc<crate::bridge::AdmittedPeer>,
+        deadline: Option<Instant>,
+    ) -> Result<Admission, DbError> {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(peer::deadline_elapsed());
+        }
         self.request_admission(Some(self.reserve_completion()?), |reply| {
-            Write::Import(copy, reply)
+            Write::Import(copy, deadline, reply)
         })
         .await
     }
@@ -891,7 +918,7 @@ impl Writer {
         &self,
         copy: Arc<crate::bridge::AdmittedPeer>,
     ) -> Result<Admission, DbError> {
-        self.request_admission(None, |reply| Write::Import(copy, reply))
+        self.request_admission(None, |reply| Write::Import(copy, None, reply))
             .await
     }
 

@@ -19,6 +19,7 @@ async fn abandoned_admission(destination: bool, before_commit: bool) {
             Arc::new(crate::bridge::AdmittedPeer::fixture(
                 crate::store::writer::peer::tests::message(),
             )),
+            None,
             reply,
         )
     } else {

@@ -83,6 +83,23 @@ walk checks ownership, exact modes and inode continuity. Each live
 carrier also pins the local native peer's PID, birth and UID. Retain
 Linux's socket PIDFD and use Darwin's live peer PID check here, not the
 ordinary CLI's UID-only early-refusal custody.
+On Darwin authenticate the live socket before reading or writing any
+frame. Retain that exact fd; never reconnect it. Recheck the pinned
+process before I/O and after receiving a frame. LOCAL_PEERPID can fail
+with ENOTCONN after a reply and orderly close even while the process
+is still live. It is not necessary to re-query that fd's immutable
+peer identity to consume a reply already queued. A changed or dead
+forwarder still invalidates the exchange.
+
+The receiver checks Hello before Resolve and retains the native target
+only for this exchange. Submit binds the body and immutable copy
+fingerprint and its receiver budget is clamped to the earlier local
+reply point. The writer checks expiry at admission and before commit;
+the engine uses the same deadline for its local effect and completion.
+Queries check the stable stores and immutable identifiers, not the
+obsolete Rex instance of a recorded send. They only read the result.
+Destination audit keeps the local forwarder, the Rex carrier and the
+origin announcement separate; none is a local sender proof.
 
 ## Addressing and Errors
 

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     authority::native,
-    bridge::wire::CarrierIds,
+    bridge::wire::{CarrierIds, Role},
     core::{config::RexLinkConfig, endpoint::valid_route_name, message::SendError},
 };
 use serde::Deserialize;
@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use tokio::time::Instant;
 
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::fixture_pair;
 pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +145,14 @@ impl LinkReadback {
         )
     }
 
+    pub fn role(&self) -> Role {
+        if self.verified_peer_rex {
+            Role::Holder
+        } else {
+            Role::Attached
+        }
+    }
+
     pub fn independently_observed_peer(&self) -> Option<(&str, &str)> {
         self.verified_peer_rex
             .then_some((&self.tunnel_server.host_id, &self.tunnel_server.instance_id))
@@ -156,6 +166,7 @@ impl LinkReadback {
             self.local.native,
             self.paths.dial_target.clone(),
             self.paths.reverse_listen.clone(),
+            self.ids.clone(),
         ))
     }
 }

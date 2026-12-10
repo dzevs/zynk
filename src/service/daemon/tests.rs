@@ -18,6 +18,7 @@ use std::{
         Mutex,
     },
 };
+mod peer_wire;
 
 struct Backend {
     db: PathBuf,
@@ -88,6 +89,13 @@ impl LocalBackend for Backend {
 }
 impl DeliveryBackend for Backend {
     async fn revalidate(&self, _: &VerifiedSender, _: &ResolvedTarget) -> Result<(), SendError> {
+        if self.online.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(error("backend_unavailable"))
+        }
+    }
+    async fn revalidate_target(&self, _: &ResolvedTarget) -> Result<(), SendError> {
         if self.online.load(Ordering::SeqCst) {
             Ok(())
         } else {

@@ -133,17 +133,42 @@ impl<A: DeliveryBackend> Engine<A> {
         self
     }
     pub async fn receive_peer(&self, copy: AdmittedPeer) -> Result<serde_json::Value, DbError> {
+        self.receive_peer_until(copy, Instant::now() + TARGET_SLOT_LIMIT)
+            .await
+    }
+
+    pub async fn receive_peer_until(
+        &self,
+        copy: AdmittedPeer,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, DbError> {
         if !self.supervisor.lock().map_err(|_| internal())?.accepting {
             return Err(DbError::new(
                 "shutting_down",
                 "daemon is not admitting destination attempts",
             ));
         }
+        let deadline = deadline.min(Instant::now() + TARGET_SLOT_LIMIT);
+        if Instant::now() >= deadline {
+            return Err(crate::store::writer::peer::deadline_elapsed());
+        }
         let copy = Arc::new(copy);
-        let record = match self.writer.import(copy.clone()).await? {
+        let admission = timeout_at(
+            deadline,
+            self.writer.import_before(copy.clone(), Some(deadline)),
+        )
+        .await
+        .map_err(|_| {
+            DbError::new(
+                "delivery_unknown",
+                "destination admission was not confirmed within the peer deadline",
+            )
+        })??;
+        let record = match admission {
             Admission::New(record) => record,
             Admission::Existing(value) => return Ok(value),
         };
-        self.execute(Work::Destination(copy), record).await
+        self.execute_until(Work::Destination(copy), record, deadline)
+            .await
     }
 }

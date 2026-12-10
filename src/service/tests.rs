@@ -73,6 +73,7 @@ impl DeliveryBackend for FakeAdapter {
         }
     }
     async fn revalidate_target(&self, target: &ResolvedTarget) -> Result<(), SendError> {
+        self.hang(&self.hang_validate).await;
         if *self.valid.lock().unwrap()
             && self
                 .observations

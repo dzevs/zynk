@@ -66,6 +66,69 @@ impl PeerClient for FakePeer {
 }
 
 #[tokio::test]
+async fn m3_peer_slot_expired_before_destination_admission_writes_no_row() {
+    let (_temp, engine, adapter, task) = fixture().await;
+    let message = crate::store::writer::peer::tests::message();
+    let copy = crate::bridge::AdmittedPeer::fixture(message.clone());
+    let outcome = engine.receive_peer_until(copy, Instant::now()).await;
+    let mut conn = crate::store::db::open_query_readonly_at(&adapter.path)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(outcome.unwrap_err().code, "deadline_exceeded");
+    assert_eq!(count, 0);
+    assert!(adapter.writes.lock().unwrap().is_empty());
+    let next = engine
+        .receive_peer(crate::bridge::AdmittedPeer::fixture(message))
+        .await
+        .unwrap();
+    assert_eq!(next["delivery_status"], "submitted");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn m3_peer_slot_destination_releases_at_the_earlier_deadline_before_input() {
+    use std::time::Duration;
+    let (_temp, engine, adapter, task) = fixture().await;
+    let new_copy =
+        || crate::bridge::AdmittedPeer::fixture(crate::store::writer::peer::tests::message());
+    adapter.hang_validate.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let job = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.receive_peer_until(new_copy(), deadline).await })
+    };
+    tokio::time::timeout(Duration::from_secs(1), adapter.hung.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2100)).await;
+    tokio::time::resume();
+    let stopped = tokio::time::timeout(Duration::from_secs(1), job)
+        .await
+        .expect("the receiver must not reset its received deadline to five seconds")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped["error"]["code"], "deadline_exceeded");
+    assert_eq!(stopped["error"]["context"]["effect"], "not_submitted");
+    assert!(adapter.writes.lock().unwrap().is_empty());
+    adapter.hang_validate.store(false, Ordering::SeqCst);
+    let next = engine.receive_peer(new_copy()).await.unwrap();
+    assert_eq!(next["delivery_status"], "submitted");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    drop(engine);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
     let (_ot, origin, ob, ow) = fixture().await;
     let (_dt, destination, db, dw) = fixture_for("remote-host").await;

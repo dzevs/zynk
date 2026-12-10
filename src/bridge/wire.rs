@@ -75,6 +75,7 @@ pub enum Request {
     },
     Submit {
         remaining_ms: u32,
+        fingerprint: String,
         copy: Box<PeerMessage>,
     },
     Query {
@@ -252,6 +253,39 @@ pub fn check_copy_scope(
     {
         return Err(invalid(
             "peer copy fields differ from its frame scope, canonical identity or body hash",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_submit(
+    copy: &PeerMessage,
+    fingerprint: &str,
+    origin: &Scope,
+    target: &Scope,
+) -> Result<PeerQuery, SendError> {
+    check_copy_scope(copy, origin, target)?;
+    let key = copy
+        .query()
+        .map_err(|_| invalid("peer fingerprint unavailable"))?;
+    if key.fingerprint != fingerprint {
+        return Err(invalid("peer copy differs from its immutable fingerprint"));
+    }
+    Ok(key)
+}
+
+pub fn check_query(key: &PeerQuery, origin: &Scope, target: &Scope) -> Result<(), SendError> {
+    if key.origin_backend_host_id != origin.host_id
+        || key.origin_zynk_instance_id != origin.zynk_instance_id
+        || key.target_host_id != target.host_id
+        || key.target_zynk_instance_id.as_deref() != Some(&target.zynk_instance_id)
+        || crate::core::request_id::RequestId::parse(&key.request_id).is_err()
+        || !valid_message_id(&key.message_id)
+        || !sha256(&key.fingerprint)
+        || !sha256(&key.body_hash)
+    {
+        return Err(invalid(
+            "peer query does not match the established store scope",
         ));
     }
     Ok(())
