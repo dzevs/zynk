@@ -36,6 +36,75 @@ fn frame() -> (Context, Hello, PeerMessage) {
     (Context::fixture(to, &from, carrier), hello, copy)
 }
 
+#[test]
+fn m3_g2_w3_peer_import_requires_a_canonical_creation_time() {
+    let (_, hello, mut copy) = frame();
+    let identity = StoreIdentity {
+        backend_host_id: hello.to.host_id,
+        zynk_instance_id: hello.to.zynk_instance_id,
+    };
+    for timestamp in [
+        "yesterday",
+        "2026-02-31T00:00:00Z",
+        "2026-12-11T00:00:00+00:00",
+    ] {
+        copy.created_at = timestamp.into();
+        assert_eq!(
+            crate::bridge::AdmittedPeer::fixture(copy.clone())
+                .validate(&identity)
+                .unwrap_err()
+                .code,
+            "peer_record_invalid"
+        );
+    }
+    copy.created_at = "2026-12-11T00:00:00Z".into();
+    assert!(crate::bridge::AdmittedPeer::fixture(copy)
+        .validate(&identity)
+        .is_ok());
+}
+
+#[tokio::test]
+async fn m3_g2_e5_idle_resolved_stream_releases_at_the_effect_window() {
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options, backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, copy) = frame();
+    let (_dir, mut send, receive) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + CALL_LIMIT;
+    let service = daemon.service.clone();
+    let job =
+        tokio::spawn(async move { service.engine.serve_peer(receive, context, deadline).await });
+    send.write_request(&Request::Hello(hello), deadline)
+        .await
+        .unwrap();
+    assert!(matches!(
+        send.read_response(deadline).await.unwrap(),
+        Response::Hello(_)
+    ));
+    send.write_request(
+        &Request::Resolve {
+            selector: copy.target.address(),
+        },
+        deadline,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        send.read_response(deadline).await.unwrap(),
+        Response::Resolved { .. }
+    ));
+    tokio::time::pause();
+    tokio::time::advance(TARGET_SLOT_LIMIT + std::time::Duration::from_millis(1)).await;
+    tokio::time::resume();
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(500), job).await;
+    assert!(
+        closed.is_ok(),
+        "idle peer still holds its stream after the complete effect window"
+    );
+    assert!(backend.writes.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn m3_peer_ingress_wrong_hello_leaves_no_attempt_or_input() {
     let (_temp, options, _, backend, ingress) = fixture();

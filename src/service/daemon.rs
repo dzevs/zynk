@@ -30,6 +30,34 @@ use tokio::{
 const MAX_CONNECTIONS: usize = 32;
 const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
 
+#[doc(hidden)]
+pub fn init_foreground_diagnostics() {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing::subscriber::set_global_default(diagnostic_subscriber(filter));
+    }
+}
+
+fn diagnostic_subscriber(
+    filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync {
+    use tracing_subscriber::{
+        filter::{filter_fn, FilterExt},
+        layer::SubscriberExt,
+        Layer,
+    };
+    let no_dependency_payloads = filter_fn(|metadata| {
+        *metadata.level() <= tracing::Level::WARN
+            || metadata.target() == "zynk"
+            || metadata.target().starts_with("zynk::")
+    });
+    tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .with_filter(filter.and(no_dependency_payloads)),
+    )
+}
+
 #[cfg(target_os = "macos")]
 mod darwin;
 
@@ -431,9 +459,13 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             }
         }
         while connections.join_next().await.is_some() {}
+        let writer_budget = deadline.saturating_duration_since(Instant::now());
         let link = service.link.clone();
         let maintenance_stopped = if let Some(mut worker) = maintenance.take() {
-            if timeout_at(deadline, &mut worker).await.is_err() {
+            // A partially started holder still owns cleanup. Allow one bounded
+            // read/creation and its own cleanup to publish custody before join.
+            let lifecycle_deadline = RexAdapter::deadline() + std::time::Duration::from_secs(5);
+            if timeout_at(lifecycle_deadline, &mut worker).await.is_err() {
                 worker.abort();
                 let _ = worker.await;
                 false
@@ -444,22 +476,12 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             true
         };
         drop(service);
-        let writer_budget = deadline.saturating_duration_since(Instant::now());
         // The link owns the adapter's pin writer as well as its listening socket.
         // Finish bounded carrier cleanup and drop that owner before joining SQL.
         let link_result = if let Some(link) = link {
-            let cleanup_deadline = RexAdapter::deadline();
-            timeout_at(cleanup_deadline, link.close(cleanup_deadline))
+            link.close(RexAdapter::deadline())
                 .await
-                .map_err(|_| {
-                    DbError::new(
-                        "backend_host_unreachable",
-                        "Rex carrier teardown was not confirmed; any remaining endpoint path was preserved",
-                    )
-                })
-                .and_then(|outcome| {
-                    outcome.map_err(|error| DbError::new("backend_host_unreachable", error.message))
-                })
+                .map_err(|error| DbError::new("backend_host_unreachable", error.message))
         } else {
             Ok(())
         };
@@ -1049,16 +1071,8 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 }
             })?;
         let current_epoch = id.belongs_to(self.engine.writer.epoch());
-        let address = addressing::parse(&params.target, &self.options.identity.backend_host_id)
-            .map_err(|error| {
-                let fail = Failure::from(error);
-                if recorded.is_some() || !current_epoch {
-                    fail.uncertain()
-                } else {
-                    fail
-                }
-            })?;
-        let remote = matches!(address, Address::Remote { .. });
+        let address = addressing::parse(&params.target, &self.options.identity.backend_host_id);
+        let remote = matches!(address, Ok(Address::Remote { .. }));
         let input = Submission {
             command: params.command,
             request_id: id.clone(),
@@ -1125,7 +1139,32 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             )
             .into());
         }
+        if let Some(record) = recorded
+            .as_ref()
+            .filter(|row| row.is_origin_intent() && !remote)
+        {
+            return Err(Failure::from(request_conflict()).with_record(record));
+        }
 
+        let address = match address {
+            Ok(address) => address,
+            Err(invalid) => {
+                let locals = self.backend.literal_addresses(&params.target).await?;
+                let fail = match addressing::reject_literal_collision(&locals) {
+                    Ok(()) => Failure::from(invalid),
+                    Err(collision) => {
+                        let mut failure = Failure::from(collision);
+                        failure.target_resolution = TargetResolution::Ambiguous;
+                        failure
+                    }
+                };
+                return Err(if recorded.is_some() {
+                    fail.uncertain()
+                } else {
+                    fail
+                });
+            }
+        };
         if let Address::Remote {
             qualifier,
             selector,
@@ -1193,28 +1232,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 }
                 return Ok(record.value.clone());
             }
-            #[derive(serde::Serialize)]
-            struct Preview<'a> {
-                from: &'a Party,
-                to: &'a Party,
-                identity: &'a serde_json::Value,
-                request_id: &'a str,
-            }
-            encode_json(
-                &Preview {
-                    from: send.source.party(),
-                    to: send.target.party(),
-                    identity: send.source.identity(),
-                    request_id: id.as_str(),
-                },
-                MAX_REPLY_BYTES / 2,
-            )
-            .map_err(|error| {
-                DbError::new(
-                    "reply_too_large",
-                    format!("reply metadata exceeds its pre-effect budget: {error}"),
-                )
-            })?;
+            preview_submission_reply(&send.source, send.target.party(), id.as_str())?;
             Ok(self.engine.submit(send).await?)
         }
         .await;
@@ -1258,6 +1276,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             OriginAdmission::Existing(value) => return Ok(value),
         };
         let route = async {
+            crate::bridge::wire::preview_submit(
+                prepared.source(),
+                prepared.input(),
+                &self.options.identity.zynk_instance_id,
+            )?;
             if matches!(
                 qualifier,
                 addressing::Qualifier::Name(_) | addressing::Qualifier::Peer
@@ -1273,11 +1296,17 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
             let runtime = self.link.as_ref().ok_or_else(link::unregistered)?;
             let deadline = RexAdapter::deadline();
-            runtime
+            let exchange = runtime
                 .outbound_to(qualifier, deadline)
                 .await?
                 .resolve(selector.into(), deadline)
-                .await
+                .await?;
+            preview_submission_reply(
+                prepared.source(),
+                exchange.destination().party(),
+                prepared.input().request_id.as_str(),
+            )?;
+            Ok::<_, SendError>(exchange)
         }
         .await;
         let exchange = match route {
@@ -1296,6 +1325,35 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             .submit_prepared_exchange(prepared, exchange)
             .await?)
     }
+}
+
+fn preview_submission_reply(
+    source: &crate::authority::VerifiedSender,
+    target: &Party,
+    request_id: &str,
+) -> Result<(), SendError> {
+    #[derive(serde::Serialize)]
+    struct Preview<'a> {
+        from: &'a Party,
+        to: &'a Party,
+        identity: &'a serde_json::Value,
+        request_id: &'a str,
+    }
+    encode_json(
+        &Preview {
+            from: source.party(),
+            to: target,
+            identity: source.identity(),
+            request_id,
+        },
+        MAX_REPLY_BYTES / 2,
+    )
+    .map(|_| ())
+    .map_err(|error| SendError {
+        code: "reply_too_large".into(),
+        message: format!("reply metadata exceeds its pre-effect budget: {error}"),
+        context: None,
+    })
 }
 
 fn replay_unresolved(

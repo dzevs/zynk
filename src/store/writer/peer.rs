@@ -237,6 +237,16 @@ pub(super) async fn recorded_request(
         .map(serde_json::from_value)
         .transpose()
         .map_err(json_error)?;
+    let origin_target = if target.get("origin_intent_fingerprint").is_some() {
+        target
+            .get("endpoint")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(json_error)?
+    } else {
+        None
+    };
     Ok(Some(RecordedRequest {
         id: row.try_get("id")?,
         message_id: row.try_get("message_id")?,
@@ -251,6 +261,7 @@ pub(super) async fn recorded_request(
             .get("origin_intent_fingerprint")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        origin_target,
         query,
     }))
 }

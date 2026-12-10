@@ -34,6 +34,79 @@ fn exchange() -> (Context, Scope, PeerMessage) {
     (context, remote, message)
 }
 
+#[test]
+fn m3_g2_w2_peer_backend_failures_are_not_attributed_to_the_origin() {
+    let (_, _, copy) = exchange();
+    let key = copy.query().unwrap();
+    for (code, translated) in [
+        ("backend_unavailable", "backend_host_unreachable"),
+        ("backend_unsupported", "backend_host_unsupported"),
+        ("target_not_found", "target_not_found"),
+    ] {
+        let original = SendError {
+            code: code.into(),
+            message: "destination fixture".into(),
+            context: Some(serde_json::json!({"effect":"not_submitted"})),
+        };
+        let before = pre_dispatch_refusal(original.clone());
+        let receipt = wire::Receipt {
+            key: key.clone(),
+            result: serde_json::json!({
+                "result":"failed","command":copy.command,"message_id":copy.message_id,
+                "request_id":copy.request_id,"body_hash":copy.body_hash,"from":copy.from,"to":copy.to,
+                "target_resolution":"resolved","error":original,"next":"destination refused"
+            }),
+        };
+        let Ok((
+            _,
+            ReceivedEffect {
+                disposition: PeerEffect::Refused(after),
+                ..
+            },
+        )) = checked_outcome(key.clone(), receipt)
+        else {
+            panic!("a bound refusal was not retained");
+        };
+        assert_eq!(
+            [before.code.as_str(), after.code.as_str()],
+            [translated, translated]
+        );
+        if code != translated {
+            for observed in [before, after] {
+                assert_eq!(observed.context.unwrap()["peer_code"], code);
+            }
+        }
+    }
+}
+
+#[test]
+fn m3_g2_e2_peer_refusal_keeps_effect_and_omits_unbounded_details() {
+    let error = SendError {
+        code: "backend_unavailable".into(),
+        message: "owned refusal".into(),
+        context: Some(serde_json::json!({"effect":"not_submitted","detail":"x".repeat(128*1024)})),
+    };
+    assert!(known_refusal(&error));
+    let kept = pre_dispatch_refusal(error).context.unwrap();
+    assert_eq!(kept["effect"], "not_submitted");
+    assert_eq!(kept["details_omitted"], true);
+    assert!(kept.get("detail").is_none());
+    assert_eq!(kept["peer_code"], "backend_unavailable");
+}
+
+#[test]
+fn m3_g2_e2_resolved_peer_party_obeys_bounds_and_session_types() {
+    let (_, _, copy) = exchange();
+    let mut large = copy.to.clone();
+    large.cwd = Some("x".repeat(128 * 1024));
+    let mut wrong = copy.to.clone();
+    wrong.agent_session = Some(serde_json::json!({"value":7}));
+    assert!(PeerDestination::checked(copy.target.clone(), copy.to).is_ok());
+    assert!([large, wrong]
+        .into_iter()
+        .all(|party| PeerDestination::checked(copy.target.clone(), party).is_err()));
+}
+
 async fn run(lose_reply: bool) {
     let (context, remote, copy) = exchange();
     let (_dir, dial, mut peer) = fixture_pair(context.carrier.clone()).await;

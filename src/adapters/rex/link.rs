@@ -275,6 +275,14 @@ fn route_read_error(mut error: SendError) -> SendError {
     error
 }
 
+fn scoped_read_error(linked: bool, error: SendError) -> SendError {
+    if linked {
+        route_read_error(error)
+    } else {
+        error
+    }
+}
+
 impl RexAdapter {
     /// Call for a readiness check or after committing an origin reservation.
     /// No input, agent assertion, or user payload may cross during readback.
@@ -283,25 +291,16 @@ impl RexAdapter {
         side: LinkSide<'_>,
         paths: &PairPaths,
         deadline: Instant,
+        probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<LinkReadback, SendError> {
-        let local = self.observe_server(deadline).await.map_err(|error| {
-            if error.code == "backend_unsupported" {
-                route_read_error(error)
-            } else {
-                error
-            }
-        })?;
-        let cli = self.cli(deadline).await?;
+        let cli = self.cli(deadline).await?.for_link(probe);
+        let local = self.observe_server_with(&cli, deadline).await?;
         let (label, owned_session) = match side {
             LinkSide::Holder {
                 label,
                 owned_session,
             } => {
-                let registered = cli
-                    .registry(deadline)
-                    .await
-                    .map_err(route_read_error)?
-                    .exact(label)?;
+                let registered = cli.registry(deadline).await?.exact(label)?;
                 cli.check_label(&registered, deadline)
                     .await
                     .map_err(route_read_error)?
@@ -311,25 +310,26 @@ impl RexAdapter {
             LinkSide::Attached => (None, None),
         };
         let label = label.as_ref();
+        let read_error = |error| scoped_read_error(label.is_some(), error);
         let before: ServerStamp = cli
             .read_link(label, LinkRead::Status, deadline)
             .await
-            .map_err(route_read_error)?;
+            .map_err(read_error)?;
         // Independent reads stay between the first Status and the final
         // pair/Status check. Interpret the version before using the inventory.
         let (version, inventory) = tokio::join!(
             cli.read_link(label, LinkRead::Version, deadline),
             cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
         );
-        pin_server_version(&version.map_err(route_read_error)?).map_err(route_read_error)?;
+        pin_server_version(&version.map_err(read_error)?).map_err(read_error)?;
         if !wire::id(&before.host_id)
             || !wire::id(&before.instance_id)
             || before.pid == 0
             || before.api_revision != wire::API
         {
-            return Err(route_read_error(wire::unsupported()));
+            return Err(read_error(wire::unsupported()));
         }
-        let inventory = inventory.map_err(route_read_error)?;
+        let inventory = inventory.map_err(read_error)?;
         if owned_session.is_none() && !inventory.forwards.iter().any(|row| row.touches(paths)) {
             return Err(SendError {
                 code: "backend_host_unregistered".into(),
@@ -340,22 +340,26 @@ impl RexAdapter {
         }
         let pair = inventory.select(paths, owned_session)?;
         let ids = pair.ids();
-        let (blocks, clients, dial, listen) = tokio::try_join!(
+        let (blocks, clients, dial, listen) = tokio::join!(
             cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
             cli.read_link(label, LinkRead::Clients, deadline),
             cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
             cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
-        )
-        .map_err(route_read_error)?;
-        let ids = pair.confirm(&blocks, &clients, &dial, &listen)?;
+        );
+        let ids = pair.confirm(
+            &blocks.map_err(read_error)?,
+            &clients.map_err(read_error)?,
+            &dial.map_err(read_error)?,
+            &listen.map_err(read_error)?,
+        )?;
         let repeated: Inventory = cli
             .read_link(label, LinkRead::Forwards, deadline)
             .await
-            .map_err(route_read_error)?;
+            .map_err(read_error)?;
         let after = cli
             .read_link(label, LinkRead::Status, deadline)
             .await
-            .map_err(route_read_error)?;
+            .map_err(read_error)?;
         let ids = confirm_unchanged(
             &before,
             &after,
@@ -363,10 +367,7 @@ impl RexAdapter {
             &repeated.select(paths, owned_session)?,
         )?;
         if let Some(label) = label {
-            cli.registry(deadline)
-                .await
-                .map_err(route_read_error)?
-                .exact(label.as_str())?;
+            cli.registry(deadline).await?.exact(label.as_str())?;
             if before.host_id == local.record.epoch.host_id {
                 return Err(uncertain(
                     "the registered Rex peer points back to this host",
@@ -413,6 +414,34 @@ impl Inventory {
         paths: &PairPaths,
         owned_session: Option<&str>,
     ) -> Result<CandidatePair, SendError> {
+        let (dial, reverse) = self.matching_pair(paths)?;
+        if dial.state != "active" || reverse.state != "active" {
+            return Err(uncertain("Rex forward is not active and unique"));
+        }
+        let Some(owner) = dial.client.as_ref().filter(|id| !id.is_empty()) else {
+            return Err(uncertain("Rex forward has no current owner"));
+        };
+        if dial.session_id != reverse.session_id
+            || dial.block_id == reverse.block_id
+            || owned_session.is_some_and(|id| id != dial.session_id)
+            || reverse.client.as_ref() != Some(owner)
+        {
+            return Err(uncertain(
+                "Rex forward pair does not share the exact session and owner",
+            ));
+        }
+        Ok(CandidatePair {
+            ids: CarrierIds {
+                session: dial.session_id.clone(),
+                dial: dial.block_id.clone(),
+                listen: reverse.block_id.clone(),
+                owner: owner.clone(),
+            },
+            paths: paths.clone(),
+        })
+    }
+
+    fn matching_pair(&self, paths: &PairPaths) -> Result<(&Forward, &Forward), SendError> {
         let mut dial = None;
         let mut reverse = None;
         for row in &self.forwards {
@@ -435,34 +464,28 @@ impl Inventory {
                     ))
                 }
             };
-            if row.state != "active" || slot.replace(row).is_some() {
-                return Err(uncertain("Rex forward is not active and unique"));
+            if slot.replace(row).is_some() {
+                return Err(uncertain("Rex forward pair is not unique"));
             }
         }
         let (Some(dial), Some(reverse)) = (dial, reverse) else {
             return Err(uncertain("Rex forward pair is incomplete"));
         };
-        let Some(owner) = dial.client.as_ref().filter(|id| !id.is_empty()) else {
-            return Err(uncertain("Rex forward has no current owner"));
-        };
-        if dial.session_id != reverse.session_id
-            || dial.block_id == reverse.block_id
-            || owned_session.is_some_and(|id| id != dial.session_id)
-            || reverse.client.as_ref() != Some(owner)
-        {
-            return Err(uncertain(
-                "Rex forward pair does not share the exact session and owner",
-            ));
+        Ok((dial, reverse))
+    }
+
+    fn require_orphan(&self, paths: &PairPaths, expected: &CarrierIds) -> Result<(), SendError> {
+        let (dial, reverse) = self.matching_pair(paths)?;
+        for (row, block) in [(dial, &expected.dial), (reverse, &expected.listen)] {
+            if row.session_id != expected.session
+                || &row.block_id != block
+                || row.state != "orphaned"
+                || row.client.as_ref().is_some_and(|owner| !owner.is_empty())
+            {
+                return Err(uncertain("the exact owned Rex pair is not orphaned"));
+            }
         }
-        Ok(CandidatePair {
-            ids: CarrierIds {
-                session: dial.session_id.clone(),
-                dial: dial.block_id.clone(),
-                listen: reverse.block_id.clone(),
-                owner: owner.clone(),
-            },
-            paths: paths.clone(),
-        })
+        Ok(())
     }
 }
 
@@ -516,6 +539,11 @@ impl CandidatePair {
                 ));
             }
         }
+        self.tunnels_match(dial, listen)?;
+        Ok(self.ids)
+    }
+
+    fn tunnels_match(&self, dial: &TunnelInfo, listen: &TunnelInfo) -> Result<(), SendError> {
         if dial.flavor != "dial"
             || listen.flavor != "listen"
             || dial.target.as_ref() != Some(&self.paths.dial_target)
@@ -529,7 +557,7 @@ impl CandidatePair {
                 "Rex tunnel.info readback disagrees with the paired forwards",
             ));
         }
-        Ok(self.ids)
+        Ok(())
     }
 }
 

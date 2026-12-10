@@ -111,7 +111,8 @@ pre-dispatch submit with an explicit ID, not_submitted describes only this call
 and `earlier_attempt_unverified` marks the unverified earlier outcome. Explicit
 force bypasses only positive blocked, not proof, generation or limits.
 
-For the M3 peer path (V5 sections 21 and 56, msg_46422505744974c2), the
+For the M3 peer path (V5 sections 21 and 56, msg_46422505744974c2 and
+msg_47ec370031bcdf15), the
 failure is still one command-matching F4 on stdout, exit 1, without
 `delivery_status`, `proof` or `submitted_at`:
 
@@ -123,7 +124,7 @@ failure is still one command-matching F4 on stdout, exit 1, without
 | `backend_unavailable` | Local Rex is unavailable. A bound store can record a refusal-only native-account row with no message or participant; explicit local reads remain available. |
 | `backend_host_unreachable` | A known route cannot prove current or reachable Rex carrier custody, including a partial/orphaned pair or a pair lost during recheck. No peer admission if before Submit. |
 | `peer_zynk_unavailable` | A checked carrier cannot reach or finish handshaking with the peer application before Submit. No peer admission. |
-| `protocol_mismatch` | Wrong app, protocol, revision or Hello/scope. On a checked carrier a definite pre-admission refusal can carry this code. Wrong local CLI wire/namespace also refuses before dispatch. |
+| `protocol_mismatch` | Wrong app, protocol, revision, Hello/scope or an unknown frame kind. On a checked carrier a definite pre-admission refusal can carry this code. Wrong local CLI wire/namespace also refuses before dispatch. |
 | `peer_record_invalid` | A checked peer envelope or record fails validation (such as its body hash or immutable fingerprint). A definite refusal occurs before destination admission. |
 | `delivery_unknown` | Possible peer admission or input with no conclusive result. Keep original IDs, report `effect=unknown` and offer only explicit reconciliation. |
 
@@ -132,6 +133,12 @@ with `effect=not_submitted`. A validated pre-admission peer refusal is
 not the same as a missing or malformed response after Submit: the latter
 is unknown and never invites a blind resend. A failed reconciliation
 query cannot turn an earlier unknown into a definite no-input result.
+In an authenticated peer refusal, `backend_unavailable` and
+`backend_unsupported` concern the destination Rex. The origin projects
+them to `backend_host_unreachable` and `backend_host_unsupported` with
+the original `peer_code`. Local inspection failures keep their local scope.
+Use canonical addresses for local labels containing `::` even with links
+disabled; a matching literal and qualified-looking selector is ambiguous.
 
 V4 uses zynk-v4 config/state/runtime names and only ZYNK_V4_* selectors. Ignore
 v3 ZYNK_SOCKET_PATH/ZYNK_HOME/ZYNK_SQLITE_HOME for discovery. Prove namespace and

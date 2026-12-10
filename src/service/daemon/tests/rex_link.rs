@@ -84,6 +84,68 @@ async fn m3_last_slice_cli_status_and_db_status_show_migration_11() {
 }
 
 #[tokio::test]
+async fn m3_g2_w4_w5_cli_literal_collision_precedes_qualified_refusal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let candidates = vec!["host/rex/live-a".to_string(), "host/rex/live-b".to_string()];
+            let mut observed = Vec::new();
+            for name in ["peer::owned", "invalid left::owned"] {
+                *backend.literal.lock().unwrap() = Some((name.into(), candidates.clone()));
+                let got = value(&cli(&locations, &["send", name, "not delivered"]).await);
+                observed.push((
+                    got["error"]["code"].clone(),
+                    got["error"]["context"]["local_addresses"].clone(),
+                ));
+            }
+            *backend.literal.lock().unwrap() = None;
+            let invalid = value(
+                &cli(
+                    &locations,
+                    &["send", "invalid left::owned", "not delivered"],
+                )
+                .await,
+            );
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(
+                observed,
+                vec![("target_ambiguous".into(), serde_json::json!(candidates)); 2]
+            );
+            assert_eq!(invalid["error"]["code"], "invalid_params");
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            assert!(backend.writes.lock().unwrap().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn m3_g2_e4b_oversize_submit_wrapper_refuses_before_link_lookup() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let body = "x".repeat(crate::core::MAX_REQUEST_BYTES - 1000);
+            let got = value(&cli(&locations, &["send", "peer::owned", &body]).await);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(got["error"]["code"], "request_too_large");
+            assert_eq!(got["error"]["context"]["effect"], "not_submitted");
+            assert!(got.get("message_id").is_none());
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            assert!(backend.writes.lock().unwrap().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn m3_link_cli_no_pair_records_an_origin_refusal_without_local_resolution() {
     tokio::task::LocalSet::new()
         .run_until(async {

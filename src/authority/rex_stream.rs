@@ -10,6 +10,11 @@ pub(crate) struct RexStreamPeer {
 }
 
 impl RexStreamPeer {
+    #[cfg(test)]
+    pub(crate) fn fixture_stale(&mut self) {
+        self.expected.principal.start_time += 1;
+    }
+
     pub(crate) fn capture(stream: &UnixStream, expected: Snapshot) -> io::Result<Self> {
         if expected.uid == 0 || expected.uid != unsafe { libc::geteuid() } {
             return Err(mismatch());
@@ -20,10 +25,8 @@ impl RexStreamPeer {
             if super::native::snapshot(pid) != Some(expected) {
                 return Err(mismatch());
             }
-            let record = stream.peer_cred()?;
-            if record.uid() != expected.uid
-                || record.pid().and_then(|pid| u32::try_from(pid).ok()) != Some(pid)
-            {
+            let (peer_pid, peer_uid) = darwin_live_peer(stream)?;
+            if peer_uid != expected.uid || peer_pid != pid {
                 return Err(mismatch());
             }
         }
@@ -54,6 +57,34 @@ impl RexStreamPeer {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn darwin_live_peer(stream: &UnixStream) -> io::Result<(u32, libc::uid_t)> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut uid = 0;
+    let mut gid = 0;
+    let mut pid: libc::pid_t = 0;
+    let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: we own a live fd and provide correctly sized native outputs.
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0
+        || unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut length,
+            )
+        } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of_val(&pid) || pid <= 1 {
+        return Err(mismatch());
+    }
+    Ok((pid as u32, uid))
+}
+
 fn mismatch() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -70,6 +101,18 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
     };
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn m3_g2_l4_darwin_carrier_uses_peerpid_not_the_effective_pid_option() {
+        let implementation = include_str!("rex_stream.rs")
+            .split("mod tests")
+            .next()
+            .unwrap();
+        assert!(implementation.contains("libc::LOCAL_PEERPID"));
+        assert!(implementation.contains("libc::getpeereid"));
+        assert!(!implementation.contains("stream.peer_cred()"));
+    }
 
     #[tokio::test]
     async fn m3_native_carrier_both_ends_require_the_real_peer_generation() {

@@ -57,6 +57,8 @@ adds a host registration or uses an alternate route.
 
 On the holder, address a remote target as `LABEL::SELECTOR`. On the
 attached side, use `peer::SELECTOR` for the one admitted channel.
+Use a canonical `HOST/rex/ENDPOINT` address for a literal local label
+containing `::`, even if links are disabled.
 `HOST/rex/ENDPOINT` stays canonical. Bare selectors and all history
 queries are local. Use explicit `--retry-request` to reconcile by the
 original ID; it never repeats a send.

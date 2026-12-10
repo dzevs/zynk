@@ -67,11 +67,14 @@ impl<A: LocalBackend> Engine<A> {
         let initial = Instant::now();
         socket
             .write_response(
-                &Response::Hello(context.hello_to(origin.peer.clone())),
+                &Response::Hello(context.hello_to(origin.peer().clone())),
                 deadline,
             )
             .await?;
-        let request = match socket.read_request(deadline).await {
+        let request = match socket
+            .read_request(deadline.min(initial + crate::core::TARGET_SLOT_LIMIT))
+            .await
+        {
             // A peer can probe readiness with only Hello, never a record.
             Err(error) if error.code == "peer_zynk_unavailable" => return Ok(announcement),
             other => other?,
@@ -91,7 +94,9 @@ impl<A: LocalBackend> Engine<A> {
                     deadline,
                 )
                 .await?;
-            let action = socket.read_request(deadline).await?;
+            let action = socket
+                .read_request(deadline.min(anchor + crate::core::TARGET_SLOT_LIMIT))
+                .await?;
             phase.advance(&action)?;
             (anchor, Some(target), action)
         } else {
@@ -160,7 +165,7 @@ impl<A: LocalBackend> Engine<A> {
                 )
                 .ok_or_else(deadline_error)?
                 .min(deadline);
-                let key = wire::check_submit(&copy, &fingerprint, &origin.peer, &context.local)?;
+                let key = wire::check_submit(&copy, &fingerprint, origin.peer(), &context.local)?;
                 let target = match retained {
                     Some(target) => target,
                     None => {
@@ -188,7 +193,7 @@ impl<A: LocalBackend> Engine<A> {
                     .map_err(|_| lost_outcome())
             }
             Request::Query { key } => {
-                wire::check_query(&key, &origin.peer, &context.local)?;
+                wire::check_query(&key, origin.peer(), &context.local)?;
                 let recorded = timeout_at(deadline, self.writer.peer_result(key.clone()))
                     .await
                     .map_err(|_| lost_outcome())?

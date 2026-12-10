@@ -87,7 +87,7 @@ impl Context {
         Announcement {
             local: self.local.clone(),
             carrier: self.carrier.clone(),
-            peer: hello.peer.clone(),
+            peer: hello.peer().clone(),
         }
     }
 
@@ -101,8 +101,8 @@ impl Context {
         AdmittedPeer {
             message,
             target,
-            peer_host_id: origin.peer.host_id.clone(),
-            peer_zynk_instance_id: origin.peer.zynk_instance_id.clone(),
+            peer_host_id: origin.peer().host_id.clone(),
+            peer_zynk_instance_id: origin.peer().zynk_instance_id.clone(),
             channel_audit: Some(serde_json::json!({
                 "rex_carrier":self.carrier,
                 "local_forwarder":socket.native_audit(),
@@ -110,8 +110,8 @@ impl Context {
                     "host_id":self.local.host_id,
                     "instance_id":self.local.rex_instance_id
                 },
-                "origin_announced":origin.peer,
-                "origin_rex_independently_observed":origin.peer_rex_scope_verified
+                "origin_announced":origin.peer(),
+                "origin_rex_independently_observed":origin.peer_rex_scope_verified()
             })),
         }
     }

@@ -42,9 +42,41 @@ pub struct PeerDestination {
 }
 
 impl PeerDestination {
+    pub(crate) const DESCRIPTOR_BYTES: usize = 64 * 1024;
+
     pub fn checked(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
         key.validate()?;
         key.validate_party(&party)?;
+        let fields =
+            serde_json::to_value(&party).map_err(|_| "cannot encode peer destination party")?;
+        if !crate::core::peer_fields::valid_party_types(&fields)
+            || fields
+                .get("agent_session")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|session| {
+                    ["agent", "source", "kind", "value"]
+                        .into_iter()
+                        .any(|field| {
+                            session
+                                .get(field)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|text| {
+                                    text.len() > 4096 || text.chars().any(char::is_control)
+                                })
+                        })
+                })
+            || fields.as_object().is_some_and(|party| {
+                party.iter().any(|(name, value)| {
+                    let limit = if name == "pane" { 3 * 4096 + 2 } else { 4096 };
+                    value.as_str().is_some_and(|value| {
+                        value.len() > limit || value.chars().any(char::is_control)
+                    })
+                })
+            })
+            || crate::core::frame::encode_json(&(&key, &party), Self::DESCRIPTOR_BYTES).is_err()
+        {
+            return Err("peer destination party is outside its field or descriptor bounds");
+        }
         Ok(Self {
             key,
             party,
@@ -246,11 +278,13 @@ impl AdmittedPeer {
             &m.origin_backend_host_id,
             &m.origin_zynk_instance_id,
             &m.message_id,
-            &m.created_at,
         ] {
             if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
                 return Err(invalid("invalid peer identifier"));
             }
+        }
+        if !crate::core::peer_fields::valid_submission_time(&m.created_at) {
+            return Err(invalid("peer creation time is not canonical UTC"));
         }
         crate::core::request_id::RequestId::parse(&m.request_id).map_err(invalid)?;
         m.source.validate().map_err(invalid)?;

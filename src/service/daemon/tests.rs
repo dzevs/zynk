@@ -21,6 +21,18 @@ use std::{
 mod peer_wire;
 mod rex_link;
 
+#[test]
+fn m3_g2_e3_dependency_trace_cannot_dump_peer_or_paste_frames() {
+    let filter =
+        tracing_subscriber::EnvFilter::new("trace,tungstenite::protocol=trace,zynk::rex_cli=debug");
+    tracing::subscriber::with_default(diagnostic_subscriber(filter), || {
+        assert!(tracing::event_enabled!(target: "zynk::rex_cli", tracing::Level::DEBUG));
+        assert!(tracing::event_enabled!(target: "tungstenite::protocol", tracing::Level::WARN));
+        assert!(!tracing::event_enabled!(target: "tungstenite::protocol", tracing::Level::TRACE));
+        assert!(!tracing::event_enabled!(target: "tokio_tungstenite", tracing::Level::DEBUG));
+    });
+}
+
 struct Backend {
     db: PathBuf,
     online: Arc<AtomicBool>,
@@ -30,6 +42,7 @@ struct Backend {
     hold_after_effect: AtomicBool,
     lose_ack: AtomicBool,
     resolve_override: Mutex<Option<Result<ResolvedTarget, SendError>>>,
+    literal: Mutex<Option<(String, Vec<String>)>>,
     topology_bytes: std::sync::atomic::AtomicUsize,
     topology_calls: Semaphore,
 }
@@ -57,6 +70,16 @@ impl LocalIngress for Ingress {
     }
 }
 impl LocalBackend for Backend {
+    async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
+        Ok(self
+            .literal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(name, _)| name == label)
+            .map(|(_, addresses)| addresses.clone())
+            .unwrap_or_default())
+    }
     async fn resolve(&self, target: &str) -> Result<ResolvedTarget, SendError> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
         if let Some(result) = self.resolve_override.lock().unwrap().clone() {
@@ -181,6 +204,7 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
         hold_after_effect: AtomicBool::new(false),
         lose_ack: AtomicBool::new(false),
         resolve_override: Mutex::new(None),
+        literal: Mutex::new(None),
         topology_bytes: 0.into(),
         topology_calls: Semaphore::new(0),
     });

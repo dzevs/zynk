@@ -8,29 +8,35 @@ use tokio::{
     time::timeout,
 };
 
-async fn stop_with_endpoint(leave_endpoint: bool) {
+async fn stop_with_endpoint(leave_endpoint: bool, ignores_term: bool) {
     let temp = TestTempDir::new();
     let path = temp.path().join("peer-out.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let helper = temp.path().join("read-peer");
-    fs::write(&helper, r#"#!/bin/sh
+    let cleaned = temp.path().join("cleaned");
+    fs::write(&helper, format!(r#"#!/bin/sh
 shift 5
 case "$*" in
-  'hosts list --json') printf '%s\n' '{"hosts":[{"host":{"label":"peer"},"held":false}],"warnings":[]}' ;;
-  'hosts check peer --json') printf '%s\n' '{"hosts":[{"label":"peer","status":"reachable"}]}' ;;
-  '-S peer api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{"host_id":"peer-host","instance_id":"peer-instance","pid":62,"api_revision":31}' ;;
-  '-S peer api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}' ;;
-  '-S peer api call session.list_blocks -') /bin/cat >/dev/null; printf '%s\n' '{"blocks":[]}' ;;
-  '-S peer api call session.destroy -') /bin/cat >/dev/null; printf '%s\n' '{}' ;;
+  'hosts list --json') printf '%s\n' '{{"hosts":[{{"host":{{"label":"peer"}},"held":false}}],"warnings":[]}}' ;;
+  'hosts check peer --json') printf '%s\n' '{{"hosts":[{{"label":"peer","status":"reachable"}}]}}' ;;
+  '-S peer api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{{"host_id":"peer-host","instance_id":"peer-instance","pid":62,"api_revision":31}}' ;;
+  '-S peer api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}}' ;;
+  '-S peer api call session.list_blocks -') /bin/cat >/dev/null; printf '%s\n' '{{"blocks":[]}}' ;;
+  '-S peer api call session.destroy -') /bin/cat >/dev/null; : > '{}'; printf '%s\n' '{{}}' ;;
   *) exit 2 ;;
 esac
-"#).unwrap();
+"#, cleaned.display())).unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     let rex = RexAdapter::fixture_cli(helper);
     let mut child = Command::new("/bin/sh")
         .args([
             "-c",
             r#"
+if [ "$2" = ignore ]; then
+  trap '' TERM
+  printf 'ready\n'
+  exec /bin/sleep 30
+fi
 trap 'if [ "$2" = remove ]; then /bin/rm "$1"; fi; exit 0' TERM
 printf 'ready\n'
 read -r stop
@@ -38,7 +44,13 @@ read -r stop
             "owned-forward",
         ])
         .arg(&path)
-        .arg(if leave_endpoint { "preserve" } else { "remove" })
+        .arg(if ignores_term {
+            "ignore"
+        } else if leave_endpoint {
+            "preserve"
+        } else {
+            "remove"
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -67,9 +79,20 @@ read -r stop
         },
         child,
         native,
-        blocks: None,
+        observed: None,
+        outbound: None,
+        new_owner_required: false,
     };
-    let result = held.close(&rex, RexAdapter::deadline()).await;
+    let deadline = if ignores_term {
+        Instant::now() + Duration::from_millis(200)
+    } else {
+        RexAdapter::deadline()
+    };
+    let result = held.close(&rex, deadline).await;
+    assert!(
+        cleaned.exists(),
+        "session cleanup must run even after the TERM wait expires"
+    );
     if leave_endpoint {
         let error = result.unwrap_err();
         assert!(error.message.contains("preserved"), "{}", error.message);
@@ -86,10 +109,15 @@ read -r stop
 
 #[tokio::test]
 async fn m3_smoke_s4_forward_stops_orderly_and_removes_its_path() {
-    stop_with_endpoint(false).await;
+    stop_with_endpoint(false, false).await;
 }
 
 #[tokio::test]
 async fn m3_smoke_s4_unremoved_endpoint_is_an_explicit_preserved_conflict() {
-    stop_with_endpoint(true).await;
+    stop_with_endpoint(true, false).await;
+}
+
+#[tokio::test]
+async fn m3_g2_l2_term_timeout_still_reaps_and_cleans_the_owned_session() {
+    stop_with_endpoint(true, true).await;
 }

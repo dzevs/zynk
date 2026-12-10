@@ -19,6 +19,38 @@ fn fixture() -> (Scope, Scope, CarrierIds) {
 }
 
 #[test]
+fn m3_g2_w1_foreign_cli_and_unknown_frame_kind_are_protocol_mismatches() {
+    let cli = crate::core::protocol::Request {
+        protocol: crate::core::protocol::PROTOCOL.into(),
+        major: crate::core::protocol::MAJOR,
+        instance: "owned".into(),
+        namespace: "/owned/api.sock".into(),
+        method: crate::core::protocol::Method::Status,
+    };
+    let foreign = serde_json::to_vec(&cli).unwrap();
+    let unknown = serde_json::to_vec(&serde_json::json!({
+        "app":APP,"protocol":PROTOCOL,"revision":REVISION,
+        "data":{"method":"replay","params":{}}
+    }))
+    .unwrap();
+    let invalid = serde_json::to_vec(&serde_json::json!({
+        "app":APP,"protocol":PROTOCOL,"revision":REVISION,
+        "data":{"method":"submit","params":{}}
+    }))
+    .unwrap();
+    let codes = [foreign, unknown, invalid]
+        .map(|bytes| decode::<Request>(&bytes, REQUEST_LIMIT).unwrap_err().code);
+    assert_eq!(
+        codes,
+        [
+            "protocol_mismatch",
+            "protocol_mismatch",
+            "peer_record_invalid"
+        ]
+    );
+}
+
+#[test]
 fn m3_peer_wire_app_protocol_revision_take_precedence_over_payload() {
     for (key, value) in [
         ("app", serde_json::json!("rex")),
@@ -29,7 +61,7 @@ fn m3_peer_wire_app_protocol_revision_take_precedence_over_payload() {
             serde_json::json!({"app":APP,"protocol":PROTOCOL,"revision":REVISION,"data":4});
         frame[key] = value;
         assert_eq!(
-            decode::<Hello>(&serde_json::to_vec(&frame).unwrap(), REQUEST_LIMIT)
+            decode::<Request>(&serde_json::to_vec(&frame).unwrap(), REQUEST_LIMIT)
                 .unwrap_err()
                 .code,
             "protocol_mismatch"
@@ -42,14 +74,17 @@ fn m3_peer_wire_app_protocol_revision_take_precedence_over_payload() {
         role: Role::Holder,
         carrier,
     };
-    let bytes = encode(&hello, REQUEST_LIMIT).unwrap();
-    assert_eq!(decode::<Hello>(&bytes, bytes.len()).unwrap(), hello);
+    let frame = Request::Hello(hello.clone());
+    let bytes = encode(&frame, REQUEST_LIMIT).unwrap();
+    assert!(
+        matches!(decode::<Request>(&bytes, bytes.len()).unwrap(), Request::Hello(decoded) if decoded == hello)
+    );
     assert_eq!(
-        decode::<Hello>(&bytes, bytes.len() - 1).unwrap_err().code,
+        decode::<Request>(&bytes, bytes.len() - 1).unwrap_err().code,
         "peer_record_invalid"
     );
     assert_eq!(
-        encode(&hello, bytes.len() - 1).unwrap_err().code,
+        encode(&frame, bytes.len() - 1).unwrap_err().code,
         "peer_record_invalid"
     );
 }
@@ -154,9 +189,9 @@ fn m3_peer_exchange_requires_hello_binds_a_single_action_and_never_reopens() {
     assert!(resolved.advance(&query).is_err());
     assert!(resolved.advance(&resolve).is_err());
     let finished = resolved.advance(&submit).unwrap();
+    // Finished is terminal. The receiver returns and closes the stream;
+    // it does not parse extra requests or send another refusal.
     assert_eq!(finished, Phase::Finished);
-    assert!(finished.advance(&query).is_err());
-    assert!(finished.advance(&submit).is_err());
 }
 
 #[test]

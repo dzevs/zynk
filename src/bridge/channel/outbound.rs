@@ -79,7 +79,7 @@ impl OriginExchange {
             .await?;
         match socket.read_response(deadline).await? {
             Response::Hello(hello) => {
-                if context.observe_hello(&socket, hello)?.peer != peer {
+                if context.observe_hello(&socket, hello)?.peer() != &peer {
                     return Err(mismatch());
                 }
             }
@@ -200,7 +200,7 @@ impl ResolvedExchange {
         match self.link.socket.read_response(deadline).await {
             Ok(Response::Outcome(receipt)) => checked_outcome(key, receipt),
             Ok(Response::Refused(error)) if known_refusal(&error) => {
-                Err(PeerFailure::Refused(error))
+                Err(PeerFailure::Refused(project_peer_refusal(error)))
             }
             _ => Err(PeerFailure::Unknown),
         }
@@ -223,7 +223,10 @@ fn checked_outcome(
         .map_err(|_| PeerFailure::Unknown)?;
     let status_unavailable = receipt.result["context"]["status_unavailable"] == true;
     let enter_withheld = receipt.result["error"]["context"]["enter_withheld"] == true;
-    let disposition = wire::check_receipt(&key, receipt).map_err(|_| PeerFailure::Unknown)?;
+    let disposition = match wire::check_receipt(&key, receipt).map_err(|_| PeerFailure::Unknown)? {
+        PeerEffect::Refused(error) => PeerEffect::Refused(project_peer_refusal(error)),
+        effect => effect,
+    };
     Ok((
         key,
         ReceivedEffect {
@@ -265,10 +268,34 @@ fn known_refusal(error: &SendError) -> bool {
 
 fn pre_dispatch_refusal(error: SendError) -> SendError {
     if usable_error(&error) {
-        error
+        project_peer_refusal(error)
     } else {
         mismatch()
     }
+}
+
+fn project_peer_refusal(mut error: SendError) -> SendError {
+    let mut context = match error.context.take() {
+        Some(serde_json::Value::Object(fields)) => fields,
+        _ => Default::default(),
+    };
+    let translated = match error.code.as_str() {
+        "backend_unavailable" => Some("backend_host_unreachable"),
+        "backend_unsupported" => Some("backend_host_unsupported"),
+        _ => None,
+    };
+    // Only the origin can assign the scope of a destination backend refusal.
+    context.remove("peer_code");
+    if let Some(code) = translated {
+        context.insert(
+            "peer_code".into(),
+            std::mem::replace(&mut error.code, code.into()).into(),
+        );
+    }
+    error.context = (!context.is_empty()).then(|| {
+        crate::core::peer_fields::bound_refusal_context(serde_json::Value::Object(context))
+    });
+    error
 }
 
 #[cfg(test)]

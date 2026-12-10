@@ -24,7 +24,10 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -32,6 +35,7 @@ use tokio::{
     sync::watch,
     time::{timeout_at, Instant},
 };
+use tracing::Instrument;
 
 #[cfg(test)]
 mod tests;
@@ -74,6 +78,7 @@ pub(super) struct Runtime {
     holder: tokio::sync::Mutex<Option<Result<HeldForward, SendError>>>,
     foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
+    inspections: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +122,7 @@ impl Runtime {
             holder: tokio::sync::Mutex::new(None),
             foreground: watch::channel(0).0,
             announced: Mutex::new(None),
+            inspections: AtomicU64::new(1),
         })
     }
 
@@ -133,39 +139,59 @@ impl Runtime {
         if writer.ready().await.is_err() || *stop.borrow() {
             return;
         }
-        // Do not cancel a session creation half way through. The Rex
-        // operation itself inherits the bounded local read deadline.
-        let started = Instant::now();
-        let held = self
-            .rex
-            .start_holder(&self.config, &self.store, RexAdapter::deadline())
-            .await;
-        tracing::debug!(target: "zynk::rex_link", elapsed_ms = started.elapsed().as_millis() as u64, ok = held.is_ok(), "Rex holder startup");
-        *self.holder.lock().await = Some(held);
-        let mut foreground = self.foreground.subscribe();
-        let mut next = tokio::time::interval(Duration::from_secs(3));
-        next.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                _=stop.changed()=>break,
-                _=next.tick()=> {}
-            }
-            // A readiness Hello carries neither an intent nor a message.
-            // Cancel it as soon as a foreground readback needs the Rex slots.
-            // Dropping a probe does not cancel startup or any input attempt.
-            if *foreground.borrow_and_update() != 0 {
-                continue;
+        while !*stop.borrow() {
+            // The bounded lifecycle action owns any created session until it
+            // can publish the new child or a refusal. Do not cancel midway.
+            if self.refresh_holder().await && !*stop.borrow() && *self.foreground.borrow() == 0 {
+                let _ = self
+                    .open(None, RexAdapter::deadline(), Inspection::Probe)
+                    .await;
             }
             tokio::select! {
                 biased;
                 _=stop.changed()=>break,
-                _=foreground.wait_for(|n| *n != 0)=>{
-                    tracing::debug!(target: "zynk::rex_link", "Rex readiness probe yielded to foreground");
-                }
-                _=self.open(None,RexAdapter::deadline(),Inspection::Probe)=>{}
+                _=tokio::time::sleep(Duration::from_secs(3))=>{}
             }
         }
+    }
+
+    async fn refresh_holder(&self) -> bool {
+        let previous = {
+            let mut guard = self.holder.lock().await;
+            match guard.as_mut() {
+                Some(Ok(held)) => {
+                    if !held.exited() {
+                        return true;
+                    }
+                }
+                Some(Err(error)) if possible_session(error) => return false,
+                _ => {}
+            }
+            guard.take()
+        };
+        let started = Instant::now();
+        let ready = match previous {
+            Some(Ok(mut held)) => {
+                let result = held
+                    .take_over(&self.rex, &self.store, RexAdapter::deadline())
+                    .await;
+                tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64,
+                    reason=?result.as_ref().err().map(|error| &error.message), "Rex holder takeover");
+                *self.holder.lock().await = Some(Ok(held));
+                result.is_ok()
+            }
+            _ => {
+                let result = self
+                    .rex
+                    .start_holder(&self.config, &self.store, RexAdapter::deadline())
+                    .await;
+                let ready = result.is_ok();
+                tracing::debug!(target:"zynk::rex_link", ok=ready, elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
+                *self.holder.lock().await = Some(result);
+                ready
+            }
+        };
+        ready
     }
 
     async fn context(
@@ -179,11 +205,17 @@ impl Runtime {
         });
         let start = Instant::now();
         let mut holder_wait = Duration::ZERO;
-        let result = self.inspect_context(deadline, &mut holder_wait).await;
+        let id = self.inspections.fetch_add(1, Ordering::Relaxed);
+        let span = tracing::debug_span!(target:"zynk::rex_link", "link_readback", id, ?purpose);
+        let probe = (purpose == Inspection::Probe).then(|| self.foreground.subscribe());
+        let result = self
+            .inspect_context(deadline, &mut holder_wait, probe)
+            .instrument(span)
+            .await;
         tracing::debug!(target: "zynk::rex_link", ?purpose, role = ?self.config.role,
             inspection_ms = start.elapsed().saturating_sub(holder_wait).as_millis() as u64,
             holder_wait_us = holder_wait.as_micros() as u64,
-            ok = result.is_ok(), "Rex link inspection");
+            ok = result.is_ok(), id, "Rex link inspection");
         result
     }
 
@@ -207,12 +239,18 @@ impl Runtime {
         &self,
         deadline: Instant,
         wait: &mut Duration,
+        probe: Option<watch::Receiver<usize>>,
     ) -> Result<(Context, CarrierIdentity), SendError> {
         let (facts, custody) = match self.config.role {
             RexLinkRole::Attached => {
                 let facts = self
                     .rex
-                    .inspect_link(LinkSide::Attached, &PairPaths::from(&self.config), deadline)
+                    .inspect_link(
+                        LinkSide::Attached,
+                        &PairPaths::from(&self.config),
+                        deadline,
+                        probe,
+                    )
                     .await?;
                 let custody = facts.attached_custody()?;
                 (facts, custody)
@@ -227,7 +265,7 @@ impl Runtime {
                         .map_err(Clone::clone)?
                         .readback()
                 };
-                let facts = readback.inspect(&self.rex, deadline).await?;
+                let facts = readback.inspect(&self.rex, deadline, probe).await?;
                 let mut holder = self.lock_holder(deadline, wait).await?;
                 let acquired = holder
                     .as_mut()
@@ -290,11 +328,18 @@ impl Runtime {
                 || matches!(qualifier, Qualifier::Name(name) if self.config.label.as_deref() == Some(name));
             select_channel(qualifier, holder, known, &candidates)?;
         }
-        let socket = custody
-            .dial(deadline)
+        let (socket, path_pin) = custody
+            .dial_pinned(deadline)
             .await
             .map_err(|_| unreachable_link("cannot establish the native checked Rex stream"))?;
-        OriginExchange::open(socket, context, announcement.as_ref(), deadline).await
+        let exchange =
+            OriginExchange::open(socket, context, announcement.as_ref(), deadline).await?;
+        if holder {
+            if let Some(Ok(held)) = self.holder.lock().await.as_mut() {
+                held.remember_outbound(&custody, path_pin);
+            }
+        }
+        Ok(exchange)
     }
 
     pub(super) async fn ingress(
@@ -337,11 +382,19 @@ impl Runtime {
 
     pub(super) async fn close(&self, deadline: Instant) -> Result<(), SendError> {
         let owned = self.holder.lock().await.take();
-        if let Some(Ok(held)) = owned {
-            held.close(&self.rex, deadline).await?;
+        match owned {
+            Some(Ok(held)) => held.close(&self.rex, deadline).await,
+            Some(Err(error)) if possible_session(&error) => Err(error),
+            _ => Ok(()),
         }
-        Ok(())
     }
+}
+
+fn possible_session(error: &SendError) -> bool {
+    error
+        .context
+        .as_ref()
+        .is_some_and(|context| context["possible_owned_session"].is_string())
 }
 
 impl PeerClient for Runtime {

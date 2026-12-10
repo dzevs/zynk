@@ -48,8 +48,18 @@ pub struct Hello {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedHello {
-    pub peer: Scope,
-    pub peer_rex_scope_verified: bool,
+    peer: Scope,
+    peer_rex_scope_verified: bool,
+}
+
+impl CheckedHello {
+    pub(crate) fn peer(&self) -> &Scope {
+        &self.peer
+    }
+
+    pub(crate) fn peer_rex_scope_verified(&self) -> bool {
+        self.peer_rex_scope_verified
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +111,25 @@ pub enum Response {
         key: PeerQuery,
     },
     Refused(SendError),
+}
+
+pub(crate) trait PeerFrame: DeserializeOwned {
+    fn recognizes(method: &str) -> bool;
+}
+
+impl PeerFrame for Request {
+    fn recognizes(method: &str) -> bool {
+        matches!(method, "hello" | "resolve" | "submit" | "query")
+    }
+}
+
+impl PeerFrame for Response {
+    fn recognizes(method: &str) -> bool {
+        matches!(
+            method,
+            "hello" | "resolved" | "outcome" | "not_recorded" | "refused"
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,6 +276,7 @@ pub fn check_copy_scope(
         || copy.target.validate_party(&copy.to).is_err()
         || crate::authority::validate_party(&copy.source, &copy.from).is_err()
         || !valid_message_id(&copy.message_id)
+        || !crate::core::peer_fields::valid_submission_time(&copy.created_at)
         || crate::core::request_id::RequestId::parse(&copy.request_id).is_err()
         || copy.body.is_empty()
         || crate::core::message::body_hash(&copy.body) != copy.body_hash
@@ -307,9 +337,9 @@ fn valid_message_id(value: &str) -> bool {
 
 #[derive(Deserialize)]
 struct Header {
-    app: String,
-    protocol: String,
-    revision: u32,
+    app: Option<String>,
+    protocol: Option<String>,
+    revision: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,17 +380,81 @@ pub fn encode<T: Serialize>(data: &T, limit: usize) -> Result<Vec<u8>, SendError
     .map_err(|_| invalid("peer envelope exceeds its frame budget"))
 }
 
-pub fn decode<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, SendError> {
+pub(crate) fn decode<T: PeerFrame>(bytes: &[u8], limit: usize) -> Result<T, SendError> {
     if bytes.len() > limit.min(REPLY_LIMIT) {
         return Err(invalid("peer envelope exceeds its frame budget"));
     }
-    let header: Header = serde_json::from_slice(bytes).map_err(|_| invalid("bad peer header"))?;
-    if header.app != APP || header.protocol != PROTOCOL || header.revision != REVISION {
-        return Err(mismatch("peer application, protocol or revision differs"));
+    let foreign = || mismatch("peer application, protocol or revision differs");
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| foreign())?;
+    if header.app.as_deref() != Some(APP)
+        || header.protocol.as_deref() != Some(PROTOCOL)
+        || header.revision != Some(REVISION)
+    {
+        return Err(foreign());
+    }
+    #[derive(Deserialize)]
+    struct MethodProbe {
+        data: ProbeData,
+    }
+    #[derive(Deserialize)]
+    struct ProbeData {
+        method: String,
     }
     serde_json::from_slice::<Envelope<T>>(bytes)
         .map(|frame| frame.data)
-        .map_err(|_| invalid("bad peer payload"))
+        .map_err(|_| {
+            if serde_json::from_slice::<MethodProbe>(bytes)
+                .is_ok_and(|probe| T::recognizes(&probe.data.method))
+            {
+                invalid("bad peer payload")
+            } else {
+                mismatch("unknown peer frame kind")
+            }
+        })
+}
+
+pub(crate) fn preview_submit(
+    source: &crate::authority::VerifiedSender,
+    input: &crate::core::submission::Submission,
+    store: &str,
+) -> Result<(), SendError> {
+    // Resolve has not run yet. Reserve the entire maximum checked destination
+    // descriptor, and a worst-case encoded historical parent and trace.
+    let copy = PeerMessage {
+        origin_backend_host_id: source.endpoint().backend_host_id.clone(),
+        origin_zynk_instance_id: store.into(),
+        destination_zynk_instance_id: Some("x".repeat(128)),
+        request_id: input.request_id.as_str().into(),
+        message_id: "msg_0000000000000000".into(),
+        command: input.command,
+        source: source.endpoint().clone(),
+        from: source.party().clone(),
+        source_identity: source.identity().clone(),
+        target: source.endpoint().clone(),
+        to: Default::default(),
+        body: input.body.clone(),
+        body_hash: "0".repeat(64),
+        parent_id: Some("\\".repeat(4096)),
+        trace_id: Some("\\".repeat(crate::core::message::MAX_TRACE_ID_LEN)),
+        message_type: input.message_type.clone(),
+        force: input.force,
+        created_at: "9999-12-31T23:59:59Z".into(),
+    };
+    encode(
+        &Request::Submit {
+            remaining_ms: 5000,
+            fingerprint: "0".repeat(64),
+            copy: Box::new(copy),
+        },
+        REQUEST_LIMIT - super::PeerDestination::DESCRIPTOR_BYTES,
+    )
+    .map(|_| ())
+    .map_err(|_| SendError {
+        code: "request_too_large".into(),
+        message: "the complete peer Submit envelope cannot be budgeted before contacting Rex"
+            .into(),
+        context: None,
+    })
 }
 
 pub fn check_hello(hello: Hello, expected: ExpectedHello<'_>) -> Result<CheckedHello, SendError> {

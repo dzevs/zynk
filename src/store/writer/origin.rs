@@ -45,6 +45,10 @@ impl PreparedOrigin {
         &self.draft.selector
     }
 
+    pub(crate) fn input(&self) -> &crate::core::submission::Submission {
+        &self.draft.input
+    }
+
     pub async fn refuse(
         mut self,
         resolution: TargetResolution,
@@ -276,6 +280,7 @@ pub(super) async fn recorded(
         value,
         unresolved: false,
         intent_fingerprint: Some(row.intent_fingerprint),
+        origin_target: None,
         state: "in_flight".into(),
         source: serde_json::from_str(&row.source_json).map_err(json_error)?,
         query: None,
@@ -298,7 +303,19 @@ pub(super) async fn reserve(
     let request = &draft.input.request_id;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(record) = peer::recorded_request(&mut tx, context, request).await? {
-        if !record.is_from(&draft.source) || record.intent_fingerprint.as_deref() != Some(&digest) {
+        let canonical = if let Some(key) = &record.origin_target {
+            draft.selector == key.address()
+                && draft
+                    .input
+                    .fingerprint(&draft.source, json!(key))
+                    .map_err(json_error)?
+                    == record.fingerprint
+        } else {
+            false
+        };
+        if !record.is_from(&draft.source)
+            || record.intent_fingerprint.as_deref() != Some(&digest) && !canonical
+        {
             return Err(conflict());
         }
         return Ok(OriginAdmission::Existing(record.value));
@@ -388,7 +405,8 @@ pub(super) async fn record_offline(
             "the prior origin request is absent; no input was replayed",
         ));
     }
-    require_capacity(&mut tx).await?;
+    // Insert and consume atomically: this is not a durable reservation
+    // held across writer calls and cannot add to that bound.
     let row = StoredIntent {
         origin_backend_host_id: context.identity.backend_host_id.clone(),
         origin_zynk_instance_id: context.identity.zynk_instance_id.clone(),
@@ -435,6 +453,46 @@ pub(super) async fn publish(
     if prepared.completion.is_none() {
         return Err(no_custody());
     }
+    // A power loss must not restore the pre-contact intent after the peer has
+    // taken input. Only publication of a dispatchable origin pays the WAL sync.
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *conn)
+        .await?;
+    let result = publish_durable(conn, context, prepared, target, cancelled).await;
+    let restored = sqlx::query("PRAGMA synchronous=NORMAL")
+        .execute(&mut *conn)
+        .await;
+    if restored.is_err() {
+        let reason = DbError::new(
+            "db_settings_mismatch",
+            "could not restore WAL/NORMAL after origin seal",
+        );
+        if let Ok(record) = result {
+            // The intent is already consumed. Record no effect on its sealed
+            // attempt; do not return a dispatchable record to the engine.
+            super::complete_attempt(
+                conn,
+                &record.attempt_id,
+                super::FinalOutcome::engine_refused(SendError {
+                    code: reason.code.into(),
+                    message: reason.message.clone(),
+                    context: None,
+                }),
+            )
+            .await?;
+        }
+        return Err(reason);
+    }
+    result
+}
+
+async fn publish_durable(
+    conn: &mut SqliteConnection,
+    context: &WriterContext,
+    prepared: &PreparedOrigin,
+    target: &PeerDestination,
+    cancelled: impl Fn() -> bool,
+) -> Result<AttemptRecord, DbError> {
     let draft = &prepared.draft;
     let digest = draft.fingerprint()?;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
@@ -542,7 +600,9 @@ impl StoredIntent {
             _ => Default::default(),
         };
         ctx.insert("effect".into(), effect.into());
-        error.context = Some(Value::Object(ctx));
+        error.context = Some(crate::core::peer_fields::bound_refusal_context(
+            Value::Object(ctx),
+        ));
         let mut outcome = SendOutcome::failed(
             meta.command,
             None,

@@ -5,17 +5,99 @@ use std::{io, path::PathBuf, process::Stdio, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::{timeout_at, Instant},
 };
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_REQUESTS: usize = 16;
+const MAX_LINK_REQUESTS: usize = MAX_REQUESTS / 2;
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use std::{
+        future::{poll_fn, Future},
+        os::unix::fs::PermissionsExt,
+        task::Poll,
+    };
+
+    #[tokio::test]
+    async fn m3_g2_l3_link_reads_cannot_consume_every_local_rex_permit() {
+        let dir = crate::test_support::TestTempDir::new();
+        let exe = dir.path().join("rex-fixture");
+        std::fs::write(&exe, b"#!/bin/sh\nshift 5\nif [ \"$1\" = -S ]; then exec /bin/sleep 3; fi\n/bin/cat >/dev/null\nprintf '{}\\n'\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli::fixture_at(exe);
+        let registry: super::super::link::Registry = serde_json::from_value(
+            json!({"hosts":[{"host":{"label":"owned"},"held":false}],"warnings":[]}),
+        )
+        .unwrap();
+        let label = registry.exact("owned").unwrap();
+        let deadline = Instant::now() + crate::core::TARGET_SLOT_LIMIT;
+        let mut spawned: Vec<_> = (0..MAX_REQUESTS)
+            .map(|_| Box::pin(cli.read_link::<Value>(Some(&label), LinkRead::Forwards, deadline)))
+            .collect();
+        // A single poll per read takes the subprocess permits before local work
+        // runs. No wall-clock scheduling assumption is needed.
+        poll_fn(|cx| {
+            for call in &mut spawned {
+                assert!(call.as_mut().poll(cx).is_pending());
+            }
+            Poll::Ready(())
+        })
+        .await;
+        let local = cli.read(Read::Status, deadline).await;
+        drop(spawned);
+        assert!(
+            local.is_ok(),
+            "the link starved a local Rex read: {local:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m3_g2_l7_probe_finishes_in_flight_but_does_not_start_another_read() {
+        let dir = crate::test_support::TestTempDir::new();
+        let exe = dir.path().join("rex-probe");
+        std::fs::write(&exe, b"#!/bin/sh\nroot=${0%/*}\nprintf 'start\\n' >> \"$root/started\"\nwhile [ ! -f \"$root/release\" ]; do /bin/sleep 0.01; done\nprintf '{}\\n'\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (pending, watch) = watch::channel(0);
+        let cli = Cli::fixture_at(exe).for_link(Some(watch));
+        let deadline = Instant::now() + crate::core::TARGET_SLOT_LIMIT;
+        let first = tokio::spawn({
+            let cli = cli.clone();
+            async move {
+                cli.read_link::<Value>(None, LinkRead::Forwards, deadline)
+                    .await
+            }
+        });
+        let started = dir.path().join("started");
+        timeout_at(deadline, async {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.send(1).unwrap();
+        let second = cli
+            .read_link::<Value>(None, LinkRead::Forwards, deadline)
+            .await
+            .unwrap_err();
+        assert!(second.message.contains("yielded"));
+        std::fs::write(dir.path().join("release"), b"").unwrap();
+        assert_eq!(first.await.unwrap().unwrap(), json!({}));
+        assert_eq!(std::fs::read_to_string(started).unwrap(), "start\n");
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Cli {
     path: PathBuf,
     requests: Arc<Semaphore>,
+    link_requests: Arc<Semaphore>,
+    link_scope: bool,
+    probe: Option<watch::Receiver<usize>>,
     subscriber: Arc<Semaphore>,
 }
 
@@ -118,8 +200,18 @@ impl Cli {
         Self {
             path,
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            link_requests: Arc::new(Semaphore::new(MAX_LINK_REQUESTS)),
+            link_scope: false,
+            probe: None,
             subscriber: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    pub(super) fn for_link(&self, probe: Option<watch::Receiver<usize>>) -> Self {
+        let mut scoped = self.clone();
+        scoped.link_scope = true;
+        scoped.probe = probe;
+        scoped
     }
 
     #[cfg(test)]
@@ -326,6 +418,7 @@ impl Cli {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .kill_on_drop(false)
         .spawn()
         .map_err(|_| {
             read_context(
@@ -362,7 +455,9 @@ impl Cli {
         label: LinkLabel<'_>,
     ) -> Result<Vec<u8>, SendError> {
         let started = Instant::now();
-        let outcome = self.capture_once(args, body, deadline).await;
+        let outcome = self
+            .capture_once(args, body, deadline, self.link_scope || label.is_some())
+            .await;
         tracing::debug!(target: "zynk::rex_cli", operation, scope = if label.is_some() {"linked"} else {"local"},
             elapsed_ms = started.elapsed().as_millis() as u64, ok = outcome.is_ok(), "Rex subprocess");
         outcome.map_err(|error| read_context(operation, label, error))
@@ -373,9 +468,36 @@ impl Cli {
         args: &[&str],
         body: Option<Vec<u8>>,
         deadline: Instant,
+        link: bool,
     ) -> Result<Vec<u8>, SendError> {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex read deadline elapsed"));
+        }
+        let _link_permit = if link {
+            Some(
+                timeout_at(deadline, self.link_requests.acquire())
+                    .await
+                    .map_err(|_| unavailable("Rex link read capacity deadline elapsed"))?
+                    .map_err(|_| saturated())?,
+            )
+        } else {
+            None
+        };
+        // Yield at the subprocess boundary. A read already issued on the
+        // linked Rex route runs to its reply or existing deadline.
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|pending| *pending.borrow() != 0)
+        {
+            return Err(unavailable(
+                "Rex readiness probe yielded to foreground reads",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(unavailable(
+                "Rex read deadline elapsed while acquiring capacity",
+            ));
         }
         let _permit = self.requests.try_acquire().map_err(|_| saturated())?;
         let stdin_mode = if body.is_some() {

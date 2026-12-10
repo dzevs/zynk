@@ -70,8 +70,14 @@ pub fn check_literal_collision(
             qualifier: Qualifier::Peer | Qualifier::Name(_),
             ..
         }
-    ) && !local_addresses.is_empty()
-    {
+    ) {
+        return reject_literal_collision(local_addresses);
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_literal_collision(local_addresses: &[String]) -> Result<(), SendError> {
+    if !local_addresses.is_empty() {
         let mut error = error("target_ambiguous", "qualified selector is also a literal local label; use a canonical host/rex/endpoint address");
         error.context = Some(
             serde_json::json!({"local_addresses":&local_addresses[..local_addresses.len().min(32)]}),

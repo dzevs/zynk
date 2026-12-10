@@ -147,6 +147,14 @@ impl RexAdapter {
 
     pub(crate) async fn observe_server(&self, deadline: Instant) -> Result<LiveServer, SendError> {
         let cli = self.cli(deadline).await?;
+        self.observe_server_with(cli, deadline).await
+    }
+
+    async fn observe_server_with(
+        &self,
+        cli: &Cli,
+        deadline: Instant,
+    ) -> Result<LiveServer, SendError> {
         let first = cli.read(Read::Status, deadline).await?;
         let who = cli.read(Read::Whoami, deadline).await?;
         pin_server_version(&cli.read(Read::Version, deadline).await?)?;

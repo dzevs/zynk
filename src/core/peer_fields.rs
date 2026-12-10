@@ -1,5 +1,26 @@
 //! Common type checks for local F4 and checked peer outcomes.
 
+pub(crate) fn bound_refusal_context(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    if crate::core::frame::encode_json(&value, 16 * 1024).is_ok() {
+        return value;
+    }
+    let mut bounded = json!({"details_omitted":true});
+    if matches!(value["effect"].as_str(), Some("not_submitted" | "unknown")) {
+        bounded["effect"] = value["effect"].clone();
+    }
+    if matches!(
+        value["peer_code"].as_str(),
+        Some("backend_unavailable" | "backend_unsupported")
+    ) {
+        bounded["peer_code"] = value["peer_code"].clone();
+    }
+    if let Some(withheld) = value["enter_withheld"].as_bool() {
+        bounded["enter_withheld"] = withheld.into();
+    }
+    bounded
+}
+
 pub(crate) fn object_strings(value: &serde_json::Value, known: &[&str]) -> bool {
     value.as_object().is_some_and(|fields| {
         known

@@ -296,12 +296,17 @@ pub(crate) struct RecordedRequest {
     pub value: serde_json::Value,
     pub unresolved: bool,
     intent_fingerprint: Option<String>,
+    origin_target: Option<crate::core::endpoint::EndpointKey>,
     state: String,
     source: serde_json::Value,
     query: Option<crate::bridge::PeerQuery>,
 }
 
 impl RecordedRequest {
+    pub(crate) fn is_origin_intent(&self) -> bool {
+        self.intent_fingerprint.is_some()
+    }
+
     pub fn is_from(&self, source: &crate::authority::VerifiedSender) -> bool {
         self.source.get("identity") == Some(source.identity())
     }
@@ -844,17 +849,20 @@ impl Writer {
 
     pub async fn seal_origin(
         &self,
-        prepared: PreparedOrigin,
+        mut prepared: PreparedOrigin,
         target: crate::bridge::PeerDestination,
     ) -> Result<AttemptRecord, DbError> {
         let (reply, receive) = oneshot::channel();
-        self.tx
-            .try_send(Write::SealOrigin(
-                Box::new(prepared),
-                Box::new(target),
-                reply,
-            ))
-            .map_err(queue_error)?;
+        let permit = self.tx.try_reserve().map_err(|error| {
+            let reason = queue_error(error);
+            prepared.publication_failed(&reason);
+            reason
+        })?;
+        permit.send(Write::SealOrigin(
+            Box::new(prepared),
+            Box::new(target),
+            reply,
+        ));
         receive.await.map_err(|_| {
             DbError::new(
                 "writer_unavailable",
@@ -1158,7 +1166,7 @@ async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, 
     let row = sqlx::query("SELECT format,format_version,backend_host_id,zynk_instance_id FROM v4_store_identity WHERE singleton=1").fetch_one(&mut *conn).await?;
     let (migration_version,migration_checksum):(i64,String)=sqlx::query_as("SELECT version,lower(hex(checksum)) FROM _sqlx_migrations WHERE success=1 ORDER BY version DESC LIMIT 1").fetch_one(&mut *conn).await?;
     Ok(
-        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"migration_version":migration_version,"migration_checksum":migration_checksum,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; acknowledged commits may be lost on power loss"}),
+        serde_json::json!({"format":row.try_get::<String,_>("format")?,"format_version":row.try_get::<i64,_>("format_version")?,"migration_version":migration_version,"migration_checksum":migration_checksum,"backend_host_id":row.try_get::<String,_>("backend_host_id")?,"zynk_instance_id":row.try_get::<String,_>("zynk_instance_id")?,"journal_mode":journal,"synchronous":"NORMAL","foreign_keys":foreign_keys,"durability":"consistent across process crashes; ordinary acknowledged commits may be lost on power loss; the origin seal commits with FULL before peer Submit"}),
     )
 }
 
@@ -1490,7 +1498,14 @@ async fn complete_attempt(
     let at = now_rfc3339();
     if let Some(message_id) = row.try_get::<Option<String>, _>("message_id")? {
         let mut payload = serde_json::Map::new();
-        for field in ["request_id", "error", "force", "context", "status_override"] {
+        for field in [
+            "request_id",
+            "error",
+            "force",
+            "context",
+            "status_override",
+            "proof",
+        ] {
             if let Some(observed) = value.get(field) {
                 payload.insert(field.into(), observed.clone());
             }

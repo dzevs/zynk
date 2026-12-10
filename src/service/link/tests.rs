@@ -8,6 +8,7 @@ const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
 const DIAL: &str = "block:00000000-0000-0000-0000-000000000001";
 const LISTEN: &str = "block:00000000-0000-0000-0000-000000000002";
 const OWNER: &str = "client:00000000-0000-0000-0000-000000000001";
+const NEW_OWNER: &str = "client:00000000-0000-0000-0000-000000000002";
 const LABEL: &str = "owned-peer";
 
 struct Fixture {
@@ -55,6 +56,17 @@ impl Fixture {
         let dial = json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER});
         let listen = json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER});
         let registry = json!({"warnings":[],"hosts":[{"host":{"label":LABEL},"held":false}]});
+        let mut orphaned = forwards.clone();
+        for forward in orphaned["forwards"].as_array_mut().unwrap() {
+            forward["state"] = "orphaned".into();
+            forward.as_object_mut().unwrap().remove("client");
+        }
+        let mut changed = orphaned.clone();
+        changed["forwards"][0]["block_id"] = "block:00000000-0000-0000-0000-000000000003".into();
+        let mut orphan_blocks = blocks.clone();
+        for block in orphan_blocks["blocks"].as_array_mut().unwrap() {
+            block.as_object_mut().unwrap().remove("owner");
+        }
         let reachable = json!({"hosts":[{"label":LABEL,"status":"reachable"}]});
         let created = json!({"session_id":SESSION,"initial_windows":[]});
         assert!(!root.display().to_string().contains('\''));
@@ -72,7 +84,9 @@ fi
 case "$1 ${{2-}}" in
   'hosts check') scope=linked;;
   'forward new')
+    if [ -f "$root/active" ]; then : > "$root/replaced"; fi
     : > "$root/active"
+    printf '%s\n' "$$" > "$root/forward-pid"
     if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
     exec /bin/sleep 30;;
 esac
@@ -81,24 +95,45 @@ if [ -f "$root/hold-$scope" ] && /bin/mkdir "$root/claimed" 2>/dev/null; then
   while [ ! -f "$root/release" ]; do /bin/sleep 0.01; done
 fi
 if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
+out() {{
+  if [ -f "$root/replaced" ] || [ -f "$root/restarted-rex" ]; then
+    printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g'
+  else
+    printf '%s\n' "$1"
+  fi
+}}
+orphan() {{
+  [ -f "$root/lost" ] && [ ! -f "$root/replaced" ]
+}}
 case "$scope $*" in
-  'local hosts list --json') printf '%s\n' '{registry}';;
+  'local hosts list --json')
+    : > "$root/registry-seen"
+    [ ! -f "$root/fail-registry" ]
+    printf '%s\n' '{registry}';;
   'linked hosts check {LABEL} --json') printf '%s\n' '{reachable}';;
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
-  'linked api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{peer_status}';;
+  'linked api call server.status -') /bin/cat >/dev/null
+    if [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
+    else printf '%s\n' '{peer_status}'; fi;;
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
   *'forward ls -A --json')
-    if [ -f "$root/active" ]; then printf '%s\n' '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
-  'linked api call session.create -') /bin/cat >/dev/null; printf '%s\n' '{created}';;
+    [ "$scope" != local ] || [ ! -f "$root/fail-local-forwards" ]
+    if orphan; then
+      if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
+    elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
+  'linked api call session.create -') /bin/cat >/dev/null; printf '%s\n' '{created}'
+    if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
   'linked api call session.list_blocks -')
     /bin/cat >/dev/null
-    if [ -f "$root/closed" ]; then printf '%s\n' '{{"blocks":[]}}'; else printf '%s\n' '{blocks}'; fi;;
-  'linked api call client.list -') /bin/cat >/dev/null; printf '%s\n' '{clients}';;
+    if [ -f "$root/closed" ]; then printf '%s\n' '{{"blocks":[]}}';
+    elif orphan; then printf '%s\n' '{orphan_blocks}'; else out '{blocks}'; fi;;
+  'linked api call client.list -') /bin/cat >/dev/null
+    if orphan; then printf '%s\n' '{{"clients":[]}}'; else out '{clients}'; fi;;
   'linked api call com.superlogical.tunnel.info -')
     case "$(/bin/cat)" in
-      *'{DIAL}'*) printf '%s\n' '{dial}';;
-      *'{LISTEN}'*) printf '%s\n' '{listen}';;
+      *'{DIAL}'*) out '{dial}';;
+      *'{LISTEN}'*) out '{listen}';;
       *) exit 2;;
     esac;;
   'linked forward close '*) : > "$root/closed";;
@@ -162,6 +197,187 @@ esac
     async fn close(&self) {
         self.runtime.close(RexAdapter::deadline()).await.unwrap();
     }
+
+    async fn wait_file(&self, name: &str, bound: Duration) -> bool {
+        timeout(bound, async {
+            while !self.temp.path().join(name).exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    fn pid(&self) -> u32 {
+        fs::read_to_string(self.temp.path().join("forward-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    async fn maintain_job(
+        &self,
+    ) -> (
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+        crate::store::writer::WriterTask,
+    ) {
+        let (stop, receive) = watch::channel(false);
+        let runtime = self.runtime.clone();
+        let (writer, actor) = Writer::start(
+            &self.temp.path().join("actor.db"),
+            runtime.store.clone(),
+            "test-link".into(),
+        )
+        .await
+        .unwrap();
+        let job = tokio::spawn(async move { runtime.maintain(writer, receive).await });
+        (stop, job, actor)
+    }
+}
+
+#[tokio::test]
+async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
+    let f = Fixture::new().await;
+    f.mark("fail-registry");
+    let (stop, maintenance, actor) = f.maintain_job().await;
+    assert!(f.wait_file("registry-seen", Duration::from_secs(5)).await);
+    assert!(f.inspect().await.is_err());
+    fs::remove_file(f.temp.path().join("fail-registry")).unwrap();
+    let started = f.wait_file("active", Duration::from_secs(6)).await;
+    stop.send(true).unwrap();
+    maintenance.await.unwrap();
+    if started {
+        f.inspect().await.unwrap();
+    }
+    f.close().await;
+    actor.join_until(RexAdapter::deadline()).await.unwrap();
+    assert!(started, "a transient first startup failure never retried");
+}
+
+async fn after_owned_child_loss(changed: bool) {
+    let f = Fixture::new().await;
+    let (stop, maintenance, actor) = f.maintain_job().await;
+    assert!(f.wait_file("forward-pid", Duration::from_secs(5)).await);
+    timeout(Duration::from_secs(1), async {
+        while f.runtime.holder.lock().await.is_none() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (context, _) = f
+        .runtime
+        .context(RexAdapter::deadline(), Inspection::Outbound)
+        .await
+        .unwrap();
+    let old = f.pid();
+    let parent = crate::authority::native::snapshot(old).unwrap();
+    assert_eq!(parent.parent, std::process::id());
+    assert_eq!(unsafe { libc::kill(old as libc::pid_t, libc::SIGKILL) }, 0);
+    if changed {
+        f.mark("changed-pair");
+    }
+    f.mark("lost");
+    assert!(f.inspect().await.is_err());
+    let replaced = f.wait_file("replaced", Duration::from_secs(7)).await;
+    if replaced && !changed {
+        let (fresh, _) = f
+            .runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound)
+            .await
+            .unwrap();
+        assert_eq!(fresh.carrier.session, context.carrier.session);
+        assert_eq!(fresh.carrier.dial, context.carrier.dial);
+        assert_eq!(fresh.carrier.listen, context.carrier.listen);
+        assert_ne!(fresh.carrier.owner, context.carrier.owner);
+        assert_ne!(f.pid(), old);
+    }
+    stop.send(true).unwrap();
+    maintenance.await.unwrap();
+    f.close().await;
+    actor.join_until(RexAdapter::deadline()).await.unwrap();
+    assert_eq!(
+        replaced, !changed,
+        "only an exact orphan can acquire a fresh native child"
+    );
+}
+
+#[tokio::test]
+async fn m3_g2_l1_dead_child_takes_over_the_exact_retained_pair() {
+    after_owned_child_loss(false).await;
+}
+
+#[tokio::test]
+async fn m3_g2_l1_a_changed_orphan_is_not_adopted() {
+    after_owned_child_loss(true).await;
+}
+
+#[tokio::test]
+async fn m3_g2_l1_same_child_requires_a_fresh_scope_after_rex_restart() {
+    let f = Fixture::new().await;
+    f.boot().await;
+    let (old, _) = f
+        .runtime
+        .context(RexAdapter::deadline(), Inspection::Status)
+        .await
+        .unwrap();
+    let pid = f.pid();
+    f.mark("restarted-rex");
+    let (fresh, _) = f
+        .runtime
+        .context(RexAdapter::deadline(), Inspection::Status)
+        .await
+        .unwrap();
+    assert_eq!(f.pid(), pid);
+    assert_eq!(old.carrier.dial, fresh.carrier.dial);
+    assert_ne!(old.carrier.owner, fresh.carrier.owner);
+    assert_eq!(fresh.independently_observed_rex.unwrap().1, "peer-new-run");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn m3_g2_l5_local_inventory_and_registry_errors_stay_local() {
+    let holder = Fixture::new().await;
+    holder.boot().await;
+    holder.inspect().await.unwrap();
+    holder.mark("fail-registry");
+    let registry = holder.inspect().await.unwrap_err();
+    fs::remove_file(holder.temp.path().join("fail-registry")).unwrap();
+    holder.close().await;
+    let attached = Fixture::new_role(RexLinkRole::Attached).await;
+    attached.mark("fail-local-forwards");
+    let inventory = attached.inspect().await.unwrap_err();
+    assert_eq!(
+        [registry.code, inventory.code],
+        ["backend_unavailable", "backend_unavailable"]
+    );
+}
+
+#[tokio::test]
+async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
+    let f = Fixture::new().await;
+    f.mark("break-after-create");
+    let error = f
+        .runtime
+        .rex
+        .start_holder(&f.runtime.config, &f.runtime.store, RexAdapter::deadline())
+        .await
+        .err()
+        .expect("launch and cleanup should fail");
+    *f.runtime.holder.lock().await = Some(Err(error.clone()));
+    let close = f.runtime.close(RexAdapter::deadline()).await;
+    assert!(error.message.contains(SESSION), "{}", error.message);
+    assert!(
+        error.message.contains("start") && error.message.contains("cleanup"),
+        "{}",
+        error.message
+    );
+    assert!(
+        close.is_err(),
+        "possibly leaked owned session was hidden at shutdown"
+    );
 }
 
 fn trace_reads() -> tracing::subscriber::DefaultGuard {

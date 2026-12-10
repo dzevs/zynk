@@ -61,6 +61,14 @@ fn unavailable() -> SendError {
     }
 }
 
+fn stale_forwarder() -> SendError {
+    SendError {
+        code: "backend_host_unreachable".into(),
+        message: "the pinned local Rex forwarder is no longer current".into(),
+        context: None,
+    }
+}
+
 fn read_failure(error: FrameError) -> SendError {
     let (code, message) = match error {
         FrameError::ProtocolMismatch => ("protocol_mismatch", "not a zynk v4 peer frame"),
@@ -101,7 +109,19 @@ impl CarrierIdentity {
         }
     }
 
+    pub(crate) fn scope(&self) -> (Snapshot, &CarrierIds) {
+        (self.native, &self.carrier)
+    }
+
+    #[cfg(test)]
     pub async fn dial(&self, deadline: Instant) -> io::Result<CarrierSocket> {
+        self.dial_pinned(deadline).await.map(|(socket, _)| socket)
+    }
+
+    pub(crate) async fn dial_pinned(
+        &self,
+        deadline: Instant,
+    ) -> io::Result<(CarrierSocket, CheckedPath)> {
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
@@ -114,7 +134,7 @@ impl CarrierIdentity {
         }
         let peer = RexStreamPeer::capture(&stream, self.native)?;
         path_pin.verify(&self.outbound, uid())?;
-        Ok(self.bind(stream, peer, &self.outbound))
+        Ok((self.bind(stream, peer, &self.outbound), path_pin))
     }
 
     pub fn accept(
@@ -166,7 +186,10 @@ impl CarrierSocket {
     ) -> Result<(), SendError> {
         let bytes = wire::encode(value, limit)?;
         // Do not poll the socket even once once this exchange has expired.
-        if Instant::now() >= deadline || !self.peer.current() {
+        if !self.peer.current() {
+            return Err(stale_forwarder());
+        }
+        if Instant::now() >= deadline {
             return Err(unavailable());
         }
         begin();
@@ -176,20 +199,22 @@ impl CarrierSocket {
             .map_err(|_| unavailable())
     }
 
-    async fn receive<T: serde::de::DeserializeOwned>(
+    async fn receive<T: wire::PeerFrame>(
         &mut self,
         limit: usize,
         deadline: Instant,
     ) -> Result<T, SendError> {
-        if Instant::now() >= deadline || !self.peer.current() {
-            return Err(unavailable());
-        }
-        let read = timeout_at(deadline, read_frame_async(&mut self.stream, limit))
-            .await
-            .map_err(|_| unavailable())?;
         if !self.peer.current() {
+            return Err(stale_forwarder());
+        }
+        if Instant::now() >= deadline {
             return Err(unavailable());
         }
+        let read = timeout_at(deadline, read_frame_async(&mut self.stream, limit)).await;
+        if !self.peer.current() {
+            return Err(stale_forwarder());
+        }
+        let read = read.map_err(|_| unavailable())?;
         wire::decode(&read.map_err(read_failure)?, limit)
     }
 
@@ -226,6 +251,37 @@ impl CarrierSocket {
     ) -> Result<(), SendError> {
         self.send(value, REPLY_LIMIT, deadline, || {}).await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m3_g2_e4a_stale_forwarder_refuses_before_writing_instead_of_blame_peer_zynk() {
+    use tokio::io::AsyncReadExt;
+    let (_temp, mut dial, mut receive) = fixture_pair(CarrierIds {
+        session: "fixture".into(),
+        dial: "d".into(),
+        listen: "l".into(),
+        owner: "o".into(),
+    })
+    .await;
+    dial.peer.fixture_stale();
+    let deadline = Instant::now() + crate::core::TARGET_SLOT_LIMIT;
+    let error = dial
+        .write_request(
+            &Request::Resolve {
+                selector: "owned".into(),
+            },
+            deadline,
+        )
+        .await
+        .unwrap_err();
+    let read_error = dial.read_response(deadline).await.unwrap_err();
+    drop(dial);
+    assert_eq!(receive.stream.read(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(
+        [error.code, read_error.code],
+        ["backend_host_unreachable", "backend_host_unreachable"]
+    );
 }
 
 #[cfg(test)]
