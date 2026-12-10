@@ -162,12 +162,14 @@ impl CarrierSocket {
         value: &T,
         limit: usize,
         deadline: Instant,
+        begin: impl FnOnce(),
     ) -> Result<(), SendError> {
         let bytes = wire::encode(value, limit)?;
         // Do not poll the socket even once once this exchange has expired.
         if Instant::now() >= deadline || !self.peer.current() {
             return Err(unavailable());
         }
+        begin();
         timeout_at(deadline, write_frame_async(&mut self.stream, &bytes, limit))
             .await
             .map_err(|_| unavailable())?
@@ -196,7 +198,17 @@ impl CarrierSocket {
         value: &Request,
         deadline: Instant,
     ) -> Result<(), SendError> {
-        self.send(value, REQUEST_LIMIT, deadline).await
+        self.send(value, REQUEST_LIMIT, deadline, || {}).await
+    }
+
+    pub(crate) async fn write_dispatch(
+        &mut self,
+        value: &Request,
+        deadline: Instant,
+        effect: &crate::adapters::InputEffect,
+    ) -> Result<(), SendError> {
+        self.send(value, REQUEST_LIMIT, deadline, || effect.mark_written())
+            .await
     }
 
     pub async fn read_response(&mut self, deadline: Instant) -> Result<Response, SendError> {
@@ -212,7 +224,7 @@ impl CarrierSocket {
         value: &Response,
         deadline: Instant,
     ) -> Result<(), SendError> {
-        self.send(value, REPLY_LIMIT, deadline).await
+        self.send(value, REPLY_LIMIT, deadline, || {}).await
     }
 }
 

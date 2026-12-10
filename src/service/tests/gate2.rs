@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 
 struct DelayedPeer(Semaphore);
 impl PeerClient for DelayedPeer {
-    fn deliver(&self, _: PeerMessage) -> PeerFuture<'_> {
-        Box::pin(async {
+    fn deliver(&self, _: PeerMessage, _deadline: Instant, effect: InputEffect) -> PeerFuture<'_> {
+        Box::pin(async move {
+            effect.mark_written();
             self.0.add_permits(1);
             std::future::pending().await
         })

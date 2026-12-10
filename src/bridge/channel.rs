@@ -1,4 +1,5 @@
 //! Scope of an authenticated Rex carrier, separate from forwarded content.
+mod outbound;
 use super::{
     wire::{CarrierIds, CheckedHello, ExpectedHello, Hello, Role, Scope},
     AdmittedPeer, PeerMessage,
@@ -8,6 +9,7 @@ use crate::{
     core::{config::valid_instance, endpoint::ResolvedTarget, message::SendError},
     store::StoreIdentity,
 };
+pub use outbound::{Announcement, OriginExchange, ReceivedEffect, ResolvedExchange};
 
 #[derive(Clone, Debug)]
 pub struct Context {
@@ -78,6 +80,14 @@ impl Context {
             to,
             role: self.role,
             carrier: self.carrier.clone(),
+        }
+    }
+
+    pub(crate) fn announcement(&self, hello: &CheckedHello) -> Announcement {
+        Announcement {
+            local: self.local.clone(),
+            carrier: self.carrier.clone(),
+            peer: hello.peer.clone(),
         }
     }
 

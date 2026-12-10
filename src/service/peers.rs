@@ -1,6 +1,36 @@
 use super::*;
-use crate::bridge::AdmittedPeer;
+use crate::bridge::{
+    channel::ResolvedExchange, AdmittedPeer, PeerClient, PeerFailure, PeerFuture, PeerMessage,
+    PeerQuery, PeerReply,
+};
 use crate::core::{endpoint::ResolvedTarget, message::Party};
+
+pub(super) struct PreparedClient(Mutex<Option<ResolvedExchange>>);
+
+impl PreparedClient {
+    pub(super) fn new(exchange: ResolvedExchange) -> Self {
+        Self(Mutex::new(Some(exchange)))
+    }
+}
+
+impl PeerClient for PreparedClient {
+    fn deliver(&self, copy: PeerMessage, deadline: Instant, effect: InputEffect) -> PeerFuture<'_> {
+        Box::pin(async move {
+            let exchange = self.0.lock().ok().and_then(|mut own| own.take());
+            let exchange = exchange.ok_or(PeerFailure::Unknown)?;
+            let (query, result) = exchange.submit(copy, effect, deadline).await?;
+            Ok(PeerReply {
+                query,
+                outcome: FinalOutcome::peer_receipt(result),
+            })
+        })
+    }
+
+    fn query(&self, _: PeerQuery) -> PeerFuture<'_> {
+        // An already prepared terminal attempt is never a route for retry.
+        Box::pin(async { Err(PeerFailure::Unknown) })
+    }
+}
 
 pub(super) fn outcome(
     reply: Result<crate::bridge::PeerReply, crate::bridge::PeerFailure>,
@@ -168,7 +198,7 @@ impl<A: DeliveryBackend> Engine<A> {
             Admission::New(record) => record,
             Admission::Existing(value) => return Ok(value),
         };
-        self.execute_until(Work::Destination(copy), record, deadline)
+        self.execute_until(Work::Destination(copy), record, deadline, None)
             .await
     }
 }

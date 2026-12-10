@@ -23,11 +23,15 @@ impl FakePeer {
     }
 }
 impl PeerClient for FakePeer {
-    fn deliver(&self, copy: PeerMessage) -> PeerFuture<'_> {
+    fn deliver(&self, copy: PeerMessage, deadline: Instant, effect: InputEffect) -> PeerFuture<'_> {
         Box::pin(async move {
             if let Some(code) = *self.refusal.lock().unwrap() {
                 return Err(PeerFailure::Refused(refusal(code)));
             }
+            if Instant::now() >= deadline {
+                return Err(PeerFailure::Refused(deadline_error()));
+            }
+            effect.mark_written();
             self.delivered.fetch_add(1, Ordering::SeqCst);
             let query = copy.query().unwrap();
             let result = self
@@ -63,6 +67,157 @@ impl PeerClient for FakePeer {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn m3_origin_ledger_is_committed_before_submit_and_records_only_the_peer_proof() {
+    use crate::{
+        adapters::rex::link::fixture_pair,
+        bridge::{
+            channel::{Context, OriginExchange},
+            wire::{CarrierIds, Hello, Receipt, Request, Response, Role, Scope},
+        },
+        store::writer::{OriginAdmission, OriginDraft},
+    };
+    let (_temp, engine, adapter, task) = fixture().await;
+    let send = send(&engine);
+    let id = send.input.request_id.clone();
+    let reconciler = send.source.clone();
+    let source = send.source.endpoint();
+    let mut target = crate::core::endpoint::fixture_key("dest");
+    target.backend_host_id = "remote-host".into();
+    let party = target.party(Some("pi".into()));
+    let local = Scope {
+        host_id: source.backend_host_id.clone(),
+        rex_instance_id: source.backend_instance_id.clone(),
+        zynk_instance_id: "instance".into(),
+    };
+    let remote = Scope {
+        host_id: target.backend_host_id.clone(),
+        rex_instance_id: target.backend_instance_id.clone(),
+        zynk_instance_id: "remote-instance".into(),
+    };
+    let carrier = CarrierIds {
+        session: "session:00000000-0000-0000-0000-000000000001".into(),
+        dial: "block:00000000-0000-0000-0000-000000000001".into(),
+        listen: "block:00000000-0000-0000-0000-000000000002".into(),
+        owner: "client:00000000-0000-0000-0000-000000000001".into(),
+    };
+    let config = Context {
+        local,
+        role: Role::Holder,
+        carrier: carrier.clone(),
+        peer_instance: remote.zynk_instance_id.clone(),
+        independently_observed_rex: Some((remote.host_id.clone(), remote.rex_instance_id.clone())),
+    };
+    let selector = target.address();
+    let OriginAdmission::New(prepared) = engine
+        .writer
+        .prepare_origin(OriginDraft {
+            source: send.source,
+            selector: selector.clone(),
+            input: send.input,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("new origin request did not get a reservation")
+    };
+    let (_socket_dir, dial, mut peer) = fixture_pair(carrier).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let (outcome, ()) = tokio::join!(
+        async {
+            let resolved = OriginExchange::open(dial, config, None, deadline)
+                .await
+                .unwrap()
+                .resolve(selector, deadline)
+                .await
+                .unwrap();
+            engine.submit_prepared_exchange(prepared, resolved).await
+        },
+        async {
+            let Request::Hello(hello) = peer.read_request(deadline).await.unwrap() else {
+                panic!()
+            };
+            assert!(engine
+                .writer
+                .recorded_request(id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .message_id
+                .is_none());
+            peer.write_response(
+                &Response::Hello(Hello {
+                    from: hello.to.clone(),
+                    to: hello.from.clone(),
+                    role: Role::Attached,
+                    carrier: hello.carrier,
+                }),
+                deadline,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                peer.read_request(deadline).await.unwrap(),
+                Request::Resolve { .. }
+            ));
+            peer.write_response(
+                &Response::Resolved {
+                    key: target,
+                    party: Box::new(party),
+                },
+                deadline,
+            )
+            .await
+            .unwrap();
+            let Request::Submit {
+                fingerprint, copy, ..
+            } = peer.read_request(deadline).await.unwrap()
+            else {
+                panic!("expected one prepared Submit")
+            };
+            let key =
+                crate::bridge::wire::check_submit(&copy, &fingerprint, &hello.from, &hello.to)
+                    .unwrap();
+            let committed = engine
+                .writer
+                .recorded_request(id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                committed.message_id.as_deref(),
+                Some(copy.message_id.as_str())
+            );
+            let reconciliation = engine
+                .writer
+                .reconciliation(reconciler, id.clone())
+                .await
+                .unwrap();
+            assert_eq!(reconciliation.query.as_ref(), Some(&key));
+            assert!(adapter.writes.lock().unwrap().is_empty());
+            let result = serde_json::json!({
+                "result":"ok", "command":copy.command.as_str(), "message_id":copy.message_id,
+                "request_id":copy.request_id,"body_hash":copy.body_hash,"from":copy.from,"to":copy.to,
+                "delivery_status":"submitted","target_resolution":"resolved",
+                "proof":{"proof_source":"rex.block.event+send-key"},
+                "submitted_at":"2026-12-11T00:00:00Z","next":"the destination accepted"
+            });
+            peer.write_response(&Response::Outcome(Receipt { key, result }), deadline)
+                .await
+                .unwrap();
+        }
+    );
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome["delivery_status"], "submitted");
+    assert_eq!(outcome["proof"]["proof_source"], "rex.block.event+send-key");
+    assert_eq!(outcome["proof"]["destination_attested"], true);
+    assert!(adapter.writes.lock().unwrap().is_empty());
+    let record = engine.writer.recorded_request(id).await.unwrap().unwrap();
+    assert_eq!(record.value, outcome);
+    drop(engine);
+    task.join().await.unwrap();
 }
 
 #[tokio::test]

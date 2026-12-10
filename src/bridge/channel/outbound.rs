@@ -1,0 +1,260 @@
+use super::{mismatch, Context, Scope};
+use crate::{
+    adapters::{rex::link::CarrierSocket, InputEffect, ProgramStatus},
+    bridge::{
+        wire::{self, CarrierIds, PeerEffect, Phase, Request, Response},
+        PeerDestination, PeerFailure, PeerMessage, PeerQuery,
+    },
+    core::{message::SendError, TARGET_SLOT_LIMIT},
+};
+use tokio::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct Announcement {
+    pub(super) local: Scope,
+    pub(super) carrier: CarrierIds,
+    pub(super) peer: Scope,
+}
+
+impl Announcement {
+    pub fn scope(&self) -> &Scope {
+        &self.peer
+    }
+}
+
+pub struct OriginExchange {
+    socket: CarrierSocket,
+    context: Context,
+    peer: Scope,
+}
+
+pub struct ResolvedExchange {
+    link: OriginExchange,
+    destination: PeerDestination,
+}
+
+pub struct ReceivedEffect {
+    pub(crate) disposition: PeerEffect,
+    pub(crate) status_override: Option<ProgramStatus>,
+    pub(crate) status_unavailable: bool,
+    pub(crate) enter_withheld: bool,
+}
+
+impl OriginExchange {
+    pub async fn open(
+        mut socket: CarrierSocket,
+        context: Context,
+        announcement: Option<&Announcement>,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
+        let peer = if let Some((host, instance)) = &context.independently_observed_rex {
+            Scope {
+                host_id: host.clone(),
+                rex_instance_id: instance.clone(),
+                zynk_instance_id: context.peer_instance.clone(),
+            }
+        } else {
+            announcement
+                .filter(|seen| {
+                    seen.local == context.local
+                        && seen.carrier == context.carrier
+                        && seen.peer.zynk_instance_id == context.peer_instance
+                })
+                .map(|seen| seen.peer.clone())
+                .ok_or_else(|| SendError {
+                    code: "backend_host_unreachable".into(),
+                    message: "the attached Rex carrier has no current origin announcement".into(),
+                    context: None,
+                })?
+        };
+        if socket.carrier() != &context.carrier {
+            return Err(mismatch());
+        }
+        socket
+            .write_request(&Request::Hello(context.hello_to(peer.clone())), deadline)
+            .await?;
+        match socket.read_response(deadline).await? {
+            Response::Hello(hello) => {
+                if context.observe_hello(&socket, hello)?.peer != peer {
+                    return Err(mismatch());
+                }
+            }
+            Response::Refused(error) => return Err(pre_dispatch_refusal(error)),
+            _ => return Err(mismatch()),
+        }
+        Ok(Self {
+            socket,
+            context,
+            peer,
+        })
+    }
+
+    pub async fn resolve(
+        mut self,
+        selector: String,
+        deadline: Instant,
+    ) -> Result<ResolvedExchange, SendError> {
+        let request = Request::Resolve { selector };
+        Phase::Ready.advance(&request)?;
+        self.socket.write_request(&request, deadline).await?;
+        let destination = match self.socket.read_response(deadline).await? {
+            Response::Resolved { key, party }
+                if key.backend == "rex"
+                    && key.backend_host_id == self.peer.host_id
+                    && key.backend_instance_id == self.peer.rex_instance_id =>
+            {
+                PeerDestination::checked(key, *party)
+                    .and_then(|target| target.with_peer_store(self.peer.zynk_instance_id.clone()))
+                    .map_err(invalid)?
+            }
+            Response::Refused(error) => return Err(pre_dispatch_refusal(error)),
+            _ => return Err(mismatch()),
+        };
+        Ok(ResolvedExchange {
+            link: self,
+            destination,
+        })
+    }
+
+    pub async fn query(
+        mut self,
+        key: PeerQuery,
+        deadline: Instant,
+    ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+        wire::check_query(&key, &self.context.local, &self.peer).map_err(PeerFailure::Refused)?;
+        self.socket
+            .write_request(&Request::Query { key: key.clone() }, deadline)
+            .await
+            .map_err(|_| PeerFailure::Unknown)?;
+        match self.socket.read_response(deadline).await {
+            Ok(Response::Outcome(receipt)) => checked_outcome(key, receipt),
+            _ => Err(PeerFailure::Unknown),
+        }
+    }
+}
+
+impl ResolvedExchange {
+    pub async fn submit(
+        mut self,
+        copy: PeerMessage,
+        effect: InputEffect,
+        deadline: Instant,
+    ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(TARGET_SLOT_LIMIT);
+        let remaining_ms = u32::try_from(remaining.as_millis()).unwrap_or(0);
+        if remaining_ms == 0 {
+            return Err(PeerFailure::Refused(SendError {
+                code: "deadline_exceeded".into(),
+                message: "origin slot expired before Submit; no peer input was attempted".into(),
+                context: None,
+            }));
+        }
+        let party_matches = matches!(
+            (serde_json::to_value(&copy.to), serde_json::to_value(self.destination.party())),
+            (Ok(copy), Ok(expected)) if copy == expected
+        );
+        if &copy.target != self.destination.key() || !party_matches {
+            return Err(PeerFailure::Refused(invalid(
+                "copy target does not match this Resolve",
+            )));
+        }
+        wire::check_copy_scope(&copy, &self.link.context.local, &self.link.peer)
+            .map_err(PeerFailure::Refused)?;
+        let key = copy
+            .query()
+            .map_err(|_| PeerFailure::Refused(invalid("cannot encode the declared peer copy")))?;
+        let request = Request::Submit {
+            remaining_ms,
+            fingerprint: key.fingerprint.clone(),
+            copy: Box::new(copy),
+        };
+        if let Err(error) = self
+            .link
+            .socket
+            .write_dispatch(&request, deadline, &effect)
+            .await
+        {
+            return Err(if effect.has_written() {
+                PeerFailure::Unknown
+            } else {
+                PeerFailure::Refused(error)
+            });
+        }
+        match self.link.socket.read_response(deadline).await {
+            Ok(Response::Outcome(receipt)) => checked_outcome(key, receipt),
+            Ok(Response::Refused(error)) if known_refusal(&error) => {
+                Err(PeerFailure::Refused(error))
+            }
+            _ => Err(PeerFailure::Unknown),
+        }
+    }
+
+    pub fn destination(&self) -> &PeerDestination {
+        &self.destination
+    }
+}
+
+fn checked_outcome(
+    key: PeerQuery,
+    receipt: wire::Receipt,
+) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+    let status_override = receipt
+        .result
+        .get("status_override")
+        .map(|status| serde_json::from_value(status.clone()))
+        .transpose()
+        .map_err(|_| PeerFailure::Unknown)?;
+    let status_unavailable = receipt.result["context"]["status_unavailable"] == true;
+    let enter_withheld = receipt.result["error"]["context"]["enter_withheld"] == true;
+    let disposition = wire::check_receipt(&key, receipt).map_err(|_| PeerFailure::Unknown)?;
+    Ok((
+        key,
+        ReceivedEffect {
+            disposition,
+            status_override,
+            status_unavailable,
+            enter_withheld,
+        },
+    ))
+}
+
+fn invalid(message: &str) -> SendError {
+    SendError {
+        code: "peer_record_invalid".into(),
+        message: message.into(),
+        context: None,
+    }
+}
+
+fn usable_error(error: &SendError) -> bool {
+    !error.code.is_empty()
+        && error.code.len() <= 64
+        && error
+            .code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !error.message.is_empty()
+        && error.message.len() <= 16 * 1024
+        && error.code != "delivery_unknown"
+}
+
+fn known_refusal(error: &SendError) -> bool {
+    usable_error(error)
+        && error
+            .context
+            .as_ref()
+            .is_some_and(|ctx| ctx["effect"] == "not_submitted")
+}
+
+fn pre_dispatch_refusal(error: SendError) -> SendError {
+    if usable_error(&error) {
+        error
+    } else {
+        mismatch()
+    }
+}
+
+#[cfg(test)]
+mod tests;

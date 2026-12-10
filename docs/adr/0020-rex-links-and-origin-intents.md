@@ -101,6 +101,14 @@ obsolete Rex instance of a recorded send. They only read the result.
 Destination audit keeps the local forwarder, the Rex carrier and the
 origin announcement separate; none is a local sender proof.
 
+The origin cannot submit without its committed reservation and copy.
+Resolve and Submit consume the same authenticated, non-reconnecting
+exchange. The effect flag is set only at the bounded Submit write,
+after encoding, deadline and custody checks. A missing, malformed or
+uncorrelated outcome after that is unknown, never a retransmission.
+An exact receipt is recorded as destination-attested; it does not
+mint a local InputProof. Query consumes a separate read-only exchange.
+
 ## Addressing and Errors
 
 Canonical address first. `LABEL::SELECTOR` uses the exact registered

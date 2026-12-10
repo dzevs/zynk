@@ -184,13 +184,38 @@ impl<A: DeliveryBackend> Engine<A> {
             .await
     }
 
+    pub async fn submit_prepared_exchange(
+        &self,
+        prepared: crate::store::writer::PreparedOrigin,
+        exchange: crate::bridge::channel::ResolvedExchange,
+    ) -> Result<serde_json::Value, DbError> {
+        let source = Arc::new(prepared.source().clone());
+        let record = self
+            .writer
+            .seal_origin(prepared, exchange.destination().clone())
+            .await?;
+        let copy = record.peer.clone().ok_or_else(internal)?;
+        self.execute_until(
+            peers::Work::Origin(source, copy),
+            record,
+            Instant::now() + TARGET_SLOT_LIMIT,
+            Some(Arc::new(peers::PreparedClient::new(exchange))),
+        )
+        .await
+    }
+
     async fn execute(
         &self,
         work: peers::Work,
         record: AttemptRecord,
     ) -> Result<serde_json::Value, DbError> {
-        self.execute_until(work, record, Instant::now() + TARGET_SLOT_LIMIT)
-            .await
+        self.execute_until(
+            work,
+            record,
+            Instant::now() + TARGET_SLOT_LIMIT,
+            self.peer.clone(),
+        )
+        .await
     }
 
     async fn execute_until(
@@ -198,6 +223,7 @@ impl<A: DeliveryBackend> Engine<A> {
         work: peers::Work,
         mut record: AttemptRecord,
         deadline: Instant,
+        peer: Option<Arc<dyn crate::bridge::PeerClient>>,
     ) -> Result<serde_json::Value, DbError> {
         let send = Arc::new(work);
         let observed = Arc::new(Mutex::new(Observation::default()));
@@ -255,7 +281,6 @@ impl<A: DeliveryBackend> Engine<A> {
         let (reply, receive) = oneshot::channel();
         let recovery = record.recovery.clone();
         let worker_observation = observed.clone();
-        let peer = self.peer.clone();
         let writer = self.writer.clone();
         let stopped = {
             let mut supervisor = self.supervisor.lock().map_err(|_| internal())?;
@@ -371,10 +396,12 @@ async fn deliver<A: DeliveryBackend>(
             }
         };
         let copy = (**copy).clone();
-        if !start_effect(observed, deadline) {
-            return expired();
-        }
-        return peers::outcome(peer.deliver(copy).await, &query);
+        let effect = observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effect
+            .clone();
+        return peers::outcome(peer.deliver(copy, deadline, effect).await, &query);
     }
     let Some(target) = send.local_target() else {
         return unavailable_before_input();
@@ -516,14 +543,6 @@ fn interrupted(observed: &Mutex<Observation>, before_input: FinalOutcome) -> Fin
 }
 fn audit(observed: &Mutex<Observation>) -> AttemptAudit {
     observed.lock().unwrap_or_else(|e| e.into_inner()).audit()
-}
-fn start_effect(observed: &Mutex<Observation>, deadline: Instant) -> bool {
-    let observed = observed.lock().unwrap_or_else(|e| e.into_inner());
-    if Instant::now() >= deadline {
-        return false;
-    }
-    observed.effect.mark_written();
-    true
 }
 async fn catch_action<T>(action: impl Future<Output = T>) -> std::thread::Result<T> {
     tokio::pin!(action);

@@ -113,7 +113,12 @@ pub type PeerFuture<'a> = std::pin::Pin<
 
 /// Engine boundary only. No transport implementation or release producer in M1.
 pub trait PeerClient: Send + Sync + 'static {
-    fn deliver(&self, copy: PeerMessage) -> PeerFuture<'_>;
+    fn deliver(
+        &self,
+        copy: PeerMessage,
+        deadline: tokio::time::Instant,
+        effect: crate::adapters::InputEffect,
+    ) -> PeerFuture<'_>;
     fn query(&self, key: PeerQuery) -> PeerFuture<'_>;
 }
 

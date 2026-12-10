@@ -2,7 +2,7 @@ use super::Engine;
 use crate::{
     adapters::{rex::link::CarrierSocket, LocalBackend},
     bridge::{
-        channel::{mismatch, Context},
+        channel::{mismatch, Announcement, Context},
         wire::{self, CheckedHello, Phase, Receipt, Request, Response},
     },
     core::{endpoint::ResolvedTarget, message::SendError},
@@ -24,18 +24,26 @@ impl<A: LocalBackend> Engine<A> {
         mut socket: CarrierSocket,
         context: Context,
         deadline: Instant,
-    ) -> Result<(), SendError> {
+    ) -> Result<Announcement, SendError> {
         if socket.carrier() != &context.carrier {
             return Err(mismatch());
         }
         match self.serve_checked(&mut socket, &context, deadline).await {
-            Ok(()) => Ok(()),
+            Ok(announcement) => Ok(announcement),
             Err(error) => {
                 // No check or write can grant authority to a declined socket.
                 // After possible dispatch retain unknown, not a refusal.
                 if error.code != "delivery_unknown" && error.code != "peer_zynk_unavailable" {
+                    let mut refusal = error.clone();
+                    let mut context = refusal
+                        .context
+                        .take()
+                        .and_then(|value| value.as_object().cloned())
+                        .unwrap_or_default();
+                    context.insert("effect".into(), "not_submitted".into());
+                    refusal.context = Some(serde_json::Value::Object(context));
                     let _ = socket
-                        .write_response(&Response::Refused(error.clone()), deadline)
+                        .write_response(&Response::Refused(refusal), deadline)
                         .await;
                 }
                 Err(error)
@@ -48,13 +56,14 @@ impl<A: LocalBackend> Engine<A> {
         socket: &mut CarrierSocket,
         context: &Context,
         deadline: Instant,
-    ) -> Result<(), SendError> {
+    ) -> Result<Announcement, SendError> {
         let request = socket.read_request(deadline).await?;
         let phase = Phase::First.advance(&request)?;
         let Request::Hello(hello) = request else {
             return Err(mismatch());
         };
         let origin = context.observe_hello(socket, hello)?;
+        let announcement = context.announcement(&origin);
         let initial = Instant::now();
         socket
             .write_response(
@@ -64,7 +73,7 @@ impl<A: LocalBackend> Engine<A> {
             .await?;
         let request = match socket.read_request(deadline).await {
             // A peer can probe readiness with only Hello, never a record.
-            Err(error) if error.code == "peer_zynk_unavailable" => return Ok(()),
+            Err(error) if error.code == "peer_zynk_unavailable" => return Ok(announcement),
             other => other?,
         };
         let phase = phase.advance(&request)?;
@@ -99,7 +108,8 @@ impl<A: LocalBackend> Engine<A> {
             },
             deadline,
         )
-        .await
+        .await?;
+        Ok(announcement)
     }
 
     async fn resolve_peer_target(

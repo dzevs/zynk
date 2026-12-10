@@ -76,6 +76,7 @@ enum Source {
 #[derive(Clone, Debug)]
 enum Disposition {
     Submitted(InputProof, String),
+    PeerSubmitted(String),
     Failed(SendError),
     Unknown { enter_withheld: bool },
 }
@@ -98,6 +99,20 @@ impl FinalOutcome {
 
     pub fn submitted(proof: InputProof, submitted_at: String) -> Self {
         Self::new(Disposition::Submitted(proof, submitted_at), Source::Adapter)
+    }
+    pub(crate) fn peer_receipt(receipt: crate::bridge::channel::ReceivedEffect) -> Self {
+        use crate::bridge::wire::PeerEffect;
+        let disposition = match receipt.disposition {
+            PeerEffect::Submitted { at } => Disposition::PeerSubmitted(at),
+            PeerEffect::Refused(error) => Disposition::Failed(error),
+            PeerEffect::Unknown => Disposition::Unknown {
+                enter_withheld: receipt.enter_withheld,
+            },
+        };
+        Self::new(disposition, Source::Adapter).with_audit(AttemptAudit {
+            status_unavailable: receipt.status_unavailable,
+            status_override: receipt.status_override,
+        })
     }
     pub fn refused(error: SendError) -> Self {
         Self::new(Disposition::Failed(error), Source::Adapter)
@@ -143,7 +158,7 @@ impl FinalOutcome {
     }
     pub(super) fn state(&self) -> &'static str {
         match self.disposition {
-            Disposition::Submitted(..) => "submitted",
+            Disposition::Submitted(..) | Disposition::PeerSubmitted(_) => "submitted",
             Disposition::Failed(_) => "failed",
             Disposition::Unknown { .. } => "unknown",
         }
@@ -152,6 +167,9 @@ impl FinalOutcome {
         match (&self.disposition, self.source) {
             (Disposition::Submitted(proof, _), _) => {
                 (DeliveryEventType::Submitted, proof.operation())
+            }
+            (Disposition::PeerSubmitted(_), _) => {
+                (DeliveryEventType::Submitted, InputProof::REX_SUBMISSION)
             }
             (Disposition::Failed(_), Source::Adapter) => {
                 (DeliveryEventType::Failed, "adapter.refused")
@@ -170,7 +188,7 @@ impl FinalOutcome {
     }
     pub(crate) fn error_code(&self) -> Option<&str> {
         match &self.disposition {
-            Disposition::Submitted(..) => None,
+            Disposition::Submitted(..) | Disposition::PeerSubmitted(_) => None,
             Disposition::Failed(error) => Some(&error.code),
             Disposition::Unknown { .. } => Some("delivery_unknown"),
         }
@@ -184,6 +202,16 @@ impl FinalOutcome {
         match &self.disposition {
             Disposition::Submitted(proof, submitted_at) => {
                 render_submitted(object, proof.operation(), submitted_at);
+            }
+            Disposition::PeerSubmitted(submitted_at) => {
+                render_submitted(object, InputProof::REX_SUBMISSION, submitted_at);
+                object.insert(
+                    "proof".into(),
+                    json!({
+                        "proof_source":InputProof::REX_SUBMISSION,
+                        "destination_attested":true
+                    }),
+                );
             }
             Disposition::Failed(error) => {
                 let mut context = error
