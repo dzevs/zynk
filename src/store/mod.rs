@@ -83,6 +83,56 @@ mod tests {
         connection.close().await.unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m3_n1_writable_store_openers_configure_checkpoint_fullfsync() {
+        let temp = private_temp();
+        let path = temp.path().join("checkpoint.db");
+        let expected = identity();
+        let mut fresh = Store::open(&path, &expected).await.unwrap();
+        let initial: i64 = sqlx::query_scalar("PRAGMA checkpoint_fullfsync")
+            .fetch_one(&mut fresh.connection)
+            .await
+            .unwrap();
+        fresh.close().await.unwrap();
+        let wal = path.with_extension("db-wal");
+        let snapshot = || (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+        let before_reader = snapshot();
+        let mut reader = db::open_query_readonly_at(&path).await.unwrap();
+        {
+            let mut handle = reader.lock_handle().await.unwrap();
+            // SAFETY: the guard owns the live connection while SQLite checks main.
+            let readonly = unsafe {
+                libsqlite3_sys::sqlite3_db_readonly(
+                    handle.as_raw_handle().as_ptr(),
+                    c"main".as_ptr(),
+                )
+            };
+            assert_eq!(readonly, 1);
+        }
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_store_identity")
+            .fetch_one(&mut reader)
+            .await
+            .unwrap();
+        reader.close().await.unwrap();
+        assert!(
+            snapshot() == before_reader,
+            "read-only open and close changed DB or WAL bytes"
+        );
+
+        let (mut reopened, actual) =
+            db::open_bound_at_without_recovery(&path, &expected.zynk_instance_id)
+                .await
+                .unwrap();
+        let bound: i64 = sqlx::query_scalar("PRAGMA checkpoint_fullfsync")
+            .fetch_one(&mut reopened)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        reopened.close().await.unwrap();
+        assert_eq!([initial, bound], [1, 1], "native writable openers");
+    }
+
     #[tokio::test]
     async fn lazy_registered_vec_index_survives_reopen_with_embedding_off() {
         embed::vec::register_sqlite_vec();

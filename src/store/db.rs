@@ -413,6 +413,21 @@ async fn connect_pinned(
     let identity = file_identity(path);
     let configured = async {
         set_checkpoint_on_close(&mut conn, false).await?;
+        #[cfg(target_os = "macos")]
+        {
+            // A later checkpoint must not recycle a full-synced origin seal
+            // before the copied pages are durable in the main database.
+            conn.execute("PRAGMA checkpoint_fullfsync = ON").await?;
+            let enabled: i64 = sqlx::query_scalar("PRAGMA checkpoint_fullfsync")
+                .fetch_one(&mut conn)
+                .await?;
+            if enabled != 1 {
+                return Err(DbError::new(
+                    "db_config_failed",
+                    "Darwin writer did not retain checkpoint_fullfsync",
+                ));
+            }
+        }
         set_persist_wal(&mut conn).await
     }
     .await;

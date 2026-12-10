@@ -10,7 +10,8 @@ msg_602c606d730c1227 (owned smoke disposition),
 msg_55c89bd961c7ab98 (link readback budget), and
 msg_47ec370031bcdf15 (M3 Gate-2 batch),
 msg_930d527f42751144 (loaded preflight and readback), and
-msg_de9bd9b6aa1654d7 (Gate-2 addendum).
+msg_de9bd9b6aa1654d7 (Gate-2 addendum), and
+msg_e44f9dc8a83a234e (Darwin checkpoint and recovery follow-up).
 
 ## Before Contact
 
@@ -33,12 +34,17 @@ the original result or the pending, unknown-effect observation. Publication
 deletes the phase and inserts the original-ID origin attempt and immutable
 message in the same transaction, before any Submit. On Linux the writer
 seals with `synchronous=FULL` to sync its WAL commit. On macOS it also
-sets `fullfsync=ON`, asking SQLite's Darwin VFS to flush the device
-cache. This barrier prevents recovery of a pre-contact intent after
-Submit, assuming the storage honors the sync. It restores NORMAL and,
-on macOS, `fullfsync=OFF` before handing off the sealed attempt. This is
-not a power-loss guarantee for ordinary acknowledgements or the final
-result. A failed write cannot
+sets `fullfsync=ON`, asking SQLite's Darwin VFS to flush the device cache.
+Every writable Darwin store connection also enables and reads back
+`checkpoint_fullfsync=ON` at its pinned open, before recovery,
+migration or writes. Thus subsequent WAL checkpoints request a full
+sync on both the WAL and the main database before WAL recycling, even
+after the seal restores NORMAL and `fullfsync=OFF`. Explicit history and
+inspection use read-only handles; the writable opener still disables
+checkpoint-on-close. These barriers preserve the seal across power loss
+when the filesystem and storage honor the requests; they are not a
+power-loss guarantee for ordinary acknowledgements or the final result.
+A failed write cannot
 leave a message, a dedup alias or a copy to send. The origin target is a
 checked descriptor, never a local ResolvedTarget. If abandoned, the reserved
 completion path records definite no input without dispatch. On restart the
@@ -90,7 +96,10 @@ A reconnect by the same child after Rex restarts also requires fresh facts.
 If a child dies before its first proved readback or Hello, or a replacement
 dies before its own Hello, do not adopt it again. Retire only the exact
 owned session with the cleanup checks below. Report any retained
-session, custody conflict or preserved path. Unconfirmed shutdown of a
+session, custody conflict or preserved path. When the child is reaped
+and the session confirmed removed, a preserved endpoint is reported
+separately; cold creation can retry only after a fresh check finds
+the private endpoint absent. Unconfirmed shutdown of a
 startup or takeover child preserves the session and is reported both in
 status and at shutdown. Do not infer a leaked creation from a deadline,
 capacity refusal or any other failure before the create subprocess

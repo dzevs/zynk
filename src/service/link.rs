@@ -7,6 +7,7 @@ use crate::{
         RexAdapter,
     },
     adapters::InputEffect,
+    authority::unix_path::require_absent_leaf,
     bridge::{
         addressing::{select_channel, Candidate, Qualifier},
         channel::{Announcement, Context, OriginExchange, ResolvedExchange},
@@ -262,7 +263,8 @@ impl Runtime {
                         return true;
                     }
                 }
-                Holder::Preserved(_) | Holder::Refreshing(_) => return false,
+                Holder::Refreshing(_) => return false,
+                Holder::Preserved(error) if !removed_with_preserved_path(error) => return false,
                 _ => {}
             }
             let session = match &*guard {
@@ -274,6 +276,14 @@ impl Runtime {
         let started = Instant::now();
         let next = match previous {
             Holder::Held(held, _) => self.refresh_owned(held, stop).await,
+            Holder::Preserved(error)
+                if require_absent_leaf(&PairPaths::from(&self.config).dial_listen, unsafe {
+                    libc::geteuid()
+                })
+                .is_err() =>
+            {
+                Holder::Preserved(error)
+            }
             _ => {
                 let result = self
                     .rex
@@ -594,6 +604,14 @@ fn possible_session(error: &SendError) -> bool {
         .context
         .as_ref()
         .is_some_and(|context| context["possible_owned_session"].is_string())
+}
+
+fn removed_with_preserved_path(error: &SendError) -> bool {
+    error.context.as_ref().is_some_and(|context| {
+        context["child_stopped"] == true
+            && context["session_removed"] == true
+            && context["path_preserved"] == true
+    })
 }
 
 impl PeerClient for Runtime {

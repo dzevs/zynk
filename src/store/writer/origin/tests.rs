@@ -244,6 +244,46 @@ async fn m3_a1_native_origin_seal_enables_fullfsync() {
     task.join().await.unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn m3_n1_n6_seal_restores_fullfsync_without_lowering_checkpoint_sync() {
+    let temp = TestTempDir::new();
+    let (writer, task) = Writer::start(
+        &temp.path().join("origin.db"),
+        scope("host"),
+        "scope".into(),
+    )
+    .await
+    .unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER require_checkpoint_sync BEFORE INSERT ON v4_attempts WHEN NEW.role='origin' AND NEW.state='in_flight' AND (SELECT checkpoint_fullfsync FROM pragma_checkpoint_fullfsync)<>1 BEGIN SELECT RAISE(ABORT,'seal did not retain checkpoint_fullfsync'); END").await.unwrap();
+    writer.fixture_sql("CREATE TEMP TABLE after_seal (fullfsync INTEGER CHECK(fullfsync=0), checkpoint INTEGER CHECK(checkpoint=1))").await.unwrap();
+    let check_restoration = "INSERT INTO after_seal SELECT fullfsync,checkpoint_fullfsync FROM pragma_fullfsync CROSS JOIN pragma_checkpoint_fullfsync";
+    let record = writer
+        .seal_origin(prepare(&writer, draft(&writer)).await, target())
+        .await
+        .unwrap();
+    writer.fixture_sql(check_restoration).await.unwrap();
+    let status = writer.status().await.unwrap();
+    assert!(status["durability"]
+        .as_str()
+        .unwrap()
+        .contains("checkpoint_fullfsync=ON"));
+
+    writer.fixture_sql("CREATE TEMP TRIGGER reject_full_seal BEFORE INSERT ON v4_attempts WHEN NEW.role='origin' AND NEW.state='in_flight' AND (SELECT fullfsync FROM pragma_fullfsync)=1 AND (SELECT checkpoint_fullfsync FROM pragma_checkpoint_fullfsync)=1 BEGIN SELECT RAISE(ABORT,'full seal fixture'); END").await.unwrap();
+    let error = writer
+        .seal_origin(prepare(&writer, draft(&writer)).await, target())
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("full seal fixture"),
+        "{}",
+        error.message
+    );
+    writer.fixture_sql(check_restoration).await.unwrap();
+    drop((record, writer));
+    task.join().await.unwrap();
+}
+
 #[test]
 fn m3_a3_oversize_outcome_retains_bounded_peer_code() {
     let mut value = json!({});

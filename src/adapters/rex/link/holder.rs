@@ -587,8 +587,9 @@ impl HeldForward {
             reasons.push("local outbound endpoint not confirmed absent; path preserved".into());
         }
         let mut error = uncertain("owned Rex session cleanup was not fully confirmed");
+        let removal = if session_removed { " removed" } else { "" };
         error.message = format!(
-            "owned Rex session {}, path {}: {}",
+            "owned Rex session {}{removal}, path {}: {}",
             self.session,
             self.paths.dial_listen.display(),
             reasons.join("; ")

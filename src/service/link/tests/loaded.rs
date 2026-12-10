@@ -218,6 +218,72 @@ async fn m3_d2_loaded_holder_readback_has_half_budget_and_brackets_the_middle() 
         .unwrap();
     assert!(local_last.started + local_last.cost >= status[0].started);
     assert!(local_last.started <= status[1].started + status[1].cost);
+    assert_local_bracket(&log, Role::Holder);
+}
+
+fn assert_local_bracket(log: &[Read], role: Role) {
+    let statuses: Vec<_> = log
+        .iter()
+        .filter(|row| !row.linked && row.op == "server.status")
+        .collect();
+    let (auth_close, final_close) = match (role, statuses.as_slice()) {
+        (Role::Holder, [first, auth_close, final_close]) => {
+            assert_local_auth(log, first, auth_close);
+            (auth_close, final_close)
+        }
+        (Role::Attached, [first, auth_close, pair_open, pair_close, final_close]) => {
+            assert_local_auth(log, first, auth_close);
+            assert!(auth_close.started + auth_close.cost <= pair_open.started);
+            let first_pair_read = log.iter().find(|row| row.op == "forward ls").unwrap();
+            assert!(pair_open.started + pair_open.cost <= first_pair_read.started);
+            for middle in log.iter().filter(|row| {
+                matches!(
+                    row.op.as_str(),
+                    "session.list_blocks" | "client.list" | "com.superlogical.tunnel.info"
+                )
+            }) {
+                assert!(pair_open.started + pair_open.cost <= middle.started);
+                assert!(middle.started + middle.cost <= pair_close.started);
+            }
+            (auth_close, final_close)
+        }
+        _ => panic!("unexpected local Status read count for {role:?}"),
+    };
+    assert!(auth_close.started + auth_close.cost <= final_close.started);
+    for middle in log.iter().filter(|row| {
+        matches!(
+            row.op.as_str(),
+            "session.list_blocks" | "client.list" | "com.superlogical.tunnel.info"
+        )
+    }) {
+        assert!(
+            middle.started + middle.cost <= final_close.started,
+            "final local Status must enclose {}",
+            middle.op
+        );
+    }
+}
+
+fn assert_local_auth(log: &[Read], first: &Read, close: &Read) {
+    for operation in ["server.whoami", "server.version"] {
+        let row = log
+            .iter()
+            .find(|row| !row.linked && row.op == operation)
+            .unwrap();
+        assert!(first.started + first.cost <= row.started);
+        assert!(row.started + row.cost <= close.started);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_n2_attached_checks_local_auth_and_encloses_the_carrier_pair() {
+    let topology = Topology::new();
+    let (rex, log) = topology.adapter(Role::Attached, (LOCAL, LINKED));
+    topology
+        .inspect(&rex, Role::Attached, RexAdapter::deadline())
+        .await
+        .unwrap();
+    assert_local_bracket(&log.lock().unwrap(), Role::Attached);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

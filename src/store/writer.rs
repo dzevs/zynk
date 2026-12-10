@@ -1149,7 +1149,7 @@ fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> DbError {
 
 async fn store_status(conn: &mut SqliteConnection) -> Result<serde_json::Value, DbError> {
     const ORIGIN_SEAL: &str = if cfg!(target_os = "macos") {
-        "the origin seal commits with synchronous=FULL and fullfsync=ON before peer Submit"
+        "the origin seal commits with synchronous=FULL and fullfsync=ON before peer Submit; writable connections retain checkpoint_fullfsync=ON after fullfsync is restored to OFF"
     } else {
         "the origin seal commits with synchronous=FULL before peer Submit"
     };

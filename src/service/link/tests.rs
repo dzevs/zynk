@@ -128,7 +128,11 @@ case "$scope $*" in
     if orphan; then
       if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
     elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
-  'linked api call session.create -') /bin/cat >/dev/null; : > "$root/created"; printf '%s\n' '{created}'
+  'linked api call session.create -') /bin/cat >/dev/null; : > "$root/created"
+    if [ -f "$root/hold-create-receipt" ]; then
+      while [ ! -f "$root/release-create" ]; do /bin/sleep 0.01; done
+    fi
+    printf '%s\n' '{created}'
     if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
   'linked api call session.list_blocks -')
     /bin/cat >/dev/null

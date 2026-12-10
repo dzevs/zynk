@@ -137,6 +137,72 @@ async fn m3_a5_c_stop_between_startup_readback_and_launch_prevents_creation() {
 }
 
 #[tokio::test]
+async fn m3_n6_stop_after_create_cleans_exact_session_without_spawning() {
+    let f = Fixture::new().await;
+    f.mark("hold-create-receipt");
+    f.mark("empty-owned");
+    let (stop, receive) = watch::channel(false);
+    let rt = f.runtime.clone();
+    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await });
+    assert!(f.wait_file("created", Duration::from_secs(4)).await);
+    stop.send(true).unwrap();
+    f.mark("release-create");
+    let ready = timeout(Duration::from_secs(7), job).await.unwrap().unwrap();
+    let spawned = f.temp.path().join("active").is_file();
+    f.close().await;
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert!(!ready);
+    assert!(
+        !spawned,
+        "a forward started after stop and the create receipt"
+    );
+}
+
+#[tokio::test]
+async fn m3_n3_removed_session_retries_only_after_operator_clears_owned_path() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    f.stale_outbound();
+    f.mark("empty-owned");
+    let old = f.kill_and_reap().await;
+    let inode = fs::symlink_metadata(f.outbound()).unwrap().ino();
+    assert!(!Box::pin(f.refresh()).await);
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    let status = Box::pin(f.runtime.status()).await;
+    for flag in ["created", "active", "lost"] {
+        fs::remove_file(f.temp.path().join(flag)).unwrap();
+    }
+    assert!(!Box::pin(f.refresh()).await);
+    assert!(!f.temp.path().join("created").exists());
+    assert_eq!(fs::symlink_metadata(f.outbound()).unwrap().ino(), inode);
+    fs::remove_file(f.outbound()).unwrap();
+    fs::remove_file(f.temp.path().join("forward-pid")).unwrap();
+    let ready = Box::pin(f.refresh()).await;
+    let replacement = if ready {
+        assert!(f.wait_file("forward-pid", Duration::from_secs(2)).await);
+        Some(f.pid())
+    } else {
+        None
+    };
+    let closed = Box::pin(f.runtime.close(RexAdapter::deadline())).await;
+    assert!(
+        ready,
+        "retired carrier never retried after path custody was clear"
+    );
+    assert_ne!(replacement, Some(old));
+    closed.unwrap();
+    assert_eq!(status["available"], false);
+    assert_eq!(status["outbound_path"], json!(f.outbound()));
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("session {SESSION} removed")),
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn m3_a5_cg_refresh_keeps_exact_session_visible_and_honors_stop() {
     let f = Fixture::new().await;
     f.boot().await;
