@@ -160,7 +160,7 @@ pub(super) fn private_parent(path: &Path) -> Result<PathBuf, DbError> {
         }
     }
     let metadata = std::fs::symlink_metadata(parent)?;
-    if metadata.uid() != uid() || metadata.mode() & 0o777 != 0o700 {
+    if metadata.uid() != uid() || metadata.mode() & 0o7777 != 0o700 {
         return Err(custody(format!(
             "{} must be owned by this user and mode 0700; choose or repair the directory manually",
             parent.display()
@@ -361,6 +361,22 @@ mod tests {
                 .code,
             "config_invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn g3e_e7_server_refuses_a_setgid_socket_parent_without_repair() {
+        let temp = TestTempDir::new();
+        let parent = temp.path().join("setgid");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2700)).unwrap();
+        assert_eq!(std::fs::metadata(&parent).unwrap().mode() & 0o7777, 0o2700);
+        let error = BoundSocket::bind(&parent.join("api.sock"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "namespace_custody_error");
+        assert!(error.message.contains("mode 0700"));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        assert_eq!(std::fs::metadata(&parent).unwrap().mode() & 0o7777, 0o2700);
     }
 
     #[tokio::test]

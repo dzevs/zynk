@@ -62,18 +62,25 @@ existing file, then verifies it. A mismatch is restored when possible;
 otherwise both locations are reported and retained. An in-place writer
 holding an open descriptor across the exchange or removal move can write
 to the displaced inode after verification; this protocol does not serialize
-that writer. A crash after removal moves the file but before cleanup can
-leave it at `.zynk-integration-*/displaced` in the original parent.
+that writer. A crash after a removal move can leave the prior bytes at
+`.zynk-integration-*/displaced` in the original parent. A crash after an
+exchange can leave the previous bytes at `.zynk-integration-*/.tmpXXXX`.
 Integration status reports a staging directory that is still present (or
-reports an incomplete scan); it does not delete or restore its contents.
-Failures after a committed change report the change and cleanup error.
+an incomplete scan). A directory can belong to an in-progress edit;
+do not remove it while an edit is running. Status does not delete or
+restore anything. Failure messages distinguish no replacement, restored
+concurrent bytes, a committed change, and a displaced image kept for
+manual recovery. Cleanup errors include the staging path.
 Multi-file edits report any partial state; failures clean up only empty
 directories created by that operation. Uninstall removes an empty managed
 skill directory and does not leave an empty managed SessionStart array.
 Unix permission denial reports an approval/permissions hint without
 claiming the daemon is absent. Invalid profile paths produce an integration
-diagnostic without changing the daemon's status or exit code. Invalid
-status handshakes leave the daemon state unknown. Invalid
+diagnostic without changing the daemon's status or exit code. Integration
+custody that cannot be verified is reported as unknown, not modified.
+Unmapped ancestor owners in sandboxes are not trusted for integration
+edits; those edits still refuse before writing. Invalid status handshakes
+leave the daemon state unknown. Invalid
 non-UTF-8 backup state paths refuse before integration edits.
 
 `integration uninstall AGENT` removes only assets that still match their

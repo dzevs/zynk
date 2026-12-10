@@ -108,8 +108,9 @@ fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
             "{scenario}: {reason}"
         );
         if let Some(mode) = match scenario {
-            "parent-mode" | "symlink" => Some("0700"),
-            "middle-symlink" => Some("symlink"),
+            "parent-mode" => Some("0700"),
+            "symlink" => Some("symlinked directory"),
+            "middle-symlink" => Some("symlink or non-directory"),
             "socket-mode" => Some("0600"),
             _ => None,
         } {

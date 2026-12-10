@@ -14,7 +14,11 @@ use crate::{
         endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RexChange, RexChanges,
         RootObservation,
     },
-    core::{endpoint::EndpointKey, message::SendError, protocol::Method},
+    core::{
+        endpoint::EndpointKey,
+        message::{Party, SendError},
+        protocol::Method,
+    },
     store::{
         db::DbError,
         owner_pins::{OwnerPin, OwnerPins, Retirement},
@@ -115,6 +119,33 @@ impl PinStorage {
         self.request(key, OwnerPins::Remember(pin), retired, deadline)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn remember_on_refusal(
+        &self,
+        key: &EndpointKey,
+        owner: Snapshot,
+        deadline: Instant,
+    ) {
+        if let Err(error) = self
+            .remember(key, owner, Retirement::default(), deadline)
+            .await
+        {
+            tracing::warn!(code = %error.code, "could not record a refusal-only Rex owner pin");
+        }
+    }
+
+    fn observe_replacement(&self, key: &EndpointKey, owner: Snapshot) {
+        let record = || -> Result<(), SendError> {
+            if let Some(writer) = self.writer()? {
+                let pin = OwnerPin::from_native(owner).map_err(pin_error)?;
+                writer.observe_owner_pin(key, pin).map_err(pin_error)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = record() {
+            tracing::warn!(code = %error.code, "could not queue a refusal-only Rex owner pin");
+        }
     }
 }
 
@@ -315,6 +346,85 @@ pub(crate) async fn observe_rex_target(
     observe_target(backend, &backend.pins, route, server, deadline).await
 }
 
+pub(crate) async fn observe_rex_topology(
+    backend: &RexAdapter,
+    routes: &[Route],
+    server: &LiveServer,
+    deadline: Instant,
+) -> Result<Vec<Party>, SendError> {
+    observe_topology(backend, &backend.pins, routes, server, deadline).await
+}
+
+async fn observe_topology(
+    backend: &impl Observations,
+    pins: &PinStorage,
+    routes: &[Route],
+    server: &LiveServer,
+    deadline: Instant,
+) -> Result<Vec<Party>, SendError> {
+    let mut observed = Vec::with_capacity(routes.len());
+    for route in routes {
+        let terminal = read_terminal(backend, route, server, deadline).await?;
+        if !same_root(backend, route, server, terminal.root, deadline).await? {
+            return Err(target_unavailable());
+        }
+        observed.push(terminal);
+    }
+    if backend.observe_server(deadline).await? != *server {
+        return Err(target_unavailable());
+    }
+    // Complete the fenced inventory before touching the writer. Slow pin
+    // storage can hide an agent label, but cannot consume a sibling's Rex read.
+    let mut rows = Vec::with_capacity(routes.len());
+    for terminal in observed {
+        let key = endpoint_key(&server.record.epoch, &terminal.route, terminal.root);
+        let mut party = key.party(None);
+        if let Classification::Agent(owner) = terminal.owner {
+            if pins
+                .remember(&key, owner.native, Retirement::default(), deadline)
+                .await
+                .is_ok()
+            {
+                party.agent = Some(owner.agent.label().into());
+            } else {
+                party.identity_tier = Some("unverified".into());
+            }
+        }
+        rows.push(party);
+    }
+    Ok(rows)
+}
+
+fn target_unavailable() -> SendError {
+    SendError {
+        code: "backend_unavailable".into(),
+        message: "Rex could not establish the selected terminal's current generation and owner"
+            .into(),
+        context: None,
+    }
+}
+
+async fn read_terminal(
+    backend: &impl Observations,
+    route: &Route,
+    server: &LiveServer,
+    deadline: Instant,
+) -> Result<PinnedTerminal, SendError> {
+    let RootObservation::Proven(root) = backend.root(route, server, deadline).await? else {
+        return Err(target_unavailable());
+    };
+    let status = backend.program_status(route, deadline).await?;
+    let owner = classify(None, root, server.native.uid, &status, |pid| {
+        backend.native(pid)
+    })
+    .map_err(|_| target_unavailable())?;
+    Ok(PinnedTerminal {
+        route: route.clone(),
+        root,
+        owner,
+    })
+}
+
 async fn observe_target(
     backend: &impl Observations,
     pins: &PinStorage,
@@ -322,37 +432,22 @@ async fn observe_target(
     server: &LiveServer,
     deadline: Instant,
 ) -> Result<PinnedTerminal, SendError> {
-    let unavailable = || SendError {
-        code: "backend_unavailable".into(),
-        message: "Rex could not establish the selected terminal's current generation and owner"
-            .into(),
-        context: None,
+    let terminal = read_terminal(backend, route, server, deadline).await?;
+    let key = endpoint_key(&server.record.epoch, route, terminal.root);
+    let retired = if matches!(terminal.owner, Classification::Agent(_)) {
+        pins.retirement(&key, deadline).await?
+    } else {
+        Retirement::default()
     };
-    let RootObservation::Proven(root) = backend.root(route, server, deadline).await? else {
-        return Err(unavailable());
-    };
-    let status = backend.program_status(route, deadline).await?;
-    let owner = classify(None, root, server.native.uid, &status, |pid| {
-        backend.native(pid)
-    })
-    .map_err(|_| unavailable())?;
-    if let Classification::Agent(agent) = &owner {
-        let key = endpoint_key(&server.record.epoch, route, root);
-        let retired = pins.retirement(&key, deadline).await?;
-        if !same_root(backend, route, server, root, deadline).await?
-            || (!retired.is_empty() && backend.observe_server(deadline).await? != *server)
-        {
-            return Err(unavailable());
-        }
-        pins.remember(&key, agent.native, retired, deadline).await?;
-    } else if !same_root(backend, route, server, root, deadline).await? {
-        return Err(unavailable());
+    if !same_root(backend, route, server, terminal.root, deadline).await?
+        || (!retired.is_empty() && backend.observe_server(deadline).await? != *server)
+    {
+        return Err(target_unavailable());
     }
-    Ok(PinnedTerminal {
-        route: route.clone(),
-        root,
-        owner,
-    })
+    if let Classification::Agent(owner) = &terminal.owner {
+        pins.remember(&key, owner.native, retired, deadline).await?;
+    }
+    Ok(terminal)
 }
 
 impl<B: Observations> IngressState<B> {
@@ -450,15 +545,12 @@ impl<B: Observations> IngressState<B> {
                 },
             );
         };
-        self.pins
-            .remember(
-                &binding.endpoint,
-                owner.native,
-                Retirement::default(),
-                deadline,
-            )
-            .await?;
-        if owner.agent != AgentKind::Codex || owner.native != binding.owner {
+        if owner.native != binding.owner {
+            self.pins
+                .observe_replacement(&binding.endpoint, owner.native);
+            return Ok(BindingCheck::Changed);
+        }
+        if owner.agent != AgentKind::Codex {
             return Ok(BindingCheck::Changed);
         }
         let reports = self.backend.resume_records(route, deadline).await?;
@@ -593,13 +685,36 @@ impl<B: Observations> IngressState<B> {
             // or proof for another block can hold an admission-wide lock.
             retired = self.pins.retirement(&endpoint, deadline).await?;
             let status = self.backend.program_status(route, deadline).await?;
-            let class = classify(Some(caller), root, uid, &status, inspect)?;
+            let class = match classify(Some(caller), root, uid, &status, inspect) {
+                Ok(class) => class,
+                Err(refusal) => {
+                    if let Ok(Classification::Agent(owner)) =
+                        classify(None, root, uid, &status, inspect)
+                    {
+                        self.pins
+                            .remember_on_refusal(&endpoint, owner.native, deadline)
+                            .await;
+                    }
+                    return Err(refusal);
+                }
+            };
             if let Classification::Agent(owner) = &class {
-                if !retired.is_empty()
-                    && (!same_root(&self.backend, route, &server, root, deadline).await?
-                        || self.backend.observe_server(deadline).await? != server)
-                {
-                    return Err(unverified());
+                if !retired.is_empty() {
+                    let recheck = async {
+                        if !same_root(&self.backend, route, &server, root, deadline).await?
+                            || self.backend.observe_server(deadline).await? != server
+                        {
+                            return Err(unverified());
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if let Err(error) = recheck {
+                        self.pins
+                            .remember_on_refusal(&endpoint, owner.native, deadline)
+                            .await;
+                        return Err(error);
+                    }
                 }
                 // A missing resume record or hook binding must not erase the
                 // negative fact that this owner was already seen as an agent.
@@ -821,3 +936,5 @@ impl LocalIngress for RexIngress {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::fixture_prove_cleared_owner;

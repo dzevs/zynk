@@ -3,7 +3,7 @@ use crate::{
     adapters::{DeliveryBackend, InputPolicy},
     authority::{
         codex::fixture_control_binding,
-        fixture_control_sender,
+        fixture_control_sender, fixture_prove_cleared_owner,
         rex_owner::{AgentKind, Owner},
         PinStorage, RexSenderPin,
     },
@@ -118,6 +118,7 @@ async fn scripted_check(case: Scenario) {
     let source_route = route("source".to_owned());
     let target_route = route("target".to_owned());
     let plain = case.fault == Some("pin-at-effect");
+    let new_target_owner = case.fault == Some("new-target-owner");
     let db = temp.path().join("messages.db");
     let (writer, actor) = Writer::start(
         &db,
@@ -131,6 +132,8 @@ async fn scripted_check(case: Scenario) {
     .unwrap();
     let refusal_store = PinStorage::default();
     refusal_store.attach(writer.clone()).unwrap();
+    let after_clear =
+        new_target_owner.then(|| (refusal_store.clone(), live.clone(), target_route.clone()));
     let key = endpoint_key(&live.record.epoch, &source_route, source_fact);
     let (witness, alter) = fixture_control_binding(&key, source_fact, SESSION);
     let source = fixture_control_sender(
@@ -156,15 +159,19 @@ async fn scripted_check(case: Scenario) {
     );
     let key = endpoint_key(&live.record.epoch, &target_route, target_fact);
     let target = ResolvedTarget::from_rex(crate::adapters::rex::RexTargetProof {
-        party: key.party(Some("pi".into())),
+        party: key.party((!new_target_owner).then(|| "pi".into())),
         key,
         terminal: PinnedTerminal {
             route: target_route,
             root: target_fact,
-            owner: Classification::Agent(Owner {
-                agent: AgentKind::Pi,
-                native: target_fact,
-            }),
+            owner: if new_target_owner {
+                Classification::Plain
+            } else {
+                Classification::Agent(Owner {
+                    agent: AgentKind::Pi,
+                    native: target_fact,
+                })
+            },
         },
     })
     .unwrap();
@@ -197,6 +204,10 @@ async fn scripted_check(case: Scenario) {
                         json!({"child":{"pid":fact.principal.pid,"user_id":fact.uid},"foreground":{"pid":fact.principal.pid,"user_id":fact.uid},"last_exit":null})
                     }
                     "program_status" if source && plain => json!({"records":[]}),
+                    "program_status" if !source && new_target_owner && reads == 0 => {
+                        reads += 1;
+                        json!({"records":[]})
+                    }
                     "program_status" => {
                         let mut status = json!({"app":if source {agent.label()}else{"pi"},"owner":{"pid":fact.principal.pid},"state":"working"});
                         if !source {
@@ -241,7 +252,7 @@ async fn scripted_check(case: Scenario) {
     });
     let barrier = case
         .fault
-        .filter(|_| !plain)
+        .filter(|_| !plain && case.force)
         .map(|_| writer.fixture_hold_force_ack());
     let pin_at_effect = plain.then(|| writer.clone());
     let id = writer.epoch().issue().unwrap();
@@ -296,6 +307,16 @@ async fn scripted_check(case: Scenario) {
         .await
         .unwrap()
         .unwrap();
+    if let Some((pins, server, route)) = after_clear {
+        let error = fixture_prove_cleared_owner(pins, server, route, target_fact)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "sender_identity_unverified");
+        assert_eq!(
+            error.context.unwrap()["reason"],
+            "live_agent_owner_without_current_status"
+        );
+    }
     source_child.kill().await.unwrap();
     target_child.kill().await.unwrap();
     let matching_row = engine.reconcile(source, id).await.unwrap();
@@ -325,6 +346,18 @@ async fn scripted_check(case: Scenario) {
     assert_eq!(outcome["status_override"], matching_row["status_override"]);
     drop(engine);
     actor.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn g3e_e2_changed_target_owner_is_pinned_on_the_paste_refusal_path() {
+    scripted_check(Scenario {
+        before: None,
+        after: None,
+        force: false,
+        fault: Some("new-target-owner"),
+        expected: Some("target_not_found"),
+    })
+    .await;
 }
 
 #[tokio::test]

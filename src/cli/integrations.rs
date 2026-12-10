@@ -257,9 +257,16 @@ impl<'a> Assets<'a> {
         let Some(file) = files::read(&self.hooks())? else {
             return Ok(("missing", true));
         };
-        let config = parse_hooks(Some(&file))?;
-        let current = groups(&config)?;
-        let Some((index, installed)) = managed_group(current)? else {
+        let Ok(config) = parse_hooks(Some(&file)) else {
+            return Ok(("modified", false));
+        };
+        let Ok(current) = groups(&config) else {
+            return Ok(("modified", false));
+        };
+        let Ok(group) = managed_group(current) else {
+            return Ok(("modified", false));
+        };
+        let Some((index, installed)) = group else {
             return Ok(("missing", true));
         };
         Ok((
@@ -275,9 +282,11 @@ impl<'a> Assets<'a> {
             let existing = files::read(&path);
             let skill = existing
                 .as_ref()
-                .map_or("modified", |image| self.skill_state(image.as_ref()));
+                .map_or("unknown", |image| self.skill_state(image.as_ref()));
             let mut row = json!({"skill":skill,"skill_path":path});
-            if skill == "installed" {
+            if let Err(error) = existing {
+                row["skill_error"] = error.message.into();
+            } else if skill == "installed" {
                 row["skill_sha256"] = hash(self.stub.as_bytes()).into();
             } else if skill == "modified" {
                 row["skill_fix"] = "Review the modified zynk-v4 skill file and move it aside manually before installing; zynk will not overwrite it.".into();
@@ -287,7 +296,10 @@ impl<'a> Assets<'a> {
             report_stash(&mut row, "skill", &path);
             if !skill_only {
                 if matches!(agent, Agent::Codex) {
-                    let (hook, movable) = self.hook_state().unwrap_or(("modified", false));
+                    let (hook, movable) = self.hook_state().unwrap_or_else(|error| {
+                        row["hook_error"] = error.message.into();
+                        ("unknown", false)
+                    });
                     row["hook"] = hook.into();
                     row["hook_path"] = json!(self.hooks());
                     report_stash(&mut row, "hook", &self.hooks());
@@ -295,7 +307,7 @@ impl<'a> Assets<'a> {
                     row["trust_fix"] = TRUST_FIX.into();
                     if hook == "modified" || (hook == "stale" && !movable) {
                         row["hook_fix"] = "Review the zynk-v4 SessionStart group in hooks.json; leave other groups and trust indices intact. Resolve the local edit or later group manually before using integration install.".into();
-                    } else if hook != "installed" {
+                    } else if matches!(hook, "missing" | "stale") {
                         row["hook_fix"] =
                             format!("{} integration install codex", self.binary).into();
                     }
@@ -543,7 +555,13 @@ pub(super) fn human_status(rows: &Value) -> String {
             output.push_str(&format!(", trust {}", string("trust")));
         }
         output.push('\n');
-        for key in ["skill_fix", "hook_fix", "trust_fix"] {
+        for key in [
+            "skill_error",
+            "hook_error",
+            "skill_fix",
+            "hook_fix",
+            "trust_fix",
+        ] {
             if row.get(key).is_some() {
                 output.push_str(&format!("  {}\n", string(key)));
             }
@@ -551,7 +569,7 @@ pub(super) fn human_status(rows: &Value) -> String {
         for kind in ["skill", "hook"] {
             if let Some(path) = row[format!("{kind}_stash")].as_str() {
                 output.push_str(&format!(
-                    "  {kind} staging directory present at {}; inspect it before cleaning up\n",
+                    "  {kind} staging directory at {} may belong to an in-progress zynk edit; do not remove it while an edit is running\n",
                     escape_metadata(path)
                 ));
             } else if let Some(message) = row[format!("{kind}_stash_error")].as_str() {
@@ -676,6 +694,26 @@ mod tests {
     }
 
     #[test]
+    fn g3e_e6_unmapped_ancestor_reports_unknown_without_editing_the_profile() {
+        let temp = TestTempDir::new();
+        let locations = locations(&temp);
+        let assets = assets(&temp, &locations);
+        let path = existing_hook(&assets);
+        let before = fs::read(&path).unwrap();
+        files::tests::unmapped_ancestor(Some(temp.path()));
+        let rows = assets.status(false);
+        let refused = assets.change_hook(true);
+        files::tests::unmapped_ancestor(None);
+        assert_eq!(rows["codex"]["hook"], "unknown");
+        assert_eq!(rows["codex"]["skill"], "unknown");
+        assert!(human_status(&rows).contains("custody"));
+        assert!(rows["codex"].get("hook_fix").is_none());
+        assert!(refused.unwrap_err().message.contains("custody"));
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!locations.state.exists());
+    }
+
+    #[test]
     fn g3d_d8_status_reports_a_leftover_removal_stash_without_touching_it() {
         let temp = TestTempDir::new();
         let locations = locations(&temp);
@@ -687,7 +725,10 @@ mod tests {
         fs::rename(hook, &displaced).unwrap();
         let rows = assets.status(false);
         assert_eq!(rows["codex"]["hook_stash"], json!(holder));
-        assert!(human_status(&rows).contains(holder.to_str().unwrap()));
+        let human = human_status(&rows);
+        assert!(human.contains(holder.to_str().unwrap()));
+        assert!(human.contains("may belong to an in-progress zynk edit"));
+        assert!(human.contains("do not remove it"));
         assert_eq!(
             fs::read(displaced).unwrap(),
             b"{\"hooks\":{},\"keep\":true}"

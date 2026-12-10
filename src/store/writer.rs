@@ -126,7 +126,7 @@ enum Write {
         EndpointKey,
         super::owner_pins::OwnerPins,
         super::owner_pins::Retirement,
-        oneshot::Sender<Result<Vec<super::owner_pins::OwnerPin>, DbError>>,
+        Option<oneshot::Sender<Result<Vec<super::owner_pins::OwnerPin>, DbError>>>,
     ),
     OwnerPinRetirement(
         EndpointKey,
@@ -411,7 +411,7 @@ impl Writer {
                             let _ = reply.send(result);
                         }
                         Write::OwnerPins(scope, request, retired, reply) => {
-                            if !reply.is_closed() {
+                            if reply.as_ref().is_none_or(|reply| !reply.is_closed()) {
                                 let result = async {
                                     super::owner_pins::apply(
                                         store.connection()?,
@@ -423,7 +423,11 @@ impl Writer {
                                     .await
                                 }
                                 .await;
-                                let _ = reply.send(result);
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(result);
+                                } else if let Err(error) = result {
+                                    tracing::warn!(code = %error.code, "could not record the replacement Rex owner's refusal-only pin");
+                                }
                             }
                         }
                         Write::OwnerPinRetirement(scope, reply) => {
@@ -783,7 +787,12 @@ impl Writer {
     ) -> Result<Vec<super::owner_pins::OwnerPin>, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .try_send(Write::OwnerPins(scope.clone(), request, retired, reply))
+            .try_send(Write::OwnerPins(
+                scope.clone(),
+                request,
+                retired,
+                Some(reply),
+            ))
             .map_err(queue_error)?;
         receive.await.map_err(|_| {
             DbError::new(
@@ -791,6 +800,22 @@ impl Writer {
                 "the writer did not confirm local owner pin custody",
             )
         })?
+    }
+
+    pub(crate) fn observe_owner_pin(
+        &self,
+        scope: &EndpointKey,
+        pin: super::owner_pins::OwnerPin,
+    ) -> Result<(), DbError> {
+        // Observer writes cannot delay the check or change its verdict.
+        self.tx
+            .try_send(Write::OwnerPins(
+                scope.clone(),
+                super::owner_pins::OwnerPins::Remember(pin),
+                Default::default(),
+                None,
+            ))
+            .map_err(queue_error)
     }
 
     pub(crate) async fn owner_pin_retirement(

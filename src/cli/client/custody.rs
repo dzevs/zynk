@@ -1,6 +1,6 @@
 use std::{
     ffi::CString,
-    fs::File,
+    fs::{File, Metadata},
     io,
     mem::MaybeUninit,
     os::{
@@ -71,6 +71,14 @@ async fn connect_with_peer(
 }
 
 fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
+    inspect_with_owner(path, uid, MetadataExt::uid)
+}
+
+fn inspect_with_owner(
+    path: &Path,
+    uid: u32,
+    directory_owner: impl Fn(&Metadata) -> u32,
+) -> io::Result<CheckedPath> {
     let parent = path
         .parent()
         .filter(|path| path.is_absolute())
@@ -79,7 +87,7 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
         .file_name()
         .ok_or_else(|| invalid("v4 socket requires a filename"))?;
     let root = File::open("/")?;
-    let root_id = directory(&root, uid, parent == Path::new("/"))?;
+    let root_id = directory(&root, uid, parent == Path::new("/"), &directory_owner)?;
     let mut directories = vec![(root, root_id)];
     let mut components = parent.components();
     if components.next() != Some(Component::RootDir) {
@@ -102,13 +110,14 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
         let last = components.peek().is_none();
         if last {
             let entry = stat_at(current, &part)?;
+            if entry.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(invalid("v4 socket path contains a symlinked directory"));
+            }
             if entry.st_mode & libc::S_IFMT != libc::S_IFDIR
                 || entry.st_uid != uid
                 || entry.st_mode & 0o7777 != 0o700
             {
-                return Err(invalid(
-                    "v4 socket parent must be an owned, non-symlink 0700 directory",
-                ));
+                return Err(invalid("v4 socket parent must be an owned 0700 directory"));
             }
         }
         #[cfg(target_os = "linux")]
@@ -132,7 +141,7 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
             return Err(error);
         }
         let opened = unsafe { File::from_raw_fd(fd) };
-        let id = directory(&opened, uid, last)?;
+        let id = directory(&opened, uid, last, &directory_owner)?;
         directories.push((opened, id));
     }
     let (parent, _) = directories
@@ -153,12 +162,15 @@ fn inspect(path: &Path, uid: u32) -> io::Result<CheckedPath> {
     })
 }
 
-fn directory(file: &File, uid: u32, private: bool) -> io::Result<(u64, u64)> {
+fn directory(
+    file: &File,
+    uid: u32,
+    private: bool,
+    owner: &impl Fn(&Metadata) -> u32,
+) -> io::Result<(u64, u64)> {
     let meta = file.metadata()?;
-    if !meta.is_dir() || !directory_mode(meta.uid(), meta.mode(), uid, private) {
-        return Err(invalid(
-            "v4 socket parent must be an owned, non-symlink 0700 directory",
-        ));
+    if !meta.is_dir() || !directory_mode(owner(&meta), meta.mode(), uid, private) {
+        return Err(invalid("v4 socket parent must be an owned 0700 directory"));
     }
     Ok((meta.dev(), meta.ino()))
 }
@@ -191,6 +203,31 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn g3e_e9_inspect_walk_keeps_an_overflow_owned_ancestor_descriptor() {
+        let temp = crate::test_support::TestTempDir::new();
+        let parent = temp.path().join("private");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = parent.join("api.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let meta = std::fs::metadata(temp.path()).unwrap();
+        let ancestor = (meta.dev(), meta.ino());
+        let inspected = std::cell::Cell::new(false);
+        let actual = inspect_with_owner(&socket, unsafe { libc::geteuid() }, |dir| {
+            if (dir.dev(), dir.ino()) == ancestor {
+                inspected.set(true);
+                65534
+            } else {
+                dir.uid()
+            }
+        })
+        .unwrap();
+        assert!(inspected.get());
+        assert!(actual.directories.iter().any(|(_, id)| *id == ancestor));
+    }
 
     #[test]
     fn g3d_d1_overflow_uid_is_allowed_only_on_an_ancestor() {

@@ -66,6 +66,18 @@ time. It stores no session, argv or credential and is never a positive
 admission or session-restore premise. A cleared Codex status quarantines
 the witness; only a fresh real hook can establish a new binding.
 
+An unchanged Codex owner does not need a writer round trip during binding
+observation. The observer queues a best-effort pin only for a verified
+replacement; a pin failure cannot suspend or revoke an unchanged binding.
+The roster verifies the full Rex inventory first. A pin failure leaves
+the affected route visible as unverified with no agent label and does not
+remove other routes. A send still needs verified custody.
+
+An already verified replacement at the effect boundary, a verified
+owner outside the caller's tree, and a failed retirement recheck retain
+the observed exact owner scope on a best-effort refusal path. None can
+admit the sender, type anything, or retire other scopes.
+
 A caller in a block that now reports Plain is still refused with
 `sender_identity_unverified` if its current native ancestry matches a live
 pin in that exact scope. A daemon restart cannot turn that owner into a shell.

@@ -17,7 +17,7 @@ use super::{DeliveryBackend, InputPolicy, InputResult, LocalBackend};
 use crate::{
     authority::{
         native::{self, Snapshot},
-        observe_rex_target,
+        observe_rex_target, observe_rex_topology,
         placement::{self, ReportedRoot},
         rex_owner::Classification,
         PinStorage, VerifiedSender,
@@ -429,19 +429,7 @@ impl LocalBackend for RexAdapter {
     async fn topology(&self) -> Result<Vec<Party>, SendError> {
         let deadline = Self::deadline();
         let (live, catalog) = self.inventory(deadline).await?;
-        let mut rows = Vec::new();
-        for route in catalog.routes() {
-            rows.push(
-                self.target_at(route, &live, deadline)
-                    .await?
-                    .party()
-                    .clone(),
-            );
-        }
-        if self.observe_server(deadline).await? != live {
-            return Err(unavailable("Rex changed during the local topology read"));
-        }
-        Ok(rows)
+        observe_rex_topology(self, catalog.routes(), &live, deadline).await
     }
 
     async fn health(&self) -> Result<Value, SendError> {

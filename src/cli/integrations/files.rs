@@ -89,13 +89,16 @@ fn parent(path: &Path, mut created: Option<&mut CreatedDirs>) -> Result<bool, Db
             }
             Err(error) => return Err(io(&checked, error)),
         };
-        let shared_sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        let owner = meta.uid();
+        #[cfg(test)]
+        let owner = tests::reported_ancestor_owner(&checked, owner);
+        let shared_sticky_root = owner == 0 && meta.mode() & 0o1000 != 0;
         if !meta.is_dir()
-            || (meta.uid() != uid() && meta.uid() != 0)
+            || (owner != uid() && owner != 0)
             || (meta.mode() & 0o022 != 0 && !shared_sticky_root)
         {
             return Err(conflict(format!(
-                "unsafe integration directory {}; use an owned canonical path",
+                "cannot verify integration directory custody at {}; use an owned canonical path outside the sandbox",
                 checked.display()
             )));
         }
@@ -209,8 +212,15 @@ fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), D
     // From exchange onward the private path can contain the user's bytes.
     // Do not let temporary-path Drop unlink an unverified displaced file.
     let stash = stash.keep();
+    #[cfg(test)]
+    tests::dirty_stash(&stash);
     if let Err(error) = atomic_rename_exchange(path, &held) {
-        discard_verified(&stash, &held)?;
+        cleanup_after_change(
+            path,
+            &stash,
+            &held,
+            &format!("was not changed by zynk (exchange failed: {error})"),
+        )?;
         return Err(race_or_io(path, error));
     }
     #[cfg(test)]
@@ -219,12 +229,17 @@ fn write_file(path: &Path, before: Option<&Image>, bytes: &[u8]) -> Result<(), D
         return cleanup_after_change(path, &stash, &held, "was updated");
     }
     if !matches_image(path, &staged)
-        || atomic_rename_exchange(path, &held).is_err()
+        || restore_exchange(path, &held).is_err()
         || !matches_image(&held, &staged)
     {
-        return Err(preserved(path, &held));
+        return Err(preserved(path, &held, matches_image(path, &staged)));
     }
-    discard_verified(&stash, &held)?;
+    cleanup_after_change(
+        path,
+        &stash,
+        &held,
+        "changed concurrently; concurrent bytes were restored",
+    )?;
     Err(conflict(format!(
         "{} changed during the integration edit; concurrent bytes restored",
         path.display()
@@ -241,14 +256,21 @@ pub(super) fn remove(path: &Path, before: &Image) -> Result<(), DbError> {
     atomic_rename_noreplace(path, &held).map_err(|error| race_or_io(path, error))?;
     let stash = stash.keep();
     #[cfg(test)]
+    tests::dirty_stash(&stash);
+    #[cfg(test)]
     tests::after_move(path);
     if matches_image(&held, before) {
         return cleanup_after_change(path, &stash, &held, "was removed");
     }
     if atomic_rename_noreplace(&held, path).is_err() {
-        return Err(preserved(path, &held));
+        return Err(preserved(path, &held, false));
     }
-    fs::remove_dir(&stash).map_err(|error| io(&stash, error))?;
+    cleanup_outcome(
+        path,
+        &stash,
+        "changed concurrently; concurrent bytes were restored",
+        fs::remove_dir(&stash).map_err(|error| io(&stash, error)),
+    )?;
     Err(conflict(format!(
         "{} changed during removal; concurrent bytes restored",
         path.display()
@@ -278,9 +300,22 @@ fn race_or_io(path: &Path, error: std::io::Error) -> DbError {
     }
 }
 
-fn preserved(path: &Path, held: &Path) -> DbError {
+fn restore_exchange(path: &Path, held: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::deny_rollback() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    atomic_rename_exchange(path, held)
+}
+
+fn preserved(path: &Path, held: &Path, staged_is_active: bool) -> DbError {
+    let active = if staged_is_active {
+        "the active path holds zynk's staged bytes; "
+    } else {
+        ""
+    };
     conflict(format!(
-        "concurrent change at {}; displaced entry preserved at {}; inspect both paths manually",
+        "concurrent change at {}; {active}displaced entry preserved at {}; inspect both paths manually",
         path.display(),
         held.display()
     ))
@@ -297,7 +332,16 @@ fn cleanup_after_change(
     held: &Path,
     outcome: &str,
 ) -> Result<(), DbError> {
-    discard_verified(stash, held).map_err(|error| {
+    cleanup_outcome(path, stash, outcome, discard_verified(stash, held))
+}
+
+fn cleanup_outcome(
+    path: &Path,
+    stash: &Path,
+    outcome: &str,
+    result: Result<(), DbError>,
+) -> Result<(), DbError> {
+    result.map_err(|error| {
         DbError::new(
             error.code,
             format!(
@@ -388,11 +432,14 @@ fn backup_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! { static CHANGE: Cell<Option<bool>> = const {Cell::new(None)}; }
     thread_local! { static RECREATE: Cell<bool> = const { Cell::new(false) }; }
     thread_local! { static WRITE_RACE: Cell<Option<WriteRace>> = const { Cell::new(None) }; }
+    thread_local! { static UNMAPPED_ANCESTOR: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
+    thread_local! { static DIRTY_STASH: Cell<bool> = const { Cell::new(false) }; }
+    thread_local! { static DENY_ROLLBACK: Cell<bool> = const { Cell::new(false) }; }
 
     #[derive(Clone, Copy)]
     pub(in crate::cli::integrations) enum WriteRace {
@@ -404,6 +451,28 @@ pub(super) mod tests {
 
     pub(in crate::cli::integrations) fn inject_write_race(race: WriteRace) {
         WRITE_RACE.set(Some(race));
+    }
+
+    pub(in crate::cli::integrations) fn unmapped_ancestor(path: Option<&Path>) {
+        UNMAPPED_ANCESTOR.replace(path.map(Path::to_owned));
+    }
+
+    pub(super) fn reported_ancestor_owner(path: &Path, actual: u32) -> u32 {
+        if UNMAPPED_ANCESTOR.with(|ancestor| ancestor.borrow().as_deref() == Some(path)) {
+            65534
+        } else {
+            actual
+        }
+    }
+
+    pub(super) fn dirty_stash(stash: &Path) {
+        if DIRTY_STASH.replace(false) {
+            fs::write(stash.join("keeper"), b"owned cleanup fixture").unwrap();
+        }
+    }
+
+    pub(super) fn deny_rollback() -> bool {
+        DENY_ROLLBACK.replace(false)
     }
 
     pub(super) fn after_exchange(path: &Path, stash: &Path) {
@@ -503,5 +572,99 @@ pub(super) mod tests {
         let preserved = stash.join("displaced");
         assert_eq!(fs::read(&preserved).unwrap(), b"concurrent bytes");
         assert!(error.message.contains(preserved.to_str().unwrap()));
+    }
+
+    #[test]
+    fn g3e_e8_exchange_failure_names_its_no_change_cleanup_outcome() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("owned.json");
+        fs::write(&path, b"original").unwrap();
+        let original = read(&path).unwrap().unwrap();
+        inject_write_race(WriteRace::Deleted);
+        DIRTY_STASH.set(true);
+        let error = write(&path, Some(&original), b"managed payload").unwrap_err();
+        assert!(!path.exists());
+        assert!(
+            error.message.contains("was not changed by zynk"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("staging cleanup failed at"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn g3e_e8_restored_write_and_remove_name_restoration_if_cleanup_fails() {
+        for remove_file in [false, true] {
+            let temp = crate::test_support::TestTempDir::new();
+            let path = temp.path().join("owned.json");
+            fs::write(&path, b"original").unwrap();
+            let original = read(&path).unwrap().unwrap();
+            CHANGE.set(Some(true));
+            DIRTY_STASH.set(true);
+            let result = if remove_file {
+                remove(&path, &original)
+            } else {
+                write(&path, Some(&original), b"managed payload")
+            };
+            let error = result.unwrap_err();
+            assert_eq!(fs::read(&path).unwrap(), b"concurrent bytes");
+            assert!(
+                error.message.contains("concurrent bytes were restored"),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("staging cleanup failed at"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn g3e_e8_preserved_failure_says_when_zynk_bytes_are_at_the_active_path() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("owned.json");
+        fs::write(&path, b"original").unwrap();
+        let original = read(&path).unwrap().unwrap();
+        CHANGE.set(Some(true));
+        DENY_ROLLBACK.set(true);
+        let error = write(&path, Some(&original), b"managed payload").unwrap_err();
+        assert_eq!(error.code, "integration_conflict");
+        assert!(error
+            .message
+            .contains("the active path holds zynk's staged bytes"));
+        assert_eq!(fs::read(&path).unwrap(), b"managed payload");
+        let stash = leftover_stash(&path).unwrap().unwrap();
+        let held = fs::read_dir(&stash)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&held).unwrap(), b"concurrent bytes");
+        assert!(error.message.contains(held.to_str().unwrap()));
+    }
+
+    #[test]
+    fn g3e_e9_removed_file_discloses_failed_staging_cleanup() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("owned.json");
+        fs::write(&path, b"original").unwrap();
+        let original = read(&path).unwrap().unwrap();
+        DIRTY_STASH.set(true);
+        let error = remove(&path, &original).unwrap_err();
+        assert!(!path.exists());
+        assert!(
+            error
+                .message
+                .contains("was removed; staging cleanup failed at"),
+            "{}",
+            error.message
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::{
         native,
         placement::{is_native_descendant, unverified},
         rex_owner::{classify, has_live_agent_report, records, reported_session, Classification},
-        VerifiedSender,
+        PinStorage, VerifiedSender,
     },
     core::{endpoint::ResolvedTarget, frame::encode_json, message::SendError, MAX_REQUEST_BYTES},
 };
@@ -90,6 +90,9 @@ pub(super) struct Control {
     closed: bool,
     close_safe: bool,
     scoped: bool,
+    // A read-only connection never records owners. An input attempt uses the
+    // same refusal store as the already verified source.
+    pins: Option<PinStorage>,
 }
 
 fn native_peer_unchanged(stream: &UnixStream, live: &LiveServer, peer: native::Snapshot) -> bool {
@@ -187,6 +190,7 @@ impl Control {
             closed: false,
             close_safe: true,
             scoped: false,
+            pins: None,
         };
         control.write(json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API,"client":{"kind":"cli","name":"zynk"}}), None).await?;
         let welcome = control.receive().await?;
@@ -380,6 +384,11 @@ impl Control {
         )
         .map_err(|_| failed_proof())?;
         if owner != terminal.owner {
+            if let (Some(pins), Classification::Agent(owner)) = (&self.pins, owner) {
+                let key = endpoint_key(&self.live.record.epoch, &terminal.route, terminal.root);
+                pins.remember_on_refusal(&key, owner.native, self.deadline)
+                    .await;
+            }
             return Err(failed_proof());
         }
         if let (None, Classification::Agent(agent)) = (caller, &owner) {
@@ -463,6 +472,7 @@ impl<'a> Attempt<'a> {
             ));
         }
         let mut control = Control::open(live, deadline).await?;
+        control.pins = Some(from.refusal_store.clone());
         control.validate_source(source).await?;
         control.check_instance().await?;
         let status = control

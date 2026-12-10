@@ -277,6 +277,24 @@ fn clear_program(service: &IngressState<Fake>) {
     });
 }
 
+pub(crate) async fn fixture_prove_cleared_owner(
+    pins: PinStorage,
+    server: LiveServer,
+    route: Route,
+    root: Snapshot,
+) -> Result<VerifiedSender, SendError> {
+    let mut service = IngressState::fixture(None);
+    service.pins = pins;
+    service.edit(|facts| {
+        facts.root = root;
+        facts.caller = root;
+        facts.snapshots = vec![server.native, root];
+        facts.server = server;
+        facts.routes = vec![route];
+    });
+    service.admit(&send()).await
+}
+
 async fn join_pin_store(actor: crate::store::writer::WriterTask) {
     actor
         .join_until(Instant::now() + Duration::from_secs(3))
@@ -284,13 +302,129 @@ async fn join_pin_store(actor: crate::store::writer::WriterTask) {
         .unwrap();
 }
 
+fn assert_pinned_refusal(error: SendError) {
+    assert_eq!(error.code, "sender_identity_unverified");
+    assert_eq!(
+        error.context.unwrap()["reason"],
+        "live_agent_owner_without_current_status"
+    );
+}
+
+#[tokio::test]
+async fn g3e_e1_owner_pin_writer_failure_does_not_suspend_or_revoke_codex() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    drop(service.start().await);
+    let scope = pin_scope(&service);
+    let witness = service.bindings.lookup(&scope, root).unwrap();
+    writer
+        .fixture_sql("ALTER TABLE v4_rex_owner_pins RENAME TO fixture_unavailable_pins")
+        .await
+        .unwrap();
+    assert!(writer.owner_pins(&scope, OwnerPins::Lookup).await.is_err());
+    for _ in 0..3 {
+        service.reconcile_bindings(RexChange::Inventory).await;
+        assert!(
+            witness.current(),
+            "storage failure invalidated a live binding"
+        );
+    }
+    assert!(writer.owner_pins(&scope, OwnerPins::Lookup).await.is_err());
+    writer
+        .fixture_sql("ALTER TABLE fixture_unavailable_pins RENAME TO v4_rex_owner_pins")
+        .await
+        .unwrap();
+    let resumed = service.admit(&send()).await.unwrap();
+    assert_eq!(
+        resumed.party().agent_session.as_ref().unwrap()["value"],
+        SESSION
+    );
+    drop(resumed);
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3e_e4_outside_owner_caller_fails_but_still_records_the_observed_owner() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let mut child = tokio::process::Command::new("/bin/sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let owner = native::snapshot(child.id().unwrap()).unwrap();
+    let service = owner_pin_fixture("codex", root, owner);
+    service.pins.attach(writer.clone()).unwrap();
+    service.edit(|facts| facts.caller = root);
+    let error = service.admit(&send()).await.unwrap_err();
+    assert_eq!(error.code, "sender_identity_unverified");
+    assert!(
+        error.context.is_none(),
+        "the refusal must be about placement, not a prior clear"
+    );
+    service.edit(|facts| facts.caller = owner);
+    clear_program(&service);
+    assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
+    child.kill().await.unwrap();
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3e_e4_retirement_recheck_refusal_pins_only_the_observed_scope() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("pi", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    let scope = pin_scope(&service);
+    let mut prior = scope.clone();
+    prior.backend_instance_id = "prior".into();
+    let pin = OwnerPin::from_native(root).unwrap();
+    writer
+        .owner_pins(&prior, OwnerPins::Remember(pin))
+        .await
+        .unwrap();
+    service.edit(|facts| {
+        let mut new = facts.server.clone();
+        new.record.epoch.instance_id = "during-recheck".into();
+        facts.next_server = Some(new);
+    });
+    let error = service.admit(&send()).await.unwrap_err();
+    assert_eq!(error.code, "sender_identity_unverified");
+    assert_eq!(
+        writer.owner_pins(&prior, OwnerPins::Lookup).await.unwrap(),
+        [pin]
+    );
+    service.edit(|facts| facts.next_server = None);
+    clear_program(&service);
+    assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
 #[tokio::test]
 async fn g3d_d2_unbound_agent_beneath_intermediate_shell_never_downgrades() {
     for agent in ["codex", "claude", "pi"] {
         let temp = crate::test_support::TestTempDir::new();
         let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
-        let owner = native::snapshot(std::process::id()).unwrap();
-        let service = owner_pin_fixture(agent, owner, owner);
+        let root = native::snapshot(std::process::id()).unwrap();
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("20")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let owner = native::snapshot(child.id().unwrap()).unwrap();
+        assert_ne!(root.principal.pid, owner.principal.pid);
+        let service = owner_pin_fixture(agent, root, owner);
         service.edit(|s| {
             let shell = record(41, owner.principal.start_time + 1, owner.principal.pid);
             let caller = record(42, owner.principal.start_time + 2, shell.principal.pid);
@@ -306,11 +440,9 @@ async fn g3d_d2_unbound_agent_beneath_intermediate_shell_never_downgrades() {
         let scope = pin_scope(&service);
         let pins = writer.owner_pins(&scope, OwnerPins::Lookup).await.unwrap();
         clear_program(&service);
-        assert_eq!(
-            service.admit(&send()).await.unwrap_err().code,
-            "sender_identity_unverified"
-        );
+        assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
         assert_eq!(pins, [OwnerPin::from_native(owner).unwrap()]);
+        child.kill().await.unwrap();
         drop(service);
         drop(writer);
         join_pin_store(actor).await;
@@ -343,10 +475,7 @@ async fn g3d_d2_target_only_observed_owner_is_pinned_before_any_sender_proof() {
         .lookup(&pin_scope(&service), owner)
         .is_err());
     clear_program(&service);
-    assert_eq!(
-        service.admit(&send()).await.unwrap_err().code,
-        "sender_identity_unverified"
-    );
+    assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
     drop(service);
     drop(writer);
     join_pin_store(actor).await;
@@ -378,10 +507,7 @@ async fn g3d_d2_observer_pins_a_newly_observed_owner_even_without_a_binding() {
         .await
         .unwrap()
         .contains(&OwnerPin::from_native(new_owner).unwrap()));
-    assert_eq!(
-        service.admit(&send()).await.unwrap_err().code,
-        "sender_identity_unverified"
-    );
+    assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
     child.kill().await.unwrap();
     drop(service);
     drop(writer);
@@ -397,20 +523,27 @@ async fn g3d_d3_unrelated_slow_proof_does_not_starve_a_new_codex_hook() {
     service.pins.attach(writer.clone()).unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let mut other = service.backend.0.lock().unwrap().routes[0].clone();
-    other.block = "block:slow".into();
-    service
-        .edit(|f| f.pause_root = Some((other.block.clone(), 1, entered.clone(), release.clone())));
-    let checked = tokio::spawn({
-        let facts = service.backend.clone();
-        let pins = service.pins.clone();
-        let server = service.backend.0.lock().unwrap().server.clone();
-        async move {
-            observe_target(&facts, &pins, &other, &server, RexAdapter::deadline())
-                .await
-                .map(drop)
-        }
+    let mut slow = owner_pin_fixture("pi", root, root);
+    slow.pins = service.pins.clone();
+    slow.edit(|f| {
+        f.routes[0].block = "block:slow".into();
+        f.pause_root = Some((
+            f.routes[0].block.clone(),
+            1,
+            entered.clone(),
+            release.clone(),
+        ));
     });
+    let mut prior = pin_scope(&slow);
+    prior.generation = "closed-root".into();
+    writer
+        .owner_pins(
+            &prior,
+            OwnerPins::Remember(OwnerPin::from_native(root).unwrap()),
+        )
+        .await
+        .unwrap();
+    let checked = tokio::spawn(async move { slow.admit(&send()).await.map(drop) });
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
@@ -427,11 +560,63 @@ async fn g3d_d3_unrelated_slow_proof_does_not_starve_a_new_codex_hook() {
     release.notify_one();
     drop(hook.unwrap());
     checked.await.unwrap().unwrap();
+    assert!(writer
+        .owner_pins(&prior, OwnerPins::Lookup)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(service
         .bindings
         .lookup(&pin_scope(&service), root)
         .unwrap()
         .current());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3e_e3_topology_degrades_only_the_route_with_a_failed_pin() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("codex", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER refuse_route BEFORE INSERT ON main.v4_rex_owner_pins WHEN NEW.endpoint_id='block:a' BEGIN SELECT RAISE(ABORT,'owned route pin fault'); END").await.unwrap();
+    let (server, routes) = {
+        let facts = service.backend.0.lock().unwrap();
+        let mut sibling = facts.routes[0].clone();
+        sibling.block = "block:sibling".into();
+        (facts.server.clone(), [facts.routes[0].clone(), sibling])
+    };
+    let rows = observe_topology(
+        &service.backend,
+        &service.pins,
+        &routes,
+        &server,
+        RexAdapter::deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].pane.as_deref(), Some("host/rex/block:a"));
+    assert_eq!(rows[0].identity_tier.as_deref(), Some("unverified"));
+    assert!(rows[0].agent.is_none());
+    assert_eq!(rows[1].pane.as_deref(), Some("host/rex/block:sibling"));
+    assert_eq!(rows[1].agent.as_deref(), Some("codex"));
+    assert_eq!(
+        observe_target(
+            &service.backend,
+            &service.pins,
+            &routes[0],
+            &server,
+            RexAdapter::deadline()
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "owner_pin_unavailable"
+    );
     drop(service);
     drop(writer);
     join_pin_store(actor).await;
