@@ -269,16 +269,19 @@ async fn observe_target(
 ) -> Result<PinnedTerminal, SendError> {
     let (terminal, pin) = read_terminal(backend, pins, route, server, deadline).await?;
     let key = endpoint_key(&server.record.epoch, route, terminal.root);
-    let retired = if matches!(terminal.owner, Classification::Agent(_)) {
+    let lost = pins.lost_retirement_candidates(&key);
+    let retired = if pin.needs_write() {
         pins.retirement(&key, deadline).await.unwrap_or_default()
     } else {
         Retirement::default()
     };
     if !same_root(backend, route, server, terminal.root, deadline).await?
-        || (!retired.is_empty() && backend.observe_server(deadline).await? != *server)
+        || ((!retired.is_empty() || !lost.is_empty())
+            && backend.observe_server(deadline).await? != *server)
     {
         return Err(target_unavailable());
     }
+    pins.retire_losses(lost);
     if terminal.owner == Classification::Plain {
         pins.check_plain_terminal(&key, deadline).await?;
     }
@@ -516,6 +519,7 @@ impl<B: Observations> IngressState<B> {
         let mut pin = None;
         let mut new_binding = None;
         let mut plain_retirement = None;
+        let mut plain_losses = Vec::new();
 
         if !scope_only {
             let status = self.backend.program_status(route, deadline).await?;
@@ -524,20 +528,29 @@ impl<B: Observations> IngressState<B> {
                     .observe(&endpoint, root, Some(caller), &status, inspect)?;
             // Optional retirement never gates an exact pin. Its candidates
             // still precede the fresh recheck used to retire any scope.
-            let retired = self.pins.retirement(&endpoint, deadline).await.ok();
+            let losses = self.pins.lost_retirement_candidates(&endpoint);
             if matches!(class, Classification::Agent(_)) {
-                let retired = retired.unwrap_or_default();
-                if !retired.is_empty()
+                let retired = if observed_pin.needs_write() {
+                    self.pins
+                        .retirement(&endpoint, deadline)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Retirement::default()
+                };
+                if (!retired.is_empty() || !losses.is_empty())
                     && (!same_root(&self.backend, route, &server, root, deadline).await?
                         || self.backend.observe_server(deadline).await? != server)
                 {
                     return Err(unverified());
                 }
+                self.pins.retire_losses(losses);
                 // A missing resume record or hook binding must not erase the
                 // negative fact that this owner was already seen as an agent.
                 observed_pin.persist(retired, deadline).await?;
             } else {
-                plain_retirement = retired;
+                plain_retirement = self.pins.retirement(&endpoint, deadline).await.ok();
+                plain_losses = losses;
             }
             let observed = match &class {
                 Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
@@ -650,6 +663,7 @@ impl<B: Observations> IngressState<B> {
         if let Some(pin) = &pin {
             match &pin.terminal.owner {
                 Classification::Plain => {
+                    self.pins.retire_losses(plain_losses);
                     self.pins
                         .check_plain(&endpoint, plain_retirement, deadline, |pins| {
                             refuse_pinned_ancestor(pins, caller, root, inspect)

@@ -322,6 +322,131 @@ fn assert_pinned_refusal(error: SendError) {
 }
 
 #[tokio::test]
+async fn g3g_g2_pending_full_then_clear_refuses_only_the_affected_scope() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = owner_pin_fixture("pi", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    let lost = pin_scope(&service);
+    writer.fixture_sql("CREATE TEMP TRIGGER fixture_pin_fail BEFORE INSERT ON main.v4_rex_owner_pins BEGIN SELECT RAISE(ABORT,'owned pin fault'); END").await.unwrap();
+    service.pins.fixture_fill_pending(lost.clone(), root);
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "owner_pin_limit"
+    );
+    clear_program(&service);
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "owner_pin_limit"
+    );
+    service.edit(|facts| facts.routes[0].block = "block:other".into());
+    assert_eq!(service.admit(&send()).await.unwrap().party().agent, None);
+
+    // An unproven generation change cannot clear the lost scope.
+    service.edit(|facts| {
+        facts.routes[0].block = lost.endpoint_id.clone();
+        let mut future = facts.server.clone();
+        future.record.epoch.instance_id = "during-recheck".into();
+        facts.next_server = Some(future);
+    });
+    assert!(service.admit(&send()).await.is_err());
+    service.edit(|facts| facts.next_server = None);
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "owner_pin_limit"
+    );
+
+    // Both reads now establish a distinct Rex instance, retiring the exact old key.
+    service.edit(|facts| facts.server.record.epoch.instance_id = "proven-new".into());
+    assert_eq!(service.admit(&send()).await.unwrap().party().agent, None);
+    service
+        .pins
+        .check_plain(&lost, None, RexAdapter::deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3g_g3_retiring_a_durable_scope_invalidates_its_confirmed_pin() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let owner = OwnerPin::from_native(root).unwrap();
+    let service = owner_pin_fixture("pi", root, root);
+    service.pins.attach(writer.clone()).unwrap();
+    let old = pin_scope(&service);
+    assert!(service.admit(&send()).await.is_ok());
+    assert!(writer.owner_pin_confirmed(&old, owner));
+
+    service.edit(|facts| facts.server.record.epoch.instance_id = "proven-new".into());
+    assert!(service.admit(&send()).await.is_ok());
+    assert!(writer.owner_pin_confirmed(&pin_scope(&service), owner));
+    assert!(!writer.owner_pin_confirmed(&old, owner));
+    assert!(writer
+        .owner_pins(&old, OwnerPins::Lookup)
+        .await
+        .unwrap()
+        .is_empty());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
+async fn g3g_g4_cancelled_prove_keeps_the_observed_owner_pending() {
+    let temp = crate::test_support::TestTempDir::new();
+    let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
+    let root = native::snapshot(std::process::id()).unwrap();
+    let service = Arc::new(owner_pin_fixture("pi", root, root));
+    service.pins.attach(writer.clone()).unwrap();
+    let key = pin_scope(&service);
+    let mut old = key.clone();
+    old.backend_instance_id = "retired".into();
+    writer
+        .owner_pins(
+            &old,
+            OwnerPins::Remember(OwnerPin::from_native(root).unwrap()),
+        )
+        .await
+        .unwrap();
+    writer.fixture_sql("CREATE TEMP TRIGGER fixture_pin_fail BEFORE INSERT ON main.v4_rex_owner_pins BEGIN SELECT RAISE(ABORT,'owned pin fault'); END").await.unwrap();
+    let entered = Arc::new(Notify::new());
+    service.edit(|facts| {
+        facts.pause_root = Some((
+            key.endpoint_id.clone(),
+            1,
+            entered.clone(),
+            Arc::new(Notify::new()),
+        ));
+    });
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move { service.admit(&send()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(service.pins.pending_count(), 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(writer
+        .owner_pins(&key, OwnerPins::Lookup)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(service.pins.pending_count(), 1);
+    clear_program(&service);
+    assert_pinned_refusal(service.admit(&send()).await.unwrap_err());
+    drop(service);
+    drop(writer);
+    join_pin_store(actor).await;
+}
+
+#[tokio::test]
 async fn g3f_f1_sql_failure_then_status_clear_refuses_without_a_durable_row() {
     let temp = crate::test_support::TestTempDir::new();
     let (writer, actor) = pin_store(&temp.path().join("messages.db")).await;
@@ -568,6 +693,8 @@ async fn g3e_e1_owner_pin_writer_failure_does_not_suspend_or_revoke_codex() {
     drop(service.start().await);
     let scope = pin_scope(&service);
     let witness = service.bindings.lookup(&scope, root).unwrap();
+    // Drive the observer's storage-failure path after its memo entry is gone.
+    writer.fixture_forget_confirmed_pins();
     writer
         .fixture_sql("ALTER TABLE v4_rex_owner_pins RENAME TO fixture_unavailable_pins")
         .await

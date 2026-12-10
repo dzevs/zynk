@@ -3,7 +3,7 @@ use super::{
     catalog::Route, endpoint_key, fence::FencedInput, pin_root, wire, LiveServer, PinnedTerminal,
 };
 #[cfg(test)]
-use crate::authority::rex_owner::fixture_classify as classify;
+use crate::authority::fixture_classify as classify;
 use crate::{
     adapters::{InputEffect, InputPolicy, ProgramStatus},
     authority::{
@@ -409,7 +409,21 @@ impl Control {
                 return Err(target_error("target_not_foreground", "the Rex target agent does not own the foreground job; bring it to the foreground before retrying"));
             }
         }
-        if caller.is_none() && owner == Classification::Plain {
+        Ok(status)
+    }
+
+    async fn validate_target_before_paste(
+        &mut self,
+        target: &PinnedTerminal,
+        on_status_unavailable: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<Value, SendError> {
+        let status = self.validate(target, None, on_status_unavailable).await?;
+        if target.owner == Classification::Plain {
+            let pins = self
+                .pins
+                .as_ref()
+                .ok_or_else(|| wire::unavailable("Rex input owner custody is not attached"))?;
+            let key = endpoint_key(&self.live.record.epoch, &target.route, target.root);
             pins.check_plain_terminal(&key, self.deadline).await?;
         }
         Ok(status)
@@ -485,7 +499,7 @@ impl<'a> Attempt<'a> {
         control.validate_source(source).await?;
         control.check_instance().await?;
         let status = control
-            .validate(to, None, Some(&|| policy.status_unavailable()))
+            .validate_target_before_paste(to, Some(&|| policy.status_unavailable()))
             .await?;
         let blocked = records(&status)?.iter().find_map(blocked_status);
         Ok((
@@ -589,7 +603,10 @@ impl FencedInput for Attempt<'_> {
             AttemptSource::Fixture => {}
         }
         let modes = self.control.block(&self.target.route, "modes").await?;
-        let status = self.control.validate(self.target, None, None).await?;
+        let status = self
+            .control
+            .validate_target_before_paste(self.target, None)
+            .await?;
         for blocked in records(&status)?.iter().filter_map(blocked_status) {
             let target = endpoint_key(
                 &self.control.live.record.epoch,

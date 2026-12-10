@@ -146,6 +146,11 @@ async fn scripted_check(case: Scenario) {
     let target_route = route("target".to_owned());
     let plain = case.fault == Some("pin-at-effect");
     let new_target_owner = case.fault == Some("new-target-owner");
+    let plain_churn_at = match case.fault {
+        Some("plain-churn-before-enter") => Some(1),
+        Some("plain-churn-after-ack") => Some(3),
+        _ => None,
+    };
     let db = temp.path().join("messages.db");
     let (writer, actor) = Writer::start(
         &db,
@@ -159,6 +164,10 @@ async fn scripted_check(case: Scenario) {
     .unwrap();
     let refusal_store = PinStorage::default();
     refusal_store.attach(writer.clone()).unwrap();
+    let churn = plain_churn_at.map(|at| {
+        let other = endpoint_key(&live.record.epoch, &route("unrelated".into()), source_fact);
+        (at, writer.clone(), refusal_store.clone(), other)
+    });
     let after_clear = if let Some(replacement) = replacement {
         Some((source_route.clone(), source_fact, replacement))
     } else {
@@ -190,12 +199,12 @@ async fn scripted_check(case: Scenario) {
     );
     let key = endpoint_key(&live.record.epoch, &target_route, target_fact);
     let target = ResolvedTarget::from_rex(crate::adapters::rex::RexTargetProof {
-        party: key.party((!new_target_owner).then(|| "pi".into())),
+        party: key.party((!new_target_owner && churn.is_none()).then(|| "pi".into())),
         key,
         terminal: PinnedTerminal {
             route: target_route,
             root: target_fact,
-            owner: if new_target_owner {
+            owner: if new_target_owner || churn.is_some() {
                 Classification::Plain
             } else {
                 Classification::Agent(Owner {
@@ -218,6 +227,7 @@ async fn scripted_check(case: Scenario) {
         ws.send(message(json!({"type":"welcome","protocol":PROTOCOL,"api_revision":wire::API,"limits":{"max_message_bytes":1048576}}))).await.unwrap();
         let mut events = Vec::new();
         let mut reads = 0;
+        let mut churned = false;
         while let Some(Ok(Message::Text(request))) = ws.next().await {
             let packet: Value = serde_json::from_str(&request).unwrap();
             let source = packet["payload"]["block_id"] == "block:source";
@@ -235,6 +245,25 @@ async fn scripted_check(case: Scenario) {
                         json!({"child":{"pid":fact.principal.pid,"user_id":fact.uid},"foreground":{"pid":fact.principal.pid,"user_id":fact.uid},"last_exit":null})
                     }
                     "program_status" if source && plain => json!({"records":[]}),
+                    "program_status" if !source && churn.is_some() => {
+                        let (at, writer, storage, other) = churn.as_ref().unwrap();
+                        if events.len() == *at && !churned {
+                            // An unrelated, live owner arrives while pin storage cannot be read.
+                            // This must not interrupt the Plain target's post-paste Rex fence.
+                            writer
+                                .fixture_sql(
+                                    "ALTER TABLE v4_rex_owner_pins RENAME TO fixture_held_pins",
+                                )
+                                .await
+                                .unwrap();
+                            let (_, observed) = storage.observe(other, source_fact, None,
+                                &json!({"records":[{"app":"pi","owner":{"pid":source_fact.principal.pid}}]}), native::snapshot).unwrap();
+                            drop(observed);
+                            assert!(writer.owner_pins(other, OwnerPins::Lookup).await.is_err());
+                            churned = true;
+                        }
+                        json!({"records":[]})
+                    }
                     "program_status" if !source && new_target_owner && reads == 0 => {
                         reads += 1;
                         json!({"records":[]})
@@ -283,6 +312,13 @@ async fn scripted_check(case: Scenario) {
             ))
             .await
             .unwrap();
+        }
+        if let Some((_, writer, _, _)) = churn {
+            assert!(churned, "the intended post-paste phase was never reached");
+            writer
+                .fixture_sql("ALTER TABLE fixture_held_pins RENAME TO v4_rex_owner_pins")
+                .await
+                .unwrap();
         }
         events
     });
@@ -392,6 +428,30 @@ async fn scripted_check(case: Scenario) {
     assert_eq!(outcome["status_override"], matching_row["status_override"]);
     drop(engine);
     actor.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn g3g_g1_plain_delivery_does_not_consult_pin_storage_before_enter() {
+    scripted_check(Scenario {
+        before: None,
+        after: None,
+        force: false,
+        fault: Some("plain-churn-before-enter"),
+        expected: None,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn g3g_g1_plain_delivery_does_not_consult_pin_storage_after_ack() {
+    scripted_check(Scenario {
+        before: None,
+        after: None,
+        force: false,
+        fault: Some("plain-churn-after-ack"),
+        expected: None,
+    })
+    .await;
 }
 
 #[tokio::test]

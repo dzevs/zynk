@@ -1,8 +1,9 @@
 use super::{
+    fixture_classify as classify,
     native::{snapshot, Snapshot},
     placement::{pin_root, select_root, Candidate, ReportedRoot},
     principal::ProcessPrincipal,
-    rex_owner::{classify, reported_session, AgentKind, Classification},
+    rex_owner::{reported_session, AgentKind, Classification},
 };
 use serde_json::json;
 

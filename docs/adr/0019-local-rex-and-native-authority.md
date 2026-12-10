@@ -77,12 +77,23 @@ roster leaves only that route unverified, without an agent label.
 
 An unconfirmed pin stays in a separate 1,024-entry memory set. The Rex
 watch loop retries at most four entries per 250 ms tick, rotating through
-the set. Only a durable acknowledgement or native proof of owner death
-or PID reuse removes an entry. The Plain sender path and input recheck
-refuse with `sender_identity_unverified` if native ancestry matches either
-set in that exact scope. Plain target and roster checks also consider both
-sets. If an observation could not fit, Plain checks fail closed for the
-rest of this run: a later free slot cannot recover the omitted fact.
+the set. Only durable acknowledgement or native proof of owner death or
+PID reuse removes an entry. The first persistence failure leaves a warning.
+An in-flight write is shared by duplicate sightings, including strict
+admission; cancelling a waiter does not drop the pin. The writer memoizes
+up to 1,024 exact acknowledgements, and invalidates entries before it can
+delete their durable rows. The memo never supplies an agent or session proof.
+
+The Plain sender path and pre-paste recheck refuse with
+`sender_identity_unverified` if native ancestry matches either set in the
+exact scope. A Plain target with a live pinned owner, for example if Rex
+clears the owner report while an agent is suspended with Ctrl-Z, refuses
+with `target_not_found` and reason `live_agent_owner_without_current_status`.
+The roster marks that route unverified, without an agent label. Checks
+detect pending-to-durable races for that key only. At the input boundary,
+Plain target pin lookups run during prepare and before paste, not before
+Enter or after its ACK. Those later checks still verify live Rex instance,
+root and owner equality without consulting the writer for a Plain target.
 
 An old Rex instance or root can neither match nor create authority.
 Linux birth is boot-relative, so the Rex instance scope also prevents
@@ -95,7 +106,7 @@ facts do not evict pins. The durable 1,024-row bound is enforced in the
 writer transaction. The existing `status --json` and `db status --json`
 diagnostics expose migration 10 and its checksum.
 
-Accepted residuals (msg_0f3ef33ff05e4654):
+Accepted residuals (msg_0f3ef33ff05e4654, refined by msg_0563123ac7aec8a7):
 
 - If no running daemon verified an owner before status cleared, there is
   no earlier fact to pin. Zynk never guesses from argv or an executable.
@@ -104,6 +115,11 @@ Accepted residuals (msg_0f3ef33ff05e4654):
 - Live pins are not evicted at capacity. The durable or pending limit
   refuses new proofs with `owner_pin_limit`; other custody failures use
   `owner_pin_unavailable`.
+  If a pending observation cannot fit, warn and refuse Plain checks for
+  its exact scope until fresh root/instance proof retires it. Freeing a slot
+  alone cannot recover the lost fact. A second 1,024-key bound tracks these
+  losses; only overflow of that set warns and refuses all Plain checks
+  for the rest of the daemon run.
 
 ## Input generation fence
 

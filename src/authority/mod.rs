@@ -16,6 +16,8 @@ mod rex_pins;
 pub(crate) use rex::fixture_prove_cleared_owner;
 pub use rex::RexIngress;
 pub(crate) use rex::{observe_rex_target, observe_rex_topology, RexSenderPin};
+#[cfg(test)]
+pub(crate) use rex_pins::fixture_classify;
 pub(crate) use rex_pins::{PendingPin, PinStorage};
 
 #[cfg(test)]

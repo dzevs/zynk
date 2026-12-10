@@ -3,10 +3,49 @@ use crate::{
     core::{endpoint::EndpointKey, message::now_rfc3339},
 };
 use sqlx::{Connection, SqliteConnection};
+use std::{collections::VecDeque, sync::Mutex};
 
 use super::db::DbError;
 
 const PIN_LIMIT: i64 = 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct ConfirmedPins(Mutex<VecDeque<(EndpointKey, OwnerPin)>>);
+
+impl ConfirmedPins {
+    pub(super) fn contains(&self, scope: &EndpointKey, pin: OwnerPin) -> bool {
+        self.0.lock().is_ok_and(|memo| {
+            memo.iter()
+                .any(|(key, owner)| key == scope && *owner == pin)
+        })
+    }
+
+    fn remember(&self, scope: EndpointKey, pin: OwnerPin) {
+        if let Ok(mut memo) = self.0.lock() {
+            if memo
+                .iter()
+                .any(|(key, owner)| *key == scope && *owner == pin)
+            {
+                return;
+            }
+            if memo.len() >= PIN_LIMIT as usize {
+                memo.pop_front();
+            }
+            memo.push_back((scope, pin));
+        }
+    }
+
+    fn forget(&self, mut remove: impl FnMut(&EndpointKey, OwnerPin) -> bool) {
+        if let Ok(mut memo) = self.0.lock() {
+            memo.retain(|(key, pin)| !remove(key, *pin));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_empty(&self) {
+        self.forget(|_, _| true);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OwnerPin(i64, i64, i64);
@@ -43,6 +82,7 @@ impl OwnerPin {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum OwnerPins {
     Lookup,
     Refresh,
@@ -83,9 +123,11 @@ async fn read_scope(
 
 async fn remove(
     conn: &mut SqliteConnection,
+    memo: &ConfirmedPins,
     scope: &EndpointKey,
     pin: OwnerPin,
 ) -> Result<(), DbError> {
+    memo.forget(|key, owner| key == scope && owner == pin);
     sqlx::query("DELETE FROM v4_rex_owner_pins WHERE backend_host_id=? AND backend_instance_id=? AND endpoint_id=? AND root_generation=? AND owner_pid=? AND owner_birth=? AND owner_uid=?")
         .bind(&scope.backend_host_id).bind(&scope.backend_instance_id).bind(&scope.endpoint_id).bind(&scope.generation)
         .bind(pin.0).bind(pin.1).bind(pin.2).execute(conn).await?;
@@ -116,19 +158,21 @@ fn check_scope(host: &str, scope: &EndpointKey) -> Result<(), DbError> {
 
 pub(super) async fn apply(
     conn: &mut SqliteConnection,
+    memo: &ConfirmedPins,
     host: &str,
-    scope: EndpointKey,
+    scope: &EndpointKey,
     request: OwnerPins,
     retired: Retirement,
 ) -> Result<Vec<OwnerPin>, DbError> {
-    check_scope(host, &scope)?;
+    check_scope(host, scope)?;
     if matches!(request, OwnerPins::Lookup) {
-        return read_scope(conn, &scope).await;
+        return read_scope(conn, scope).await;
     }
     if let OwnerPins::Remember(pin) = request {
         // Exact re-observation never writes, including when old scopes
         // were found before rechecking this owner's generation.
-        if read_scope(conn, &scope).await?.contains(&pin) {
+        if read_scope(conn, scope).await?.contains(&pin) {
+            memo.remember(scope.clone(), pin);
             return Ok(Vec::new());
         }
     }
@@ -141,6 +185,13 @@ pub(super) async fn apply(
         {
             return Err(unavailable());
         }
+        // Invalidate before DELETE can commit; rollback may lose a cache hit, not a pin.
+        memo.forget(|key, _| {
+            key.backend_host_id == host
+                && key.backend_instance_id == instance
+                && key.endpoint_id == endpoint
+                && key.generation == generation
+        });
         sqlx::query("DELETE FROM v4_rex_owner_pins WHERE backend_host_id=? AND backend_instance_id=? AND endpoint_id=? AND root_generation=?")
             .bind(host).bind(instance).bind(endpoint).bind(generation)
             .execute(&mut *tx).await?;
@@ -149,9 +200,9 @@ pub(super) async fn apply(
     match request {
         OwnerPins::Lookup => return Err(unavailable()),
         OwnerPins::Refresh => {
-            for pin in read_scope(&mut tx, &scope).await? {
+            for pin in read_scope(&mut tx, scope).await? {
                 if pin.dead() {
-                    remove(&mut tx, &scope, pin).await?;
+                    remove(&mut tx, memo, scope, pin).await?;
                 } else {
                     observed.push(pin);
                 }
@@ -171,7 +222,7 @@ pub(super) async fn apply(
                         prior.backend_instance_id = instance;
                         prior.endpoint_id = endpoint;
                         prior.generation = generation;
-                        remove(&mut tx, &prior, previous).await?;
+                        remove(&mut tx, memo, &prior, previous).await?;
                         count -= 1;
                     }
                 }
@@ -188,5 +239,8 @@ pub(super) async fn apply(
         }
     }
     tx.commit().await?;
+    if let OwnerPins::Remember(pin) = request {
+        memo.remember(scope.clone(), pin);
+    }
     Ok(observed)
 }

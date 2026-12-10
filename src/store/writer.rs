@@ -1,6 +1,6 @@
 use super::{
     db::DbError,
-    owner_pins::{OwnerPin, OwnerPins, Retirement},
+    owner_pins::{ConfirmedPins, OwnerPin, OwnerPins, Retirement},
     persistence::{
         append_delivery_event_in_transaction, begin_send_attempt_in_transaction,
         DeliveryEventInput, DeliveryEventType, PersistedSend, SendAttempt,
@@ -120,16 +120,30 @@ impl AdmissionReply {
     }
 }
 
-enum OwnerPinReply {
-    Await(oneshot::Sender<Result<Vec<OwnerPin>, DbError>>),
+enum OwnerPinCommand {
+    Await(
+        EndpointKey,
+        OwnerPins,
+        oneshot::Sender<Result<Vec<OwnerPin>, DbError>>,
+    ),
     Observe(PendingPin),
+}
+
+impl OwnerPinCommand {
+    fn scope_and_request(&self) -> Option<(&EndpointKey, OwnerPins)> {
+        match self {
+            Self::Await(scope, request, reply) if !reply.is_closed() => Some((scope, *request)),
+            Self::Await(..) => None,
+            Self::Observe(pin) => Some((&pin.key, OwnerPins::Remember(pin.owner))),
+        }
+    }
 }
 
 enum Write {
     Ready(oneshot::Sender<Result<(), DbError>>),
     Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
-    OwnerPins(EndpointKey, OwnerPins, Retirement, OwnerPinReply),
+    OwnerPins(OwnerPinCommand, Retirement),
     OwnerPinRetirement(
         EndpointKey,
         oneshot::Sender<Result<super::owner_pins::Retirement, DbError>>,
@@ -221,6 +235,7 @@ pub struct Writer {
     completions: mpsc::Sender<Completion>,
     embedding_completion: mpsc::Sender<EmbeddingCompletion>,
     epoch: Epoch,
+    confirmed_pins: Arc<ConfirmedPins>,
     #[cfg(test)]
     admission_barrier: AdmissionBarrier,
     #[cfg(test)]
@@ -285,6 +300,26 @@ impl WriterTask {
 }
 
 impl Writer {
+    #[cfg(test)]
+    pub(crate) fn fixture_hold_writes(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        self.tx
+            .try_send(Write::FixturePause(entered, held))
+            .unwrap();
+        (observed, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_queued_writes(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_forget_confirmed_pins(&self) {
+        self.confirmed_pins.fixture_empty();
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_hold_force_ack(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (committed, observed) = oneshot::channel();
@@ -359,6 +394,8 @@ impl Writer {
         let force_ack_barrier = AdmissionBarrier::default();
         #[cfg(test)]
         let actor_force_ack_barrier = force_ack_barrier.clone();
+        let confirmed_pins = Arc::new(ConfirmedPins::default());
+        let actor_confirmed_pins = confirmed_pins.clone();
         let context = WriterContext {
             identity: identity.clone(),
             namespace,
@@ -412,11 +449,12 @@ impl Writer {
                             let result = store.status().await;
                             let _ = reply.send(result);
                         }
-                        Write::OwnerPins(scope, request, retired, reply) => {
-                            if !matches!(&reply, OwnerPinReply::Await(wait) if wait.is_closed()) {
+                        Write::OwnerPins(command, retired) => {
+                            if let Some((scope, request)) = command.scope_and_request() {
                                 let result = async {
                                     super::owner_pins::apply(
                                         store.connection()?,
+                                        &actor_confirmed_pins,
                                         &context.identity.backend_host_id,
                                         scope,
                                         request,
@@ -425,16 +463,13 @@ impl Writer {
                                     .await
                                 }
                                 .await;
-                                match reply {
-                                    OwnerPinReply::Await(wait) => {
+                                match command {
+                                    OwnerPinCommand::Await(_, _, wait) => {
                                         let _ = wait.send(result);
                                     }
-                                    OwnerPinReply::Observe(pin) => match result {
-                                        Ok(_) => pin.confirmed_or_dead(),
-                                        Err(error) => {
-                                            tracing::debug!(code = %error.code, "refusal-only Rex owner pin remains pending")
-                                        }
-                                    },
+                                    OwnerPinCommand::Observe(pin) => {
+                                        pin.complete(result.map(|_| ()))
+                                    }
                                 }
                             }
                         }
@@ -612,6 +647,7 @@ impl Writer {
                 completions,
                 embedding_completion,
                 epoch,
+                confirmed_pins,
                 #[cfg(test)]
                 admission_barrier,
                 #[cfg(test)]
@@ -797,10 +833,8 @@ impl Writer {
         let (reply, receive) = oneshot::channel();
         self.tx
             .try_send(Write::OwnerPins(
-                scope.clone(),
-                request,
+                OwnerPinCommand::Await(scope.clone(), request, reply),
                 retired,
-                OwnerPinReply::Await(reply),
             ))
             .map_err(queue_error)?;
         receive.await.map_err(|_| {
@@ -811,15 +845,18 @@ impl Writer {
         })?
     }
 
-    pub(crate) fn observe_owner_pin(&self, pin: PendingPin) -> Result<(), DbError> {
+    pub(crate) fn owner_pin_confirmed(&self, key: &EndpointKey, pin: OwnerPin) -> bool {
+        self.confirmed_pins.contains(key, pin)
+    }
+
+    pub(crate) fn observe_owner_pin(
+        &self,
+        pin: PendingPin,
+        retired: Retirement,
+    ) -> Result<(), DbError> {
         // Observer writes cannot delay the check or change its verdict.
         self.tx
-            .try_send(Write::OwnerPins(
-                pin.key.clone(),
-                OwnerPins::Remember(pin.owner),
-                Default::default(),
-                OwnerPinReply::Observe(pin),
-            ))
+            .try_send(Write::OwnerPins(OwnerPinCommand::Observe(pin), retired))
             .map_err(queue_error)
     }
 

@@ -1,8 +1,4 @@
-use super::{
-    native::Snapshot,
-    placement::{checked_tree, unverified},
-    principal::TreePlacement,
-};
+use super::{native::Snapshot, placement::unverified};
 use crate::core::message::SendError;
 use serde_json::Value;
 
@@ -23,7 +19,7 @@ impl AgentKind {
             Self::Pi => "pi",
         }
     }
-    fn reported(value: &str) -> Option<Self> {
+    pub(super) fn reported(value: &str) -> Option<Self> {
         match value {
             "claude-code" | "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
@@ -59,69 +55,7 @@ pub(crate) fn records(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
-pub(super) fn classify(
-    caller: Option<Snapshot>,
-    root: Snapshot,
-    uid: u32,
-    status: &Value,
-    mut inspect: impl FnMut(u32) -> Option<Snapshot>,
-) -> Result<Classification, SendError> {
-    if uid == 0 || inspect(root.principal.pid) != Some(root) {
-        return Err(unverified());
-    }
-    if let Some(caller) = caller {
-        if caller.uid != uid || inspect(caller.principal.pid) != Some(caller) {
-            return Err(unverified());
-        }
-    }
-    let mut selected = None;
-    for record in records(status)? {
-        let agent = record
-            .get("effective_app")
-            .or_else(|| record.get("app"))
-            .and_then(Value::as_str)
-            .and_then(AgentKind::reported)
-            .ok_or_else(unverified)?;
-        let pid = owner_pid(record).ok_or_else(unverified)?;
-        let fact = inspect(pid)
-            .filter(|fact| fact.uid == uid)
-            .ok_or_else(unverified)?;
-        let descends = match caller {
-            Some(caller) => checked_tree(caller, fact, &mut inspect)? == TreePlacement::Inside,
-            None => true,
-        };
-        if checked_tree(fact, root, &mut inspect)? != TreePlacement::Inside
-            || !descends
-            || inspect(pid) != Some(fact)
-            || inspect(root.principal.pid) != Some(root)
-            || caller.is_some_and(|caller| inspect(caller.principal.pid) != Some(caller))
-        {
-            return Err(unverified());
-        }
-        let owner = Owner {
-            agent,
-            native: fact,
-        };
-        if selected.as_ref().is_some_and(|old| old != &owner) {
-            return Err(unverified());
-        }
-        selected = Some(owner);
-    }
-    Ok(selected.map_or(Classification::Plain, Classification::Agent))
-}
-
-#[cfg(test)]
-pub(crate) fn fixture_classify(
-    caller: Option<Snapshot>,
-    root: Snapshot,
-    uid: u32,
-    status: &Value,
-    inspect: impl FnMut(u32) -> Option<Snapshot>,
-) -> Result<Classification, SendError> {
-    classify(caller, root, uid, status, inspect)
-}
-
-fn owner_pid(record: &Value) -> Option<u32> {
+pub(super) fn owner_pid(record: &Value) -> Option<u32> {
     u32::try_from(record.pointer("/owner/pid")?.as_u64()?)
         .ok()
         .filter(|pid| *pid > 0)
