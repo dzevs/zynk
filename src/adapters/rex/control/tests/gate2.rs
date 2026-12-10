@@ -16,7 +16,7 @@ async fn owned_check(
 
 async fn owned_target(rex: &OwnedRex, route: &Route) -> (Control, PinnedTerminal) {
     let live = rex.wait_for_live().await;
-    let mut control = Control::open(live.clone(), Instant::now() + Duration::from_secs(12))
+    let mut control = Control::open_fixture(live.clone(), Instant::now() + Duration::from_secs(12))
         .await
         .unwrap();
     let process = control.block(route, "process").await.unwrap();

@@ -202,7 +202,7 @@ fn stat_at(dir: &File, name: &CString) -> io::Result<libc::stat> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn g3e_e9_inspect_walk_keeps_an_overflow_owned_ancestor_descriptor() {
@@ -250,5 +250,58 @@ mod tests {
         );
         let (mut socket, _) = listener.accept().await.unwrap();
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn g3f_f3_post_connect_leaf_or_parent_swap_refuses_without_request_bytes() {
+        for parent_swap in [false, true] {
+            let temp = crate::test_support::TestTempDir::new();
+            let parent = temp.path().join("private");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = parent.join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let result = connect_with_peer(&path, |_| {
+                if parent_swap {
+                    let previous = temp.path().join("old");
+                    std::fs::rename(&parent, &previous).unwrap();
+                    std::fs::create_dir(&parent).unwrap();
+                    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    // Keep the same socket inode; only its parent has changed.
+                    std::fs::rename(previous.join("api.sock"), &path).unwrap();
+                } else {
+                    std::fs::rename(&path, parent.join("old.sock")).unwrap();
+                    let _replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                Ok(unsafe { libc::geteuid() })
+            })
+            .await;
+            assert!(
+                matches!(result, Err(SocketError::Custody(error)) if error.to_string().contains("changed while connecting"))
+            );
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn g3f_f3_unchanged_socket_releases_the_verified_stream() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let Ok(mut client) = connect_with_peer(&path, |_| Ok(unsafe { libc::geteuid() })).await
+        else {
+            panic!("unchanged owned path was refused");
+        };
+        let (mut stream, _) = listener.accept().await.unwrap();
+        client.write_all(b"owned fixture").await.unwrap();
+        let mut request = [0; 13];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"owned fixture");
     }
 }

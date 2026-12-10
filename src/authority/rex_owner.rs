@@ -59,7 +59,7 @@ pub(crate) fn records(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
-pub(crate) fn classify(
+pub(super) fn classify(
     caller: Option<Snapshot>,
     root: Snapshot,
     uid: u32,
@@ -108,6 +108,17 @@ pub(crate) fn classify(
         selected = Some(owner);
     }
     Ok(selected.map_or(Classification::Plain, Classification::Agent))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_classify(
+    caller: Option<Snapshot>,
+    root: Snapshot,
+    uid: u32,
+    status: &Value,
+    inspect: impl FnMut(u32) -> Option<Snapshot>,
+) -> Result<Classification, SendError> {
+    classify(caller, root, uid, status, inspect)
 }
 
 fn owner_pid(record: &Value) -> Option<u32> {

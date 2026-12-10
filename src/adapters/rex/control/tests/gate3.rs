@@ -23,6 +23,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const SESSION: &str = "ae89dd4d-bc0a-47dd-8e31-5b1cff8f9401";
 const CHANGED: &str = "524a2799-7664-4930-8045-23c958cf199c";
@@ -103,7 +104,33 @@ async fn scripted_check(case: Scenario) {
         let fact = native::snapshot(owned.id().unwrap()).unwrap();
         (owned, fact)
     };
-    let (mut source_child, source_fact) = child();
+    let (mut source_child, source_fact, replacement) = if case.fault == Some("new-source-owner") {
+        // Hold a replacement owner below the source root, but outside the old caller's ancestry.
+        let mut shell = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"sleep 20 & child=$!; printf '%s\n' "$child"; read -r done; kill "$child"; wait "$child" 2>/dev/null || true"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(shell.stdout.take().unwrap()).lines();
+        let pid = timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let root = native::snapshot(shell.id().unwrap()).unwrap();
+        let replacement = native::snapshot(pid).unwrap();
+        assert_eq!(replacement.parent, root.principal.pid);
+        (shell, root, Some(replacement))
+    } else {
+        let (shell, fact) = child();
+        (shell, fact, None)
+    };
     let (mut target_child, target_fact) = child();
     let agent = if case.fault == Some("session") {
         AgentKind::Pi
@@ -132,8 +159,12 @@ async fn scripted_check(case: Scenario) {
     .unwrap();
     let refusal_store = PinStorage::default();
     refusal_store.attach(writer.clone()).unwrap();
-    let after_clear =
-        new_target_owner.then(|| (refusal_store.clone(), live.clone(), target_route.clone()));
+    let after_clear = if let Some(replacement) = replacement {
+        Some((source_route.clone(), source_fact, replacement))
+    } else {
+        new_target_owner.then(|| (target_route.clone(), target_fact, target_fact))
+    }
+    .map(|(route, root, caller)| (refusal_store.clone(), live.clone(), route, root, caller));
     let key = endpoint_key(&live.record.epoch, &source_route, source_fact);
     let (witness, alter) = fixture_control_binding(&key, source_fact, SESSION);
     let source = fixture_control_sender(
@@ -209,7 +240,12 @@ async fn scripted_check(case: Scenario) {
                         json!({"records":[]})
                     }
                     "program_status" => {
-                        let mut status = json!({"app":if source {agent.label()}else{"pi"},"owner":{"pid":fact.principal.pid},"state":"working"});
+                        let owner = if source && moved.load(Ordering::Acquire) {
+                            replacement.unwrap_or(fact)
+                        } else {
+                            fact
+                        };
+                        let mut status = json!({"app":if source {agent.label()}else{"pi"},"owner":{"pid":owner.principal.pid},"state":"working"});
                         if !source {
                             let kind = if reads == 0 { case.before } else { case.after };
                             reads += 1;
@@ -293,8 +329,9 @@ async fn scripted_check(case: Scenario) {
         match case.fault {
             Some("revoked") => alter(false),
             Some("suspended") => alter(true),
-            Some("session") => moved_session.store(true, Ordering::Release),
-            Some("source-transport") => moved_session.store(true, Ordering::Release),
+            Some("session" | "source-transport" | "new-source-owner") => {
+                moved_session.store(true, Ordering::Release)
+            }
             _ => unreachable!(),
         }
         release.send(()).unwrap();
@@ -307,8 +344,8 @@ async fn scripted_check(case: Scenario) {
         .await
         .unwrap()
         .unwrap();
-    if let Some((pins, server, route)) = after_clear {
-        let error = fixture_prove_cleared_owner(pins, server, route, target_fact)
+    if let Some((pins, server, route, root, caller)) = after_clear {
+        let error = fixture_prove_cleared_owner(pins, server, route, root, caller)
             .await
             .unwrap_err();
         assert_eq!(error.code, "sender_identity_unverified");
@@ -317,7 +354,16 @@ async fn scripted_check(case: Scenario) {
             "live_agent_owner_without_current_status"
         );
     }
-    source_child.kill().await.unwrap();
+    if replacement.is_some() {
+        drop(source_child.stdin.take());
+        assert!(timeout(Duration::from_secs(2), source_child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    } else {
+        source_child.kill().await.unwrap();
+    }
     target_child.kill().await.unwrap();
     let matching_row = engine.reconcile(source, id).await.unwrap();
     assert_eq!(outcome["attempt_id"], matching_row["attempt_id"]);
@@ -356,6 +402,18 @@ async fn g3e_e2_changed_target_owner_is_pinned_on_the_paste_refusal_path() {
         force: false,
         fault: Some("new-target-owner"),
         expected: Some("target_not_found"),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn g3f_f1_source_owner_outside_old_callers_tree_is_pinned_before_refusal() {
+    scripted_check(Scenario {
+        before: Some("permission"),
+        after: Some("permission"),
+        force: true,
+        fault: Some("new-source-owner"),
+        expected: Some("sender_identity_unverified"),
     })
     .await;
 }

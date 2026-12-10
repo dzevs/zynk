@@ -11,10 +11,12 @@ pub(crate) mod placement;
 mod principal;
 mod rex;
 pub(crate) mod rex_owner;
+mod rex_pins;
 #[cfg(test)]
 pub(crate) use rex::fixture_prove_cleared_owner;
 pub use rex::RexIngress;
-pub(crate) use rex::{observe_rex_target, observe_rex_topology, PinStorage, RexSenderPin};
+pub(crate) use rex::{observe_rex_target, observe_rex_topology, RexSenderPin};
+pub(crate) use rex_pins::{PendingPin, PinStorage};
 
 #[cfg(test)]
 mod native_contract_tests;

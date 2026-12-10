@@ -39,7 +39,7 @@ impl DeliveryBackend for OwnedInput {
     ) -> InputResult {
         let target = target.rex_pin().unwrap();
         let prepared = async {
-            let mut control = Control::open(self.live.clone(), deadline).await?;
+            let mut control = Control::open_fixture(self.live.clone(), deadline).await?;
             let status = control
                 .validate(target, None, Some(&|| policy.status_unavailable()))
                 .await?;
@@ -70,7 +70,7 @@ impl DeliveryBackend for OwnedInput {
 }
 
 async fn target(live: &LiveServer, route: &Route) -> ResolvedTarget {
-    let mut control = Control::open(live.clone(), RexAdapter::deadline())
+    let mut control = Control::open_fixture(live.clone(), RexAdapter::deadline())
         .await
         .unwrap();
     let root = pin_root(&control.block(route, "process").await.unwrap(), live)

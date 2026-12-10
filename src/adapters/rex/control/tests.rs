@@ -69,7 +69,7 @@ async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
         let extra = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
         assert!(!matches!(extra, Some(Ok(Message::Text(_)))));
     });
-    let error = Control::open(live, Instant::now() + Duration::from_secs(3))
+    let error = Control::open_fixture(live, Instant::now() + Duration::from_secs(3))
         .await
         .err()
         .unwrap();
@@ -355,7 +355,7 @@ async fn m2_rex_real_control_native_socket_activated() {
     assert!(bin.is_absolute());
     let mut fixture = OwnedRex::run(bin, true).await;
     let live = fixture.wait_for_live().await;
-    let opened = Control::open(live.clone(), RexAdapter::deadline()).await;
+    let opened = Control::open_fixture(live.clone(), RexAdapter::deadline()).await;
     fixture.stop().await;
     let controlled = opened.unwrap();
     assert_eq!(controlled.live.record.pid, live.record.pid);
@@ -390,7 +390,7 @@ async fn native_cases(fixture: &mut OwnedRex) {
         };
         let before = fixture.wait_for_live().await;
         let control_deadline = Instant::now() + Duration::from_secs(12);
-        let mut control = Control::open(before.clone(), control_deadline)
+        let mut control = Control::open_fixture(before.clone(), control_deadline)
             .await
             .unwrap();
         let process = control.block(&route, "process").await.unwrap();
@@ -457,7 +457,7 @@ async fn native_cases(fixture: &mut OwnedRex) {
                 before.record.epoch.instance_id,
                 after.record.epoch.instance_id
             );
-            let mut control = Control::open(after.clone(), RexAdapter::deadline())
+            let mut control = Control::open_fixture(after.clone(), RexAdapter::deadline())
                 .await
                 .unwrap();
             let process = control.block(&route, "process").await.unwrap();

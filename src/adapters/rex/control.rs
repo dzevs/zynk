@@ -2,12 +2,14 @@
 use super::{
     catalog::Route, endpoint_key, fence::FencedInput, pin_root, wire, LiveServer, PinnedTerminal,
 };
+#[cfg(test)]
+use crate::authority::rex_owner::fixture_classify as classify;
 use crate::{
     adapters::{InputEffect, InputPolicy, ProgramStatus},
     authority::{
         native,
         placement::{is_native_descendant, unverified},
-        rex_owner::{classify, has_live_agent_report, records, reported_session, Classification},
+        rex_owner::{has_live_agent_report, records, reported_session, Classification},
         PinStorage, VerifiedSender,
     },
     core::{endpoint::ResolvedTarget, frame::encode_json, message::SendError, MAX_REQUEST_BYTES},
@@ -132,6 +134,13 @@ impl Control {
         timeout_at(deadline, Self::connect(live, deadline))
             .await
             .map_err(|_| wire::unavailable("Rex control handshake exceeded the attempt deadline"))?
+    }
+
+    #[cfg(test)]
+    async fn open_fixture(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
+        let mut control = Self::open(live, deadline).await?;
+        control.pins = Some(PinStorage::fixture_without_writer());
+        Ok(control)
     }
 
     async fn connect(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
@@ -375,22 +384,19 @@ impl Control {
                 return Err(error);
             }
         };
-        let owner = classify(
-            caller,
-            terminal.root,
-            self.live.native.uid,
-            &status,
-            native::snapshot,
-        )
-        .map_err(|_| failed_proof())?;
+        let pins = self
+            .pins
+            .as_ref()
+            .ok_or_else(|| wire::unavailable("Rex input owner custody is not attached"))?;
+        let key = endpoint_key(&self.live.record.epoch, &terminal.route, terminal.root);
+        let (owner, observed) = pins
+            .observe(&key, terminal.root, caller, &status, native::snapshot)
+            .map_err(|_| failed_proof())?;
         if owner != terminal.owner {
-            if let (Some(pins), Classification::Agent(owner)) = (&self.pins, owner) {
-                let key = endpoint_key(&self.live.record.epoch, &terminal.route, terminal.root);
-                pins.remember_on_refusal(&key, owner.native, self.deadline)
-                    .await;
-            }
             return Err(failed_proof());
         }
+        observed.check_capacity()?;
+        drop(observed);
         if let (None, Classification::Agent(agent)) = (caller, &owner) {
             let foreground = process.get("foreground").and_then(|record| {
                 let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
@@ -402,6 +408,9 @@ impl Control {
             if !foreground.is_some_and(|fact| is_native_descendant(fact, agent.native)) {
                 return Err(target_error("target_not_foreground", "the Rex target agent does not own the foreground job; bring it to the foreground before retrying"));
             }
+        }
+        if caller.is_none() && owner == Classification::Plain {
+            pins.check_plain_terminal(&key, self.deadline).await?;
         }
         Ok(status)
     }
@@ -524,7 +533,6 @@ impl Control {
                 if has_live_agent_report(&resume)? {
                     return Err(unverified());
                 }
-                from.check_plain_owner(source.endpoint()).await?;
             }
             Classification::Agent(owner) => {
                 let session = reported_session(owner.agent, owner.native.principal.pid, &resume)?;
@@ -548,6 +556,10 @@ impl Control {
         }
         self.validate(&from.terminal, Some(from.caller), None)
             .await?;
+        if from.terminal.owner == Classification::Plain {
+            from.check_plain_owner(source.endpoint(), self.deadline)
+                .await?;
+        }
         if from
             .codex
             .as_ref()

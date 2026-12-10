@@ -57,46 +57,53 @@ substitute for current native facts.
 
 ### Refusal-only owner pins
 
-As soon as native owner classification succeeds, the sole writer confirms
-a pin under the verified Rex host, instance, block and kernel root
-generation, including before any session or hook check that can refuse the
-caller. Target resolution and the binding observer pin the owners they
-already verify. The pin holds only the owner PID, birth, UID and creation
-time. It stores no session, argv or credential and is never a positive
-admission or session-restore premise. A cleared Codex status quarantines
-the witness; only a fresh real hook can establish a new binding.
+All native owner classification passes through refusal-only custody. It
+stages the observed owner under the verified Rex host, instance, block
+and kernel root generation before any later check. The sole writer must
+confirm custody before issuing an agent proof or a roster's agent label.
+The record holds the owner PID, birth, UID and creation time, never a
+session, argv or credential. Neither pending nor durable evidence is a
+positive admission or session-restore premise. A cleared Codex status
+quarantines the witness; only a fresh real hook can bind a session.
 
-An unchanged Codex owner does not need a writer round trip during binding
-observation. The observer queues a best-effort pin only for a verified
-replacement; a pin failure cannot suspend or revoke an unchanged binding.
-The roster verifies the full Rex inventory first. A pin failure leaves
-the affected route visible as unverified with no agent label and does not
-remove other routes. A send still needs verified custody.
+Failed later reads, incomplete roster reads and owner changes at the
+effect boundary still queue the already verified owner for the writer.
+If the caller-constrained classification fails, classification without
+the caller may pin an owner from that same status and root. The original
+refusal still holds; the fallback cannot authorize input. The binding
+observer queues its sightings without waiting. No storage error can
+suspend or revoke an unchanged Codex binding. A pin failure in a complete
+roster leaves only that route unverified, without an agent label.
 
-An already verified replacement at the effect boundary, a verified
-owner outside the caller's tree, and a failed retirement recheck retain
-the observed exact owner scope on a best-effort refusal path. None can
-admit the sender, type anything, or retire other scopes.
+An unconfirmed pin stays in a separate 1,024-entry memory set. The Rex
+watch loop retries at most four entries per 250 ms tick, rotating through
+the set. Only a durable acknowledgement or native proof of owner death
+or PID reuse removes an entry. The Plain sender path and input recheck
+refuse with `sender_identity_unverified` if native ancestry matches either
+set in that exact scope. Plain target and roster checks also consider both
+sets. If an observation could not fit, Plain checks fail closed for the
+rest of this run: a later free slot cannot recover the omitted fact.
 
-A caller in a block that now reports Plain is still refused with
-`sender_identity_unverified` if its current native ancestry matches a live
-pin in that exact scope. A daemon restart cannot turn that owner into a shell.
-An old Rex instance or root can neither match nor create authority. Linux
-birth is boot-relative, so the Rex instance scope also prevents an old
-boot's numeric PID and birth from matching. The writer prunes only after a
-positive instance or root change, or on a kernel-proven dead or replaced
-owner. It retires only exact older scopes captured before the fresh Rex
-recheck, so delayed observations cannot erase an independently recorded
-newer scope. No cross-block mutex is held over observations or writes.
-Unreadable facts do not evict pins. The 1,024-row bound is enforced
-inside the writer transaction; a needed slot fails with `owner_pin_limit`
-when all rows remain live. A read/write/custody error fails closed with
-`owner_pin_unavailable`. The existing `status --json` and
-`db status --json` diagnostics expose migration 10 and its checksum.
-Residual: if no running daemon verified an owner before its status was
-cleared, there is no earlier observation to pin. Zynk cannot infer the
-agent from argv or its executable. Authority: msg_3287d1cdf6cc439e and
-msg_1e21fbf85160ca59.
+An old Rex instance or root can neither match nor create authority.
+Linux birth is boot-relative, so the Rex instance scope also prevents
+an old boot's numeric PID and birth from matching. The writer prunes on
+proven instance/root change or native owner death or replacement. It
+retires only exact older scopes captured before a fresh Rex recheck,
+never as a side effect of an exact duplicate pin, which is read-only.
+No cross-block mutex is held over observations or writes. Unreadable
+facts do not evict pins. The durable 1,024-row bound is enforced in the
+writer transaction. The existing `status --json` and `db status --json`
+diagnostics expose migration 10 and its checksum.
+
+Accepted residuals (msg_0f3ef33ff05e4654):
+
+- If no running daemon verified an owner before status cleared, there is
+  no earlier fact to pin. Zynk never guesses from argv or an executable.
+- If the durable write fails and the daemon restarts before a retry
+  succeeds, a clear during that window can leave no pin in the new run.
+- Live pins are not evicted at capacity. The durable or pending limit
+  refuses new proofs with `owner_pin_limit`; other custody failures use
+  `owner_pin_unavailable`.
 
 ## Input generation fence
 

@@ -25,7 +25,7 @@ impl OwnerPin {
         Self::from_native(fact).ok() == Some(self)
     }
 
-    fn dead(self) -> bool {
+    pub(crate) fn dead(self) -> bool {
         if let Ok(pid) = i32::try_from(self.0) {
             if pid <= 0 {
                 return false;
@@ -125,12 +125,12 @@ pub(super) async fn apply(
     if matches!(request, OwnerPins::Lookup) {
         return read_scope(conn, &scope).await;
     }
-    let has_pin = match request {
-        OwnerPins::Remember(pin) => read_scope(conn, &scope).await?.contains(&pin),
-        _ => false,
-    };
-    if has_pin && retired.is_empty() {
-        return Ok(Vec::new());
+    if let OwnerPins::Remember(pin) = request {
+        // Exact re-observation never writes, including when old scopes
+        // were found before rechecking this owner's generation.
+        if read_scope(conn, &scope).await?.contains(&pin) {
+            return Ok(Vec::new());
+        }
     }
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     // Entries were captured before the fresh Rex recheck. Never delete an
@@ -157,7 +157,6 @@ pub(super) async fn apply(
                 }
             }
         }
-        OwnerPins::Remember(_) if has_pin => {}
         OwnerPins::Remember(pin) => {
             let mut count: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_rex_owner_pins")
                 .fetch_one(&mut *tx)

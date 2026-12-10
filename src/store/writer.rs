@@ -1,11 +1,13 @@
 use super::{
     db::DbError,
+    owner_pins::{OwnerPin, OwnerPins, Retirement},
     persistence::{
         append_delivery_event_in_transaction, begin_send_attempt_in_transaction,
         DeliveryEventInput, DeliveryEventType, PersistedSend, SendAttempt,
     },
     StoreIdentity,
 };
+use crate::authority::PendingPin;
 use crate::core::{
     embedding::EmbeddingModel,
     endpoint::EndpointKey,
@@ -118,16 +120,16 @@ impl AdmissionReply {
     }
 }
 
+enum OwnerPinReply {
+    Await(oneshot::Sender<Result<Vec<OwnerPin>, DbError>>),
+    Observe(PendingPin),
+}
+
 enum Write {
     Ready(oneshot::Sender<Result<(), DbError>>),
     Relocate(oneshot::Sender<Result<serde_json::Value, DbError>>),
     Status(oneshot::Sender<Result<serde_json::Value, DbError>>),
-    OwnerPins(
-        EndpointKey,
-        super::owner_pins::OwnerPins,
-        super::owner_pins::Retirement,
-        Option<oneshot::Sender<Result<Vec<super::owner_pins::OwnerPin>, DbError>>>,
-    ),
+    OwnerPins(EndpointKey, OwnerPins, Retirement, OwnerPinReply),
     OwnerPinRetirement(
         EndpointKey,
         oneshot::Sender<Result<super::owner_pins::Retirement, DbError>>,
@@ -411,7 +413,7 @@ impl Writer {
                             let _ = reply.send(result);
                         }
                         Write::OwnerPins(scope, request, retired, reply) => {
-                            if reply.as_ref().is_none_or(|reply| !reply.is_closed()) {
+                            if !matches!(&reply, OwnerPinReply::Await(wait) if wait.is_closed()) {
                                 let result = async {
                                     super::owner_pins::apply(
                                         store.connection()?,
@@ -423,10 +425,16 @@ impl Writer {
                                     .await
                                 }
                                 .await;
-                                if let Some(reply) = reply {
-                                    let _ = reply.send(result);
-                                } else if let Err(error) = result {
-                                    tracing::warn!(code = %error.code, "could not record the replacement Rex owner's refusal-only pin");
+                                match reply {
+                                    OwnerPinReply::Await(wait) => {
+                                        let _ = wait.send(result);
+                                    }
+                                    OwnerPinReply::Observe(pin) => match result {
+                                        Ok(_) => pin.confirmed_or_dead(),
+                                        Err(error) => {
+                                            tracing::debug!(code = %error.code, "refusal-only Rex owner pin remains pending")
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -770,6 +778,7 @@ impl Writer {
             .map_err(|_| DbError::new("writer_unavailable", "writer status lost"))?
     }
 
+    #[cfg(test)]
     pub(crate) async fn owner_pins(
         &self,
         scope: &EndpointKey,
@@ -791,7 +800,7 @@ impl Writer {
                 scope.clone(),
                 request,
                 retired,
-                Some(reply),
+                OwnerPinReply::Await(reply),
             ))
             .map_err(queue_error)?;
         receive.await.map_err(|_| {
@@ -802,18 +811,14 @@ impl Writer {
         })?
     }
 
-    pub(crate) fn observe_owner_pin(
-        &self,
-        scope: &EndpointKey,
-        pin: super::owner_pins::OwnerPin,
-    ) -> Result<(), DbError> {
+    pub(crate) fn observe_owner_pin(&self, pin: PendingPin) -> Result<(), DbError> {
         // Observer writes cannot delay the check or change its verdict.
         self.tx
             .try_send(Write::OwnerPins(
-                scope.clone(),
-                super::owner_pins::OwnerPins::Remember(pin),
+                pin.key.clone(),
+                OwnerPins::Remember(pin.owner),
                 Default::default(),
-                None,
+                OwnerPinReply::Observe(pin),
             ))
             .map_err(queue_error)
     }
