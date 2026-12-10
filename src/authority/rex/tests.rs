@@ -343,15 +343,29 @@ async fn g3g_g2_pending_full_then_clear_refuses_only_the_affected_scope() {
     service.edit(|facts| facts.routes[0].block = "block:other".into());
     assert_eq!(service.admit(&send()).await.unwrap().party().agent, None);
 
-    // An unproven generation change cannot clear the lost scope.
+    // Inventory finds a retirement candidate, but the recheck disagrees.
     service.edit(|facts| {
         facts.routes[0].block = lost.endpoint_id.clone();
+        facts.server.record.epoch.instance_id = "retirement-candidate".into();
         let mut future = facts.server.clone();
         future.record.epoch.instance_id = "during-recheck".into();
         facts.next_server = Some(future);
     });
-    assert!(service.admit(&send()).await.is_err());
-    service.edit(|facts| facts.next_server = None);
+    assert_eq!(
+        service
+            .pins
+            .lost_retirement_candidates(&pin_scope(&service))
+            .as_slice(),
+        std::slice::from_ref(&lost)
+    );
+    assert_eq!(
+        service.admit(&send()).await.unwrap_err().code,
+        "sender_identity_unverified"
+    );
+    service.edit(|facts| {
+        facts.server.record.epoch.instance_id = lost.backend_instance_id.clone();
+        facts.next_server = None;
+    });
     assert_eq!(
         service.admit(&send()).await.unwrap_err().code,
         "owner_pin_limit"

@@ -103,7 +103,7 @@ impl Entry {
     fn note_failure(&mut self, code: &str) {
         if !self.warned {
             self.warned = true;
-            tracing::warn!(endpoint = %self.key.endpoint_id, code, "Rex owner pin could not be confirmed and remains pending");
+            tracing::warn!(endpoint = %self.key.endpoint_id, code, "Rex owner pin remains pending until acknowledged or the owner is proven dead; a shared write may still complete after a waiter times out");
         }
     }
 }
@@ -807,6 +807,18 @@ mod tests {
         for _ in 0..8 {
             drop(storage.stage(&key, root));
         }
+        {
+            let waiting = storage
+                .stage(&key, root)
+                .persist(Retirement::default(), deadline);
+            tokio::pin!(waiting);
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)));
+            assert!(first.await.is_pending());
+        }
+        // Cancelling a waiter must leave the shared write and its pending fact intact.
+        assert_eq!(storage.pending_count(), 1);
+        assert_eq!(writer.fixture_queued_writes(), 1);
         {
             let strict = storage
                 .stage(&key, root)

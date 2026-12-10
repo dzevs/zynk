@@ -116,10 +116,12 @@ Accepted residuals (msg_0f3ef33ff05e4654, refined by msg_0563123ac7aec8a7):
   refuses new proofs with `owner_pin_limit`; other custody failures use
   `owner_pin_unavailable`.
   If a pending observation cannot fit, warn and refuse Plain checks for
-  its exact scope until fresh root/instance proof retires it. Freeing a slot
-  alone cannot recover the lost fact. A second 1,024-key bound tracks these
-  losses; only overflow of that set warns and refuses all Plain checks
-  for the rest of the daemon run.
+  its exact scope until fresh root/instance proof retires it. For a closed
+  block there is no new root for that key, so the loss stays recorded in
+  this daemon run until a Rex instance change is verified. Freeing a slot,
+  persisting an owner pin, or proving that owner dead does not clear the
+  lost key. A second 1,024-key bound tracks these losses; only overflow of
+  that set warns and refuses all Plain checks for the rest of the daemon run.
 
 ## Input generation fence
 
