@@ -7,8 +7,9 @@ At capacity the daemon writes one small refusal and closes without reading
 the client. The client can then fail to finish Hello with BrokenPipe or
 ConnectionReset before reading the already queued overloaded response.
 
-Only a pre-dispatch exchange write with one of those two errors performs one
-response read. It uses the existing 8 MiB decoder cap, protocol/major/instance/
+Only a pre-dispatch exchange write with one of those two errors (or Darwin
+`EPROTOTYPE`, see ADR 0011) performs one response read. It uses the existing
+8 MiB decoder cap, protocol/major/instance/
 namespace/command validation and the enclosing call's remaining deadline.
 An absent, malformed, oversized or misrouted response preserves the original
 local_zynk_unavailable error. A valid refusal reports the daemon's actual code.

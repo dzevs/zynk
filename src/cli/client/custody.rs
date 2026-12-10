@@ -27,9 +27,29 @@ fn invalid(reason: &'static str) -> io::Error {
 
 pub(super) async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
     connect_with_peer(path, |stream| {
-        stream.peer_cred().map(|credentials| credentials.uid())
+        #[cfg(test)]
+        tests::write_early_refusal();
+        peer_uid(stream)
     })
     .await
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    // Custody needs the UID, not a live peer PID after an early refusal.
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // The stream owns the descriptor; both outputs are valid for the call.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    stream.peer_cred().map(|credentials| credentials.uid())
 }
 
 async fn connect_with_peer(
@@ -201,8 +221,96 @@ fn stat_at(dir: &File, name: &CString) -> io::Result<libc::stat> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::core::{
+        frame::{encode_json, write_frame},
+        protocol::Response,
+        MAX_REPLY_BYTES, TARGET_SLOT_LIMIT,
+    };
+    use std::{
+        cell::RefCell,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    thread_local! {
+        static EARLY_REFUSAL: RefCell<Option<(UnixListener, Vec<u8>)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn write_early_refusal() {
+        if let Some((listener, bytes)) = EARLY_REFUSAL.take() {
+            let (mut peer, _) = listener.accept().unwrap();
+            write_frame(&mut peer, &bytes, MAX_REPLY_BYTES).unwrap();
+        }
+    }
+
+    #[test]
+    fn closed_peer_before_uid_lookup_preserves_status_overload() {
+        use crate::cli::execution::{run_with, Locations};
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("api.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reply = Response::for_exchange(
+            "default",
+            path.to_str().unwrap(),
+            serde_json::json!({"command":"zynk protocol","result":"failed","code":"overloaded",
+                "message":"v4 connection limit reached; nothing was dispatched"}),
+        );
+        let bytes = encode_json(&reply, MAX_REPLY_BYTES).unwrap();
+        let locations = Locations {
+            config: temp.path().join("config.toml"),
+            state: temp.path().join("state"),
+            socket: Ok(path),
+        };
+        let run = |args: &[&str]| {
+            // The CLI uses a current-thread runtime. Close the accepted peer
+            // at the actual UID lookup, without a timer or another thread.
+            EARLY_REFUSAL.set(Some((listener.try_clone().unwrap(), bytes.clone())));
+            let output = run_with(
+                &args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
+                &locations,
+            );
+            assert!(EARLY_REFUSAL.take().is_none(), "UID lookup was not reached");
+            output
+        };
+        let json = run(&["status", "--json"]);
+        let human = run(&["status"]);
+        let status: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(json.code, 1);
+        assert_eq!(human.code, 1);
+        assert!(json.stderr.is_empty() && human.stderr.is_empty());
+        assert_eq!(
+            status["code"], "overloaded",
+            "JSON: {status}\nhuman: {}",
+            human.stdout
+        );
+        assert!(status.get("running").is_none());
+        assert_eq!(status["ready"], false);
+        assert_eq!(
+            human.stdout.lines().next(),
+            Some("daemon: unknown [overloaded]")
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_uid_query_failure_sends_zero_request_bytes() {
+        let temp = crate::test_support::TestTempDir::new();
+        let path = temp.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let result =
+            connect_with_peer(&path, |_| Err(io::Error::from_raw_os_error(libc::ENOTCONN))).await;
+        assert!(
+            matches!(result, Err(SocketError::Custody(error)) if error.raw_os_error() == Some(libc::ENOTCONN))
+        );
+        tokio::time::timeout(TARGET_SLOT_LIMIT, async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn g3e_e9_inspect_walk_keeps_an_overflow_owned_ancestor_descriptor() {

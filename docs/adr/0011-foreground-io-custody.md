@@ -66,3 +66,18 @@ before dispatch. PermissionDenied from connect retains the one-time
 approval hint. This is not a trust
 boundary against the same UID. A valid response to the v4 Hello, not a
 connected socket, establishes that a v4 daemon is running.
+
+M2 hosted follow-up (msg_09439d4c5fb8b202): Darwin client custody calls
+`getpeereid` directly for the effective peer UID. A peer can queue an early
+refusal and close before credential lookup. In that schedule, Tokio's unused
+`LOCAL_PEEREPID` query fails with `ENOTCONN` while `getpeereid` still gives the
+peer UID. A failed UID query or a UID mismatch still refuses before request
+bytes. The Linux lookup, path checks, Rex PID pin, and Mach caller authority
+are unchanged. See [Apple's getpeereid(3) manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/getpeereid.3.html).
+
+As defense in depth, Darwin `EPROTOTYPE` on a pre-dispatch frame write joins
+`BrokenPipe` and `ConnectionReset` in the existing single bounded response
+read (ADR 0014). [libuv's Darwin write path](https://github.com/libuv/libuv/blob/v1.51.0/src/unix/stream.c)
+also handles this errno during socket teardown. It was not the reproduced
+cause. Protocol and command validation, the deadline, and the no-resend rule
+are unchanged; this does not permit reading an unverified peer's refusal.

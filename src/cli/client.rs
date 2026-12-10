@@ -485,6 +485,18 @@ async fn exchange(
     exchange_frame(socket, request, &bytes).await
 }
 
+fn early_refusal_write_error(error: &std::io::Error) -> bool {
+    // Darwin may report this while a peer tears down a connected stream.
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::EPROTOTYPE) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 async fn exchange_frame(
     socket: &mut tokio::net::UnixStream,
     request: &Request,
@@ -492,12 +504,7 @@ async fn exchange_frame(
 ) -> Result<serde_json::Value, CallError> {
     let value = match write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await {
         Ok(()) => read_response(socket, request).await?,
-        Err(FrameError::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-            ) =>
-        {
+        Err(FrameError::Io(error)) if early_refusal_write_error(&error) => {
             // An early refusal can already be queued when the peer closes.
             // Read once under call()'s remaining deadline; never resend.
             match read_response(socket, request).await {
@@ -584,6 +591,24 @@ pub(crate) async fn fixture_exchange_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_refusal_write_error_is_narrow_and_platform_specific() {
+        let classify = |errno| early_refusal_write_error(&std::io::Error::from_raw_os_error(errno));
+        assert!(classify(libc::EPIPE));
+        assert!(classify(libc::ECONNRESET));
+        for errno in [libc::ENOTCONN, libc::EINVAL, libc::EACCES, libc::EAGAIN] {
+            assert!(
+                !classify(errno),
+                "unexpected early-refusal read for errno {errno}"
+            );
+        }
+        assert_eq!(
+            classify(libc::EPROTOTYPE),
+            cfg!(target_os = "macos"),
+            "EPROTOTYPE early-refusal classification"
+        );
+    }
 
     #[tokio::test]
     async fn gate2_minor7_preserves_the_daemon_code_without_an_allowlist() {
