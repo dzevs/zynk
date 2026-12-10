@@ -451,6 +451,7 @@ pub(super) async fn publish(
         key: target.key(),
         party: target.party(),
         input: &draft.input,
+        peer_store: target.peer_store(),
     };
     stored.delete(&mut tx).await?;
     let record = publish_message(

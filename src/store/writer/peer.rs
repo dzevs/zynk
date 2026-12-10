@@ -100,6 +100,7 @@ pub(super) async fn prepare_origin(
     let copy = crate::bridge::PeerMessage {
         origin_backend_host_id: identity.backend_host_id.clone(),
         origin_zynk_instance_id: identity.zynk_instance_id.clone(),
+        destination_zynk_instance_id: send.peer_store.map(str::to_owned),
         request_id: send.input.request_id.as_str().into(),
         message_id: record.message_id.clone(),
         command: send.input.command,
@@ -126,16 +127,7 @@ pub(super) async fn lookup(
     fingerprint: &str,
 ) -> Result<Option<serde_json::Value>, DbError> {
     let m = &copy.message;
-    query_result(
-        conn,
-        &crate::bridge::PeerQuery {
-            origin_backend_host_id: m.origin_backend_host_id.clone(),
-            origin_zynk_instance_id: m.origin_zynk_instance_id.clone(),
-            request_id: m.request_id.clone(),
-            fingerprint: fingerprint.into(),
-        },
-    )
-    .await
+    query_result(conn, &m.query_with_fingerprint(fingerprint.into())).await
 }
 
 pub(super) async fn query_result(
@@ -144,11 +136,12 @@ pub(super) async fn query_result(
 ) -> Result<Option<serde_json::Value>, DbError> {
     crate::core::request_id::RequestId::parse(&query.request_id)
         .map_err(|error| DbError::new("peer_record_invalid", error))?;
-    let row=sqlx::query("SELECT role,fingerprint,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
+    let row=sqlx::query("SELECT role,fingerprint,message_id,result_json,target_json,(SELECT json_extract(meta_json,'$.v4_force_status') FROM messages WHERE id=message_id) AS force_status FROM v4_attempts WHERE origin_backend_host_id=? AND origin_zynk_instance_id=? AND request_id=?")
         .bind(&query.origin_backend_host_id).bind(&query.origin_zynk_instance_id).bind(&query.request_id).fetch_optional(&mut *conn).await?;
     let Some(row) = row else { return Ok(None) };
     if row.try_get::<String, _>("role")? != "destination"
         || row.try_get::<String, _>("fingerprint")? != query.fingerprint
+        || row.try_get::<Option<String>, _>("message_id")?.as_deref() != Some(&query.message_id)
     {
         return Err(DbError::new(
             "request_conflict",

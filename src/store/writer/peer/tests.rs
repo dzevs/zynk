@@ -16,6 +16,7 @@ pub(crate) fn message() -> PeerMessage {
     PeerMessage {
         origin_backend_host_id: "origin-host".into(),
         origin_zynk_instance_id: "origin-instance".into(),
+        destination_zynk_instance_id: None,
         request_id: Epoch::random().unwrap().issue().unwrap().as_str().into(),
         message_id: new_message_id(),
         command: SendCommand::ZynkSend,

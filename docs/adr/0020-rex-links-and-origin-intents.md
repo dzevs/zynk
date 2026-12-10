@@ -66,6 +66,14 @@ across hosts. The label-less side's origin host ID is announced rather
 than independently authenticated. That is accepted (G12, same uid trusted).
 No alternate transport, credentials or registry writes by the product.
 
+On the holder, only a unique exact label from a complete registry can
+select a Rex host. Check the result row of `hosts check`, not just exit
+status. After correlating both forward directions with the current
+session owner, connected client and tunnel.info, read back the pair and
+Rex instance again. The attached side checks these facts on its own Rex.
+The holder additionally reads the peer Rex scope through the verified
+label; that readback alone grants neither native stream nor app authority.
+
 ## Addressing and Errors
 
 Canonical address first. `LABEL::SELECTOR` uses the exact registered

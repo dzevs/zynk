@@ -5,6 +5,7 @@ pub mod frame;
 pub mod header;
 pub mod header_config;
 pub mod message;
+pub(crate) mod peer_fields;
 pub mod protocol;
 pub mod request_id;
 pub mod submission;

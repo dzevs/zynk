@@ -14,7 +14,7 @@ impl InputProof {
         self.operation
     }
 
-    const REX_SUBMISSION: &'static str = "rex.block.event+send-key";
+    pub(crate) const REX_SUBMISSION: &'static str = "rex.block.event+send-key";
 
     fn from_rex(_: rex::RexSubmission) -> Self {
         Self {

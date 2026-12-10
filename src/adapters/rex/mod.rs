@@ -2,6 +2,7 @@
 pub(crate) mod catalog;
 mod cli;
 mod fence;
+pub mod link;
 pub(crate) mod wire;
 pub(super) use fence::RexSubmission;
 mod control;

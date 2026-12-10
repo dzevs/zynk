@@ -1156,6 +1156,7 @@ struct Outbound<'a> {
     key: &'a EndpointKey,
     party: &'a crate::core::message::Party,
     input: &'a crate::core::submission::Submission,
+    peer_store: Option<&'a str>,
 }
 
 impl<'a> From<&'a BoundSend> for Outbound<'a> {
@@ -1165,6 +1166,7 @@ impl<'a> From<&'a BoundSend> for Outbound<'a> {
             key: send.target.key(),
             party: send.target.party(),
             input: &send.input,
+            peer_store: None,
         }
     }
 }

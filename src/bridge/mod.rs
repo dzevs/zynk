@@ -4,10 +4,16 @@ use crate::core::{
     message::{Party, SendCommand},
 };
 
-#[derive(Clone, Debug, serde::Serialize)]
+pub mod addressing;
+pub mod wire;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerMessage {
     pub(crate) origin_backend_host_id: String,
     pub(crate) origin_zynk_instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) destination_zynk_instance_id: Option<String>,
     pub(crate) request_id: String,
     pub(crate) message_id: String,
     pub(crate) command: SendCommand,
@@ -30,19 +36,42 @@ pub struct PeerMessage {
 pub struct PeerDestination {
     key: EndpointKey,
     party: Party,
+    peer_store: Option<String>,
 }
 
 impl PeerDestination {
     pub fn checked(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
         key.validate()?;
         key.validate_party(&party)?;
-        Ok(Self { key, party })
+        Ok(Self {
+            key,
+            party,
+            peer_store: None,
+        })
     }
     pub fn key(&self) -> &EndpointKey {
         &self.key
     }
     pub fn party(&self) -> &Party {
         &self.party
+    }
+
+    pub fn with_peer_store(mut self, instance: String) -> Result<Self, &'static str> {
+        if instance.is_empty()
+            || instance.len() > 64
+            || matches!(instance.as_str(), "." | "..")
+            || !instance
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            return Err("invalid peer store instance");
+        }
+        self.peer_store = Some(instance);
+        Ok(self)
+    }
+
+    pub(crate) fn peer_store(&self) -> Option<&str> {
+        self.peer_store.as_deref()
     }
 }
 
@@ -63,6 +92,12 @@ pub struct PeerQuery {
     pub(crate) origin_zynk_instance_id: String,
     pub(crate) request_id: String,
     pub(crate) fingerprint: String,
+    pub(crate) message_id: String,
+    pub(crate) command: SendCommand,
+    pub(crate) target_host_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target_zynk_instance_id: Option<String>,
+    pub(crate) body_hash: String,
 }
 
 pub enum PeerFailure {
@@ -130,12 +165,21 @@ impl PeerReply {
 
 impl PeerMessage {
     pub(crate) fn query(&self) -> Result<PeerQuery, crate::store::db::DbError> {
-        Ok(PeerQuery {
+        Ok(self.query_with_fingerprint(self.fingerprint()?))
+    }
+
+    pub(crate) fn query_with_fingerprint(&self, fingerprint: String) -> PeerQuery {
+        PeerQuery {
             origin_backend_host_id: self.origin_backend_host_id.clone(),
             origin_zynk_instance_id: self.origin_zynk_instance_id.clone(),
             request_id: self.request_id.clone(),
-            fingerprint: self.fingerprint()?,
-        })
+            fingerprint,
+            message_id: self.message_id.clone(),
+            command: self.command,
+            target_host_id: self.target.backend_host_id.clone(),
+            target_zynk_instance_id: self.destination_zynk_instance_id.clone(),
+            body_hash: self.body_hash.clone(),
+        }
     }
     pub(crate) fn fingerprint(&self) -> Result<String, crate::store::db::DbError> {
         let bytes = crate::core::frame::encode_json(self, crate::core::MAX_REQUEST_BYTES)
@@ -206,6 +250,9 @@ impl AdmittedPeer {
             || m.origin_zynk_instance_id != self.peer_zynk_instance_id
             || m.source.backend_host_id != m.origin_backend_host_id
             || m.target.backend_host_id != local.backend_host_id
+            || m.destination_zynk_instance_id
+                .as_ref()
+                .is_some_and(|instance| instance != &local.zynk_instance_id)
             || m.target != *self.target.key()
             || target_party != claimed_target
             || body_hash(&m.body) != m.body_hash

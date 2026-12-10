@@ -32,6 +32,15 @@ pub(super) enum Read<'a> {
     Modes(&'a super::catalog::Route),
 }
 
+pub(super) enum LinkRead<'a> {
+    Status,
+    Version,
+    Forwards,
+    Blocks(&'a str),
+    Clients,
+    Tunnel(&'a str, &'a str),
+}
+
 impl Read<'_> {
     fn request(&self) -> (&'static str, Value) {
         match *self {
@@ -120,6 +129,72 @@ impl Cli {
             .await?;
         serde_json::from_slice(&response)
             .map_err(|_| unavailable("Rex returned an invalid JSON read response"))
+    }
+
+    pub(super) async fn registry(
+        &self,
+        deadline: Instant,
+    ) -> Result<super::link::Registry, SendError> {
+        let response = self
+            .capture(&["hosts", "list", "--json"], None, deadline)
+            .await?;
+        serde_json::from_slice(&response)
+            .map_err(|_| unavailable("Rex host registry response is invalid"))
+    }
+
+    pub(super) async fn check_label(
+        &self,
+        label: &super::link::RegisteredLabel,
+        deadline: Instant,
+    ) -> Result<super::link::Reachability, SendError> {
+        let response = self
+            .capture(
+                &["hosts", "check", label.as_str(), "--json"],
+                None,
+                deadline,
+            )
+            .await?;
+        serde_json::from_slice(&response)
+            .map_err(|_| unavailable("Rex host reachability response is invalid"))
+    }
+
+    pub(super) async fn read_link<D: serde::de::DeserializeOwned>(
+        &self,
+        label: Option<&super::link::RegisteredLabel>,
+        read: LinkRead<'_>,
+        deadline: Instant,
+    ) -> Result<D, SendError> {
+        let mut args = Vec::with_capacity(6);
+        if let Some(label) = label {
+            args.extend(["-S", label.as_str()]);
+        }
+        let body = match read {
+            LinkRead::Forwards => {
+                args.extend(["forward", "ls", "-A", "--json"]);
+                None
+            }
+            read => {
+                let (method, params) = match read {
+                    LinkRead::Status => Read::Status.request(),
+                    LinkRead::Version => Read::Version.request(),
+                    LinkRead::Blocks(session) => Read::Blocks(session).request(),
+                    LinkRead::Clients => ("client.list", json!({})),
+                    LinkRead::Tunnel(session, block) => (
+                        "com.superlogical.tunnel.info",
+                        json!({"session_id": session, "block_id": block, "args": {}}),
+                    ),
+                    LinkRead::Forwards => return Err(unavailable("invalid Rex link read")),
+                };
+                args.extend(["api", "call", method, "-"]);
+                Some(
+                    serde_json::to_vec(&params)
+                        .map_err(|_| unavailable("could not encode a Rex link read"))?,
+                )
+            }
+        };
+        let response = self.capture(&args, body, deadline).await?;
+        serde_json::from_slice(&response)
+            .map_err(|_| unavailable("Rex link read response is invalid"))
     }
 
     async fn capture(

@@ -23,7 +23,7 @@ pub fn delivery_status_for(cmd: SendCommand) -> DeliveryStatus {
     }
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Party {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -87,7 +87,7 @@ pub struct Proof {
     pub proof_source: &'static str,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SendError {
     pub code: String,
     pub message: String,
