@@ -1,0 +1,146 @@
+use super::*;
+use crate::core::config::{RexConfig, RexLinkConfig, RexLinkRole};
+use std::os::unix::fs::MetadataExt;
+
+#[tokio::test]
+async fn m3_link_cli_no_pair_records_an_origin_refusal_without_local_resolution() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let writer = daemon.service.engine.writer.clone();
+            let task = tokio::task::spawn_local(daemon.run());
+            let issued = value(&cli(&locations, &["request-id", "--json"]).await);
+            let id = issued["request_id"].as_str().unwrap();
+            let args = ["send", "peer::pi", "--request-id", id, "not delivered"];
+            let first = value(&cli(&locations, &args).await);
+            assert_eq!(first["error"]["code"], "backend_host_unregistered");
+            assert_eq!(first["error"]["context"]["effect"], "not_submitted");
+            assert!(first["attempt_id"].is_string());
+            assert!(first.get("message_id").is_none());
+            assert_eq!(value(&cli(&locations, &args).await), first);
+            let changed = value(
+                &cli(
+                    &locations,
+                    &["send", "peer::pi", "--request-id", id, "changed"],
+                )
+                .await,
+            );
+            assert_eq!(changed["error"]["code"], "request_conflict");
+            assert!(backend.writes.lock().unwrap().is_empty());
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            let recorded = writer
+                .recorded_request(RequestId::parse(id).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recorded.value, first);
+            drop(writer);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn m3_link_cli_local_backend_outage_has_a_refusal_only_row_for_native_accounts() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let writer = daemon.service.engine.writer.clone();
+            let task = tokio::task::spawn_local(daemon.run());
+            let issued = value(&cli(&locations, &["request-id", "--json"]).await);
+            let id = issued["request_id"].as_str().unwrap();
+            backend.online.store(false, Ordering::SeqCst);
+            let args = ["send", "peer::pi", "--request-id", id, "offline"];
+            let first = value(&cli(&locations, &args).await);
+            assert_eq!(first["error"]["code"], "backend_unavailable");
+            assert!(first.get("message_id").is_none());
+            let recorded = writer
+                .recorded_request(RequestId::parse(id).unwrap())
+                .await
+                .unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                assert!(first["attempt_id"].is_string());
+                let stored = recorded.unwrap();
+                assert!(stored.is_offline_refusal());
+                assert_eq!(stored.value, first);
+                backend.online.store(true, Ordering::SeqCst);
+                assert_eq!(value(&cli(&locations, &args).await), first);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // This is the ordinary Unix test path, not an audited Mach call.
+                assert!(recorded.is_none());
+                assert!(first.get("attempt_id").is_none());
+            }
+            assert!(backend.writes.lock().unwrap().is_empty());
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            drop(writer);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn m3_link_daemon_refuses_peer_on_the_local_cli_socket_before_binding() {
+    let (_temp, mut options, _, backend, ingress) = fixture();
+    let parent = options.socket.parent().unwrap().to_owned();
+    options.socket = parent.join(RexLinkConfig::INBOUND);
+    options.config.backend.rex = Some(RexConfig {
+        link: Some(RexLinkConfig {
+            role: RexLinkRole::Attached,
+            label: None,
+            peer_instance: "peer-store".into(),
+            holder_dir: parent.join("holder"),
+            attached_dir: parent,
+        }),
+    });
+    let result = Daemon::open(options.clone(), backend, ingress).await;
+    assert!(matches!(result, Err(error) if error.code == "config_invalid"));
+    assert!(!options.socket.exists());
+    assert!(!options.db.exists());
+}
+
+#[tokio::test]
+async fn m3_link_daemon_binds_only_the_opt_in_separate_listener() {
+    let (temp, mut options, _, backend, ingress) = fixture();
+    let parent = temp.path().join("peer");
+    let path = parent.join(RexLinkConfig::INBOUND);
+    options.config.backend.rex = Some(RexConfig {
+        link: Some(RexLinkConfig {
+            role: RexLinkRole::Attached,
+            label: None,
+            peer_instance: "peer-store".into(),
+            holder_dir: parent.join("holder"),
+            attached_dir: parent.clone(),
+        }),
+    });
+    let mut daemon = Daemon::open(options.clone(), backend, ingress)
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    daemon
+        .attach_rex_link(Arc::new(RexAdapter::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(parent).unwrap().mode() & 0o7777,
+        0o700
+    );
+    assert!(options.socket.exists());
+    drop(daemon);
+    assert!(!path.exists());
+    assert!(!options.socket.exists());
+}

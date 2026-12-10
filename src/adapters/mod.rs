@@ -255,5 +255,11 @@ pub trait LocalBackend: DeliveryBackend {
     fn topology(
         &self,
     ) -> impl Future<Output = Result<Vec<crate::core::message::Party>, SendError>> + Send;
+    fn literal_addresses(
+        &self,
+        _label: &str,
+    ) -> impl Future<Output = Result<Vec<String>, SendError>> + Send {
+        async { Ok(Vec::new()) }
+    }
     fn health(&self) -> impl Future<Output = Result<serde_json::Value, SendError>> + Send;
 }

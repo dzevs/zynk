@@ -38,6 +38,9 @@ pub(super) fn outcome(
 ) -> FinalOutcome {
     match reply {
         Ok(reply) if reply.query == *expected => reply.outcome,
+        Err(PeerFailure::BeforeDispatch(error)) if error.code != "delivery_unknown" => {
+            FinalOutcome::engine_refused(error)
+        }
         Err(crate::bridge::PeerFailure::Refused(error)) if error.code != "delivery_unknown" => {
             FinalOutcome::refused(error)
         }
@@ -127,6 +130,10 @@ impl Work {
 }
 
 impl<A: DeliveryBackend> Engine<A> {
+    pub(super) fn set_reconciliation_peer(&mut self, peer: Arc<dyn PeerClient>) {
+        self.peer = Some(peer);
+    }
+
     pub async fn reconcile(
         &self,
         source: crate::authority::VerifiedSender,

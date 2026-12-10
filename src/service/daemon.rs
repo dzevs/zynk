@@ -1,7 +1,8 @@
-use super::{embedding::ModelExecutor, socket::BoundSocket, Engine};
+use super::{embedding::ModelExecutor, link, socket::BoundSocket, Engine};
 use crate::{
     adapters::{rex::RexAdapter, LocalBackend},
     authority::{LocalIngress, RexIngress},
+    bridge::addressing::{self, Address},
     core::{
         config::Config,
         frame::{encode_json, write_frame_async, FrameError, FrameReader},
@@ -59,6 +60,7 @@ struct Service<A, I> {
     model: ModelExecutor,
     stop: watch::Sender<bool>,
     connections: Arc<Semaphore>,
+    link: Option<Arc<link::Runtime>>,
 }
 
 struct Failure {
@@ -104,6 +106,23 @@ enum Ingress<'a> {
     #[cfg(target_os = "macos")]
     Mach(&'a mut crate::authority::darwin::MachCall),
 }
+impl Ingress<'_> {
+    fn reborrow(&mut self) -> Ingress<'_> {
+        match self {
+            Self::Unix(peer) => Ingress::Unix(peer),
+            #[cfg(target_os = "macos")]
+            Self::Mach(call) => Ingress::Mach(call),
+        }
+    }
+
+    fn refusal_account(&self) -> Option<crate::authority::RefusalAccount> {
+        match self {
+            Self::Unix(peer) => peer.refusal_account(),
+            #[cfg(target_os = "macos")]
+            Self::Mach(call) => call.refusal_account(),
+        }
+    }
+}
 impl From<DbError> for Failure {
     fn from(error: DbError) -> Self {
         Self {
@@ -130,6 +149,30 @@ impl From<SendError> for Failure {
 }
 
 impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
+    async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
+        let service = Arc::get_mut(&mut self.service).ok_or_else(|| {
+            DbError::new(
+                "daemon_unavailable",
+                "cannot add a Rex link after daemon admission",
+            )
+        })?;
+        let Some(config) = link::enabled(&service.options.config) else {
+            return Ok(());
+        };
+        let runtime = link::Runtime::bind(
+            config.clone(),
+            service.options.identity.clone(),
+            rex,
+            &service.options.socket,
+            &service.options.db,
+        )
+        .await?;
+        let runtime = Arc::new(runtime);
+        service.engine.set_reconciliation_peer(runtime.clone());
+        service.link = Some(runtime);
+        Ok(())
+    }
+
     pub async fn open(
         options: ServiceOptions,
         backend: Arc<A>,
@@ -178,6 +221,9 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                 "v4 store and namespace paths must be absolute",
             ));
         }
+        if let Some(link) = link::enabled(&config) {
+            link::local_paths(link, &socket_path, &db)?;
+        }
         if matches!(startup, StartupStore::PreviouslyBound(_)) {
             crate::store::db::require_bound_path(&db)?;
         }
@@ -205,6 +251,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             ingress,
             stop,
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            link: None,
         });
         Ok(Self {
             socket,
@@ -245,6 +292,12 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         });
         let mut connections = JoinSet::new();
         let mut indexing = JoinSet::new();
+        let mut maintenance = service.link.as_ref().map(|link| {
+            let runtime = link.clone();
+            let writer = service.engine.writer.clone();
+            let stop = service.stop.subscribe();
+            tokio::task::spawn_local(async move { runtime.maintain(writer, stop).await })
+        });
         #[cfg(target_os = "macos")]
         let mut authority = authority
             .map(|(registry, inbox)| {
@@ -296,6 +349,44 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                     #[cfg(not(target_os = "macos"))]
                     let () = native;
                 }
+                incoming=async {
+                    if let Some(link) = &service.link {
+                        return link.accept().await;
+                    }
+                    std::future::pending().await
+                } => {
+                    let Ok((stream,_)) = incoming else {
+                        tracing::error!("v4 Rex carrier accept failed");
+                        break;
+                    };
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        // Unchecked carrier streams get zero protocol bytes.
+                        continue;
+                    };
+                    let Some(link) = service.link.clone() else { continue };
+                    let service = service.clone();
+                    connections.spawn_local(async move {
+                        let _permit = permit;
+                        let mut stop = service.stop.subscribe();
+                        if *stop.borrow() { return }
+                        tokio::select! {
+                            biased;
+                            _=stop.changed()=>{},
+                            _=async {
+                                let deadline = RexAdapter::deadline();
+                                if !matches!(timeout_at(deadline,service.engine.writer.ready()).await,Ok(Ok(()))) {
+                                    return;
+                                }
+                                let Ok((context,socket)) = link.ingress(stream,deadline).await else { return };
+                                if let Ok(announcement) = service.engine.serve_peer(
+                                    socket,context,Instant::now()+CALL_LIMIT,
+                                ).await {
+                                    link.remember(announcement);
+                                }
+                            }=>{},
+                        }
+                    });
+                }
                 accepted=socket.listener.accept()=> {
                     let (mut stream,_)=match accepted {Ok(value)=>value,Err(error)=>{service.stop.send_replace(true);tracing::error!(%error,"v4 accept failed");break}};
                     let service=service.clone();
@@ -340,8 +431,36 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             }
         }
         while connections.join_next().await.is_some() {}
+        let link = service.link.clone();
+        let maintenance_stopped = if let Some(mut worker) = maintenance.take() {
+            if timeout_at(deadline, &mut worker).await.is_err() {
+                worker.abort();
+                let _ = worker.await;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
         drop(service);
         let result = writer_task.join_until(deadline).await;
+        let link_result = if let Some(link) = link {
+            let cleanup_deadline = RexAdapter::deadline();
+            timeout_at(cleanup_deadline, link.close(cleanup_deadline))
+                .await
+                .map_err(|_| {
+                    DbError::new(
+                        "backend_host_unreachable",
+                        "Rex carrier teardown was not confirmed",
+                    )
+                })
+                .and_then(|outcome| {
+                    outcome.map_err(|error| DbError::new("backend_host_unreachable", error.message))
+                })
+        } else {
+            Ok(())
+        };
         #[cfg(target_os = "macos")]
         {
             if let Some(mut reader) = authority {
@@ -355,7 +474,14 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             }
         }
         drop(socket);
-        result
+        result.and(link_result).and(if maintenance_stopped {
+            Ok(())
+        } else {
+            Err(DbError::new(
+                "backend_host_unreachable",
+                "Rex carrier setup did not finish before shutdown",
+            ))
+        })
     }
 }
 
@@ -377,7 +503,7 @@ pub(crate) fn run_rex_foreground(
     run_open_daemon(async {
         let backend = Arc::new(RexAdapter::new());
         let ingress = Arc::new(RexIngress::new(backend.as_ref().clone()));
-        let daemon = match backend.startup().await {
+        let mut daemon = match backend.startup().await {
             Ok(live) => {
                 let identity = StoreIdentity {
                     backend_host_id: live.record.epoch.host_id,
@@ -434,6 +560,7 @@ pub(crate) fn run_rex_foreground(
             .service
             .ingress
             .attach_writer(daemon.service.engine.writer.clone())?;
+        daemon.attach_rex_link(backend).await?;
         #[cfg(target_os = "macos")]
         let daemon = {
             let mut daemon = daemon;
@@ -776,6 +903,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     "explicit local history remains available; inspect the Rex adapter before sending"
                 };
                 let mut status = serde_json::json!({"result":if ready {"ok"}else{"failed"},"command":method.command(),"running":true,"ready":ready,"instance":self.options.config.instance,"socket_namespace":namespace,"db_path":self.options.db,"next":next,"db":db,"request_epoch":self.engine.writer.epoch().hex(),"adapter":adapter,"model":self.model.status()});
+                if store_ready {
+                    if let Some(link) = &self.link {
+                        status["rex_links"] = serde_json::json!([link.status().await]);
+                    }
+                }
                 if !store_ready {
                     status["code"] = "store_unavailable".into();
                 } else if !ready {
@@ -895,7 +1027,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         &self,
         params: &SubmitParams,
         method: &Method,
-        origin: Ingress<'_>,
+        mut origin: Ingress<'_>,
     ) -> Result<serde_json::Value, Failure> {
         let id = RequestId::parse(params.request_id.as_deref().unwrap_or(""))
             .map_err(|message| DbError::new("invalid_request_id", message))?;
@@ -914,20 +1046,69 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 }
             })?;
         let current_epoch = id.belongs_to(self.engine.writer.epoch());
+        let address = addressing::parse(&params.target, &self.options.identity.backend_host_id)
+            .map_err(|error| {
+                let fail = Failure::from(error);
+                if recorded.is_some() || !current_epoch {
+                    fail.uncertain()
+                } else {
+                    fail
+                }
+            })?;
+        let remote = matches!(address, Address::Remote { .. });
+        let input = Submission {
+            command: params.command,
+            request_id: id.clone(),
+            body: params.body.clone(),
+            message_type: params.message_type.clone(),
+            trace: params.trace.clone(),
+            force: params.force,
+            retry_only: false,
+            hints: params.hints.clone(),
+        };
+        if remote
+            && recorded
+                .as_ref()
+                .is_some_and(RecordedRequest::is_offline_refusal)
+        {
+            if let Some(account) = origin.refusal_account() {
+                return Ok(self
+                    .engine
+                    .writer
+                    .refuse_offline_origin(account, params.target.clone(), input)
+                    .await?);
+            }
+        }
         let source = async {
-            let source = self.authenticated(origin, method).await?;
+            let source = self.authenticated(origin.reborrow(), method).await?;
             source.validate_policy()?;
             source.constrain_hints(&params.hints)
         }
-        .await
-        .map_err(|error| {
-            let reason = Failure::from(error);
-            if recorded.is_some() || !current_epoch {
-                reason.uncertain()
-            } else {
-                reason
+        .await;
+        let source = match source {
+            Ok(source) => source,
+            Err(error) => {
+                if remote
+                    && current_epoch
+                    && recorded.is_none()
+                    && error.code == "backend_unavailable"
+                {
+                    if let Some(account) = origin.refusal_account() {
+                        return Ok(self
+                            .engine
+                            .writer
+                            .refuse_offline_origin(account, params.target.clone(), input)
+                            .await?);
+                    }
+                }
+                let reason = Failure::from(error);
+                return Err(if recorded.is_some() || !current_epoch {
+                    reason.uncertain()
+                } else {
+                    reason
+                });
             }
-        })?;
+        };
         if recorded
             .as_ref()
             .is_some_and(|record| !record.is_from(&source))
@@ -942,16 +1123,22 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             .into());
         }
 
-        let input = Submission {
-            command: params.command,
-            request_id: id.clone(),
-            body: params.body.clone(),
-            message_type: params.message_type.clone(),
-            trace: params.trace.clone(),
-            force: params.force,
-            retry_only: false,
-            hints: params.hints.clone(),
-        };
+        if let Address::Remote {
+            qualifier,
+            selector,
+        } = address
+        {
+            return self
+                .submit_remote(source, input, &params.target, qualifier, selector)
+                .await
+                .map_err(|error| {
+                    if recorded.is_some() {
+                        error.uncertain()
+                    } else {
+                        error
+                    }
+                });
+        }
         let result: Result<_, Failure> = async {
             if params.body.is_empty() {
                 return Err(DbError::new("invalid_params", "a message body is required").into());
@@ -1043,6 +1230,68 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 None => Err(reason.uncertain()),
             },
         }
+    }
+
+    async fn submit_remote(
+        &self,
+        source: crate::authority::VerifiedSender,
+        input: Submission,
+        raw: &str,
+        qualifier: addressing::Qualifier<'_>,
+        selector: &str,
+    ) -> Result<serde_json::Value, Failure> {
+        use crate::store::writer::{OriginAdmission, OriginDraft};
+        let prepared = match self
+            .engine
+            .writer
+            .prepare_origin(OriginDraft {
+                source,
+                input,
+                selector: raw.into(),
+            })
+            .await?
+        {
+            OriginAdmission::New(owned) => owned,
+            OriginAdmission::Existing(value) => return Ok(value),
+        };
+        let route = async {
+            if matches!(
+                qualifier,
+                addressing::Qualifier::Name(_) | addressing::Qualifier::Peer
+            ) {
+                let local = self.backend.literal_addresses(raw).await?;
+                addressing::check_literal_collision(
+                    Address::Remote {
+                        qualifier,
+                        selector,
+                    },
+                    &local,
+                )?;
+            }
+            let runtime = self.link.as_ref().ok_or_else(link::unregistered)?;
+            let deadline = RexAdapter::deadline();
+            runtime
+                .outbound_to(qualifier, deadline)
+                .await?
+                .resolve(selector.into(), deadline)
+                .await
+        }
+        .await;
+        let exchange = match route {
+            Ok(exchange) => exchange,
+            Err(error) => {
+                let resolution = match error.code.as_str() {
+                    "target_not_found" => TargetResolution::NotFound,
+                    "target_ambiguous" => TargetResolution::Ambiguous,
+                    _ => TargetResolution::Unknown,
+                };
+                return Ok(prepared.refuse(resolution, error).await?);
+            }
+        };
+        Ok(self
+            .engine
+            .submit_prepared_exchange(prepared, exchange)
+            .await?)
     }
 }
 

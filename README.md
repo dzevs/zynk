@@ -1,8 +1,8 @@
 # Zynk V4 Message Service
 
-M2 work in progress: the local Rex adapter and native caller authority on
-Linux and macOS. Cross-host delivery is M3. This tree is not an installed
-replacement for the live v3 runtime.
+M3 in development: cross-host delivery through the pinned Rex adapter,
+with each host proving its callers and recording its own ledger.
+This tree is not an installed replacement for the live v3 runtime.
 
 Binding specification: V4-SPEC-V5.md, SHA-256
 da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c,
@@ -47,6 +47,20 @@ enabled. On macOS, a denied lookup returns `authority_approval_required`
 before dispatch; it does not fall back to the Unix socket.
 The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
 
+Cross-host delivery is opt-in. In `[backend.rex.link]`, use `role = "holder"`
+with an existing Rex host `label` on the side that holds the registration.
+Use `role = "attached"` without a label on the other side. Both use
+`holder_dir` and `attached_dir` for the dedicated canonical Unix socket
+directories and `peer_instance` for the other zynk store's configured instance.
+The holder owns a dedicated Rex session and paired forwards. No zynk command
+adds a host registration or uses an alternate route.
+
+On the holder, address a remote target as `LABEL::SELECTOR`. On the
+attached side, use `peer::SELECTOR` for the one admitted channel.
+`HOST/rex/ENDPOINT` stays canonical. Bare selectors and all history
+queries are local. Use explicit `--retry-request` to reconcile by the
+original ID; it never repeats a send.
+
 Embedding is off by default: no model download, jobs or lazy vec table. Explicit
 fastembed/backfill is opt-in; vector/hybrid while off refuses embeddings_off.
 Query adds --mode auto|fts|vector|hybrid (default auto); --exact remains a lexical
@@ -63,5 +77,5 @@ See WORKFLOW.md and docs/adr/. PROVENANCE.tsv is the approved maximum carry
 allowlist; docs/EXTRACTION.tsv records the actual selected subset and functional
 adaptations at this checkpoint. Provenance is recorded per function; owner
 integrity is carried and upstream-dependent plumbing independently replaced.
-Only isolated test services are in scope for M2. No live path switch or ref
+Only isolated test services are in scope for M3. No live path switch or ref
 push is authorized.

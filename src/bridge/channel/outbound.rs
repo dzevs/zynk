@@ -41,6 +41,10 @@ pub struct ReceivedEffect {
 }
 
 impl OriginExchange {
+    pub fn peer(&self) -> &Scope {
+        &self.peer
+    }
+
     pub async fn open(
         mut socket: CarrierSocket,
         context: Context,
@@ -110,6 +114,16 @@ impl OriginExchange {
             Response::Refused(error) => return Err(pre_dispatch_refusal(error)),
             _ => return Err(mismatch()),
         };
+        let destination = destination.with_channel_audit(serde_json::json!({
+            "rex_carrier":self.context.carrier,
+            "local_forwarder":self.socket.native_audit(),
+            "local_rex":{
+                "host_id":self.context.local.host_id,
+                "instance_id":self.context.local.rex_instance_id
+            },
+            "destination_announced":self.peer,
+            "destination_rex_independently_observed":self.context.independently_observed_rex.is_some()
+        }));
         Ok(ResolvedExchange {
             link: self,
             destination,
@@ -121,7 +135,8 @@ impl OriginExchange {
         key: PeerQuery,
         deadline: Instant,
     ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
-        wire::check_query(&key, &self.context.local, &self.peer).map_err(PeerFailure::Refused)?;
+        wire::check_query(&key, &self.context.local, &self.peer)
+            .map_err(PeerFailure::BeforeDispatch)?;
         self.socket
             .write_request(&Request::Query { key: key.clone() }, deadline)
             .await
@@ -145,7 +160,7 @@ impl ResolvedExchange {
             .min(TARGET_SLOT_LIMIT);
         let remaining_ms = u32::try_from(remaining.as_millis()).unwrap_or(0);
         if remaining_ms == 0 {
-            return Err(PeerFailure::Refused(SendError {
+            return Err(PeerFailure::BeforeDispatch(SendError {
                 code: "deadline_exceeded".into(),
                 message: "origin slot expired before Submit; no peer input was attempted".into(),
                 context: None,
@@ -156,15 +171,15 @@ impl ResolvedExchange {
             (Ok(copy), Ok(expected)) if copy == expected
         );
         if &copy.target != self.destination.key() || !party_matches {
-            return Err(PeerFailure::Refused(invalid(
+            return Err(PeerFailure::BeforeDispatch(invalid(
                 "copy target does not match this Resolve",
             )));
         }
         wire::check_copy_scope(&copy, &self.link.context.local, &self.link.peer)
-            .map_err(PeerFailure::Refused)?;
-        let key = copy
-            .query()
-            .map_err(|_| PeerFailure::Refused(invalid("cannot encode the declared peer copy")))?;
+            .map_err(PeerFailure::BeforeDispatch)?;
+        let key = copy.query().map_err(|_| {
+            PeerFailure::BeforeDispatch(invalid("cannot encode the declared peer copy"))
+        })?;
         let request = Request::Submit {
             remaining_ms,
             fingerprint: key.fingerprint.clone(),
@@ -179,7 +194,7 @@ impl ResolvedExchange {
             return Err(if effect.has_written() {
                 PeerFailure::Unknown
             } else {
-                PeerFailure::Refused(error)
+                PeerFailure::BeforeDispatch(error)
             });
         }
         match self.link.socket.read_response(deadline).await {

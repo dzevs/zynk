@@ -27,6 +27,7 @@ use tokio::{
 };
 
 pub mod daemon;
+mod link;
 mod peer_wire;
 mod socket;
 

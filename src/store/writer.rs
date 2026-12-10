@@ -306,7 +306,7 @@ impl RecordedRequest {
         self.source.get("identity") == Some(source.identity())
     }
 
-    fn is_offline_refusal(&self) -> bool {
+    pub(crate) fn is_offline_refusal(&self) -> bool {
         self.state == "failed"
             && self.query.is_none()
             && self.message_id.is_none()
@@ -1184,6 +1184,7 @@ struct Outbound<'a> {
     party: &'a crate::core::message::Party,
     input: &'a crate::core::submission::Submission,
     peer_store: Option<&'a str>,
+    peer_channel: Option<&'a serde_json::Value>,
 }
 
 impl<'a> From<&'a BoundSend> for Outbound<'a> {
@@ -1194,6 +1195,7 @@ impl<'a> From<&'a BoundSend> for Outbound<'a> {
             party: send.target.party(),
             input: &send.input,
             peer_store: None,
+            peer_channel: None,
         }
     }
 }
@@ -1372,6 +1374,9 @@ async fn publish_message(
     let target_anchor = anchor(conn, send.key, at).await?;
     let source = serde_json::json!({"party":send.source.party(),"identity":send.source.identity()});
     let mut target = serde_json::json!({"party":send.party,"endpoint":send.key,"recovery":recovery,"peer_query":peer_query});
+    if let Some(channel) = send.peer_channel {
+        target["peer_channel"] = channel.clone();
+    }
     if let Some((_, digest)) = reservation {
         target["origin_intent_fingerprint"] = digest.into();
     }

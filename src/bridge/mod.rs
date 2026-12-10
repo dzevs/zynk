@@ -38,6 +38,7 @@ pub struct PeerDestination {
     key: EndpointKey,
     party: Party,
     peer_store: Option<String>,
+    channel_audit: Option<serde_json::Value>,
 }
 
 impl PeerDestination {
@@ -48,6 +49,7 @@ impl PeerDestination {
             key,
             party,
             peer_store: None,
+            channel_audit: None,
         })
     }
     pub fn key(&self) -> &EndpointKey {
@@ -67,6 +69,15 @@ impl PeerDestination {
 
     pub(crate) fn peer_store(&self) -> Option<&str> {
         self.peer_store.as_deref()
+    }
+
+    pub(crate) fn with_channel_audit(mut self, value: serde_json::Value) -> Self {
+        self.channel_audit = Some(value);
+        self
+    }
+
+    pub(crate) fn channel_audit(&self) -> Option<&serde_json::Value> {
+        self.channel_audit.as_ref()
     }
 }
 
@@ -97,6 +108,7 @@ pub struct PeerQuery {
 }
 
 pub enum PeerFailure {
+    BeforeDispatch(crate::core::message::SendError),
     // Only a definite refusal before peer admission may use this variant.
     Refused(crate::core::message::SendError),
     Unknown,

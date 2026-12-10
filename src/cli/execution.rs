@@ -357,7 +357,33 @@ fn render_status(mut value: serde_json::Value, json: bool, locations: &Locations
             human
         }
     };
+    let links = (!json).then(|| {
+        value["rex_links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|link| {
+                let safe = |data: &serde_json::Value| {
+                    crate::core::header::escape_metadata(data.as_str().unwrap_or("?"))
+                };
+                let scope = if link["available"] == true {
+                    let basis = if link["peer_rex_independently_observed"] == true {
+                        "verified"
+                    } else {
+                        "announced"
+                    };
+                    format!("{} ({basis})", safe(&link["peer"]["host_id"]))
+                } else {
+                    format!("unavailable [{}]", safe(&link["code"]))
+                };
+                format!("Rex link ({}): {scope}\n", safe(&link["role"]))
+            })
+            .collect::<String>()
+    });
     let mut output = render(&Method::Status, value, json);
+    if let Some(links) = links {
+        output.stdout.push_str(&links);
+    }
     if let Some(info) = info {
         output.stdout.push_str(&info);
     }

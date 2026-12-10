@@ -19,6 +19,7 @@ use std::{
     },
 };
 mod peer_wire;
+mod rex_link;
 
 struct Backend {
     db: PathBuf,

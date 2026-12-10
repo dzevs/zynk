@@ -433,6 +433,21 @@ impl LocalBackend for RexAdapter {
         observe_rex_topology(self, catalog.routes(), &live, deadline).await
     }
 
+    async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
+        let deadline = Self::deadline();
+        let (server, catalog) = self.inventory(deadline).await?;
+        let mut addresses = Vec::new();
+        for route in catalog.routes().iter().filter(|route| route.label == label) {
+            if let Some(root) = self.root(route, &server, deadline).await? {
+                addresses.push(endpoint_key(&server.record.epoch, route, root).address());
+                if addresses.len() == 32 {
+                    break;
+                }
+            }
+        }
+        Ok(addresses)
+    }
+
     async fn health(&self) -> Result<Value, SendError> {
         RexAdapter::health(self).await
     }
