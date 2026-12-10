@@ -52,6 +52,44 @@ pub(crate) fn inspect_with_owner(
     uid: u32,
     directory_owner: impl Fn(&Metadata) -> u32,
 ) -> io::Result<CheckedPath> {
+    let (directories, name) = private_directory_chain(path, uid, directory_owner)?;
+    let (parent, _) = directories
+        .last()
+        .ok_or_else(|| invalid("missing v4 socket parent"))?;
+    let leaf = stat_at(parent, &name)?;
+    if leaf.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || leaf.st_uid != uid
+        || leaf.st_mode & 0o7777 != 0o600
+    {
+        return Err(invalid(
+            "v4 socket must be owned by this user, non-symlink and mode 0600",
+        ));
+    }
+    Ok(CheckedPath {
+        directories,
+        socket: (leaf.st_dev, leaf.st_ino),
+    })
+}
+
+pub(crate) fn require_absent_leaf(path: &Path, uid: u32) -> io::Result<()> {
+    let (directories, name) = private_directory_chain(path, uid, MetadataExt::uid)?;
+    let (parent, _) = directories
+        .last()
+        .ok_or_else(|| invalid("missing v4 socket parent"))?;
+    match stat_at(parent, &name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(invalid("Rex carrier path is already occupied")),
+    }
+}
+
+type DirectoryChain = Vec<(File, (u64, u64))>;
+
+fn private_directory_chain(
+    path: &Path,
+    uid: u32,
+    directory_owner: impl Fn(&Metadata) -> u32,
+) -> io::Result<(DirectoryChain, CString)> {
     let parent = path
         .parent()
         .filter(|path| path.is_absolute())
@@ -117,22 +155,7 @@ pub(crate) fn inspect_with_owner(
         let id = directory(&opened, uid, last, &directory_owner)?;
         directories.push((opened, id));
     }
-    let (parent, _) = directories
-        .last()
-        .ok_or_else(|| invalid("missing v4 socket parent"))?;
-    let leaf = stat_at(parent, &CString::new(name.as_bytes())?)?;
-    if leaf.st_mode & libc::S_IFMT != libc::S_IFSOCK
-        || leaf.st_uid != uid
-        || leaf.st_mode & 0o7777 != 0o600
-    {
-        return Err(invalid(
-            "v4 socket must be owned by this user, non-symlink and mode 0600",
-        ));
-    }
-    Ok(CheckedPath {
-        directories,
-        socket: (leaf.st_dev, leaf.st_ino),
-    })
+    Ok((directories, CString::new(name.as_bytes())?))
 }
 
 fn directory(

@@ -13,7 +13,9 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
+mod holder;
 mod socket;
+pub use holder::HeldForward;
 #[cfg(test)]
 pub(crate) use socket::fixture_pair;
 pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};
@@ -398,6 +400,16 @@ impl RexAdapter {
 }
 
 impl Inventory {
+    pub fn require_cold_pair(&self, paths: &PairPaths) -> Result<(), SendError> {
+        if self.forwards.iter().any(|row| row.touches(paths)) {
+            Err(uncertain(
+                "an existing Rex forward occupies the configured carrier paths",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn select(
         &self,
         paths: &PairPaths,
@@ -406,11 +418,7 @@ impl Inventory {
         let mut dial = None;
         let mut reverse = None;
         for row in &self.forwards {
-            if row.listen != paths.dial_listen
-                && row.listen != paths.reverse_listen
-                && row.connect != paths.dial_target
-                && row.connect != paths.reverse_target
-            {
+            if !row.touches(paths) {
                 continue;
             }
             let slot = match row.direction.as_str() {
@@ -457,6 +465,15 @@ impl Inventory {
             },
             paths: paths.clone(),
         })
+    }
+}
+
+impl Forward {
+    fn touches(&self, paths: &PairPaths) -> bool {
+        self.listen == paths.dial_listen
+            || self.listen == paths.reverse_listen
+            || self.connect == paths.dial_target
+            || self.connect == paths.reverse_target
     }
 }
 

@@ -56,6 +56,11 @@ child, session and blocks, after closing app streams. Orphans may retain
 sockets/IDs; they are not live. The documented same-forward takeover needs
 fresh instance, current-owner, native fd and Hello checks. Never adopt
 an unproven session, act on non-owned sessions or replay an old send.
+Cold creation refuses an occupied forward tuple even if it is orphaned.
+The holder also requires its local outbound path to be absent in the
+owned directory. Cleanup checks the registered host again and operates
+only on its exact session and observed block IDs; untracked blocks
+prevent deletion of the session.
 
 Use `zynk.v4.peer` revision 1, scoped Hello then Resolve/Submit or Query,
 with the 1 MiB request/8 MiB reply bounds including the envelope. Admit an

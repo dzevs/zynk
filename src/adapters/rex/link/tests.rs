@@ -49,6 +49,30 @@ fn reverse() -> TunnelInfo {
 }
 
 #[test]
+fn m3_carrier_lifecycle_will_not_create_over_an_unowned_or_orphaned_pair() {
+    let fresh: Inventory = serde_json::from_value(json!({"forwards":[]})).unwrap();
+    assert!(fresh.require_cold_pair(&paths()).is_ok());
+    let raw = inventory();
+    let active: Inventory = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(
+        active.require_cold_pair(&paths()).unwrap_err().code,
+        "backend_host_unreachable"
+    );
+    let mut old = raw;
+    old["forwards"][0]["state"] = "orphaned".into();
+    old["forwards"][0]["client"] = Value::Null;
+    old["forwards"][1]["state"] = "orphaned".into();
+    old["forwards"][1]["client"] = Value::Null;
+    assert!(
+        serde_json::from_value::<Inventory>(old)
+            .unwrap()
+            .require_cold_pair(&paths())
+            .is_err(),
+        "a cold start cannot adopt an old forward by a matching path or UI label"
+    );
+}
+
+#[test]
 fn m3_carrier_facts_requires_unique_active_pair_and_exact_owned_session() {
     let raw = inventory();
     let good: Inventory = serde_json::from_value(raw.clone()).unwrap();

@@ -197,6 +197,101 @@ impl Cli {
             .map_err(|_| unavailable("Rex link read response is invalid"))
     }
 
+    pub(super) async fn create_link_session(
+        &self,
+        label: &super::link::RegisteredLabel,
+        display: &str,
+        deadline: Instant,
+    ) -> Result<Value, SendError> {
+        self.link_session(label, "session.create", json!({"label":display}), deadline)
+            .await
+    }
+
+    pub(super) async fn destroy_link_session(
+        &self,
+        label: &super::link::RegisteredLabel,
+        session: &str,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        self.link_session(
+            label,
+            "session.destroy",
+            json!({"session_id":session,"undoable":false}),
+            deadline,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn link_session(
+        &self,
+        label: &super::link::RegisteredLabel,
+        method: &'static str,
+        input: Value,
+        deadline: Instant,
+    ) -> Result<Value, SendError> {
+        let bytes = serde_json::to_vec(&input)
+            .map_err(|_| unavailable("could not encode owned Rex session operation"))?;
+        let response = self
+            .capture(
+                &["-S", label.as_str(), "api", "call", method, "-"],
+                Some(bytes),
+                deadline,
+            )
+            .await?;
+        serde_json::from_slice(&response)
+            .map_err(|_| unavailable("Rex session operation has no valid receipt"))
+    }
+
+    pub(super) fn spawn_link(
+        &self,
+        label: &super::link::RegisteredLabel,
+        session: &str,
+        paths: &super::link::PairPaths,
+    ) -> Result<Child, SendError> {
+        let forward = format!(
+            "{}:{}",
+            paths.dial_listen.display(),
+            paths.dial_target.display()
+        );
+        let reverse = format!(
+            "{}:{}",
+            paths.reverse_listen.display(),
+            paths.reverse_target.display()
+        );
+        self.command(&[
+            "-S",
+            label.as_str(),
+            "forward",
+            "new",
+            "-s",
+            session,
+            "-L",
+            &forward,
+            "-R",
+            &reverse,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|_| unavailable("could not start the owned Rex forward child"))
+    }
+
+    pub(super) async fn close_link_blocks(
+        &self,
+        label: &super::link::RegisteredLabel,
+        session: &str,
+        blocks: &[&str],
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["-S", label.as_str(), "forward", "close", "-s", session];
+        args.extend_from_slice(blocks);
+        self.capture(&args, None, deadline).await.map(|_| ())
+    }
+
     async fn capture(
         &self,
         args: &[&str],

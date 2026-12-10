@@ -408,7 +408,7 @@ fn valid_scope(scope: &Scope) -> bool {
     })
 }
 
-fn rex_id(value: &str, prefix: &str) -> bool {
+pub(crate) fn rex_id(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(|id| {
         id.len() == 36
             && id.bytes().enumerate().all(|(index, byte)| {
