@@ -19,6 +19,8 @@ pub(crate) use rex::{observe_rex_target, observe_rex_topology, RexSenderPin};
 #[cfg(test)]
 pub(crate) use rex_pins::fixture_classify;
 pub(crate) use rex_pins::{PendingPin, PinStorage};
+pub(crate) mod rex_stream;
+pub(crate) mod unix_path;
 
 #[cfg(test)]
 mod native_contract_tests;

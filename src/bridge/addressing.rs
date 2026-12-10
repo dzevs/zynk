@@ -1,5 +1,5 @@
 //! Peer addressing is a selector, never a connect address.
-use crate::core::message::SendError;
+use crate::core::{endpoint::valid_route_name, message::SendError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qualifier<'a> {
@@ -20,7 +20,7 @@ pub enum Address<'a> {
 pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendError> {
     let mut parts = raw.splitn(3, '/');
     if let (Some(host), Some("rex"), Some(endpoint)) = (parts.next(), parts.next(), parts.next()) {
-        if safe_name(host) && !endpoint.is_empty() && !endpoint.contains('/') {
+        if valid_route_name(host) && !endpoint.is_empty() && !endpoint.contains('/') {
             return Ok(if host == local_host {
                 Address::Local(raw)
             } else {
@@ -34,7 +34,7 @@ pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendErro
     let Some((name, selector)) = raw.split_once("::") else {
         return Ok(Address::Local(raw));
     };
-    if !safe_name(name)
+    if !valid_route_name(name)
         || selector.is_empty()
         || selector.len() > 4096
         || selector.chars().any(char::is_control)
@@ -50,15 +50,6 @@ pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendErro
         qualifier,
         selector,
     })
-}
-
-pub(crate) fn safe_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('-')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
 fn error(code: &'static str, message: &'static str) -> SendError {

@@ -57,13 +57,7 @@ impl PeerDestination {
     }
 
     pub fn with_peer_store(mut self, instance: String) -> Result<Self, &'static str> {
-        if instance.is_empty()
-            || instance.len() > 64
-            || matches!(instance.as_str(), "." | "..")
-            || !instance
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-        {
+        if !crate::core::config::valid_instance(&instance) {
             return Err("invalid peer store instance");
         }
         self.peer_store = Some(instance);

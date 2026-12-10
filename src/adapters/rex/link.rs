@@ -4,17 +4,35 @@ use super::{
     wire::{self, pin_server_version},
     LiveServer, RexAdapter,
 };
-use crate::{authority::native, bridge::wire::CarrierIds, core::message::SendError};
+use crate::{
+    authority::native,
+    bridge::wire::CarrierIds,
+    core::{config::RexLinkConfig, endpoint::valid_route_name, message::SendError},
+};
 use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
-#[derive(Clone, Debug)]
+mod socket;
+pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairPaths {
     pub dial_listen: PathBuf,
     pub dial_target: PathBuf,
     pub reverse_listen: PathBuf,
     pub reverse_target: PathBuf,
+}
+
+impl From<&RexLinkConfig> for PairPaths {
+    fn from(config: &RexLinkConfig) -> Self {
+        Self {
+            dial_listen: config.holder_dir.join(RexLinkConfig::OUTBOUND),
+            dial_target: config.attached_dir.join(RexLinkConfig::INBOUND),
+            reverse_listen: config.attached_dir.join(RexLinkConfig::OUTBOUND),
+            reverse_target: config.holder_dir.join(RexLinkConfig::INBOUND),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +128,7 @@ pub struct LinkReadback {
     tunnel_server: ServerStamp,
     verified_peer_rex: bool,
     ids: CarrierIds,
+    paths: PairPaths,
 }
 
 impl LinkReadback {
@@ -127,6 +146,17 @@ impl LinkReadback {
     pub fn independently_observed_peer(&self) -> Option<(&str, &str)> {
         self.verified_peer_rex
             .then_some((&self.tunnel_server.host_id, &self.tunnel_server.instance_id))
+    }
+
+    pub fn attached_custody(&self) -> Result<CarrierIdentity, SendError> {
+        if self.verified_peer_rex {
+            return Err(uncertain("the holder needs the exact owned forward child"));
+        }
+        Ok(CarrierIdentity::new(
+            self.local.native,
+            self.paths.dial_target.clone(),
+            self.paths.reverse_listen.clone(),
+        ))
     }
 }
 
@@ -177,7 +207,7 @@ impl Registry {
                 context: None,
             }
         }
-        if !crate::bridge::addressing::safe_name(label) {
+        if !valid_route_name(label) {
             return Err(unregistered());
         }
         if !self.warnings.is_empty() {
@@ -351,6 +381,7 @@ impl RexAdapter {
             tunnel_server: before,
             verified_peer_rex: label.is_some(),
             ids,
+            paths: paths.clone(),
         })
     }
 }

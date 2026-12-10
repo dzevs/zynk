@@ -74,6 +74,16 @@ Rex instance again. The attached side checks these facts on its own Rex.
 The holder additionally reads the peer Rex scope through the verified
 label; that readback alone grants neither native stream nor app authority.
 
+The optional `[backend.rex.link]` table specifies `role` (holder or
+attached), `peer_instance`, `holder_dir` and `attached_dir`. Only a
+holder sets `label`. The two directories name the local namespaces on
+their respective hosts, with fixed `peer-in.sock` and `peer-out.sock`
+leaves and a shared length limit for Darwin and Linux. The local Unix
+walk checks ownership, exact modes and inode continuity. Each live
+carrier also pins the local native peer's PID, birth and UID. Retain
+Linux's socket PIDFD and use Darwin's live peer PID check here, not the
+ordinary CLI's UID-only early-refusal custody.
+
 ## Addressing and Errors
 
 Canonical address first. `LABEL::SELECTOR` uses the exact registered
