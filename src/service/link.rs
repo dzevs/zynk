@@ -11,7 +11,7 @@ use crate::{
     bridge::{
         addressing::{select_channel, Candidate, Qualifier},
         channel::{Announcement, Context, OriginExchange, ResolvedExchange},
-        PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerQuery, PeerReply,
+        PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerReconciliation, PeerReply,
     },
     core::{
         config::{Config, RexLinkConfig, RexLinkRole},
@@ -623,14 +623,17 @@ impl PeerClient for Runtime {
         })
     }
 
-    fn query(&self, key: PeerQuery) -> PeerFuture<'_> {
+    fn query(&self, recorded: PeerReconciliation) -> PeerFuture<'_> {
         Box::pin(async move {
             let deadline = RexAdapter::deadline();
             let route = self
-                .outbound_to(Qualifier::CanonicalHost(&key.target_host_id), deadline)
+                .outbound_to(
+                    Qualifier::CanonicalHost(&recorded.key.target_host_id),
+                    deadline,
+                )
                 .await
                 .map_err(PeerFailure::BeforeDispatch)?;
-            let (query, result) = route.query(key, deadline).await?;
+            let (query, result) = route.query(recorded, deadline).await?;
             Ok(PeerReply {
                 query,
                 outcome: FinalOutcome::peer_receipt(result),

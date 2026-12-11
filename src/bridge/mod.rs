@@ -46,7 +46,7 @@ impl PeerDestination {
 
     pub fn checked(key: EndpointKey, party: Party) -> Result<Self, &'static str> {
         key.validate()?;
-        key.validate_party(&party)?;
+        crate::authority::validate_peer_target(&key, &party)?;
         let fields =
             serde_json::to_value(&party).map_err(|_| "cannot encode peer destination party")?;
         if !crate::core::peer_fields::valid_party_types(&fields)
@@ -139,6 +139,26 @@ pub struct PeerQuery {
     pub(crate) body_hash: String,
 }
 
+pub(crate) struct ReceiptBinding {
+    pub(crate) source: EndpointKey,
+    pub(crate) target: EndpointKey,
+}
+
+impl From<&PeerMessage> for ReceiptBinding {
+    fn from(copy: &PeerMessage) -> Self {
+        Self {
+            source: copy.source.clone(),
+            target: copy.target.clone(),
+        }
+    }
+}
+
+/// Local reconciliation evidence. Only the key is sent on the wire.
+pub struct PeerReconciliation {
+    pub(crate) key: PeerQuery,
+    pub(crate) binding: ReceiptBinding,
+}
+
 pub enum PeerFailure {
     BeforeDispatch(crate::core::message::SendError),
     // Only a definite refusal before peer admission may use this variant.
@@ -163,7 +183,7 @@ pub trait PeerClient: Send + Sync + 'static {
         deadline: tokio::time::Instant,
         effect: crate::adapters::InputEffect,
     ) -> PeerFuture<'_>;
-    fn query(&self, key: PeerQuery) -> PeerFuture<'_>;
+    fn query(&self, recorded: PeerReconciliation) -> PeerFuture<'_>;
 }
 
 #[cfg(test)]
@@ -232,6 +252,59 @@ impl PeerMessage {
         Ok(crate::core::message::lowercase_hex_sha256(&bytes))
     }
 
+    pub(crate) fn validate_record(&self) -> Result<(), crate::store::db::DbError> {
+        for value in [
+            &self.origin_backend_host_id,
+            &self.origin_zynk_instance_id,
+            &self.message_id,
+        ] {
+            if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
+                return Err(invalid("invalid peer identifier"));
+            }
+        }
+        if !crate::core::peer_fields::valid_submission_time(&self.created_at) {
+            return Err(invalid("peer creation time is not canonical UTC"));
+        }
+        crate::core::request_id::RequestId::parse(&self.request_id).map_err(invalid)?;
+        crate::authority::validate_party(&self.source, &self.from)
+            .map_err(|error| invalid(error.message))?;
+        self.target.validate().map_err(invalid)?;
+        crate::authority::validate_peer_target(&self.target, &self.to).map_err(invalid)?;
+        if crate::core::message::body_hash(&self.body) != self.body_hash
+            || self.source_identity.get("endpoint")
+                != Some(
+                    &serde_json::to_value(&self.source)
+                        .map_err(|error| invalid(error.to_string()))?,
+                )
+            || self.source_identity.get("agent") != Some(&serde_json::json!(self.from.agent))
+            || self.source_identity.get("session")
+                != Some(&serde_json::json!(self.from.agent_session))
+            || self.source_identity.get("tier") != Some(&serde_json::json!(self.from.identity_tier))
+            || self.source_identity.get("provenance")
+                != Some(&serde_json::json!(self.from.session_provenance))
+        {
+            return Err(invalid("peer copy proof fields or body hash differ"));
+        }
+        if let Some(id) = &self.parent_id {
+            if id.is_empty()
+                || id.len() > 4096
+                || id == &self.message_id
+                || id.chars().any(char::is_control)
+            {
+                return Err(invalid("invalid parent reference"));
+            }
+        }
+        if let Some(id) = &self.trace_id {
+            if crate::core::message::validate_trace_id(id)
+                .map_err(|(_, message)| invalid(message))?
+                != *id
+            {
+                return Err(invalid("trace must already be resolved/canonical"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn recovery(
         &self,
         record: &crate::store::persistence::PersistedSend,
@@ -271,28 +344,9 @@ impl AdmittedPeer {
         &self,
         local: &crate::store::StoreIdentity,
     ) -> Result<String, crate::store::db::DbError> {
-        use crate::core::message::body_hash;
         let m = &self.message;
-        let fingerprint = m.fingerprint()?;
-        for value in [
-            &m.origin_backend_host_id,
-            &m.origin_zynk_instance_id,
-            &m.message_id,
-        ] {
-            if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
-                return Err(invalid("invalid peer identifier"));
-            }
-        }
-        if !crate::core::peer_fields::valid_submission_time(&m.created_at) {
-            return Err(invalid("peer creation time is not canonical UTC"));
-        }
-        crate::core::request_id::RequestId::parse(&m.request_id).map_err(invalid)?;
-        m.source.validate().map_err(invalid)?;
-        m.target.validate().map_err(invalid)?;
-        m.target.validate_party(&m.to).map_err(invalid)?;
+        m.validate_record()?;
         self.target.validate().map_err(invalid)?;
-        crate::authority::validate_party(&m.source, &m.from)
-            .map_err(|error| invalid(error.message))?;
         let target_party = serde_json::to_value(self.target.party())
             .map_err(|error| invalid(error.to_string()))?;
         let claimed_target =
@@ -306,39 +360,10 @@ impl AdmittedPeer {
                 .is_some_and(|instance| instance != &local.zynk_instance_id)
             || m.target != *self.target.key()
             || target_party != claimed_target
-            || body_hash(&m.body) != m.body_hash
-            || m.source_identity.get("endpoint")
-                != Some(
-                    &serde_json::to_value(&m.source).map_err(|error| invalid(error.to_string()))?,
-                )
-            || m.source_identity.get("agent") != Some(&serde_json::json!(m.from.agent))
-            || m.source_identity.get("session") != Some(&serde_json::json!(m.from.agent_session))
-            || m.source_identity.get("tier") != Some(&serde_json::json!(m.from.identity_tier))
-            || m.source_identity.get("provenance")
-                != Some(&serde_json::json!(m.from.session_provenance))
         {
-            return Err(invalid(
-                "peer copy scope, party, proof fields or body hash differ",
-            ));
+            return Err(invalid("peer copy scope or resolved party differs"));
         }
-        if let Some(id) = &m.parent_id {
-            if id.is_empty()
-                || id.len() > 4096
-                || id == &m.message_id
-                || id.chars().any(char::is_control)
-            {
-                return Err(invalid("invalid parent reference"));
-            }
-        }
-        if let Some(id) = &m.trace_id {
-            if crate::core::message::validate_trace_id(id)
-                .map_err(|(_, message)| invalid(message))?
-                != *id
-            {
-                return Err(invalid("trace must already be resolved/canonical"));
-            }
-        }
-        Ok(fingerprint)
+        m.fingerprint()
     }
 }
 

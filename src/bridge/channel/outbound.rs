@@ -3,7 +3,7 @@ use crate::{
     adapters::{rex::link::CarrierSocket, InputEffect, ProgramStatus},
     bridge::{
         wire::{self, CarrierIds, PeerEffect, Phase, Request, Response},
-        PeerDestination, PeerFailure, PeerMessage, PeerQuery,
+        PeerDestination, PeerFailure, PeerMessage, PeerQuery, PeerReconciliation, ReceiptBinding,
     },
     core::{message::SendError, TARGET_SLOT_LIMIT},
 };
@@ -140,9 +140,10 @@ impl OriginExchange {
 
     pub async fn query(
         mut self,
-        key: PeerQuery,
+        recorded: PeerReconciliation,
         deadline: Instant,
     ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+        let PeerReconciliation { key, binding } = recorded;
         wire::check_query(&key, &self.context.local, &self.peer)
             .map_err(PeerFailure::BeforeDispatch)?;
         self.socket
@@ -150,7 +151,7 @@ impl OriginExchange {
             .await
             .map_err(|_| PeerFailure::Unknown)?;
         match self.socket.read_response(deadline).await {
-            Ok(Response::Outcome(receipt)) => checked_outcome(key, receipt),
+            Ok(Response::Outcome(receipt)) => checked_outcome(key, &binding, receipt),
             _ => Err(PeerFailure::Unknown),
         }
     }
@@ -189,6 +190,7 @@ impl ResolvedExchange {
         let key = copy.query().map_err(|_| {
             PeerFailure::BeforeDispatch(invalid("cannot encode the declared peer copy"))
         })?;
+        let binding = ReceiptBinding::from(&copy);
         let request = Request::Submit {
             remaining_ms,
             fingerprint: key.fingerprint.clone(),
@@ -207,7 +209,7 @@ impl ResolvedExchange {
             });
         }
         match self.link.socket.read_response(deadline).await {
-            Ok(Response::Outcome(receipt)) => checked_outcome(key, receipt),
+            Ok(Response::Outcome(receipt)) => checked_outcome(key, &binding, receipt),
             Ok(Response::Refused(error)) if known_refusal(&error) => {
                 Err(PeerFailure::Refused(project_peer_refusal(error)))
             }
@@ -222,6 +224,7 @@ impl ResolvedExchange {
 
 fn checked_outcome(
     key: PeerQuery,
+    binding: &ReceiptBinding,
     receipt: wire::Receipt,
 ) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
     let status_override = receipt
@@ -232,10 +235,11 @@ fn checked_outcome(
         .map_err(|_| PeerFailure::Unknown)?;
     let status_unavailable = receipt.result["context"]["status_unavailable"] == true;
     let enter_withheld = receipt.result["error"]["context"]["enter_withheld"] == true;
-    let disposition = match wire::check_receipt(&key, receipt).map_err(|_| PeerFailure::Unknown)? {
-        PeerEffect::Refused(error) => PeerEffect::Refused(project_peer_refusal(error)),
-        effect => effect,
-    };
+    let disposition =
+        match wire::check_receipt(&key, binding, receipt).map_err(|_| PeerFailure::Unknown)? {
+            PeerEffect::Refused(error) => PeerEffect::Refused(project_peer_refusal(error)),
+            effect => effect,
+        };
     Ok((
         key,
         ReceivedEffect {

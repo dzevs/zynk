@@ -187,6 +187,7 @@ enum Write {
     ),
     PeerResult(
         crate::bridge::PeerQuery,
+        PeerLookup,
         oneshot::Sender<Result<Option<serde_json::Value>, DbError>>,
     ),
     Reconciliation(
@@ -282,11 +283,16 @@ pub struct Writer {
 
 pub struct WriterTask(JoinHandle<Result<(), DbError>>);
 
+enum PeerLookup {
+    Query,
+    Submit,
+}
+
 pub(crate) struct Reconciliation {
     pub id: String,
     pub terminal: bool,
     pub value: serde_json::Value,
-    pub query: Option<crate::bridge::PeerQuery>,
+    pub peer: Option<crate::bridge::PeerReconciliation>,
 }
 
 pub(crate) struct RecordedRequest {
@@ -716,11 +722,20 @@ impl Writer {
                                 reply.finish(result);
                             }
                         }
-                        Write::PeerResult(query, reply) => {
-                            let result =
-                                async { peer::query_result(store.connection()?, &query).await }
-                                    .await;
-                            let _ = reply.send(result);
+                        Write::PeerResult(query, lookup, reply) => {
+                            if !reply.is_closed() {
+                                let result = async {
+                                    let conn = store.connection()?;
+                                    match lookup {
+                                        PeerLookup::Query => peer::query_result(conn, &query).await,
+                                        PeerLookup::Submit => {
+                                            peer::submit_result(conn, &query).await
+                                        }
+                                    }
+                                }
+                                .await;
+                                let _ = reply.send(result);
+                            }
                         }
                         Write::Reconciliation(source, request_id, reply) => {
                             let result = async {
@@ -948,9 +963,24 @@ impl Writer {
         &self,
         query: crate::bridge::PeerQuery,
     ) -> Result<Option<serde_json::Value>, DbError> {
+        self.lookup_peer(query, PeerLookup::Query).await
+    }
+
+    pub(crate) async fn peer_submit_result(
+        &self,
+        query: crate::bridge::PeerQuery,
+    ) -> Result<Option<serde_json::Value>, DbError> {
+        self.lookup_peer(query, PeerLookup::Submit).await
+    }
+
+    async fn lookup_peer(
+        &self,
+        query: crate::bridge::PeerQuery,
+        lookup: PeerLookup,
+    ) -> Result<Option<serde_json::Value>, DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
-            .try_send(Write::PeerResult(query, reply))
+            .try_send(Write::PeerResult(query, lookup, reply))
             .map_err(queue_error)?;
         receive
             .await

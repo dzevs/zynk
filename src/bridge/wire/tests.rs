@@ -323,6 +323,8 @@ fn m3_peer_exchange_receipts_bind_correlation_command_body_and_submission_proof(
     let mut copy = crate::store::writer::peer::tests::message();
     copy.destination_zynk_instance_id = Some("dest-store".into());
     let key = copy.query().unwrap();
+    let binding = ReceiptBinding::from(&copy);
+    let check = |receipt| check_receipt(&key, &binding, receipt);
     let result = serde_json::json!({
         "result":"ok","command":copy.command,"message_id":copy.message_id,
         "request_id":copy.request_id,"body_hash":copy.body_hash,"from":copy.from,"to":copy.to,
@@ -335,7 +337,7 @@ fn m3_peer_exchange_receipts_bind_correlation_command_body_and_submission_proof(
         result,
     };
     assert!(matches!(
-        check_receipt(&key, receipt.clone()).unwrap(),
+        check(receipt.clone()).unwrap(),
         PeerEffect::Submitted { .. }
     ));
     for field in [
@@ -351,20 +353,20 @@ fn m3_peer_exchange_receipts_bind_correlation_command_body_and_submission_proof(
     ] {
         let mut bad = receipt.clone();
         bad.result.as_object_mut().unwrap().remove(field);
-        assert!(check_receipt(&key, bad).is_err(), "{field} omission");
+        assert!(check(bad).is_err(), "{field} omission");
     }
     let mut bad = receipt.clone();
     bad.key.target_zynk_instance_id = Some("different-store".into());
-    assert!(check_receipt(&key, bad).is_err());
+    assert!(check(bad).is_err());
     let mut bad = receipt.clone();
     bad.result["proof"]["proof_source"] = "fake.block.event+write".into();
-    assert!(check_receipt(&key, bad).is_err());
+    assert!(check(bad).is_err());
     let mut bad = receipt.clone();
     bad.result["submitted_at"] = "2026-02-31T00:00:00Z".into();
-    assert!(check_receipt(&key, bad).is_err());
+    assert!(check(bad).is_err());
     let mut bad = receipt.clone();
     bad.result["from"]["agent"] = serde_json::json!(9);
-    assert!(check_receipt(&key, bad).is_err());
+    assert!(check(bad).is_err());
     let mut unknown = receipt;
     let object = unknown.result.as_object_mut().unwrap();
     for k in ["delivery_status", "proof", "submitted_at"] {
@@ -372,8 +374,5 @@ fn m3_peer_exchange_receipts_bind_correlation_command_body_and_submission_proof(
     }
     object.insert("result".into(), "failed".into());
     object.insert("error".into(),serde_json::json!({"code":"delivery_unknown","message":"ACK lost","context":{"effect":"unknown"}}));
-    assert!(matches!(
-        check_receipt(&key, unknown).unwrap(),
-        PeerEffect::Unknown
-    ));
+    assert!(matches!(check(unknown).unwrap(), PeerEffect::Unknown));
 }

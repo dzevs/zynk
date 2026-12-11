@@ -201,21 +201,63 @@ pub(crate) fn validate_party(
                     return Err(fail());
                 }
             }
-            let tier = if agent == "codex" {
-                "hook_session_verified"
+            let (tier, source) = if agent == "codex" {
+                ("hook_session_verified", Some("zynk:codex"))
             } else {
-                "backend_session_verified"
+                (
+                    "backend_session_verified",
+                    (endpoint.backend == "rex").then_some("rex:program_resume"),
+                )
             };
             if party.identity_tier.as_deref() != Some(tier)
-                || (agent == "codex"
-                    && session.get("source").and_then(|v| v.as_str()) != Some("zynk:codex"))
+                || source.is_some_and(|source| session["source"] != source)
             {
                 return Err(fail());
+            }
+            if endpoint.backend == "rex" {
+                let kind = match agent {
+                    "codex" | "claude" => "id",
+                    "pi" if session["value"]
+                        .as_str()
+                        .is_some_and(|value| std::path::Path::new(value).is_absolute()) =>
+                    {
+                        "path"
+                    }
+                    "pi" => "id",
+                    _ => return Err(fail()),
+                };
+                if session["kind"] != kind {
+                    return Err(fail());
+                }
             }
             Ok(())
         }
         _ => Err(fail()),
     }
+}
+
+pub(crate) fn validate_peer_target(
+    endpoint: &EndpointKey,
+    party: &Party,
+) -> Result<(), &'static str> {
+    endpoint.validate_party(party)?;
+    if endpoint.backend == "rex" {
+        // Resolve advertises a target label, not a sender session. If a
+        // descriptor claims provenance or a tier, it must be coherent.
+        if party.identity_tier.is_some()
+            || party.agent_session.is_some()
+            || party.session_provenance.is_some()
+        {
+            validate_party(endpoint, party).map_err(|_| "invalid Rex target identity profile")?;
+        } else if party
+            .agent
+            .as_deref()
+            .is_some_and(|agent| !matches!(agent, "codex" | "claude" | "pi"))
+        {
+            return Err("unrecognized Rex target agent label");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

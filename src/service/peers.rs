@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge::{
     channel::ResolvedExchange, AdmittedPeer, PeerClient, PeerFailure, PeerFuture, PeerMessage,
-    PeerQuery, PeerReply,
+    PeerReconciliation, PeerReply,
 };
 use crate::core::{endpoint::ResolvedTarget, message::Party};
 
@@ -26,7 +26,7 @@ impl PeerClient for PreparedClient {
         })
     }
 
-    fn query(&self, _: PeerQuery) -> PeerFuture<'_> {
+    fn query(&self, _: PeerReconciliation) -> PeerFuture<'_> {
         // An already prepared terminal attempt is never a route for retry.
         Box::pin(async { Err(PeerFailure::Unknown) })
     }
@@ -151,11 +151,12 @@ impl<A: DeliveryBackend> Engine<A> {
         if record.terminal {
             return Ok(record.value);
         }
-        let (Some(peer), Some(query)) = (&self.peer, record.query) else {
+        let (Some(peer), Some(recorded)) = (&self.peer, record.peer) else {
             return Ok(record.value);
         };
         // A failure of this query says nothing about the original effect.
-        let reply = match timeout_at(deadline, peer.query(query.clone())).await {
+        let query = recorded.key.clone();
+        let reply = match timeout_at(deadline, peer.query(recorded)).await {
             Ok(Ok(reply)) if reply.query == query => reply,
             _ => return Ok(record.value),
         };

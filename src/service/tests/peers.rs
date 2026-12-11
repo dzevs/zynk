@@ -1,5 +1,7 @@
 use super::*;
-use crate::bridge::{PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerQuery, PeerReply};
+use crate::bridge::{
+    PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerReconciliation, PeerReply,
+};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) struct FakePeer {
@@ -45,7 +47,7 @@ impl PeerClient for FakePeer {
             Ok(PeerReply::fixture(query, &result))
         })
     }
-    fn query(&self, query: PeerQuery) -> PeerFuture<'_> {
+    fn query(&self, recorded: PeerReconciliation) -> PeerFuture<'_> {
         Box::pin(async move {
             self.queries.fetch_add(1, Ordering::SeqCst);
             let behavior = *self.query_behavior.lock().unwrap();
@@ -55,8 +57,14 @@ impl PeerClient for FakePeer {
             if behavior == Some("unreachable") {
                 return Err(PeerFailure::Refused(refusal("peer_zynk_unavailable")));
             }
+            let PeerReconciliation {
+                key: query,
+                binding,
+            } = recorded;
             match self.destination.writer.peer_result(query.clone()).await {
                 Ok(Some(result)) => {
+                    assert_eq!(result["from"]["terminal_id"], binding.source.anchor_id());
+                    assert_eq!(result["to"]["terminal_id"], binding.target.anchor_id());
                     let mut reply = PeerReply::fixture(query, &result);
                     if behavior == Some("misrouted") {
                         reply.query.fingerprint = "0".repeat(64);
@@ -195,7 +203,10 @@ async fn m3_origin_ledger_is_committed_before_submit_and_records_only_the_peer_p
                 .reconciliation(reconciler, id.clone())
                 .await
                 .unwrap();
-            assert_eq!(reconciliation.query.as_ref(), Some(&key));
+            let recorded = reconciliation.peer.expect("sealed reconciliation binding");
+            assert_eq!(recorded.key, key);
+            assert_eq!(recorded.binding.source, copy.source);
+            assert_eq!(recorded.binding.target, copy.target);
             assert!(adapter.writes.lock().unwrap().is_empty());
             let result = serde_json::json!({
                 "result":"ok", "command":copy.command.as_str(), "message_id":copy.message_id,
@@ -307,8 +318,8 @@ async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_querie
                 }
             })
         }
-        fn query(&self, key: PeerQuery) -> PeerFuture<'_> {
-            self.inner.query(key)
+        fn query(&self, recorded: PeerReconciliation) -> PeerFuture<'_> {
+            self.inner.query(recorded)
         }
     }
     let (_ot, origin, ob, ow) = fixture().await;

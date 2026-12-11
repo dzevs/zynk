@@ -122,6 +122,14 @@ impl CarrierIdentity {
         &self,
         deadline: Instant,
     ) -> io::Result<(CarrierSocket, CheckedPath)> {
+        self.dial_then_verify(deadline, || {}).await
+    }
+
+    async fn dial_then_verify(
+        &self,
+        deadline: Instant,
+        before_verify: impl FnOnce(),
+    ) -> io::Result<(CarrierSocket, CheckedPath)> {
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
@@ -133,6 +141,7 @@ impl CarrierIdentity {
             return Err(bad_path());
         }
         let peer = RexStreamPeer::capture(&stream, self.native)?;
+        before_verify();
         path_pin.verify(&self.outbound, uid())?;
         Ok((self.bind(stream, peer, &self.outbound), path_pin))
     }
@@ -369,6 +378,91 @@ mod tests {
         let _replacement = bind(&path);
         assert!(identity.accept(&path_pin, stream).is_err());
         assert_eq!(connector.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn m3_g3_ins01_native_outbound_swaps_are_refused_before_hello() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        for mode in ["unchanged", "leaf", "parent"] {
+            let dir = TestTempDir::new();
+            let parent = dir.path().join("d");
+            let path = parent.join("s");
+            let old_parent = dir.path().join("x");
+            let mkdir = |path: &Path| std::fs::DirBuilder::new().mode(0o700).create(path);
+            mkdir(&parent).unwrap();
+            let listener = bind(&path);
+            let leaf_ino = path.symlink_metadata().unwrap().ino();
+            let identity = identity(&path);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let scope = Scope {
+                host_id: "owned-origin".into(),
+                rex_instance_id: "owned-rex".into(),
+                zynk_instance_id: "owned-store".into(),
+            };
+            let hello = Hello {
+                from: scope.clone(),
+                to: scope,
+                role: Role::Holder,
+                carrier: identity.carrier.clone(),
+            };
+            let mut replacement = None;
+            let (result, bytes) = tokio::join!(
+                async {
+                    let dial = identity
+                        .dial_then_verify(deadline, || match mode {
+                            "leaf" => {
+                                std::fs::rename(&path, parent.join("old")).unwrap();
+                                replacement = Some(bind(&path));
+                                assert_ne!(path.symlink_metadata().unwrap().ino(), leaf_ino);
+                            }
+                            "parent" => {
+                                std::fs::rename(&parent, &old_parent).unwrap();
+                                mkdir(&parent).unwrap();
+                                std::fs::rename(old_parent.join("s"), &path).unwrap();
+                                assert_eq!(path.symlink_metadata().unwrap().ino(), leaf_ino);
+                            }
+                            _ => (),
+                        })
+                        .await;
+                    match dial {
+                        Ok((mut client, _)) => {
+                            client
+                                .write_request(&Request::Hello(hello.clone()), deadline)
+                                .await
+                                .unwrap();
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                },
+                async {
+                    let (mut server, _) = timeout_at(deadline, listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    timeout_at(deadline, server.read_to_end(&mut bytes))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    bytes
+                },
+            );
+            if mode == "unchanged" {
+                result.unwrap();
+                let bytes = read_frame_async(&mut bytes.as_slice(), REQUEST_LIMIT)
+                    .await
+                    .unwrap();
+                assert!(matches!(wire::decode::<Request>(&bytes, REQUEST_LIMIT),
+                    Ok(Request::Hello(received)) if received == hello));
+            } else {
+                assert!(bytes.is_empty(), "{mode} replacement received Hello bytes");
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "v4 socket or its directory changed while connecting",
+                );
+            }
+        }
     }
 
     #[tokio::test]

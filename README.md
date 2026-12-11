@@ -54,6 +54,10 @@ Use `role = "attached"` without a label on the other side. Both use
 directories and `peer_instance` for the other zynk store's configured instance.
 The holder owns a dedicated Rex session and paired forwards. No zynk command
 adds a host registration or uses an alternate route.
+After the forward child dies, takeover waits for Rex to mark the pair
+orphaned (about 60 seconds in the native run, not a fixed time). Until
+takeover and a fresh Hello succeed, status shows the link is not live and
+remote sends refuse explicitly. No send is replayed.
 
 On the holder, address a remote target as `LABEL::SELECTOR`. On the
 attached side, use `peer::SELECTOR` for the one admitted channel.

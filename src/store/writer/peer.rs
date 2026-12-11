@@ -15,10 +15,10 @@ pub(super) async fn admit(
     cancelled: impl Fn() -> bool,
 ) -> Result<Admission, DbError> {
     let fingerprint = copy.validate(&context.identity)?;
-    if let Some(value) = lookup(conn, copy, &fingerprint).await? {
+    let m = &copy.message;
+    if let Some(value) = query_result(conn, &m.query_with_fingerprint(fingerprint.clone())).await? {
         return Ok(Admission::Existing(value));
     }
-    let m = &copy.message;
     let request = crate::core::request_id::RequestId::parse(&m.request_id)
         .map_err(|error| DbError::new("peer_record_invalid", error))?;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
@@ -29,16 +29,7 @@ pub(super) async fn admit(
         &m.request_id,
     )
     .await?;
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
-        .bind(&m.message_id)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        return Err(DbError::new(
-            "request_conflict",
-            "message ID already belongs to another request",
-        ));
-    }
+    require_free_message(&mut tx, &m.message_id).await?;
     let trace = m
         .trace_id
         .clone()
@@ -134,13 +125,39 @@ pub(super) async fn prepare_origin(
     Ok(Some(Arc::new(copy)))
 }
 
-pub(super) async fn lookup(
+pub(super) async fn submit_result(
     conn: &mut SqliteConnection,
-    copy: &AdmittedPeer,
-    fingerprint: &str,
+    key: &crate::bridge::PeerQuery,
 ) -> Result<Option<serde_json::Value>, DbError> {
-    let m = &copy.message;
-    query_result(conn, &m.query_with_fingerprint(fingerprint.into())).await
+    let stored = query_result(conn, key).await?;
+    if stored.is_none() {
+        origin::ensure_free(
+            conn,
+            &key.origin_backend_host_id,
+            &key.origin_zynk_instance_id,
+            &key.request_id,
+        )
+        .await?;
+        require_free_message(conn, &key.message_id).await?;
+    }
+    Ok(stored)
+}
+
+async fn require_free_message(
+    conn: &mut SqliteConnection,
+    message_id: &str,
+) -> Result<(), DbError> {
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
+        .bind(message_id)
+        .fetch_one(conn)
+        .await?
+    {
+        return Err(DbError::new(
+            "request_conflict",
+            "message ID already belongs to another request",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn query_result(
@@ -182,6 +199,7 @@ pub(super) async fn reconciliation(
     source: &crate::authority::VerifiedSender,
     request_id: &crate::core::request_id::RequestId,
 ) -> Result<Reconciliation, DbError> {
+    use crate::bridge::{PeerReconciliation, ReceiptBinding};
     source
         .validate_policy()
         .map_err(|error| DbError::new("sender_identity_unverified", error.message))?;
@@ -201,11 +219,25 @@ pub(super) async fn reconciliation(
             "request belongs to a different original identity; input was not replayed",
         ));
     }
+    let terminal = record.effect() != "unknown";
+    // Do not use the live caller or current peer epoch to fill missing
+    // historical fields. Without both recorded endpoints, leave it unknown.
+    let peer = record
+        .query
+        .zip(record.origin_target)
+        .and_then(|(key, target)| {
+            let endpoint = record.source.pointer("/identity/endpoint")?;
+            let source = serde_json::from_value(endpoint.clone()).ok()?;
+            Some(PeerReconciliation {
+                key,
+                binding: ReceiptBinding { source, target },
+            })
+        });
     Ok(Reconciliation {
-        terminal: record.effect() != "unknown",
+        terminal,
         id: record.id,
         value: record.value,
-        query: record.query,
+        peer,
     })
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::{PeerClient, PeerFuture, PeerMessage, PeerQuery};
+use crate::bridge::{PeerClient, PeerFuture, PeerMessage, PeerReconciliation};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 
@@ -12,7 +12,7 @@ impl PeerClient for DelayedPeer {
             std::future::pending().await
         })
     }
-    fn query(&self, _: PeerQuery) -> PeerFuture<'_> {
+    fn query(&self, _: PeerReconciliation) -> PeerFuture<'_> {
         Box::pin(std::future::pending())
     }
 }

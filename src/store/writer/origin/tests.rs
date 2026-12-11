@@ -665,7 +665,7 @@ async fn m3_origin_terminal_offline_refusal_has_no_authority_and_cannot_upgrade_
         .reconciliation(draft.source.clone(), draft.input.request_id.clone())
         .await
         .unwrap();
-    assert!(retry.terminal && retry.query.is_none());
+    assert!(retry.terminal && retry.peer.is_none());
     assert_eq!(retry.value, value);
     assert!(
         writer.prepare_origin(draft).await.is_err(),

@@ -35,6 +35,104 @@ pub(crate) fn message() -> PeerMessage {
     }
 }
 
+pub(crate) fn m3_identity_profiles() -> Vec<PeerMessage> {
+    let mut copies = Vec::new();
+    for (agent, session) in [
+        (Some("codex"), Some("codex-id")),
+        (Some("claude"), Some("claude-id")),
+        (Some("pi"), Some("pi-id")),
+        (Some("pi"), Some("/owned/pi-session")),
+        (None, None),
+    ] {
+        let mut copy = message();
+        copy.from = fixture_sender_from_key(copy.source.clone(), agent, session)
+            .party()
+            .clone();
+        if session == Some("/owned/pi-session") {
+            copy.from.agent_session.as_mut().unwrap()["kind"] = "path".into();
+        }
+        mirror_source(&mut copy);
+        copies.push(copy);
+    }
+    copies
+}
+
+fn mirror_source(copy: &mut PeerMessage) {
+    copy.source_identity = serde_json::json!({
+        "endpoint":copy.source, "agent":copy.from.agent, "session":copy.from.agent_session,
+        "tier":copy.from.identity_tier, "provenance":copy.from.session_provenance,
+    });
+}
+
+pub(crate) fn m3_conflicting_profiles() -> Vec<(&'static str, PeerMessage)> {
+    let mut cases = Vec::new();
+    for (case, index, new_kind, new_source, tier) in [
+        ("Codex kind", 0, Some("path"), None, None),
+        ("Claude kind", 1, Some("path"), None, None),
+        ("Claude source", 1, None, Some("zynk:codex"), None),
+        ("Pi relative path", 2, Some("path"), None, None),
+        ("Pi tier", 2, None, None, Some("hook_session_verified")),
+        ("Pi source", 3, None, Some("operator"), None),
+    ] {
+        let mut copy = m3_identity_profiles().remove(index);
+        let session = copy.from.agent_session.as_mut().unwrap();
+        if let Some(kind) = new_kind {
+            session["kind"] = kind.into();
+        }
+        if let Some(source) = new_source {
+            session["source"] = source.into();
+        }
+        if let Some(tier) = tier {
+            copy.from.identity_tier = Some(tier.into());
+        }
+        mirror_source(&mut copy);
+        cases.push((case, copy));
+    }
+    let mut copy = message();
+    copy.to.identity_tier = Some("endpoint_verified".into());
+    cases.push(("destination endpoint with an agent", copy));
+    let mut copy = message();
+    copy.to = fixture_sender_from_key(copy.target.clone(), Some("pi"), Some("pi-id"))
+        .party()
+        .clone();
+    copy.to.agent_session.as_mut().unwrap()["source"] = "zynk:codex".into();
+    cases.push(("destination Pi source", copy));
+    cases
+}
+
+pub(crate) async fn m3_copy_counts(conn: &mut SqliteConnection) -> (i64, i64, i64) {
+    sqlx::query_as("SELECT (SELECT count(*) FROM conversation_participants), (SELECT count(*) FROM messages), (SELECT count(*) FROM v4_attempts)")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn m3_g3_01_writer_requires_rex_profiles_even_for_mirrored_assertions() {
+    let temp = super::super::tests::temp();
+    let path = temp.path().join("messages.db");
+    let (writer, task) = Writer::start(&path, super::super::tests::identity(), "ns".into())
+        .await
+        .unwrap();
+    let mut read = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    let mut failures = Vec::new();
+    for (case, copy) in m3_conflicting_profiles() {
+        let result = writer
+            .fixture_import(Arc::new(AdmittedPeer::fixture(copy)))
+            .await;
+        if !matches!(result, Err(error) if error.code == "peer_record_invalid") {
+            failures.push(case);
+        }
+    }
+    let counts = m3_copy_counts(&mut read).await;
+    assert_eq!((failures, counts), (vec![], (0, 0, 0)));
+    read.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
 #[tokio::test]
 async fn peer_copy_commits_original_identity_origin_epoch_and_external_parent_before_input() {
     let temp = super::super::tests::temp();

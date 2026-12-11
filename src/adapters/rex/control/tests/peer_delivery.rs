@@ -5,7 +5,8 @@ use crate::{
         rex_owner::Owner, RexSenderPin,
     },
     bridge::{
-        AdmittedPeer, PeerClient, PeerDestination, PeerFailure, PeerFuture, PeerMessage, PeerQuery,
+        AdmittedPeer, PeerClient, PeerDestination, PeerFailure, PeerFuture, PeerMessage,
+        PeerReconciliation,
     },
     core::{
         endpoint::fixture_key, header_config::HeaderConfig, message::SendCommand,
@@ -254,7 +255,7 @@ impl PeerClient for SubmitCounter {
         })
     }
 
-    fn query(&self, _: PeerQuery) -> PeerFuture<'_> {
+    fn query(&self, _: PeerReconciliation) -> PeerFuture<'_> {
         panic!("new origin attempt cannot query")
     }
 }

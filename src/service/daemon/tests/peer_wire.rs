@@ -36,6 +36,212 @@ fn frame() -> (Context, Hello, PeerMessage) {
     (Context::fixture(to, &from, carrier), hello, copy)
 }
 
+fn submit(copy: PeerMessage) -> Request {
+    Request::Submit {
+        remaining_ms: 2500,
+        fingerprint: copy.fingerprint().unwrap(),
+        copy: Box::new(copy),
+    }
+}
+
+async fn exchange(
+    daemon: &Daemon<Backend, Ingress>,
+    context: Context,
+    hello: Hello,
+    action: Request,
+    resolve: bool,
+) -> (
+    Result<crate::bridge::channel::Announcement, SendError>,
+    Response,
+) {
+    let (_streams, mut send, receive) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    tokio::join!(
+        daemon.service.engine.serve_peer(receive, context, deadline),
+        async {
+            send.write_request(&Request::Hello(hello), deadline)
+                .await
+                .unwrap();
+            assert!(matches!(
+                send.read_response(deadline).await.unwrap(),
+                Response::Hello(_)
+            ));
+            if resolve {
+                send.write_request(
+                    &Request::Resolve {
+                        selector: "host/rex/b".into(),
+                    },
+                    deadline,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    send.read_response(deadline).await.unwrap(),
+                    Response::Resolved { .. }
+                ));
+            }
+            send.write_request(&action, deadline).await.unwrap();
+            send.read_response(deadline).await.unwrap()
+        }
+    )
+}
+
+#[tokio::test]
+async fn m3_g3_01_wire_refuses_contradictory_profiles_before_resolution_or_input() {
+    use crate::store::writer::peer::tests::{m3_conflicting_profiles, m3_copy_counts};
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, _) = frame();
+    let mut failures = Vec::new();
+    for (case, mut copy) in m3_conflicting_profiles() {
+        copy.destination_zynk_instance_id = Some(hello.to.zynk_instance_id.clone());
+        *backend.resolve_override.lock().unwrap() = Some(Ok(ResolvedTarget::from_backend(
+            copy.target.clone(),
+            copy.to.clone(),
+        )
+        .unwrap()));
+        let (server, response) =
+            exchange(&daemon, context.clone(), hello.clone(), submit(copy), false).await;
+        if !matches!(server, Err(error) if error.code == "peer_record_invalid")
+            || !matches!(response, Response::Refused(ref error) if error.code == "peer_record_invalid"
+                && error.context.as_ref().unwrap()["effect"] == "not_submitted")
+        {
+            failures.push(case);
+        }
+    }
+    let mut read = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            failures,
+            m3_copy_counts(&mut read).await,
+            backend.resolves.load(Ordering::SeqCst),
+            backend.writes.lock().unwrap().len()
+        ),
+        (vec![], (0, 0, 0), 0, 0),
+    );
+}
+
+#[tokio::test]
+async fn m3_g3_01_wire_accepts_native_rex_profiles_and_label_only_targets() {
+    use crate::store::writer::peer::tests::m3_identity_profiles;
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options, backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, _) = frame();
+    for mut copy in m3_identity_profiles() {
+        copy.destination_zynk_instance_id = Some(hello.to.zynk_instance_id.clone());
+        let key = copy.query().unwrap();
+        let from = serde_json::to_value(&copy.from).unwrap();
+        let (server, response) =
+            exchange(&daemon, context.clone(), hello.clone(), submit(copy), true).await;
+        assert!(server.is_ok());
+        assert!(
+            matches!(response, Response::Outcome(receipt) if receipt.key == key
+            && receipt.result["from"] == from && receipt.result["delivery_status"] == "submitted")
+        );
+    }
+    assert_eq!(backend.writes.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn m3_g3_03_wire_reads_the_record_before_resolving_or_comparing_a_target() {
+    use crate::store::writer::peer::tests::m3_copy_counts;
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, copy) = frame();
+    let (server, first) = exchange(
+        &daemon,
+        context.clone(),
+        hello.clone(),
+        submit(copy.clone()),
+        true,
+    )
+    .await;
+    assert!(server.is_ok());
+    let Response::Outcome(first) = first else {
+        panic!("missing recorded outcome")
+    };
+    assert_eq!(first.result["delivery_status"], "submitted");
+
+    *backend.resolve_override.lock().unwrap() = Some(Err(error("target_not_found")));
+    let (exact_status, exact) = exchange(
+        &daemon,
+        context.clone(),
+        hello.clone(),
+        submit(copy.clone()),
+        false,
+    )
+    .await;
+    let mut changed = copy.clone();
+    changed.target.generation = "other-birth".into();
+    changed.to = changed.target.party(copy.to.agent.clone());
+    let (_, conflict) = exchange(
+        &daemon,
+        context.clone(),
+        hello.clone(),
+        submit(changed.clone()),
+        false,
+    )
+    .await;
+    let mut collision = copy.clone();
+    collision.request_id = frame().2.request_id;
+    let (_, collision) = exchange(
+        &daemon,
+        context.clone(),
+        hello.clone(),
+        submit(collision),
+        false,
+    )
+    .await;
+    let mut absent = copy.clone();
+    let (_, _, unrelated) = frame();
+    absent.request_id = unrelated.request_id;
+    absent.message_id = unrelated.message_id;
+    let (_, absent) = exchange(
+        &daemon,
+        context.clone(),
+        hello.clone(),
+        submit(absent),
+        false,
+    )
+    .await;
+
+    // A newer successful Resolve on this stream is not a reference for the old result.
+    *backend.resolve_override.lock().unwrap() =
+        Some(Ok(
+            ResolvedTarget::from_backend(changed.target, changed.to).unwrap()
+        ));
+    let (retained_status, retained) = exchange(&daemon, context, hello, submit(copy), true).await;
+
+    let mut read = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    let counts = m3_copy_counts(&mut read).await;
+    assert_eq!(counts, (2, 1, 1));
+    assert_eq!(backend.writes.lock().unwrap().len(), 1);
+    for (status, response) in [(exact_status, exact), (retained_status, retained)] {
+        assert!(status.is_ok(), "{status:?}");
+        assert!(matches!(response, Response::Outcome(receipt) if
+            receipt.key == first.key && receipt.result == first.result));
+    }
+    for response in [conflict, collision] {
+        assert!(
+            matches!(response, Response::Refused(ref error) if error.code == "request_conflict"
+            && error.context.as_ref().unwrap() == &serde_json::json!({"effect":"not_submitted"})),
+            "{response:?}"
+        );
+    }
+    assert!(matches!(absent, Response::Refused(error) if error.code == "target_not_found"));
+    assert_eq!(backend.resolves.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn m3_g2_w3_peer_import_requires_a_canonical_creation_time() {
     let (_, hello, mut copy) = frame();

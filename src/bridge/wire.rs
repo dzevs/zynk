@@ -3,8 +3,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::{PeerMessage, PeerQuery};
-use crate::core::{message::SendError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT};
+use super::{PeerMessage, PeerQuery, ReceiptBinding};
+use crate::core::{
+    endpoint::EndpointKey, message::SendError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    TARGET_SLOT_LIMIT,
+};
 
 pub const APP: &str = "zynk.v4";
 pub const PROTOCOL: &str = "zynk.v4.peer";
@@ -178,8 +181,12 @@ pub enum PeerEffect {
 
 /// Decoding this record is not an authority producer. A caller must bind it
 /// to a verified Rex carrier and exchange before it can complete a ledger.
-pub fn check_receipt(expected: &PeerQuery, receipt: Receipt) -> Result<PeerEffect, SendError> {
-    use crate::core::peer_fields::{object_strings, valid_party_types, valid_submission_time};
+pub(crate) fn check_receipt(
+    expected: &PeerQuery,
+    binding: &ReceiptBinding,
+    receipt: Receipt,
+) -> Result<PeerEffect, SendError> {
+    use crate::core::peer_fields::{object_strings, valid_submission_time};
     let value = receipt.result;
     let invalid_receipt = || invalid("peer outcome does not establish the recorded attempt");
     if &receipt.key != expected
@@ -192,10 +199,10 @@ pub fn check_receipt(expected: &PeerQuery, receipt: Receipt) -> Result<PeerEffec
         || value["message_id"] != expected.message_id
         || value["request_id"] != expected.request_id
         || value["body_hash"] != expected.body_hash
-        || value["from"]["host"] != expected.origin_backend_host_id
-        || value["to"]["host"] != expected.target_host_id
-        || !valid_party_types(&value["from"])
-        || !valid_party_types(&value["to"])
+        || binding.source.backend_host_id != expected.origin_backend_host_id
+        || binding.target.backend_host_id != expected.target_host_id
+        || !receipt_party(&value["from"], &binding.source)
+        || !receipt_party(&value["to"], &binding.target)
         || value["target_resolution"] != "resolved"
         || !value["next"].as_str().is_some_and(|s| !s.trim().is_empty())
         || value.get("status_override").is_some_and(|status| {
@@ -257,6 +264,20 @@ pub fn check_receipt(expected: &PeerQuery, receipt: Receipt) -> Result<PeerEffec
     }
 }
 
+fn receipt_party(value: &serde_json::Value, endpoint: &EndpointKey) -> bool {
+    crate::core::peer_fields::valid_party_types(value)
+        && value["host"] == endpoint.backend_host_id
+        && value["backend"] == endpoint.backend
+        && value["endpoint"] == endpoint.endpoint_id
+        && value["generation"] == endpoint.generation
+        && value
+            .get("pane")
+            .is_none_or(|pane| pane == &endpoint.address())
+        && value
+            .get("terminal_id")
+            .is_none_or(|id| id == &endpoint.anchor_id())
+}
+
 pub fn check_copy_scope(
     copy: &PeerMessage,
     origin: &Scope,
@@ -271,15 +292,9 @@ pub fn check_copy_scope(
         || copy.destination_zynk_instance_id.as_deref() != Some(&target.zynk_instance_id)
         || copy.source.backend != "rex"
         || copy.target.backend != "rex"
-        || copy.source.validate().is_err()
-        || copy.target.validate().is_err()
-        || copy.target.validate_party(&copy.to).is_err()
-        || crate::authority::validate_party(&copy.source, &copy.from).is_err()
         || !valid_message_id(&copy.message_id)
-        || !crate::core::peer_fields::valid_submission_time(&copy.created_at)
-        || crate::core::request_id::RequestId::parse(&copy.request_id).is_err()
         || copy.body.is_empty()
-        || crate::core::message::body_hash(&copy.body) != copy.body_hash
+        || copy.validate_record().is_err()
     {
         return Err(invalid(
             "peer copy fields differ from its frame scope, canonical identity or body hash",

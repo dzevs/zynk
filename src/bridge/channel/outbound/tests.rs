@@ -34,6 +34,177 @@ fn exchange() -> (Context, Scope, PeerMessage) {
     (context, remote, message)
 }
 
+async fn receipt_round_trip(
+    query: bool,
+    result: serde_json::Value,
+    mut context: Context,
+    mut remote: Scope,
+    copy: PeerMessage,
+) -> Result<(PeerQuery, ReceivedEffect), PeerFailure> {
+    if query {
+        // A new carrier connects the same stores after Rex restarted. The
+        // recorded endpoints still describe the old generations and anchors.
+        context.local.rex_instance_id = "new-origin-rex".into();
+        remote.rex_instance_id = "new-target-rex".into();
+        context.independently_observed_rex =
+            Some((remote.host_id.clone(), remote.rex_instance_id.clone()));
+    }
+    let (_dir, dial, mut peer) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let expected = copy.query().unwrap();
+    let (readback, ()) = tokio::join!(
+        async {
+            let origin = OriginExchange::open(dial, context, None, deadline)
+                .await
+                .unwrap();
+            if query {
+                origin
+                    .query(
+                        PeerReconciliation {
+                            key: expected.clone(),
+                            binding: ReceiptBinding::from(&copy),
+                        },
+                        deadline,
+                    )
+                    .await
+            } else {
+                origin
+                    .resolve(copy.target.address(), deadline)
+                    .await
+                    .unwrap()
+                    .submit(copy.clone(), InputEffect::default(), deadline)
+                    .await
+            }
+        },
+        async {
+            let Request::Hello(hello) = peer.read_request(deadline).await.unwrap() else {
+                panic!("expected Hello");
+            };
+            assert_eq!(hello.to, remote);
+            peer.write_response(
+                &Response::Hello(wire::Hello {
+                    from: hello.to.clone(),
+                    to: hello.from.clone(),
+                    role: Role::Attached,
+                    carrier: hello.carrier,
+                }),
+                deadline,
+            )
+            .await
+            .unwrap();
+            let request = peer.read_request(deadline).await.unwrap();
+            let key = if query {
+                let Request::Query { key } = request else {
+                    panic!("reconciliation must query")
+                };
+                key
+            } else {
+                assert!(matches!(request, Request::Resolve { .. }));
+                peer.write_response(
+                    &Response::Resolved {
+                        key: copy.target.clone(),
+                        party: Box::new(copy.to.clone()),
+                    },
+                    deadline,
+                )
+                .await
+                .unwrap();
+                let Request::Submit {
+                    fingerprint, copy, ..
+                } = peer.read_request(deadline).await.unwrap()
+                else {
+                    panic!("missing Submit")
+                };
+                wire::check_submit(&copy, &fingerprint, &hello.from, &hello.to).unwrap()
+            };
+            assert_eq!(key, expected);
+            peer.write_response(&Response::Outcome(wire::Receipt { key, result }), deadline)
+                .await
+                .unwrap();
+        },
+    );
+    readback
+}
+
+async fn check_receipt_identities(query: bool) {
+    let (context, remote, copy) = exchange();
+    let mut value = serde_json::json!({
+        "command":copy.command.as_str(), "message_id":copy.message_id,
+        "request_id":copy.request_id, "body_hash":copy.body_hash,
+        "from":copy.from, "to":copy.to, "target_resolution":"resolved", "next":"one recorded attempt",
+    });
+    let mut contradictions = Vec::new();
+    for refused in [false, true] {
+        value["result"] = if refused { "failed" } else { "ok" }.into();
+        if refused {
+            for field in ["delivery_status", "proof", "submitted_at"] {
+                value.as_object_mut().unwrap().remove(field);
+            }
+            value["error"] = serde_json::json!({
+                "code":"agent_blocked", "message":"destination refused", "context":{"effect":"not_submitted"}
+            });
+        } else {
+            value["delivery_status"] = "submitted".into();
+            value["proof"] = serde_json::json!({"proof_source":"rex.block.event+send-key"});
+            value["submitted_at"] = "2026-12-11T00:00:00Z".into();
+        }
+        let mut control = value.clone();
+        control["to"].as_object_mut().unwrap().remove("terminal_id");
+        control["to"]["tab"] = "a changed display label".into();
+        let (_, valid) = receipt_round_trip(
+            query,
+            control,
+            context.clone(),
+            remote.clone(),
+            copy.clone(),
+        )
+        .await
+        .ok()
+        .expect("a receipt for the historical endpoints is valid");
+        assert!(match valid.disposition {
+            PeerEffect::Submitted { .. } => !refused,
+            PeerEffect::Refused(error) => refused && error.code == "agent_blocked",
+            PeerEffect::Unknown => false,
+        });
+        for (side, field) in [
+            ("to", "endpoint"),
+            ("to", "generation"),
+            ("from", "endpoint"),
+            ("from", "backend"),
+            ("to", "terminal_id"),
+            ("from", "pane"),
+        ] {
+            let mut mismatched = value.clone();
+            mismatched[side][field] = "different-identity".into();
+            let result = receipt_round_trip(
+                query,
+                mismatched,
+                context.clone(),
+                remote.clone(),
+                copy.clone(),
+            )
+            .await;
+            if !matches!(result, Err(PeerFailure::Unknown)) {
+                contradictions.push((refused, side, field));
+            }
+        }
+    }
+    assert!(
+        contradictions.is_empty(),
+        "accepted contradictions: {contradictions:?}"
+    );
+}
+
+#[tokio::test]
+async fn m3_g3_02_submit_receipt_is_bound_to_both_historical_identities() {
+    check_receipt_identities(false).await;
+}
+
+#[tokio::test]
+async fn m3_g3_02_query_receipt_is_bound_across_a_rex_restart() {
+    check_receipt_identities(true).await;
+}
+
 #[test]
 fn m3_g2_w2_peer_backend_failures_are_not_attributed_to_the_origin() {
     let (_, _, copy) = exchange();
@@ -63,7 +234,7 @@ fn m3_g2_w2_peer_backend_failures_are_not_attributed_to_the_origin() {
                 disposition: PeerEffect::Refused(after),
                 ..
             },
-        )) = checked_outcome(key.clone(), receipt)
+        )) = checked_outcome(key.clone(), &ReceiptBinding::from(&copy), receipt)
         else {
             panic!("a bound refusal was not retained");
         };

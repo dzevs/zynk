@@ -166,25 +166,38 @@ impl<A: LocalBackend> Engine<A> {
                 .ok_or_else(deadline_error)?
                 .min(deadline);
                 let key = wire::check_submit(&copy, &fingerprint, origin.peer(), &context.local)?;
-                let target = match retained {
-                    Some(target) => target,
-                    None => {
-                        self.resolve_peer_target(&copy.target.address(), context, effect_end)
-                            .await?
-                    }
-                };
-                if target.key() != &copy.target {
-                    return Err(SendError {
-                        code: "target_not_found".into(),
-                        message: "destination generation differs from the resolved target".into(),
-                        context: None,
-                    });
-                }
-                let admitted = context.admit_copy(socket, &origin, target, *copy);
-                let result = self
-                    .receive_peer_until(admitted, effect_end)
+                // A recorded result describes historical input, not the
+                // target currently behind the address (or this Resolve).
+                let recorded = timeout_at(effect_end, self.writer.peer_submit_result(key.clone()))
                     .await
-                    .map_err(db_error)?;
+                    .map_err(|_| lost_outcome())?
+                    .map_err(|error| match error.code {
+                        "request_conflict" => db_error(error),
+                        _ => lost_outcome(),
+                    })?;
+                let result = if let Some(result) = recorded {
+                    result
+                } else {
+                    let target = match retained {
+                        Some(target) => target,
+                        None => {
+                            self.resolve_peer_target(&copy.target.address(), context, effect_end)
+                                .await?
+                        }
+                    };
+                    if target.key() != &copy.target {
+                        return Err(SendError {
+                            code: "target_not_found".into(),
+                            message: "destination generation differs from the resolved target"
+                                .into(),
+                            context: None,
+                        });
+                    }
+                    let admitted = context.admit_copy(socket, &origin, target, *copy);
+                    self.receive_peer_until(admitted, effect_end)
+                        .await
+                        .map_err(db_error)?
+                };
                 let frame = Response::Outcome(Receipt { key, result });
                 // If the ACK cannot be sent, a sender may only reconcile.
                 socket

@@ -82,6 +82,10 @@ after 1, 2, 4 and then at most 8 seconds; a live child resets the backoff.
 The ready probe retains its three-second cadence. Status shows away,
 orphaned (an exited local child, not proof of the remote orphan), or
 takeover-pending, the exact session when known, and the outbound path.
+Recovery must first wait for Rex's away-to-orphaned interval (about 60
+seconds measured on native Rex, not a guarantee). Until takeover and a
+fresh Hello succeed, status remains not-live and remote sends refuse
+explicitly; no send is held or replayed.
 Keep the session ID in guarded state during a refresh. Stop is checked
 before creating a session and again before launching either forward child.
 
