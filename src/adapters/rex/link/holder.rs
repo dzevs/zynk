@@ -1,7 +1,7 @@
 use super::{
     route_read_error, uncertain, Blocks, CandidatePair, CarrierIdentity, CarrierIds, Clients,
     Inventory, LinkRead, LinkReadback, LinkSide, PairPaths, RegisteredLabel, RexAdapter,
-    ServerStamp,
+    ServerStamp, TunnelInfo,
 };
 use crate::{
     adapters::rex::cli::Cli,
@@ -33,12 +33,18 @@ pub struct HeldForward {
     label: String,
     session: String,
     peer_host: String,
+    peer_rex_instance: String,
     paths: PairPaths,
     child: Child,
     native: Snapshot,
     observed: Option<CarrierIds>,
     outbound: Option<CheckedPath>,
-    takeover_from: Option<String>,
+    takeover: Option<PendingTakeover>,
+}
+
+struct PendingTakeover {
+    previous_owner: String,
+    peer_rex_instance: String,
 }
 
 /// Only immutable scope needed for a fresh inspection outside the holder lock.
@@ -168,12 +174,13 @@ impl RexAdapter {
             label: label.into(),
             session,
             peer_host: remote.host_id,
+            peer_rex_instance: remote.instance_id,
             paths,
             child,
             native,
             observed: None,
             outbound: None,
-            takeover_from: None,
+            takeover: None,
         })
     }
 }
@@ -324,7 +331,7 @@ impl HeldForward {
     }
 
     pub(crate) fn takeover_pending(&self) -> bool {
-        self.takeover_from.is_some()
+        self.takeover.is_some()
     }
 
     pub(crate) fn retirement_conflict(&self) -> Option<SendError> {
@@ -386,25 +393,35 @@ impl HeldForward {
         let (blocks, clients, dial, listen) = tokio::join!(
             cli.read_link::<Blocks>(Some(&label), LinkRead::Blocks(&self.session), deadline),
             cli.read_link::<Clients>(Some(&label), LinkRead::Clients, deadline),
-            cli.read_link(
+            cli.read_link::<TunnelInfo>(
                 Some(&label),
                 LinkRead::Tunnel(&self.session, &previous.dial),
                 deadline
             ),
-            cli.read_link(
+            cli.read_link::<TunnelInfo>(
                 Some(&label),
                 LinkRead::Tunnel(&self.session, &previous.listen),
                 deadline
             ),
         );
+        let mut dial = dial.map_err(route_read_error)?;
+        let mut listen = listen.map_err(route_read_error)?;
+        // Rex API com.superlogical.tunnel.info: last_owner is "Left out if the
+        // tunnel has had no owner since it was created or restored."
+        // Only this orphan pre-check can substitute the expected owner for an
+        // omission, after proving the same host is in a different instance.
+        if before.instance_id != self.peer_rex_instance {
+            for tunnel in [&mut dial, &mut listen] {
+                tunnel
+                    .last_owner
+                    .get_or_insert_with(|| previous.owner.clone());
+            }
+        }
         CandidatePair {
             ids: previous.clone(),
             paths: self.paths.clone(),
         }
-        .tunnels_match(
-            &dial.map_err(route_read_error)?,
-            &listen.map_err(route_read_error)?,
-        )?;
+        .tunnels_match(&dial, &listen)?;
         let blocks = blocks.map_err(route_read_error)?.blocks;
         if blocks.len() != 2
             || [
@@ -475,7 +492,10 @@ impl HeldForward {
             spawn_pinned(&cli, &label, &self.session, &self.paths, local.native.uid).await?;
         self.child = child;
         self.native = native;
-        self.takeover_from = Some(old_owner);
+        self.takeover = Some(PendingTakeover {
+            previous_owner: old_owner,
+            peer_rex_instance: before.instance_id,
+        });
         self.outbound = None;
         tracing::debug!(target:"zynk::rex_link", old_pid, pid = native.principal.pid,
             birth = native.principal.start_time, uid = native.uid, session = %self.session, "Rex holder pinned takeover child");
@@ -512,7 +532,9 @@ impl HeldForward {
             ));
         }
         self.outbound = Some(path_pin);
-        self.takeover_from = None;
+        if let Some(takeover) = self.takeover.take() {
+            self.peer_rex_instance = takeover.peer_rex_instance;
+        }
         Ok(())
     }
 
@@ -537,8 +559,17 @@ impl HeldForward {
         {
             return Err(uncertain("Rex takeover landed on different block IDs"));
         }
-        if self.takeover_from.as_ref() == Some(&facts.ids.owner) {
-            return Err(uncertain("Rex takeover did not acquire a new Rex owner"));
+        if let Some(takeover) = &self.takeover {
+            if takeover.previous_owner == facts.ids.owner {
+                return Err(uncertain("Rex takeover did not acquire a new Rex owner"));
+            }
+            // Do not promote a preflight instance from a different restore
+            // than the one that actually proved the replacement.
+            if takeover.peer_rex_instance != facts.tunnel_server.instance_id {
+                return Err(uncertain(
+                    "Rex instance changed before takeover confirmation",
+                ));
+            }
         }
         Ok(CarrierIdentity::new(
             self.native,

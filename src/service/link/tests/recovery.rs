@@ -300,6 +300,145 @@ async fn m3_a5_e_takeover_requires_new_owner_and_same_block_ids() {
     }
 }
 
+async fn take_over_without_last_owner(
+    restored: bool,
+    read_restored_while_live: bool,
+    omit_on_replacement: bool,
+) {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    if read_restored_while_live {
+        f.mark("keep-old-owner");
+        f.mark("restarted-rex");
+        let (seen, _) = Box::pin(
+            f.runtime
+                .context(RexAdapter::deadline(), Inspection::Outbound),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.independently_observed_rex.unwrap().1, "peer-new-run");
+    }
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    let previous = f.kill_and_reap().await;
+    if read_restored_while_live {
+        fs::remove_file(f.temp.path().join("keep-old-owner")).unwrap();
+    }
+    if restored {
+        f.mark("restarted-rex");
+    }
+    f.mark("orphan-no-last-owner");
+    if omit_on_replacement {
+        f.mark("replacement-no-last-owner");
+    }
+    let ready = Box::pin(f.refresh()).await;
+    if ready {
+        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+        assert_ne!(f.pid(), previous);
+    }
+    let launched = f.temp.path().join("replaced").exists();
+    let result = if ready {
+        Some(Box::pin(f.inspect()).await)
+    } else {
+        None
+    };
+    let refusal = if ready {
+        None
+    } else {
+        Some(f.runtime.holder.lock().await.unavailable().message)
+    };
+    Box::pin(f.close()).await;
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert_eq!(
+        (ready, launched),
+        (restored, restored),
+        "only an instance change may admit an orphan without last_owner: {refusal:?}"
+    );
+    if omit_on_replacement {
+        assert_eq!(
+            result.unwrap().unwrap_err().message,
+            "Rex tunnel.info readback disagrees with the paired forwards"
+        );
+    } else if restored {
+        result.unwrap().unwrap();
+    } else {
+        assert_eq!(
+            refusal.as_deref(),
+            Some("Rex tunnel.info readback disagrees with the paired forwards")
+        );
+    }
+}
+
+#[tokio::test]
+async fn m3_f1_restored_orphan_without_last_owner_takes_over() {
+    take_over_without_last_owner(true, false, false).await;
+}
+
+#[tokio::test]
+async fn m3_f1_ordinary_link_readback_does_not_replace_the_creation_instance() {
+    take_over_without_last_owner(true, true, false).await;
+}
+
+#[tokio::test]
+async fn m3_f1_same_instance_without_last_owner_refuses_before_spawn() {
+    take_over_without_last_owner(false, false, false).await;
+}
+
+#[tokio::test]
+async fn m3_f1_restored_orphan_with_foreign_last_owner_refuses_before_spawn() {
+    let f = Fixture::new().await;
+    f.boot().await;
+    f.pin_then_remove_fixture_outbound().await;
+    f.kill_and_reap().await;
+    f.mark("restarted-rex");
+    f.mark("orphan-foreign-last-owner");
+    let ready = f.refresh().await;
+    let launched = f.temp.path().join("replaced").exists();
+    let failure = f.runtime.holder.lock().await.unavailable();
+    f.close().await;
+    assert!(!ready && !launched);
+    assert_eq!(
+        failure.message,
+        "Rex tunnel.info readback disagrees with the paired forwards"
+    );
+}
+
+#[tokio::test]
+async fn m3_f1_new_owner_still_needs_a_matching_last_owner_after_takeover() {
+    take_over_without_last_owner(true, false, true).await;
+}
+
+#[tokio::test]
+async fn m3_f1_confirmed_takeover_pins_the_new_instance_for_the_next_loss() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    f.kill_and_reap().await;
+    f.mark("restarted-rex");
+    f.mark("orphan-no-last-owner");
+    let first = Box::pin(f.refresh()).await;
+    if !first {
+        Box::pin(f.close()).await;
+        panic!("the restored pair never started a takeover child");
+    }
+    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    f.kill_and_reap().await;
+    fs::remove_file(f.temp.path().join("replaced")).unwrap();
+
+    let ready = Box::pin(f.refresh()).await;
+    let launched = f.temp.path().join("replaced").exists();
+    let refusal = f.runtime.holder.lock().await.unavailable();
+    Box::pin(f.close()).await;
+    assert!(
+        !ready && !launched,
+        "the same restored instance is not a second restore"
+    );
+    assert_eq!(
+        refusal.message,
+        "Rex tunnel.info readback disagrees with the paired forwards"
+    );
+}
+
 #[tokio::test]
 async fn m3_a5_f_unconfirmed_takeover_child_is_visible_and_preserved_at_close() {
     let f = Fixture::new().await;

@@ -59,6 +59,12 @@ impl Fixture {
         let clients = json!({"clients":[{"client_id":OWNER,"connection_state":"connected"}]});
         let dial = json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER});
         let listen = json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER});
+        let without_last_owner = |mut tunnel: serde_json::Value| {
+            tunnel.as_object_mut().unwrap().remove("last_owner");
+            tunnel
+        };
+        let dial_unowned = without_last_owner(dial.clone());
+        let listen_unowned = without_last_owner(listen.clone());
         let registry = json!({"warnings":[],"hosts":[{"host":{"label":LABEL},"held":false}]});
         let mut orphaned = forwards.clone();
         for forward in orphaned["forwards"].as_array_mut().unwrap() {
@@ -142,11 +148,18 @@ case "$scope $*" in
     if orphan; then printf '%s\n' '{{"clients":[]}}'; else out '{clients}'; fi;;
   'linked api call com.superlogical.tunnel.info -')
     case "$(/bin/cat)" in
-      *'{DIAL}'*) out '{dial}';;
-      *'{OTHER_DIAL}'*) out '{dial}';;
-      *'{LISTEN}'*) out '{listen}';;
+      *'{DIAL}'*|*'{OTHER_DIAL}'*) info='{dial}'; unowned='{dial_unowned}';;
+      *'{LISTEN}'*) info='{listen}'; unowned='{listen_unowned}';;
       *) exit 2;;
-    esac;;
+    esac
+    if {{ orphan && [ -f "$root/orphan-no-last-owner" ]; }} ||
+       {{ [ -f "$root/replaced" ] && [ -f "$root/replacement-no-last-owner" ]; }}; then
+      printf '%s\n' "$unowned"
+    elif orphan && [ -f "$root/orphan-foreign-last-owner" ]; then
+      printf '%s\n' "$info" | /usr/bin/sed 's/{OWNER}/client:00000000-0000-0000-0000-000000000003/g'
+    else
+      out "$info"
+    fi;;
   'linked forward close '*) : > "$root/closed";;
   'linked api call session.destroy -') /bin/cat > "$root/destroy-params"; printf '%s\n' '{{}}';;
   *) exit 2;;
