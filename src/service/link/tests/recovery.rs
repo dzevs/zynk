@@ -300,14 +300,22 @@ async fn m3_a5_e_takeover_requires_new_owner_and_same_block_ids() {
     }
 }
 
-async fn take_over_without_last_owner(
-    restored: bool,
-    read_restored_while_live: bool,
-    omit_on_replacement: bool,
-) {
+#[derive(Clone, Copy)]
+enum PeerBeforeLoss {
+    Unchanged,
+    RestoreAfterLoss,
+    RestoredReadback,
+    RestoredHello,
+}
+
+async fn take_over_without_last_owner(peer: PeerBeforeLoss, omit_on_replacement: bool) {
     let f = Fixture::new().await;
     Box::pin(f.boot()).await;
-    if read_restored_while_live {
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    if matches!(
+        peer,
+        PeerBeforeLoss::RestoredReadback | PeerBeforeLoss::RestoredHello
+    ) {
         f.mark("keep-old-owner");
         f.mark("restarted-rex");
         let (seen, _) = Box::pin(
@@ -317,13 +325,13 @@ async fn take_over_without_last_owner(
         .await
         .unwrap();
         assert_eq!(seen.independently_observed_rex.unwrap().1, "peer-new-run");
-    }
-    Box::pin(f.pin_then_remove_fixture_outbound()).await;
-    let previous = f.kill_and_reap().await;
-    if read_restored_while_live {
+        if matches!(peer, PeerBeforeLoss::RestoredHello) {
+            Box::pin(f.pin_then_remove_fixture_outbound()).await;
+        }
         fs::remove_file(f.temp.path().join("keep-old-owner")).unwrap();
     }
-    if restored {
+    let previous = f.kill_and_reap().await;
+    if matches!(peer, PeerBeforeLoss::RestoreAfterLoss) {
         f.mark("restarted-rex");
     }
     f.mark("orphan-no-last-owner");
@@ -348,17 +356,21 @@ async fn take_over_without_last_owner(
     };
     Box::pin(f.close()).await;
     assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    let eligible = matches!(
+        peer,
+        PeerBeforeLoss::RestoreAfterLoss | PeerBeforeLoss::RestoredReadback
+    );
     assert_eq!(
         (ready, launched),
-        (restored, restored),
-        "only an instance change may admit an orphan without last_owner: {refusal:?}"
+        (eligible, eligible),
+        "orphan without last_owner requires a different instance from the last checked Hello: {refusal:?}"
     );
     if omit_on_replacement {
         assert_eq!(
             result.unwrap().unwrap_err().message,
             "Rex tunnel.info readback disagrees with the paired forwards"
         );
-    } else if restored {
+    } else if eligible {
         result.unwrap().unwrap();
     } else {
         assert_eq!(
@@ -370,17 +382,87 @@ async fn take_over_without_last_owner(
 
 #[tokio::test]
 async fn m3_f1_restored_orphan_without_last_owner_takes_over() {
-    take_over_without_last_owner(true, false, false).await;
+    take_over_without_last_owner(PeerBeforeLoss::RestoreAfterLoss, false).await;
 }
 
 #[tokio::test]
-async fn m3_f1_ordinary_link_readback_does_not_replace_the_creation_instance() {
-    take_over_without_last_owner(true, true, false).await;
+async fn m3_fix_f1_same_instance_as_ordinary_hello_refuses_before_spawn() {
+    take_over_without_last_owner(PeerBeforeLoss::RestoredHello, false).await;
+}
+
+#[tokio::test]
+async fn m3_fix_f1_readback_alone_does_not_replace_last_checked_instance() {
+    take_over_without_last_owner(PeerBeforeLoss::RestoredReadback, false).await;
 }
 
 #[tokio::test]
 async fn m3_f1_same_instance_without_last_owner_refuses_before_spawn() {
-    take_over_without_last_owner(false, false, false).await;
+    take_over_without_last_owner(PeerBeforeLoss::Unchanged, false).await;
+}
+
+#[tokio::test]
+async fn m3_fix_f1_old_hello_cannot_refresh_custody() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    f.stale_outbound();
+    let (_, old) = Box::pin(
+        f.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound),
+    )
+    .await
+    .unwrap();
+    let pin = unix_path::inspect(&f.outbound(), unsafe { libc::geteuid() }).unwrap();
+    f.mark("keep-old-owner");
+    f.mark("restarted-rex");
+    Box::pin(f.remember_fixture_hello()).await;
+
+    let recorded = {
+        let mut holder = f.runtime.holder.lock().await;
+        let Holder::Held(held, _) = &mut *holder else {
+            panic!("no fixture forward")
+        };
+        held.remember_outbound(&old, pin)
+    };
+    fs::remove_file(f.outbound()).unwrap();
+    Box::pin(f.close()).await;
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert!(
+        recorded.is_err(),
+        "a Hello checked before the current Rex instance cannot repin custody"
+    );
+}
+
+#[tokio::test]
+async fn m3_fix_f1_old_readback_cannot_reopen_a_previous_custody_scope() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    let old = {
+        let mut holder = f.runtime.holder.lock().await;
+        let Holder::Held(held, _) = &mut *holder else {
+            panic!("no fixture forward")
+        };
+        held.readback()
+    };
+    let facts = Box::pin(old.inspect(&f.runtime.rex, RexAdapter::deadline(), None))
+        .await
+        .unwrap();
+    f.mark("keep-old-owner");
+    f.mark("restarted-rex");
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+
+    let accepted = {
+        let mut holder = f.runtime.holder.lock().await;
+        let Holder::Held(held, _) = &mut *holder else {
+            panic!("no fixture forward")
+        };
+        held.confirm_readback(&old, &facts)
+    };
+    Box::pin(f.close()).await;
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert!(
+        accepted.is_err(),
+        "an older readback cannot make the previous Rex instance current"
+    );
 }
 
 #[tokio::test]
@@ -404,7 +486,7 @@ async fn m3_f1_restored_orphan_with_foreign_last_owner_refuses_before_spawn() {
 
 #[tokio::test]
 async fn m3_f1_new_owner_still_needs_a_matching_last_owner_after_takeover() {
-    take_over_without_last_owner(true, false, true).await;
+    take_over_without_last_owner(PeerBeforeLoss::RestoreAfterLoss, true).await;
 }
 
 #[tokio::test]

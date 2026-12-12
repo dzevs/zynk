@@ -16,6 +16,7 @@ use crate::{
     },
     store::StoreIdentity,
 };
+use std::sync::Arc;
 use tokio::{
     process::Child,
     sync::watch,
@@ -33,13 +34,24 @@ pub struct HeldForward {
     label: String,
     session: String,
     peer_host: String,
-    peer_rex_instance: String,
     paths: PairPaths,
     child: Child,
     native: Snapshot,
-    observed: Option<CarrierIds>,
-    outbound: Option<CheckedPath>,
+    observed: Option<Arc<HolderPair>>,
+    checked: Option<CheckedCustody>,
     takeover: Option<PendingTakeover>,
+}
+
+/// The peer and carrier from one verified holder readback. Routes share its
+/// identity for as long as the holder continues to observe the same scope.
+pub(super) struct HolderPair {
+    pub(super) ids: CarrierIds,
+    peer_rex_instance: String,
+}
+
+struct CheckedCustody {
+    pair: Arc<HolderPair>,
+    outbound: CheckedPath,
 }
 
 struct PendingTakeover {
@@ -53,6 +65,7 @@ pub(crate) struct HolderReadback {
     session: String,
     paths: PairPaths,
     native: Snapshot,
+    observed: Option<Arc<HolderPair>>,
 }
 
 impl HolderReadback {
@@ -174,12 +187,11 @@ impl RexAdapter {
             label: label.into(),
             session,
             peer_host: remote.host_id,
-            peer_rex_instance: remote.instance_id,
             paths,
             child,
             native,
             observed: None,
-            outbound: None,
+            checked: None,
             takeover: None,
         })
     }
@@ -323,6 +335,7 @@ impl HeldForward {
             session: self.session.clone(),
             paths: self.paths.clone(),
             native: self.native,
+            observed: self.observed.clone(),
         }
     }
 
@@ -339,7 +352,7 @@ impl HeldForward {
             "replacement exited before checked Hello; its owner transition is not proved"
         } else if self.observed.is_none() {
             "owned Rex child exited before first proved readback"
-        } else if self.outbound.is_none() {
+        } else if self.checked.is_none() {
             "owned Rex child exited before first checked Hello; outbound inode is unproved"
         } else {
             return None;
@@ -371,10 +384,11 @@ impl HeldForward {
         if let Some(conflict) = self.retirement_conflict() {
             return Err(conflict);
         }
-        let previous = self
-            .observed
+        let checked = self
+            .checked
             .as_ref()
             .ok_or_else(|| uncertain("no proved owned pair remains for Rex takeover"))?;
+        let previous = &checked.pair.ids;
         let cli = rex.cli(deadline).await?.for_link(None);
         let (local, registered) = tokio::join!(
             rex.observe_server_with(&cli, deadline),
@@ -409,8 +423,9 @@ impl HeldForward {
         // Rex API com.superlogical.tunnel.info: last_owner is "Left out if the
         // tunnel has had no owner since it was created or restored."
         // Only this orphan pre-check can substitute the expected owner for an
-        // omission, after proving the same host is in a different instance.
-        if before.instance_id != self.peer_rex_instance {
+        // omission, after proving the same host is in a different instance
+        // from the last checked Hello.
+        if before.instance_id != checked.pair.peer_rex_instance {
             for tunnel in [&mut dial, &mut listen] {
                 tunnel
                     .last_owner
@@ -478,9 +493,9 @@ impl HeldForward {
         let path = &self.paths.dial_listen;
         if require_absent_leaf(path, local.native.uid).is_err()
             && !self
-                .outbound
+                .checked
                 .as_ref()
-                .is_some_and(|pin| pin.verify(path, local.native.uid).is_ok())
+                .is_some_and(|checked| checked.outbound.verify(path, local.native.uid).is_ok())
         {
             return Err(uncertain(
                 "Rex takeover found an unproved local outbound endpoint; path preserved",
@@ -496,7 +511,7 @@ impl HeldForward {
             previous_owner: old_owner,
             peer_rex_instance: before.instance_id,
         });
-        self.outbound = None;
+        self.checked = None;
         tracing::debug!(target:"zynk::rex_link", old_pid, pid = native.principal.pid,
             birth = native.principal.start_time, uid = native.uid, session = %self.session, "Rex holder pinned takeover child");
         Ok(())
@@ -510,9 +525,38 @@ impl HeldForward {
         if self.native != readback.native {
             return Err(uncertain("Rex holder changed during inspection"));
         }
-        let custody = self.custody(facts)?;
-        self.observed = Some(facts.carrier().clone());
-        Ok(custody)
+        self.check_custody(facts)?;
+        let instance = &facts.tunnel_server.instance_id;
+        let pair = match &self.observed {
+            Some(current) if current.ids == facts.ids && &current.peer_rex_instance == instance => {
+                // Concurrent inspections of the same scope can all check Hello.
+                Arc::clone(current)
+            }
+            Some(current)
+                if readback
+                    .observed
+                    .as_ref()
+                    .is_none_or(|start| !Arc::ptr_eq(start, current)) =>
+            {
+                // This inspection overlapped a scope change. Only a fresh
+                // inspection may supersede the current scope.
+                return Err(uncertain("Rex holder scope changed during inspection"));
+            }
+            _ => {
+                let pair = Arc::new(HolderPair {
+                    ids: facts.ids.clone(),
+                    peer_rex_instance: instance.clone(),
+                });
+                self.observed = Some(Arc::clone(&pair));
+                pair
+            }
+        };
+        Ok(CarrierIdentity::for_holder(
+            self.native,
+            self.paths.reverse_target.clone(),
+            self.paths.dial_listen.clone(),
+            pair,
+        ))
     }
 
     pub(crate) fn remember_outbound(
@@ -520,25 +564,27 @@ impl HeldForward {
         custody: &CarrierIdentity,
         path_pin: CheckedPath,
     ) -> Result<(), SendError> {
-        let (native, ids) = custody.scope();
-        if native != self.native
-            || self.observed.as_ref() != Some(ids)
-            || path_pin
-                .verify(&self.paths.dial_listen, self.native.uid)
-                .is_err()
-        {
+        let Some(pair) = custody.holder_pair(self.native).filter(|pair| {
+            self.observed
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(pair, current))
+                && path_pin
+                    .verify(&self.paths.dial_listen, self.native.uid)
+                    .is_ok()
+        }) else {
             return Err(uncertain(
                 "Rex holder or outbound path changed before recording Hello",
             ));
-        }
-        self.outbound = Some(path_pin);
-        if let Some(takeover) = self.takeover.take() {
-            self.peer_rex_instance = takeover.peer_rex_instance;
-        }
+        };
+        self.checked = Some(CheckedCustody {
+            pair: Arc::clone(pair),
+            outbound: path_pin,
+        });
+        self.takeover = None;
         Ok(())
     }
 
-    pub fn custody(&self, facts: &LinkReadback) -> Result<CarrierIdentity, SendError> {
+    fn check_custody(&self, facts: &LinkReadback) -> Result<(), SendError> {
         let CarrierIds {
             session,
             dial,
@@ -555,7 +601,7 @@ impl HeldForward {
         if self
             .observed
             .as_ref()
-            .is_some_and(|ids| &ids.dial != dial || &ids.listen != listen)
+            .is_some_and(|pair| &pair.ids.dial != dial || &pair.ids.listen != listen)
         {
             return Err(uncertain("Rex takeover landed on different block IDs"));
         }
@@ -571,12 +617,7 @@ impl HeldForward {
                 ));
             }
         }
-        Ok(CarrierIdentity::new(
-            self.native,
-            self.paths.reverse_target.clone(),
-            self.paths.dial_listen.clone(),
-            facts.ids.clone(),
-        ))
+        Ok(())
     }
 
     /// Call only after stopping admission and dropping application streams.
@@ -592,7 +633,7 @@ impl HeldForward {
                     &label,
                     &self.peer_host,
                     &self.session,
-                    self.observed.as_ref(),
+                    self.observed.as_ref().map(|pair| &pair.ids),
                     deadline,
                 )
                 .await

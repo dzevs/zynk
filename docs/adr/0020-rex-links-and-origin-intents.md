@@ -89,14 +89,18 @@ explicitly; no send is held or replayed.
 Keep the session ID in guarded state during a refresh. Stop is checked
 before creating a session and again before launching either forward child.
 
-After an owned child exits, check the exact last-observed session, block
-IDs, orphan paths and previous owner before starting the same forward
-argv. An earlier checked Hello is required; a stale local outbound
-socket must match the inode pinned by that Hello. A changed inode
-refuses and is never unlinked by zynk. The new child is pinned by
-PID/birth/UID. Both Rex generation and a new current owner of the same
-blocks are checked, and a fresh Hello pins the new path before live.
-A reconnect by the same child after Rex restarts also requires fresh facts.
+Every successful outbound checked Hello updates the holder's custody
+record with the peer Rex instance, session, block IDs, owner and local
+outbound inode from that exchange. Readback alone leaves the record
+unchanged. After the owned child exits, check that record against the exact
+orphan pair before starting the same forward argv. If Rex omits
+`last_owner`, the orphan precheck can use the recorded owner only when the
+same host reports a different instance from the last checked Hello. A
+present owner must match. Any remaining local outbound socket must match
+the recorded inode. Zynk preserves a changed inode and refuses takeover.
+The new child is pinned by PID/birth/UID. The same Rex instance observed at
+takeover and a new current owner of the same blocks must be confirmed, and
+a fresh checked Hello records custody before the link is live.
 If a child dies before its first proved readback or Hello, or a replacement
 dies before its own Hello, do not adopt it again. Retire only the exact
 owned session with the cleanup checks below. Report any retained

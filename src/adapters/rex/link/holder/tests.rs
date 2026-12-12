@@ -71,7 +71,6 @@ read -r stop
         label: "peer".into(),
         session: "session:00000000-0000-0000-0000-000000000001".into(),
         peer_host: "peer-host".into(),
-        peer_rex_instance: "peer-instance".into(),
         paths: PairPaths {
             dial_listen: path.clone(),
             dial_target: temp.path().join("peer-in.sock"),
@@ -81,7 +80,7 @@ read -r stop
         child,
         native,
         observed: None,
-        outbound: None,
+        checked: None,
         takeover: None,
     };
     let deadline = if ignores_term {

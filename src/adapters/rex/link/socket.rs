@@ -1,3 +1,4 @@
+use super::holder::HolderPair;
 use crate::{
     authority::{
         native::Snapshot,
@@ -13,6 +14,7 @@ use crate::{
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::{
     net::UnixStream,
@@ -24,7 +26,12 @@ pub struct CarrierIdentity {
     native: Snapshot,
     inbound: PathBuf,
     outbound: PathBuf,
-    carrier: CarrierIds,
+    carrier: CarrierScope,
+}
+
+enum CarrierScope {
+    Attached(CarrierIds),
+    Held(Arc<HolderPair>),
 }
 
 /// Capture just after binding the dedicated local ingress and hold its
@@ -105,12 +112,29 @@ impl CarrierIdentity {
             native,
             inbound,
             outbound,
-            carrier,
+            carrier: CarrierScope::Attached(carrier),
         }
     }
 
-    pub(crate) fn scope(&self) -> (Snapshot, &CarrierIds) {
-        (self.native, &self.carrier)
+    pub(super) fn for_holder(
+        native: Snapshot,
+        inbound: PathBuf,
+        outbound: PathBuf,
+        pair: Arc<HolderPair>,
+    ) -> Self {
+        Self {
+            native,
+            inbound,
+            outbound,
+            carrier: CarrierScope::Held(pair),
+        }
+    }
+
+    pub(super) fn holder_pair(&self, native: Snapshot) -> Option<&Arc<HolderPair>> {
+        match &self.carrier {
+            CarrierScope::Held(pair) if self.native == native => Some(pair),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -161,11 +185,18 @@ impl CarrierIdentity {
         Ok(self.bind(stream, peer, &self.inbound))
     }
 
+    fn ids(&self) -> &CarrierIds {
+        match &self.carrier {
+            CarrierScope::Attached(ids) => ids,
+            CarrierScope::Held(pair) => &pair.ids,
+        }
+    }
+
     fn bind(&self, stream: UnixStream, peer: RexStreamPeer, path: &Path) -> CarrierSocket {
         CarrierSocket {
             stream,
             peer,
-            carrier: self.carrier.clone(),
+            carrier: self.ids().clone(),
             native: self.native,
             path: path.to_owned(),
         }
@@ -403,7 +434,7 @@ mod tests {
                 from: scope.clone(),
                 to: scope,
                 role: Role::Holder,
-                carrier: identity.carrier.clone(),
+                carrier: identity.ids().clone(),
             };
             let mut replacement = None;
             let (result, bytes) = tokio::join!(
@@ -467,7 +498,7 @@ mod tests {
 
     #[tokio::test]
     async fn m3_native_carrier_reads_a_queued_reply_after_socket_close_not_process_exit() {
-        let carrier = identity(Path::new("/unused")).carrier;
+        let carrier = identity(Path::new("/unused")).ids().clone();
         let (_dir, mut client, mut server) = fixture_pair(carrier).await;
         let deadline = Instant::now() + Duration::from_secs(2);
         server
@@ -516,7 +547,7 @@ mod tests {
             from,
             to,
             role: Role::Holder,
-            carrier: identity.carrier.clone(),
+            carrier: identity.ids().clone(),
         };
         assert!(dial
             .write_request(&Request::Hello(hello.clone()), Instant::now())
