@@ -284,18 +284,24 @@ async fn unverified_status(overload: bool) {
     drop(held);
     stop.send_replace(true);
     task.await.unwrap().unwrap();
-    assert_eq!(output.code, 1);
+    let diagnostic = || {
+        format!(
+            "human code={} stdout={:?} stderr={:?}; JSON code={} stdout={:?} stderr={:?}",
+            human.code, human.stdout, human.stderr, output.code, output.stdout, output.stderr
+        )
+    };
+    assert_eq!(output.code, 1, "{}", diagnostic());
     let expected = if overload {
         "overloaded"
     } else {
         "protocol_mismatch"
     };
     let status = value(&output);
-    assert_eq!(status["code"], expected);
-    assert!(status.get("running").is_none());
-    assert_eq!(status["ready"], false);
-    assert!(human.stdout.contains("daemon: unknown"));
-    assert!(human.stdout.contains(expected));
+    assert_eq!(status["code"], expected, "{}", diagnostic());
+    assert!(status.get("running").is_none(), "{}", diagnostic());
+    assert_eq!(status["ready"], false, "{}", diagnostic());
+    assert!(human.stdout.contains("daemon: unknown"), "{}", diagnostic());
+    assert!(human.stdout.contains(expected), "{}", diagnostic());
 }
 #[tokio::test]
 async fn gate2_m4_overload_does_not_claim_daemon_absent() {

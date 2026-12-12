@@ -417,9 +417,13 @@ async fn exchange(
 }
 
 fn early_refusal_write_error(error: &std::io::Error) -> bool {
-    // Darwin may report this while a peer tears down a connected stream.
+    // XNU sosend unlocks during copying; AF_UNIX uipc_send can then return
+    // ENOTCONN on teardown. EPROTOTYPE remains the Darwin defense in depth.
     #[cfg(target_os = "macos")]
-    if error.raw_os_error() == Some(libc::EPROTOTYPE) {
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EPROTOTYPE | libc::ENOTCONN)
+    ) {
         return true;
     }
     matches!(
@@ -433,7 +437,14 @@ async fn exchange_frame(
     request: &Request,
     bytes: &[u8],
 ) -> Result<serde_json::Value, CallError> {
-    let value = match write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await {
+    #[cfg(test)]
+    let written = match tests::take_write_error() {
+        Some(error) => Err(FrameError::Io(error)),
+        None => write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await,
+    };
+    #[cfg(not(test))]
+    let written = write_frame_async(socket, bytes, MAX_REQUEST_BYTES).await;
+    let value = match written {
         Ok(()) => read_response(socket, request).await?,
         Err(FrameError::Io(error)) if early_refusal_write_error(&error) => {
             // An early refusal can already be queued when the peer closes.
@@ -529,12 +540,20 @@ pub(crate) async fn fixture_exchange_frame(
 mod tests {
     use super::*;
 
+    thread_local! {
+        static WRITE_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn take_write_error() -> Option<std::io::Error> {
+        WRITE_ERROR.take().map(std::io::Error::from_raw_os_error)
+    }
+
     #[test]
     fn early_refusal_write_error_is_narrow_and_platform_specific() {
         let classify = |errno| early_refusal_write_error(&std::io::Error::from_raw_os_error(errno));
         assert!(classify(libc::EPIPE));
         assert!(classify(libc::ECONNRESET));
-        for errno in [libc::ENOTCONN, libc::EINVAL, libc::EACCES, libc::EAGAIN] {
+        for errno in [libc::EINVAL, libc::EACCES, libc::EAGAIN] {
             assert!(
                 !classify(errno),
                 "unexpected early-refusal read for errno {errno}"
@@ -545,6 +564,103 @@ mod tests {
             cfg!(target_os = "macos"),
             "EPROTOTYPE early-refusal classification"
         );
+        assert_eq!(
+            classify(libc::ENOTCONN),
+            cfg!(target_os = "macos"),
+            "ENOTCONN early-refusal classification"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn enotconn_with_queued_response(bytes: Option<Vec<u8>>) -> CallError {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = hello();
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        if let Some(bytes) = bytes {
+            write_frame_async(&mut server, &bytes, MAX_REPLY_BYTES)
+                .await
+                .unwrap();
+        }
+        server.shutdown().await.unwrap();
+        WRITE_ERROR.set(Some(libc::ENOTCONN));
+        let error = tokio::time::timeout(TARGET_SLOT_LIMIT, exchange(&mut client, &request))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            WRITE_ERROR.take().is_none(),
+            "write-error seam was not reached"
+        );
+        client.shutdown().await.unwrap();
+        let mut input = Vec::new();
+        assert_eq!(
+            tokio::time::timeout(TARGET_SLOT_LIMIT, server.read_to_end(&mut input))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "a failed write must not resend: {input:?}"
+        );
+        error
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m3_f2_enotconn_queued_refusal_is_reported_without_hello_or_resend() {
+        let bytes = encode_json(&response(&hello()), MAX_REPLY_BYTES).unwrap();
+        let error = enotconn_with_queued_response(Some(bytes)).await;
+        assert_eq!(error.code, "overloaded", "{error:?}");
+        assert!(
+            error.reported && !error.reached && !error.dispatched,
+            "{error:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m3_f2_enotconn_invalid_or_absent_response_keeps_the_original_error() {
+        let original = frame_error(FrameError::Io(std::io::Error::from_raw_os_error(
+            libc::ENOTCONN,
+        )));
+        let request = hello();
+        let mut cases = vec![("absent", None), ("invalid-json", Some(b"{".to_vec()))];
+        for case in [
+            "protocol",
+            "major",
+            "instance",
+            "namespace",
+            "command",
+            "success",
+            "missing-code",
+            "empty-code",
+            "non-string-code",
+        ] {
+            let mut response = response(&request);
+            match case {
+                "protocol" => response.protocol = "other".into(),
+                "major" => response.major += 1,
+                "instance" => response.instance = "other".into(),
+                "namespace" => response.namespace = "other".into(),
+                "command" => response.data["command"] = "zynk send".into(),
+                "success" => response.data["result"] = "ok".into(),
+                "missing-code" => {
+                    response.data.as_object_mut().unwrap().remove("code");
+                }
+                "empty-code" => response.data["code"] = "".into(),
+                "non-string-code" => response.data["code"] = 57.into(),
+                _ => unreachable!(),
+            }
+            cases.push((case, Some(encode_json(&response, MAX_REPLY_BYTES).unwrap())));
+        }
+        for (case, bytes) in cases {
+            let error = enotconn_with_queued_response(bytes).await;
+            assert_eq!(error.code, original.code, "{case}: {error:?}");
+            assert_eq!(error.message, original.message, "{case}: {error:?}");
+            assert!(
+                !error.reported && !error.reached && !error.dispatched,
+                "{case}: {error:?}"
+            );
+        }
     }
 
     #[tokio::test]

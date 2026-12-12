@@ -440,6 +440,46 @@ async fn m3_f1_confirmed_takeover_pins_the_new_instance_for_the_next_loss() {
 }
 
 #[tokio::test]
+async fn m3_g2_f1_01_changed_instance_refuses_pending_takeover() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    let original = f.kill_and_reap().await;
+    f.mark("restarted-rex");
+    f.mark("orphan-no-last-owner");
+    assert!(Box::pin(f.refresh()).await);
+    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    let replacement = f.pid();
+    assert_ne!(original, replacement);
+
+    f.mark("restarted-rex-again");
+    let inspection = Box::pin(f.inspect()).await;
+    let pending = matches!(&*f.runtime.holder.lock().await,
+        Holder::Held(held, _) if held.takeover_pending());
+
+    assert_eq!(f.kill_and_reap().await, replacement);
+    fs::remove_file(f.temp.path().join("replaced")).unwrap();
+    let retried = Box::pin(f.refresh()).await;
+    let status = Box::pin(f.runtime.status()).await;
+    Box::pin(f.close()).await;
+
+    let refusal = inspection.expect_err("another Rex instance cannot confirm the pending takeover");
+    assert_eq!(refusal.code, "backend_host_unreachable");
+    assert_eq!(
+        refusal.message,
+        "Rex instance changed before takeover confirmation"
+    );
+    assert!(pending, "rejected custody must not promote the replacement");
+    assert!(!retried && !f.temp.path().join("replaced").exists());
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert_eq!(status["available"], false);
+    assert_eq!(
+        status["message"],
+        "replacement exited before checked Hello; its owner transition is not proved"
+    );
+}
+
+#[tokio::test]
 async fn m3_a5_f_unconfirmed_takeover_child_is_visible_and_preserved_at_close() {
     let f = Fixture::new().await;
     f.boot().await;

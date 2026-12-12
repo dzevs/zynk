@@ -126,7 +126,8 @@ case "$scope $*" in
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
   'linked api call server.status -') /bin/cat >/dev/null
-    if [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
+    if [ -f "$root/restarted-rex-again" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-newer-run/g; s/"pid":123/"pid":125/';
+    elif [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
     else printf '%s\n' '{peer_status}'; fi;;
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
   *'forward ls -A --json')

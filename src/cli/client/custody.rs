@@ -175,11 +175,16 @@ mod tests {
             && !error.reached
             && !error.dispatched
             && !error.reported
-            && [libc::EPIPE, libc::ECONNRESET, libc::EPROTOTYPE]
-                .into_iter()
-                .map(io::Error::from_raw_os_error)
-                .filter(early_refusal_write_error)
-                .any(|original| error.message == frame_error(FrameError::Io(original)).message)
+            && [
+                libc::EPIPE,
+                libc::ECONNRESET,
+                libc::EPROTOTYPE,
+                libc::ENOTCONN,
+            ]
+            .into_iter()
+            .map(io::Error::from_raw_os_error)
+            .filter(early_refusal_write_error)
+            .any(|original| error.message == frame_error(FrameError::Io(original)).message)
     }
 
     #[test]
