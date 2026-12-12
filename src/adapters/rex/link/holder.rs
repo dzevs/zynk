@@ -55,8 +55,19 @@ struct CheckedCustody {
 }
 
 struct PendingTakeover {
-    previous_owner: String,
+    previous_owners: PreviousOwners,
     peer_rex_instance: String,
+}
+
+struct PreviousOwners {
+    checked: String,
+    observed: Option<String>,
+}
+
+impl PreviousOwners {
+    fn contains(&self, owner: &str) -> bool {
+        self.checked == owner || self.observed.as_deref() == Some(owner)
+    }
 }
 
 /// Only immutable scope needed for a fresh inspection outside the holder lock.
@@ -389,6 +400,17 @@ impl HeldForward {
             .as_ref()
             .ok_or_else(|| uncertain("no proved owned pair remains for Rex takeover"))?;
         let previous = &checked.pair.ids;
+        // Preserve both pre-loss owners through confirmation, when readbacks
+        // can already report a different owner for the replacement child.
+        let previous_owners = PreviousOwners {
+            checked: previous.owner.clone(),
+            observed: self
+                .observed
+                .as_ref()
+                .map(|pair| &pair.ids.owner)
+                .filter(|owner| *owner != &previous.owner)
+                .cloned(),
+        };
         let cli = rex.cli(deadline).await?.for_link(None);
         let (local, registered) = tokio::join!(
             rex.observe_server_with(&cli, deadline),
@@ -460,7 +482,7 @@ impl HeldForward {
                 .clients
                 .iter()
                 .any(|client| {
-                    client.client_id == previous.owner
+                    previous_owners.contains(&client.client_id)
                         && client.connection_state.as_deref() == Some("connected")
                 })
         {
@@ -479,7 +501,6 @@ impl HeldForward {
             .require_orphan(&self.paths, previous)?;
         registry?.exact(label.as_str())?;
         let local_last = local_last?;
-        let old_owner = previous.owner.clone();
         if before != last.map_err(route_read_error)?
             || !local.record.epoch.matches(&local_last)
             || local_last["pid"].as_u64() != Some(u64::from(local.record.pid))
@@ -508,7 +529,7 @@ impl HeldForward {
         self.child = child;
         self.native = native;
         self.takeover = Some(PendingTakeover {
-            previous_owner: old_owner,
+            previous_owners,
             peer_rex_instance: before.instance_id,
         });
         self.checked = None;
@@ -606,7 +627,7 @@ impl HeldForward {
             return Err(uncertain("Rex takeover landed on different block IDs"));
         }
         if let Some(takeover) = &self.takeover {
-            if takeover.previous_owner == facts.ids.owner {
+            if takeover.previous_owners.contains(&facts.ids.owner) {
                 return Err(uncertain("Rex takeover did not acquire a new Rex owner"));
             }
             // Do not promote a preflight instance from a different restore

@@ -395,6 +395,95 @@ async fn m3_fix_f1_readback_alone_does_not_replace_last_checked_instance() {
     take_over_without_last_owner(PeerBeforeLoss::RestoredReadback, false).await;
 }
 
+async fn lose_child_after_reading_restored_owner() -> (Fixture, u32) {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    f.mark("restarted-rex");
+    let (seen, _) = Box::pin(
+        f.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.independently_observed_rex.unwrap().1, "peer-new-run");
+    assert_eq!(seen.carrier.owner, NEW_OWNER);
+    let original = f.kill_and_reap().await;
+    f.mark("orphan-no-last-owner");
+    (f, original)
+}
+
+#[tokio::test]
+async fn m3_fix_f1_connected_observed_owner_refuses_before_spawn() {
+    let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
+    f.mark("connected-observed-owner");
+    let ready = Box::pin(f.refresh()).await;
+    if ready {
+        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    }
+    let refusal = f.runtime.holder.lock().await.unavailable();
+    Box::pin(f.close()).await;
+
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    let launched = f.temp.path().join("replaced").exists();
+    assert_eq!(
+        (ready, launched),
+        (false, false),
+        "a connected pre-loss observed owner must prevent replacement launch"
+    );
+    assert_eq!(f.pid(), original);
+    assert_eq!(
+        refusal.message,
+        "the saved Rex orphan has an unproved block or current owner"
+    );
+}
+
+#[tokio::test]
+async fn m3_fix_f1_observed_owner_cannot_confirm_takeover() {
+    let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
+    assert!(Box::pin(f.refresh()).await);
+    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert_ne!(f.pid(), original);
+    let readback = Box::pin(f.inspect()).await;
+    let pending = matches!(&*f.runtime.holder.lock().await,
+        Holder::Held(held, _) if held.takeover_pending());
+    Box::pin(f.close()).await;
+
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert!(pending);
+    let refusal = readback.expect_err("the pre-loss observed owner cannot confirm takeover");
+    assert_eq!(
+        refusal.message,
+        "Rex takeover did not acquire a new Rex owner"
+    );
+}
+
+#[tokio::test]
+async fn m3_fix_f1_fresh_owner_confirms_after_observed_owner_changes() {
+    let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
+    f.mark("fresh-replacement-owner");
+    assert!(Box::pin(f.refresh()).await);
+    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert_ne!(f.pid(), original);
+    let (seen, _) = Box::pin(
+        f.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.independently_observed_rex.unwrap().1, "peer-new-run");
+    assert_eq!(seen.carrier.owner, FRESH_OWNER);
+    assert!(matches!(&*f.runtime.holder.lock().await,
+        Holder::Held(held, _) if held.takeover_pending()));
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    let promoted = matches!(&*f.runtime.holder.lock().await,
+        Holder::Held(held, _) if !held.takeover_pending());
+    Box::pin(f.close()).await;
+
+    assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
+    assert!(promoted, "a fresh checked Hello must promote the new owner");
+}
+
 #[tokio::test]
 async fn m3_f1_same_instance_without_last_owner_refuses_before_spawn() {
     take_over_without_last_owner(PeerBeforeLoss::Unchanged, false).await;

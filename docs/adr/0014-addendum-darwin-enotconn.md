@@ -1,10 +1,10 @@
 # ADR 0014 Addendum — Darwin ENOTCONN
 
 Gate-2 approved the Darwin extension in `msg_515e8cf9d4d2f900` for
-`dfc1605161269c8466f72c99bc3ab4658b827683`. The native socket observation
-found that Darwin can return `ENOTCONN` from a pre-dispatch write after
-the daemon sends an early refusal and closes. The complete response
-remained readable in all 80 such observations.
+`dfc1605161269c8466f72c99bc3ab4658b827683`. In a standalone Darwin
+AF_UNIX fixture, the test server wrote synthetic refusal bytes and
+closed the socket. The client observed `ENOTCONN` on its write 80 times
+and read the complete synthetic frame each time.
 
 On Darwin, an initial `exchange_frame` write for Hello or automatic
 IssueId that fails with `ENOTCONN` permits the response read defined by

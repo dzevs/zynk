@@ -13,6 +13,7 @@ const LISTEN: &str = "block:00000000-0000-0000-0000-000000000002";
 const OTHER_DIAL: &str = "block:00000000-0000-0000-0000-000000000003";
 const OWNER: &str = "client:00000000-0000-0000-0000-000000000001";
 const NEW_OWNER: &str = "client:00000000-0000-0000-0000-000000000002";
+const FRESH_OWNER: &str = "client:00000000-0000-0000-0000-000000000004";
 const LABEL: &str = "owned-peer";
 
 struct Fixture {
@@ -108,6 +109,8 @@ if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
 out() {{
   if [ -f "$root/replaced" ] && [ -f "$root/replace-blocks" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g; s/{DIAL}/{OTHER_DIAL}/g'
+  elif [ -f "$root/replaced" ] && [ -f "$root/fresh-replacement-owner" ]; then
+    printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{FRESH_OWNER}/g'
   elif {{ [ -f "$root/replaced" ] || [ -f "$root/restarted-rex" ]; }} && [ ! -f "$root/keep-old-owner" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g'
   else
@@ -146,7 +149,11 @@ case "$scope $*" in
     if [ -f "$root/closed" ] || [ -f "$root/empty-owned" ]; then printf '%s\n' '{{"blocks":[]}}';
     elif orphan; then printf '%s\n' '{orphan_blocks}'; else out '{blocks}'; fi;;
   'linked api call client.list -') /bin/cat >/dev/null
-    if orphan; then printf '%s\n' '{{"clients":[]}}'; else out '{clients}'; fi;;
+    if orphan && [ ! -f "$root/connected-observed-owner" ]; then
+      printf '%s\n' '{{"clients":[]}}'
+    else
+      out '{clients}'
+    fi;;
   'linked api call com.superlogical.tunnel.info -')
     case "$(/bin/cat)" in
       *'{DIAL}'*|*'{OTHER_DIAL}'*) info='{dial}'; unowned='{dial_unowned}';;

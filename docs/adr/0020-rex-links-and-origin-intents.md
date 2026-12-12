@@ -98,9 +98,11 @@ orphan pair before starting the same forward argv. If Rex omits
 same host reports a different instance from the last checked Hello. A
 present owner must match. Any remaining local outbound socket must match
 the recorded inode. Zynk preserves a changed inode and refuses takeover.
-The new child is pinned by PID/birth/UID. The same Rex instance observed at
-takeover and a new current owner of the same blocks must be confirmed, and
-a fresh checked Hello records custody before the link is live.
+Before launch, Rex must report neither the checked owner nor the last
+verified pre-loss owner as connected. The holder pins the replacement
+child by PID/birth/UID and requires the same Rex instance observed at
+takeover, the same blocks, and a current owner different from both prior
+owners. A fresh checked Hello records custody before the link is live.
 If a child dies before its first proved readback or Hello, or a replacement
 dies before its own Hello, do not adopt it again. Retire only the exact
 owned session with the cleanup checks below. Report any retained
