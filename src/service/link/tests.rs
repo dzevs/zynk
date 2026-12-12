@@ -289,7 +289,7 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
 
 async fn after_owned_child_loss(changed: bool) {
     let f = Fixture::new().await;
-    let (stop, maintenance, actor) = f.maintain_job().await;
+    let (stop, maintenance, actor) = Box::pin(f.maintain_job()).await;
     assert!(f.wait_file("forward-pid", Duration::from_secs(5)).await);
     timeout(Duration::from_secs(1), async {
         while !matches!(&*f.runtime.holder.lock().await, Holder::Held(..)) {
@@ -298,12 +298,13 @@ async fn after_owned_child_loss(changed: bool) {
     })
     .await
     .unwrap();
-    let (context, _) = f
-        .runtime
-        .context(RexAdapter::deadline(), Inspection::Outbound)
-        .await
-        .unwrap();
-    f.pin_then_remove_fixture_outbound().await;
+    let (context, _) = Box::pin(
+        f.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound),
+    )
+    .await
+    .unwrap();
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
     let old = f.pid();
     let parent = crate::authority::native::snapshot(old).unwrap();
     assert_eq!(parent.parent, std::process::id());
@@ -312,14 +313,15 @@ async fn after_owned_child_loss(changed: bool) {
         f.mark("changed-pair");
     }
     f.mark("lost");
-    assert!(f.inspect().await.is_err());
+    assert!(Box::pin(f.inspect()).await.is_err());
     let replaced = f.wait_file("replaced", Duration::from_secs(7)).await;
     if replaced && !changed {
-        let (fresh, _) = f
-            .runtime
-            .context(RexAdapter::deadline(), Inspection::Outbound)
-            .await
-            .unwrap();
+        let (fresh, _) = Box::pin(
+            f.runtime
+                .context(RexAdapter::deadline(), Inspection::Outbound),
+        )
+        .await
+        .unwrap();
         assert_eq!(fresh.carrier.session, context.carrier.session);
         assert_eq!(fresh.carrier.dial, context.carrier.dial);
         assert_eq!(fresh.carrier.listen, context.carrier.listen);
@@ -328,7 +330,7 @@ async fn after_owned_child_loss(changed: bool) {
     }
     stop.send(true).unwrap();
     maintenance.await.unwrap();
-    f.close().await;
+    Box::pin(f.close()).await;
     actor.join_until(RexAdapter::deadline()).await.unwrap();
     assert_eq!(
         replaced, !changed,
