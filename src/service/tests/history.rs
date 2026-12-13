@@ -1,6 +1,8 @@
 use super::*;
 
-async fn retained_rows(conn: &mut sqlx::SqliteConnection) -> Vec<(String, String)> {
+pub(in crate::service) async fn retained_rows(
+    conn: &mut sqlx::SqliteConnection,
+) -> Vec<(String, String)> {
     sqlx::query_as(
         "SELECT 'participant:'||id, json_array(conversation_id,agent_label,pane_id,terminal_id,terminal_instance_id,agent_session_source,agent_session_kind,agent_session_value,participant_key,joined_at,left_at) FROM conversation_participants
          UNION ALL SELECT 'attempt:'||id,json_array(origin_backend_host_id,origin_zynk_instance_id,request_id,request_epoch,fingerprint,message_id,role,source_anchor_id,target_anchor_id,source_json,target_json,force,state,error_code,result_json,created_epoch,created_at,updated_at,local_order) FROM v4_attempts

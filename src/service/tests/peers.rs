@@ -389,7 +389,7 @@ async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_querie
 
 #[tokio::test]
 async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
-    two_ledger_profiles(Some("pi"), Some("pi")).await;
+    two_ledger_profiles(Some("pi"), Some("pi"), false).await;
 }
 
 #[tokio::test]
@@ -401,14 +401,22 @@ async fn pane_identity_pi05_agy_pi_and_plain_profiles_match_on_both_ledgers() {
         (Some("agy"), None),
         (None, None),
     ] {
-        two_ledger_profiles(source, target).await;
+        two_ledger_profiles(source, target, false).await;
     }
 }
 
-async fn two_ledger_profiles(source_kind: Option<&str>, target_kind: Option<&str>) {
+#[tokio::test]
+async fn pane_identity_d2_05_cross_kind_lost_ack_only_queries_the_original_effect() {
+    for (source, target) in [(Some("agy"), Some("pi")), (Some("pi"), Some("agy"))] {
+        two_ledger_profiles(source, target, true).await;
+    }
+}
+
+async fn two_ledger_profiles(source_kind: Option<&str>, target_kind: Option<&str>, lost_ack: bool) {
     let (_ot, origin, ob, ow) = fixture().await;
     let (_dt, destination, db, dw) = fixture_for("remote-host").await;
     let peer = Arc::new(FakePeer::new(destination.clone()));
+    peer.lose_reply.store(lost_ack, Ordering::SeqCst);
     let origin = Arc::new(
         Arc::try_unwrap(origin)
             .ok()
@@ -424,7 +432,29 @@ async fn two_ledger_profiles(source_kind: Option<&str>, target_kind: Option<&str
             .unwrap();
     let expected_source = input.source.party().clone();
     let expected_target = input.target.party().clone();
-    let value = origin.submit(input.clone()).await.unwrap();
+    let expected_request = input.input.request_id.as_str().to_owned();
+    let first = origin.submit(input.clone()).await.unwrap();
+    let value = if lost_ack {
+        assert_eq!(first["error"]["code"], "delivery_unknown");
+        assert_eq!(first["error"]["context"]["effect"], "unknown");
+        assert!(first.get("proof").is_none());
+        assert_eq!(origin.submit(input.clone()).await.unwrap(), first);
+        assert_eq!(peer.delivered.load(Ordering::SeqCst), 1);
+        assert_eq!(peer.queries.load(Ordering::SeqCst), 0);
+        peer.lose_reply.store(false, Ordering::SeqCst);
+        let recovered = origin
+            .reconcile(input.source.clone(), input.input.request_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(recovered["message_id"], first["message_id"]);
+        assert_eq!(recovered["request_id"], first["request_id"]);
+        assert_eq!(peer.queries.load(Ordering::SeqCst), 1);
+        recovered
+    } else {
+        first
+    };
+    assert_eq!(value["request_id"], expected_request);
+    let expected_message = value["message_id"].as_str().unwrap().to_owned();
     assert_eq!(value["delivery_status"], "submitted");
     assert_eq!(
         value["from"],
@@ -510,6 +540,27 @@ async fn two_ledger_profiles(source_kind: Option<&str>, target_kind: Option<&str
         assert_eq!((&row.3, &row.4, &row.5), (&None, &None, &None));
     }
     for reader in [&mut a, &mut b] {
+        let (request, message): (String, String) =
+            sqlx::query_as("SELECT request_id,message_id FROM v4_attempts")
+                .fetch_one(&mut *reader)
+                .await
+                .unwrap();
+        assert_eq!(request, expected_request);
+        assert_eq!(message, expected_message);
+        let (message, from, to): (String, String, String) = sqlx::query_as(
+            "SELECT m.id, json_array(p.agent_label,p.pane_id,p.terminal_id,p.agent_session_source,p.agent_session_kind,p.agent_session_value), json_array(q.agent_label,q.pane_id,q.terminal_id,q.agent_session_source,q.agent_session_kind,q.agent_session_value) FROM messages m JOIN conversation_participants p ON p.id=m.from_participant_id JOIN conversation_participants q ON q.id=m.to_participant_id"
+        ).fetch_one(&mut *reader).await.unwrap();
+        assert_eq!(message, expected_message);
+        for (party, actual) in [(&expected_source, from), (&expected_target, to)] {
+            let label = party
+                .agent
+                .clone()
+                .unwrap_or_else(|| format!("pane:{}", party.pane.as_ref().unwrap()));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&actual).unwrap(),
+                serde_json::json!([label, party.pane, party.terminal_id, null, null, null])
+            );
+        }
         let (source, target): (String, String) =
             sqlx::query_as("SELECT source_anchor_id,target_anchor_id FROM v4_attempts")
                 .fetch_one(reader)

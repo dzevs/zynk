@@ -41,11 +41,13 @@ Zynk does not read resume records; resume belongs to Rex. The operator and
 his same-user agents cooperate; review covers correct attribution and
 delivery. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
 
-The agent label is the pane-reported label: the kind Rex reports under
-the pane's current foreground owner, with native liveness and caller
-descent checks. Launch agents directly, as the pane command, or through
-a wrapper that uses `exec` (including the npm shims). The supported
-boundary requires the agent itself to be the foreground owner. A wrapper
+The agent label is the kind in the Rex status record, for that record's
+report-time owner, verified live natively by birth and UID with caller
+descent. Labeling does not require current-foreground equality. The
+unchanged target input fence separately requires the current foreground
+to be the owner or its descendant. Supported use requires the agent to
+be the foreground owner when it reports: launch it directly from a shell,
+as the pane command, or via `exec` (including npm shims). A wrapper
 that survives its agent is outside that boundary: Rex can retain the
 child's done/error or idle label under the live wrapper until the next
 status change. Zynk can then label another branch under that wrapper as

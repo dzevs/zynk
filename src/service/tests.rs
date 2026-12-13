@@ -16,7 +16,7 @@ use std::{path::PathBuf, sync::Mutex};
 use tokio::sync::Semaphore;
 mod gate2;
 mod gate3;
-mod history;
+pub(super) mod history;
 mod observations;
 mod peers;
 

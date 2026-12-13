@@ -18,6 +18,7 @@ use std::{
         Mutex,
     },
 };
+mod history;
 mod peer_wire;
 mod rex_link;
 

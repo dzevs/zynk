@@ -20,17 +20,21 @@ Codex, Pi and agy use this same model. The exact app string antigravity
 maps to the label agy. Without OSC 7501 status, a fresh agy endpoint is
 plain and receives body-only input.
 
-Gate-3 disposition msg_24360b5894f809c5 makes the status contract explicit:
-the label is the pane-reported kind under Rex's current foreground owner,
-with the existing native liveness and caller descent checks. It does not
-prove that the process which emitted that status remains alive. Rex API31
-attributes a report to the foreground process when it arrived; OSC 7501
-keeps done/error across process exit and shell prompt, and may keep idle.
+Gate-3 dispositions msg_24360b5894f809c5 and msg_54825a287fdd61b9 make
+the status contract explicit: the label is the kind in the Rex status
+record, for that record's report-time owner, verified live natively by
+birth and UID with caller descent. There is no current-foreground
+equality for labeling. This does not prove that the reporting process
+remains alive: Rex API31 attributes a report to the foreground process
+when it arrived; OSC 7501 keeps done/error across process exit and shell
+prompt, and may keep idle.
 
-The supported launch boundary is that the agent itself is the pane's
-foreground owner: an interactive-shell launch, the agent as pane command,
-or a wrapper which execs the agent (including npm shims). Launch directly
-or via exec. A wrapper that stays alive after its agent child exits is
+The target input fence is unchanged: the current foreground must be the
+owner or its descendant (ADR 0019). Separately, the supported-use
+precondition is that the agent itself is the foreground owner when it
+reports. Launch it directly from an interactive shell, as the pane
+command, or via exec (including npm shims). A wrapper that stays alive
+after its agent child exits is
 outside that boundary. Its retained label can survive until Rex's next
 status change; another tool branch beneath the wrapper may be labeled as
 that agent, and a target message may be typed into the wrapper's terminal.

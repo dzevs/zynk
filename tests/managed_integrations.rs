@@ -91,11 +91,15 @@ fn pane_identity_legacy_hook_is_immediate_successful_noop() {
 fn pane_identity_pi06_legacy_noop_never_connects_to_a_listening_service() {
     let f = Fixture::new();
     fs::create_dir_all(f.path("v4")).unwrap();
+    fs::set_permissions(f.path("v4"), fs::Permissions::from_mode(0o700)).unwrap();
     let listener = UnixListener::bind(f.path("v4/api.sock")).unwrap();
+    fs::set_permissions(f.path("v4/api.sock"), fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut child = f
         .command()
-        .args(["__internal", "codex-session-start", "--legacy", "extra"])
+        .args(["__internal", "codex-session-start"])
+        .arg(f.path("v4/api.sock"))
+        .arg("default")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

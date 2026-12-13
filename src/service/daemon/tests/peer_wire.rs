@@ -135,7 +135,16 @@ async fn pane_identity_pi03_revision_two_origin_refuses_revision_one_hello() {
         .await
         .unwrap();
         // No Resolve or Submit can follow the incompatible Hello.
-        assert_eq!(old.fixture_stream().read(&mut [0; 1]).await.unwrap(), 0);
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                old.fixture_stream().read(&mut [0; 1])
+            )
+            .await
+            .expect("incompatible Hello did not close the origin socket")
+            .unwrap(),
+            0
+        );
     });
     assert!(matches!(origin, Err(error) if error.code == "protocol_mismatch"));
 }
