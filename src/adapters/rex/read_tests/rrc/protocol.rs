@@ -59,6 +59,53 @@ async fn rrc_04_probe_yields_after_attach_and_resumes() {
 }
 
 #[tokio::test]
+async fn rrc_04_probe_yields_between_scope_rpcs_and_resumes() {
+    let fixture = Fixture::new(1).await;
+    let cli = fixture
+        .adapter
+        .cli(RexAdapter::deadline())
+        .await
+        .unwrap()
+        .for_link(Some(fixture.adapter.foreground.subscribe()));
+    let mut scope = fixture
+        .adapter
+        .read_scope_with(cli.clone(), RexAdapter::deadline())
+        .await
+        .unwrap();
+    scope.read(Read::Sessions).await.unwrap();
+    let before = fixture.requests.lock().unwrap().clone();
+
+    // The scope must yield before admission, rather than waiting for the
+    // lower Control guard. Capacity pressure makes those outcomes distinct.
+    let occupied = cli.fixture_full_requests();
+    let foreground = read::ForegroundRead::enter(&fixture.adapter.foreground);
+    let error = scope.read(Read::Sessions).await.unwrap_err();
+    let held = fixture.requests.lock().unwrap().clone();
+    drop(foreground);
+    drop(occupied);
+
+    let resumed = scope.read(Read::Sessions).await;
+    let after = fixture.requests.lock().unwrap().clone();
+    scope.close().await;
+    fixture.close().await;
+
+    assert_eq!(error.code, "backend_unavailable");
+    assert!(error.message.contains("probe yielded"), "{error:?}");
+    assert_eq!(
+        error.context.as_ref().unwrap()["rex_operation"],
+        "session.list"
+    );
+    assert_eq!(error.context.as_ref().unwrap()["rex_scope"], "local");
+    assert_eq!(held, before, "a foreground-held probe issued another RPC");
+    assert!(
+        resumed.is_ok(),
+        "the later probe did not resume: {resumed:?}"
+    );
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last().map(String::as_str), Some("session.list"));
+}
+
+#[tokio::test]
 async fn rrc_05_attach_failure_keeps_prerequisite_attribution() {
     let fixture = Fixture::new(1).await;
     let mut scope = fixture
