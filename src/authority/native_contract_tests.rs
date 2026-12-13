@@ -10,6 +10,28 @@ use serde_json::json;
 const UID: u32 = 501;
 
 #[test]
+fn pane_identity_pi02_status_records_require_an_array_at_both_gates() {
+    let root = fact(10, 9, 20, UID);
+    let caller = fact(11, 10, 21, UID);
+    let inspect = |pid| {
+        [root, caller]
+            .into_iter()
+            .find(|row| row.principal.pid == pid)
+    };
+    for source in [Some(caller), None] {
+        assert_eq!(
+            classify(source, root, UID, &json!({"records": []}), inspect).unwrap(),
+            Classification::Plain
+        );
+        for status in [json!({"records": null}), json!({}), json!({"records": {}})] {
+            let error = classify(source, root, UID, &status, inspect)
+                .expect_err("API31 absence is an empty array, never null or a missing field");
+            assert_eq!(error.code, "sender_identity_unverified");
+        }
+    }
+}
+
+#[test]
 fn pane_identity_agy_uses_the_exact_status_app_and_label() {
     assert_eq!(AgentKind::reported("antigravity"), Some(AgentKind::Agy));
     assert_eq!(AgentKind::Agy.label(), "agy");

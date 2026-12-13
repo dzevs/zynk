@@ -41,6 +41,18 @@ Zynk does not read resume records; resume belongs to Rex. The operator and
 his same-user agents cooperate; review covers correct attribution and
 delivery. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
 
+The agent label is the pane-reported label: the kind Rex reports under
+the pane's current foreground owner, with native liveness and caller
+descent checks. Launch agents directly, as the pane command, or through
+a wrapper that uses `exec` (including the npm shims). The supported
+boundary requires the agent itself to be the foreground owner. A wrapper
+that survives its agent is outside that boundary: Rex can retain the
+child's done/error or idle label under the live wrapper until the next
+status change. Zynk can then label another branch under that wrapper as
+the agent, or type a message into the wrapper's terminal. Zynk does not
+add process-name, hook, session or environment heuristics to distinguish
+that case. Use a direct launch or `exec`.
+
 All integrations are skill-only, with `hook=not_required`. The legacy
 `__internal codex-session-start` command immediately returns `{}` as a
 successful no-op. Integration install/status/uninstall leave hooks.json

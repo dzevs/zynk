@@ -20,6 +20,24 @@ Codex, Pi and agy use this same model. The exact app string antigravity
 maps to the label agy. Without OSC 7501 status, a fresh agy endpoint is
 plain and receives body-only input.
 
+Gate-3 disposition msg_24360b5894f809c5 makes the status contract explicit:
+the label is the pane-reported kind under Rex's current foreground owner,
+with the existing native liveness and caller descent checks. It does not
+prove that the process which emitted that status remains alive. Rex API31
+attributes a report to the foreground process when it arrived; OSC 7501
+keeps done/error across process exit and shell prompt, and may keep idle.
+
+The supported launch boundary is that the agent itself is the pane's
+foreground owner: an interactive-shell launch, the agent as pane command,
+or a wrapper which execs the agent (including npm shims). Launch directly
+or via exec. A wrapper that stays alive after its agent child exits is
+outside that boundary. Its retained label can survive until Rex's next
+status change; another tool branch beneath the wrapper may be labeled as
+that agent, and a target message may be typed into the wrapper's terminal.
+This is the documented worst case. Agent state belongs to Rex; zynk adds
+no process-name checks, hooks, sessions or environment heuristics for it.
+The cooperative correctness model remains unchanged.
+
 Agent conversation IDs have no identity role. Zynk never reads
 program_resume_records. Rex manages resume. The Codex G05 binding store,
 SessionStart admission RPC, hint checks and observer subscription are
@@ -72,3 +90,8 @@ hosts, real tool-shell attribution and the shared-daemon refusal, dialog
 refusals, the combined four-agent cohort and affected M3 recovery paths.
 Review covers cooperative correctness. Publication and live cutover remain
 separately gated.
+
+P10 records shell, pane-command and npm-shim launch evidence on both hosts.
+It also observes a wrapper surviving its agent and records what Rex
+retains; that informational observation is not a stop. Deterministic
+ingress and pre-input controls pin the retained-label behavior.

@@ -46,7 +46,6 @@ pub(crate) enum Classification {
 
 pub(crate) fn records(value: &Value) -> Result<&[Value], SendError> {
     match value.get("records") {
-        Some(Value::Null) => Ok(&[]),
         Some(Value::Array(list)) if list.len() <= MAX_REPORTS => Ok(list),
         _ => Err(unverified()),
     }

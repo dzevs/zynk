@@ -204,6 +204,11 @@ impl CarrierIdentity {
 }
 
 impl CarrierSocket {
+    #[cfg(test)]
+    pub(crate) fn fixture_stream(&mut self) -> &mut UnixStream {
+        &mut self.stream
+    }
+
     pub fn carrier(&self) -> &CarrierIds {
         &self.carrier
     }

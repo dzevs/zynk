@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 #[test]
 fn writer_fault_surface_reconciliation_failure_never_claims_no_original_effect() {
@@ -71,6 +72,102 @@ pub(super) fn submit() -> Method {
         request_id: Some(Epoch::random().unwrap().issue().unwrap().as_str().into()),
         force: false,
     })
+}
+
+#[tokio::test]
+async fn pane_identity_pi03_major_four_cli_is_refused_by_major_five_daemon() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            for method in [Method::Hello, submit()] {
+                let mut stream = UnixStream::connect(&options.socket).await.unwrap();
+                let mut old = request(&options, method);
+                assert_eq!(old.major, 5);
+                old.major = 4;
+                let response = exchange(&mut stream, &old).await;
+                let code = if matches!(old.method, Method::Hello) {
+                    &response["code"]
+                } else {
+                    &response["error"]["code"]
+                };
+                assert_eq!(code, "protocol_mismatch");
+                assert!(response.get("proof").is_none());
+            }
+            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+            assert!(backend.writes.lock().unwrap().is_empty());
+            let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+                .await
+                .unwrap();
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM v4_attempts")
+                    .fetch_one(&mut reader)
+                    .await
+                    .unwrap(),
+                0
+            );
+            reader.close().await.unwrap();
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pane_identity_pi03_major_five_cli_refuses_major_four_daemon_before_submit() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{io::AsyncReadExt, net::UnixListener};
+    let (_temp, options, locations, backend, _) = fixture();
+    std::fs::create_dir_all(options.socket.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        options.socket.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&options.socket).unwrap();
+    std::fs::set_permissions(&options.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (output, ()) = tokio::join!(
+        cli(&locations, &["send", "host/rex/b", "--", "never input"]),
+        async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let bytes = read_frame_async(&mut stream, MAX_REQUEST_BYTES)
+                .await
+                .unwrap();
+            let hello: Request = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(hello.major, 5);
+            assert!(matches!(hello.method, Method::Hello));
+            let mut old = Response::for_exchange(
+                &hello.instance,
+                &hello.namespace,
+                json!({"result":"ok", "command":"zynk protocol"}),
+            );
+            old.major = 4;
+            write_frame_async(
+                &mut stream,
+                &encode_json(&old, MAX_REPLY_BYTES).unwrap(),
+                MAX_REPLY_BYTES,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                stream.read(&mut [0; 1]).await.unwrap(),
+                0,
+                "incompatible daemon received a method after Hello"
+            );
+        }
+    );
+    assert_ne!(output.code, 0);
+    assert_eq!(
+        value(&output)["error"]["code"],
+        "protocol_mismatch",
+        "{output:?}"
+    );
+    assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+    assert!(backend.writes.lock().unwrap().is_empty());
+    assert!(!options.db.exists());
 }
 
 #[tokio::test]

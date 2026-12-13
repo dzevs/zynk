@@ -389,6 +389,23 @@ async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_querie
 
 #[tokio::test]
 async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
+    two_ledger_profiles(Some("pi"), Some("pi")).await;
+}
+
+#[tokio::test]
+async fn pane_identity_pi05_agy_pi_and_plain_profiles_match_on_both_ledgers() {
+    for (source, target) in [
+        (Some("agy"), Some("pi")),
+        (Some("pi"), Some("agy")),
+        (None, Some("agy")),
+        (Some("agy"), None),
+        (None, None),
+    ] {
+        two_ledger_profiles(source, target).await;
+    }
+}
+
+async fn two_ledger_profiles(source_kind: Option<&str>, target_kind: Option<&str>) {
     let (_ot, origin, ob, ow) = fixture().await;
     let (_dt, destination, db, dw) = fixture_for("remote-host").await;
     let peer = Arc::new(FakePeer::new(destination.clone()));
@@ -399,11 +416,21 @@ async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
             .with_peer(peer.clone()),
     );
     let mut input = send(&origin);
+    input.source = fixture_sender("a", source_kind);
     let mut key = crate::core::endpoint::fixture_key("b");
     key.backend_host_id = "remote-host".into();
-    input.target = ResolvedTarget::from_backend(key.clone(), key.party(Some("pi".into()))).unwrap();
+    input.target =
+        ResolvedTarget::from_backend(key.clone(), key.party(target_kind.map(str::to_owned)))
+            .unwrap();
+    let expected_source = input.source.party().clone();
+    let expected_target = input.target.party().clone();
     let value = origin.submit(input.clone()).await.unwrap();
     assert_eq!(value["delivery_status"], "submitted");
+    assert_eq!(
+        value["from"],
+        serde_json::to_value(&expected_source).unwrap()
+    );
+    assert_eq!(value["to"], serde_json::to_value(&expected_target).unwrap());
     assert_eq!(
         peer.delivered.load(Ordering::SeqCst),
         1,
@@ -448,6 +475,55 @@ async fn peer_engine_origin_uses_two_ledgers_and_only_the_destination_types() {
             .unwrap(),
         "destination"
     );
+    type Participant = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let sql = "SELECT agent_label,pane_id,terminal_id,agent_session_source,agent_session_kind,agent_session_value FROM conversation_participants ORDER BY terminal_id";
+    let origin_rows = sqlx::query_as::<_, Participant>(sql)
+        .fetch_all(&mut a)
+        .await
+        .unwrap();
+    let destination_rows = sqlx::query_as::<_, Participant>(sql)
+        .fetch_all(&mut b)
+        .await
+        .unwrap();
+    assert_eq!(origin_rows, destination_rows);
+    assert_eq!(origin_rows.len(), 2);
+    for party in [&expected_source, &expected_target] {
+        let row = origin_rows
+            .iter()
+            .find(|row| Some(&row.2) == party.terminal_id.as_ref())
+            .unwrap();
+        assert_eq!(
+            &row.0,
+            &party
+                .agent
+                .clone()
+                .unwrap_or_else(|| format!("pane:{}", party.pane.as_ref().unwrap()))
+        );
+        assert_eq!(Some(&row.1), party.pane.as_ref());
+        assert_eq!((&row.3, &row.4, &row.5), (&None, &None, &None));
+    }
+    for reader in [&mut a, &mut b] {
+        let (source, target): (String, String) =
+            sqlx::query_as("SELECT source_anchor_id,target_anchor_id FROM v4_attempts")
+                .fetch_one(reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            Some(source.as_str()),
+            expected_source.terminal_id.as_deref()
+        );
+        assert_eq!(
+            Some(target.as_str()),
+            expected_target.terminal_id.as_deref()
+        );
+    }
     a.close().await.unwrap();
     b.close().await.unwrap();
     drop(origin);

@@ -502,3 +502,33 @@ async fn m3_d3_resolve_overrun_is_bounded_before_submit() {
 async fn m3_d3_outer_deadline_caps_a_peer_phase() {
     exercise(Role::Holder, Overrun::Outer).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn pane_identity_pi08_one_second_linked_timeout_never_blames_local_reads() {
+    let topology = Topology::new();
+    // All local setup is immediate; only linked reads exceed the one-second
+    // logical budget. No OS process or wall-clock setup races the deadline.
+    let (rex, log) = topology.adapter(Role::Holder, (Duration::ZERO, Duration::from_secs(2)));
+    let started = Instant::now();
+    let error = topology
+        .inspect(&rex, Role::Holder, started + Duration::from_secs(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|row| row.linked && row.op == "hosts check"));
+    assert_eq!(error.code, "backend_host_unreachable");
+    assert!(
+        error.message.contains("hosts check")
+            && error.message.contains(LABEL)
+            && !error.message.contains("local"),
+        "{error:?}"
+    );
+    let context = error.context.unwrap();
+    assert_eq!(context["rex_operation"], "hosts check");
+    assert_eq!(context["rex_scope"], "linked");
+}

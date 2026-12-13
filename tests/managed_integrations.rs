@@ -88,6 +88,94 @@ fn pane_identity_legacy_hook_is_immediate_successful_noop() {
 }
 
 #[test]
+fn pane_identity_pi06_legacy_noop_never_connects_to_a_listening_service() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.path("v4")).unwrap();
+    let listener = UnixListener::bind(f.path("v4/api.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = f
+        .command()
+        .args(["__internal", "codex-session-start", "--legacy", "extra"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep stdin open without any data: the legacy command must not read it.
+    let stdin = child.stdin.take().unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(2) {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("legacy command stalled: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{}\n");
+    assert!(output.stderr.is_empty());
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "the no-op contacted the owned listening endpoint"
+    );
+}
+
+#[test]
+fn pane_identity_pi07_every_skill_operation_preserves_hook_bytes_and_absence() {
+    for agent in ["agy", "codex"] {
+        for profile in [None, Some(".codex"), Some("profiles/codex")] {
+            for present in [false, true] {
+                let f = Fixture::new();
+                let paths = [
+                    ".codex/hooks.json",
+                    ".gemini/config/hooks.json",
+                    "profiles/codex/hooks.json",
+                ];
+                let sentinel = b"{\"zynk\":\"v3\",\"legacy-v4\":true,\"user\": [1, 2]}\n";
+                if present {
+                    for path in paths {
+                        f.write(path, sentinel);
+                    }
+                }
+                for args in [
+                    vec!["integration", "install", agent],
+                    vec!["integration", "status", "--json"],
+                    vec!["integration", "install", agent],
+                    vec!["skill", "status", "--json"],
+                    vec!["skill", "install", agent],
+                    vec!["integration", "uninstall", agent],
+                    vec!["integration", "status", "--json"],
+                ] {
+                    let mut command = f.command();
+                    if let Some(profile) = profile {
+                        command.env("CODEX_HOME", f.path(profile));
+                    }
+                    let output = command.args(&args).output().unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{agent} {profile:?} {args:?}: {output:?}"
+                    );
+                    for path in paths {
+                        if present {
+                            assert_eq!(
+                                fs::read(f.path(path)).unwrap(),
+                                sentinel,
+                                "{args:?}: {path}"
+                            );
+                        } else {
+                            assert!(!f.path(path).exists(), "{args:?} created {path}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn g2_m4_stale_assets_have_a_working_fix_and_user_edits_do_not() {
     let f = Fixture::new();
     let old = f.path("another binary's directory/zynk");

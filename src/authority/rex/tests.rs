@@ -241,6 +241,27 @@ async fn pane_identity_agy_status_without_reporter() {
 }
 
 #[tokio::test]
+async fn pane_identity_pi01_surviving_wrapper_keeps_the_pane_reported_label() {
+    let service = IngressState::fixture(Some("codex"));
+    service.edit(|facts| {
+        // Rex attributed the exited reporter's status to its foreground wrapper.
+        // A separate live tool branch is still beneath that same wrapper.
+        let reporter = record(35, 5, facts.owner.principal.pid);
+        facts.snapshots.push(reporter);
+        facts.snapshots.retain(|row| *row != reporter);
+        assert_ne!(facts.caller.parent, reporter.principal.pid);
+        assert_eq!(facts.caller.parent, facts.owner.principal.pid);
+        facts.statuses = VecDeque::from([json!({"records":[{
+            "app":"codex", "owner":{"pid":facts.owner.principal.pid}, "state":"done"
+        }]})]);
+    });
+    let sender = service.admit(&send()).await.unwrap();
+    assert_eq!(sender.party().agent.as_deref(), Some("codex"));
+    // This deliberately pins the documented out-of-boundary wrapper behavior.
+    assert_eq!(sender.party().pane.as_deref(), Some("host/rex/block:a"));
+}
+
+#[tokio::test]
 async fn pane_identity_whoami_has_the_live_kind_and_inbox_only_needs_scope() {
     let service = IngressState::fixture(Some("antigravity"));
     let sender = service.admit(&Method::Whoami).await.unwrap();

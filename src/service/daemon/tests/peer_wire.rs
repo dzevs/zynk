@@ -7,6 +7,7 @@ use crate::{
         PeerMessage,
     },
 };
+use serde_json::Value;
 
 fn frame() -> (Context, Hello, PeerMessage) {
     let mut copy = crate::store::writer::peer::tests::message();
@@ -42,6 +43,101 @@ fn submit(copy: PeerMessage) -> Request {
         fingerprint: copy.fingerprint().unwrap(),
         copy: Box::new(copy),
     }
+}
+
+#[tokio::test]
+async fn pane_identity_pi03_revision_one_hello_is_refused_before_dispatch() {
+    use crate::core::frame::write_frame_async;
+    let (_temp, options, _, backend, ingress) = fixture();
+    let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+        .await
+        .unwrap();
+    let (context, hello, _) = frame();
+    let (_streams, mut old, receive) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let mut envelope: Value = serde_json::from_slice(
+        &crate::bridge::wire::encode(&Request::Hello(hello), crate::bridge::wire::REQUEST_LIMIT)
+            .unwrap(),
+    )
+    .unwrap();
+    envelope["revision"] = 1.into();
+    let (server, response) = tokio::join!(
+        daemon.service.engine.serve_peer(receive, context, deadline),
+        async {
+            write_frame_async(
+                old.fixture_stream(),
+                &serde_json::to_vec(&envelope).unwrap(),
+                crate::bridge::wire::REQUEST_LIMIT,
+            )
+            .await
+            .unwrap();
+            old.read_response(deadline).await.unwrap()
+        }
+    );
+    assert!(matches!(server, Err(error) if error.code == "protocol_mismatch"));
+    assert!(
+        matches!(response, Response::Refused(error) if error.code == "protocol_mismatch"
+        && error.context.as_ref().unwrap()["effect"] == "not_submitted")
+    );
+    assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
+    assert!(backend.writes.lock().unwrap().is_empty());
+    let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::store::writer::peer::tests::m3_copy_counts(&mut reader).await,
+        (0, 0, 0)
+    );
+    reader.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pane_identity_pi03_revision_two_origin_refuses_revision_one_hello() {
+    use crate::{
+        bridge::channel::OriginExchange,
+        core::frame::{read_frame_async, write_frame_async},
+    };
+    use tokio::io::AsyncReadExt;
+    let (mut context, hello, _) = frame();
+    context.local = hello.from.clone();
+    context.peer_instance = hello.to.zynk_instance_id.clone();
+    context.independently_observed_rex =
+        Some((hello.to.host_id.clone(), hello.to.rex_instance_id.clone()));
+    context.role = Role::Holder;
+    let (_streams, dial, mut old) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let (origin, ()) = tokio::join!(OriginExchange::open(dial, context, None, deadline), async {
+        let bytes = read_frame_async(old.fixture_stream(), crate::bridge::wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["revision"], 2);
+        assert!(matches!(
+            crate::bridge::wire::decode::<Request>(&bytes, bytes.len()).unwrap(),
+            Request::Hello(_)
+        ));
+        let reply = Response::Hello(Hello {
+            from: hello.to,
+            to: hello.from,
+            role: Role::Attached,
+            carrier: hello.carrier,
+        });
+        let mut envelope: Value = serde_json::from_slice(
+            &crate::bridge::wire::encode(&reply, crate::bridge::wire::REPLY_LIMIT).unwrap(),
+        )
+        .unwrap();
+        envelope["revision"] = 1.into();
+        write_frame_async(
+            old.fixture_stream(),
+            &serde_json::to_vec(&envelope).unwrap(),
+            crate::bridge::wire::REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+        // No Resolve or Submit can follow the incompatible Hello.
+        assert_eq!(old.fixture_stream().read(&mut [0; 1]).await.unwrap(), 0);
+    });
+    assert!(matches!(origin, Err(error) if error.code == "protocol_mismatch"));
 }
 
 async fn exchange(

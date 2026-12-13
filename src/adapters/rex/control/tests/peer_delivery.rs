@@ -31,6 +31,7 @@ enum Scenario {
     SourceStale,
     SourceRevoked,
     DestinationCurrent,
+    DestinationRetainedDone,
     DestinationStale,
     DestinationAgyBackground,
     DestinationBlocked,
@@ -201,7 +202,7 @@ esac
                                     _ => None,
                                 };
                                 json!({"records":[{"app":if scenario == Scenario::SourceStale {"claude"} else {app},"owner":{"pid":root.principal.pid},
-                                    "state":if kind.is_some() {"blocked"} else {"working"},"kind":kind}]})
+                                    "state":if kind.is_some() {"blocked"} else if scenario == Scenario::DestinationRetainedDone {"done"} else {"working"},"kind":kind}]})
                             }
                         }
                         "modes" => {
@@ -462,4 +463,14 @@ async fn m3_smoke_s2_target_revoked_after_ack_is_unknown() {
 #[tokio::test]
 async fn m3_smoke_s2_native_destination_submits_without_a_local_source() {
     destination_case(Scenario::DestinationCurrent, None, &["paste", "key", "key"]).await;
+}
+
+#[tokio::test]
+async fn pane_identity_pi01_retained_done_under_a_live_foreground_wrapper_is_deliverable() {
+    destination_case(
+        Scenario::DestinationRetainedDone,
+        None,
+        &["paste", "key", "key"],
+    )
+    .await;
 }
