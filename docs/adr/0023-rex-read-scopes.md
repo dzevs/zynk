@@ -72,3 +72,19 @@ including handshake and attachment prerequisites. Already-issued work runs
 to its reply or deadline; the next request yields. Local opening errors retain
 `control.open` attribution, and an attachment failure retains
 `session.attach_all` rather than naming a later method that never started.
+
+Every production Control opening uses that same admitted dial, including
+startup, source revalidation and input preparation. The opening lease covers
+dial, native scan and authentication; it is released before dependent reads,
+so there is no nested lease from the same pool. The daemon blocking pool has
+capacity for its one lifetime writer, one serialized model call and sixteen
+admitted scans (eighteen threads maximum). Eight held link scans therefore
+leave eight actual execution slots for local scans, as well as admission.
+
+Unstarted scans are aborted when their waiter disappears. A queued job holds
+only a weak lease and checks the original deadline before native work begins;
+a running scan retains its strong lease until completion. Admission and every
+RPC recheck the absolute deadline after waits. The underlying socket also
+refuses writes after expiry, including a request after attachment. No new
+budget or replay path is introduced. Opening authentication preserves more
+specific prerequisite context and otherwise reports `control.open/local`.

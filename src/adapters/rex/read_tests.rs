@@ -85,6 +85,14 @@ struct Fixture {
     release: Arc<tokio::sync::Notify>,
     model: Arc<Mutex<Value>>,
     frames: Arc<Mutex<Vec<Value>>>,
+    active: tokio::sync::watch::Sender<usize>,
+}
+
+struct ActivePeer(tokio::sync::watch::Sender<usize>);
+impl Drop for ActivePeer {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl Fixture {
@@ -215,6 +223,8 @@ print(json.dumps(r))
         );
         let frames = Arc::new(Mutex::new(Vec::new()));
         let server_frames = frames.clone();
+        let active = tokio::sync::watch::channel(0).0;
+        let server_active = active.clone();
         let server_model = model.clone();
         let (rebind, mut rebindings) =
             tokio::sync::mpsc::unbounded_channel::<(UnixListener, oneshot::Sender<()>)>();
@@ -234,7 +244,10 @@ print(json.dumps(r))
                         let entered=server_entered.clone();
                         let release=server_release.clone();
                         server_connections.fetch_add(1,Ordering::SeqCst);
+                        server_active.send_modify(|n| *n += 1);
+                        let active_peer = ActivePeer(server_active.clone());
                         peers.spawn(async move {
+                            let _active_peer = active_peer;
                             let Ok(mut ws) = accept_hdr_async(stream, |_: &tokio_tungstenite::tungstenite::handshake::server::Request, mut reply: tokio_tungstenite::tungstenite::handshake::server::Response| {
                                 reply.headers_mut().insert("Sec-WebSocket-Protocol", "rex.control.v1".parse().unwrap());
                                 Ok(reply)
@@ -246,6 +259,7 @@ print(json.dumps(r))
                             }
                             ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":wire::API,"limits":{"max_message_bytes":1048576}}).to_string().into())).await.unwrap();
                             let mut session_reads=0;
+                            let mut status_reads=0;
                             let mut scoped=false;
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let frame: Value = serde_json::from_str(&text).unwrap();
@@ -265,6 +279,7 @@ print(json.dumps(r))
                                     continue;
                                 }
                                 let fault=*mode.lock().unwrap();
+                                if method=="server.status" { status_reads+=1; }
                                 if (method=="server.version" && fault=="version-held") || (method=="session.attach_all" && fault=="attach-held") {
                                     entered.send_modify(|n|*n+=1); release.notified().await;
                                 }
@@ -312,7 +327,13 @@ print(json.dumps(r))
                                 if method=="server.version" && fault=="unsupported" {
                                     value["commit"]="different".into();
                                 }
-                                ws.send(Message::Text(json!({"type":"response","id":frame["id"],"payload":value}).to_string().into())).await.unwrap();
+                                if method=="server.status" && fault=="opening-status-flap" && status_reads==3 {
+                                    value["session_count"]=999.into();
+                                }
+                                if method=="server.status" && fault=="opening-instance" {
+                                    value["instance_id"]="changed-instance".into();
+                                }
+                                if ws.send(Message::Text(json!({"type":"response","id":frame["id"],"payload":value}).to_string().into())).await.is_err() { break; }
                             }
                         });
                     }
@@ -341,7 +362,16 @@ print(json.dumps(r))
             release,
             model,
             frames,
+            active,
         }
+    }
+
+    async fn drain(&self) {
+        let mut active = self.active.subscribe();
+        timeout_at(RexAdapter::deadline(), active.wait_for(|n| *n == 0))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn publish_model(&self) {

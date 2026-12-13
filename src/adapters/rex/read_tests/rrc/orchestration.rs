@@ -40,13 +40,13 @@ fn submission(writer: &crate::store::writer::Writer) -> crate::core::submission:
         retry_only: false,
     }
 }
-async fn remote_submit_counts(holder_origin: bool) {
+async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
     use crate::{
         bridge::channel::{Context, OriginExchange},
         store::writer::{OriginAdmission, OriginDraft},
     };
-    let origin = Fixture::configured(2, "origin-host", true).await;
-    let destination = Fixture::configured(2, "destination-host", true).await;
+    let origin = Fixture::configured(endpoints, "origin-host", true).await;
+    let destination = Fixture::configured(endpoints, "destination-host", true).await;
     for (fixture, host) in [(&origin, "destination-host"), (&destination, "origin-host")] {
         fixture.model.lock().unwrap()["peer"]["host_id"] = host.into();
         fixture.model.lock().unwrap()["peer"]["instance_id"] = "instance".into();
@@ -68,6 +68,17 @@ async fn remote_submit_counts(holder_origin: bool) {
     let source = fixture_read_sender(origin.adapter.clone(), origin.roots[0])
         .await
         .unwrap();
+    let expected_source = source.party().clone();
+    let index = if endpoints == 1 { 10 } else { 11 };
+    let target_block = format!("block:00000000-0000-0000-0000-{index:012}");
+    let target_session = format!("session:00000000-0000-0000-0000-{index:012}");
+    let expected_target = destination
+        .adapter
+        .resolve_local(&target_block)
+        .await
+        .unwrap()
+        .party()
+        .clone();
     let facts = origin
         .adapter
         .inspect_link(
@@ -91,9 +102,10 @@ async fn remote_submit_counts(holder_origin: bool) {
     let context = Context::checked(&facts, &origin_id, &destination_id.zynk_instance_id).unwrap();
     let other_context =
         Context::checked(&other_facts, &destination_id, &origin_id.zynk_instance_id).unwrap();
-    let selector = "destination-host/rex/block:00000000-0000-0000-0000-000000000011".to_owned();
+    let selector = format!("destination-host/rex/{target_block}");
     let input = submission(&origin_engine.writer);
     let request_id = input.request_id.clone();
+    let body = input.body.clone();
     let OriginAdmission::New(prepared) = origin_engine
         .writer
         .prepare_origin(OriginDraft {
@@ -142,9 +154,11 @@ async fn remote_submit_counts(holder_origin: bool) {
     );
     assert!(served.is_ok(), "{served:?}");
     assert_eq!(outcome["delivery_status"], "submitted", "{outcome}");
+    assert_eq!(outcome["request_id"], request_id.as_str());
+    let message_id = outcome["message_id"].as_str().unwrap();
     assert!(origin_engine
         .writer
-        .recorded_request(request_id)
+        .recorded_request(request_id.clone())
         .await
         .unwrap()
         .unwrap()
@@ -160,18 +174,30 @@ async fn remote_submit_counts(holder_origin: bool) {
             .count(),
         0
     );
-    assert_eq!(
-        destination
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|f| f["method"] == "block.event")
-            .count(),
-        3,
-        "one paste and two Enter edges"
-    );
-    for fixture in [&origin, &destination] {
+    let events: Vec<Value> = destination
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f["method"] == "block.event")
+        .map(|f| f["payload"].clone())
+        .collect();
+    assert_eq!(events.len(), 3, "one paste and two ordered Enter edges");
+    for event in &events {
+        assert_eq!(event["session_id"], target_session);
+        assert_eq!(event["block_id"], target_block);
+    }
+    assert_eq!(events[0]["event"]["type"], "paste");
+    let pasted = events[0]["event"]["payload"]["text"].as_str().unwrap();
+    assert!(pasted.ends_with(&body), "wrong paste body: {pasted:?}");
+    assert_eq!(pasted.matches(&body).count(), 1);
+    for (event, action) in events[1..].iter().zip(["press", "release"]) {
+        assert_eq!(
+            event["event"],
+            json!({"type":"key","payload":{"key":"enter","mods":"","consumed_mods":"","text":"","unshifted_codepoint":0,"composing":false,"action":action}})
+        );
+    }
+    for (fixture, role) in [(&origin, "origin"), (&destination, "destination")] {
         assert!(
             !fixture
                 .cli_reads()
@@ -189,6 +215,35 @@ async fn remote_submit_counts(holder_origin: bool) {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        let attempt: (String, String, String, String, String) = sqlx::query_as(
+            "SELECT request_id,message_id,role,source_anchor_id,target_anchor_id FROM v4_attempts",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            attempt,
+            (
+                request_id.as_str().into(),
+                message_id.into(),
+                role.into(),
+                expected_source.terminal_id.clone().unwrap(),
+                expected_target.terminal_id.clone().unwrap()
+            )
+        );
+        let row:(String,String,String,String,String)=sqlx::query_as("SELECT m.id,m.body,m.body_hash,json_array(p.agent_label,p.pane_id,p.terminal_id,p.agent_session_source,p.agent_session_kind,p.agent_session_value),json_array(q.agent_label,q.pane_id,q.terminal_id,q.agent_session_source,q.agent_session_kind,q.agent_session_value) FROM messages m JOIN conversation_participants p ON p.id=m.from_participant_id JOIN conversation_participants q ON q.id=m.to_participant_id")
+            .fetch_one(&mut conn).await.unwrap();
+        assert_eq!(row.0, message_id);
+        assert_eq!(row.1, body);
+        assert_eq!(row.2, outcome["body_hash"].as_str().unwrap());
+        for (party, joined) in [(&expected_source, row.3), (&expected_target, row.4)] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&joined).unwrap(),
+                json!([party.agent, party.pane, party.terminal_id, null, null, null])
+            );
+        }
+        use sqlx::Connection;
+        conn.close().await.unwrap();
     }
     drop(origin_engine);
     drop(destination_engine);
@@ -199,11 +254,15 @@ async fn remote_submit_counts(holder_origin: bool) {
 }
 #[tokio::test]
 async fn rrc_02_remote_submit_holder_to_attached_has_no_local_api_spawns() {
-    remote_submit_counts(true).await;
+    for endpoints in [1, 6, 15] {
+        remote_submit_counts(true, endpoints).await;
+    }
 }
 #[tokio::test]
 async fn rrc_02_remote_submit_attached_to_holder_has_no_local_api_spawns() {
-    remote_submit_counts(false).await;
+    for endpoints in [1, 6, 15] {
+        remote_submit_counts(false, endpoints).await;
+    }
 }
 
 async fn assert_definite_submit_refusal(

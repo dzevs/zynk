@@ -177,6 +177,11 @@ impl From<SendError> for Failure {
 }
 
 impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
+    #[cfg(test)]
+    pub(crate) fn fixture_writer(&self) -> Writer {
+        self.service.engine.writer.clone()
+    }
+
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
         let service = Arc::get_mut(&mut self.service).ok_or_else(|| {
             DbError::new(
@@ -604,14 +609,18 @@ pub(crate) fn run_rex_foreground(
     })
 }
 
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, DbError> {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(crate::adapters::rex::BLOCKING_THREADS)
+        .enable_all()
+        .build()
+        .map_err(|error| DbError::new("daemon_unavailable", error.to_string()))
+}
+
 fn run_open_daemon<A: LocalBackend, I: LocalIngress>(
     open: impl Future<Output = Result<Daemon<A, I>, DbError>>,
 ) -> Result<(), DbError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|error| DbError::new("daemon_unavailable", error.to_string()))?;
+    let runtime = runtime()?;
     let result = runtime.block_on(async {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

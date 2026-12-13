@@ -13,12 +13,12 @@ use crate::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 use tokio::{sync::watch, time::Instant};
 
 // A prerequisite owns its attribution; an outer read must not relabel it
 // as a later RPC that never started.
-fn read_context(
+pub(super) fn read_context(
     operation: &str,
     label: Option<&super::link::RegisteredLabel>,
     error: SendError,
@@ -114,9 +114,9 @@ impl RexAdapter {
             .lock()
             .map_err(|_| unavailable("Rex locator lock failed"))?
             .clone();
-        let (live, stream, peer, permit) = match cached {
-            Some(live) => match admitted_dial(&cli, &live, deadline).await {
-                Ok((stream, peer, permit)) => (live, stream, peer, permit),
+        let (live, dialed) = match cached {
+            Some(live) => match Control::dial(&cli, &live, deadline).await {
+                Ok(dialed) => (live, dialed),
                 Err(error) => {
                     if Instant::now() >= deadline || error.code == "overloaded" {
                         return Err(read_context("control.open", None, error));
@@ -124,27 +124,25 @@ impl RexAdapter {
                     // No RPC/proof read has started. Rediscover once, using
                     // the original absolute deadline; never retry a read.
                     let live = self.observe_server_with(&cli, deadline).await?;
-                    let (stream, peer, permit) = admitted_dial(&cli, &live, deadline)
+                    let dialed = Control::dial(&cli, &live, deadline)
                         .await
                         .map_err(|e| read_context("control.open", None, e))?;
-                    (live, stream, peer, permit)
+                    (live, dialed)
                 }
             },
             None => {
                 let live = self.observe_server_with(&cli, deadline).await?;
-                let (stream, peer, permit) = admitted_dial(&cli, &live, deadline)
+                let dialed = Control::dial(&cli, &live, deadline)
                     .await
                     .map_err(|e| read_context("control.open", None, e))?;
-                (live, stream, peer, permit)
+                (live, dialed)
             }
         };
-        let control =
-            Control::handshake(live.clone(), stream, peer, deadline, cli.probe_receiver())
-                .await
-                .map_err(|e| read_context("control.open", None, e))?;
+        let control = Control::handshake(live.clone(), dialed, deadline, cli.probe_receiver())
+            .await
+            .map_err(|e| read_context("control.open", None, e))?;
         // An idle connection owns no capacity. Its next RPC takes one
         // operation lease; dependent CLI work takes its own, never nested.
-        drop(permit);
         let mut scope = ReadScope {
             adapter: self,
             cli,
@@ -155,31 +153,16 @@ impl RexAdapter {
             failed: false,
             foreground,
         };
-        let current = scope.observe_server(deadline).await?;
+        let current = scope
+            .observe_server(deadline)
+            .await
+            .map_err(|e| read_context("control.open", None, e))?;
         *self
             .locator
             .lock()
             .map_err(|_| unavailable("Rex locator lock failed"))? = Some(current);
         Ok(scope)
     }
-}
-
-async fn admitted_dial(
-    cli: &Cli,
-    live: &LiveServer,
-    deadline: Instant,
-) -> Result<
-    (
-        tokio::net::UnixStream,
-        Snapshot,
-        Arc<super::cli::ReadPermit>,
-    ),
-    SendError,
-> {
-    let permit = Arc::new(cli.read_permit(deadline).await?);
-    let (stream, peer) =
-        Control::dial(live, deadline, cli.dial_guard(Some(permit.clone()))).await?;
-    Ok((stream, peer, permit))
 }
 
 impl ReadScope<'_> {

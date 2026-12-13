@@ -1,6 +1,7 @@
 //! One authenticated Rex control connection. No reconnection or replay.
 use super::{
-    catalog::Route, endpoint_key, fence::FencedInput, pin_root, wire, LiveServer, PinnedTerminal,
+    catalog::Route, cli::Cli, endpoint_key, fence::FencedInput, pin_root, wire, LiveServer,
+    PinnedTerminal,
 };
 #[cfg(test)]
 use crate::authority::fixture_classify as classify;
@@ -46,6 +47,7 @@ mod tests;
 
 struct Socket {
     stream: UnixStream,
+    deadline: Instant,
     paste_effect: Option<InputEffect>,
 }
 
@@ -65,6 +67,9 @@ impl AsyncWrite for Socket {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if Instant::now() >= self.deadline {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
         let written = Pin::new(&mut self.stream).poll_write(cx, bytes);
         if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
             if let Some(effect) = &self.paste_effect {
@@ -132,43 +137,73 @@ fn pin_native_peer(stream: &UnixStream, live: &LiveServer) -> Result<native::Sna
     }
 }
 
-#[derive(Default)]
 pub(super) struct DialGuard {
-    pub(super) _permit: Option<Arc<super::cli::ReadPermit>>,
+    pub(super) _permit: super::cli::ReadPermit,
     #[cfg(test)]
     pub(super) scan: Option<Arc<dyn Fn() -> Result<(), SendError> + Send + Sync>>,
 }
 
+pub(super) struct Dialed {
+    stream: UnixStream,
+    peer: native::Snapshot,
+    guard: Arc<DialGuard>,
+}
+
+// Aborting an unstarted blocking task prevents abandoned scans from entering
+// the executor later. Running work cannot be aborted; it retains its lease.
+struct ScanWait(tokio::task::AbortHandle);
+impl Drop for ScanWait {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Control {
-    pub(super) async fn open(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
-        timeout_at(deadline, Self::connect(live, deadline))
+    pub(super) async fn open(
+        cli: &Cli,
+        live: LiveServer,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
+        timeout_at(deadline, Self::connect(cli, live, deadline))
             .await
-            .map_err(|_| wire::unavailable("Rex control handshake exceeded the attempt deadline"))?
+            .unwrap_or_else(|_| {
+                Err(wire::unavailable(
+                    "Rex control handshake exceeded the attempt deadline",
+                ))
+            })
+            .map_err(|e| super::read::read_context("control.open", None, e))
     }
 
     #[cfg(test)]
     async fn open_fixture(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
-        let mut control = Self::open(live, deadline).await?;
+        let cli = Cli::fixture_at(std::path::PathBuf::new());
+        let mut control = Self::open(&cli, live, deadline).await?;
         control.pins = Some(PinStorage::fixture_without_writer());
         Ok(control)
     }
 
-    async fn connect(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
-        let (stream, peer) = Self::dial(&live, deadline, DialGuard::default()).await?;
-        Self::handshake(live, stream, peer, deadline, None).await
+    async fn connect(cli: &Cli, live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
+        let dialed = Self::dial(cli, &live, deadline).await?;
+        Self::handshake(live, dialed, deadline, cli.probe_receiver()).await
     }
 
     pub(super) async fn dial(
+        cli: &Cli,
         live: &LiveServer,
         deadline: Instant,
-        guard: DialGuard,
-    ) -> Result<(UnixStream, native::Snapshot), SendError> {
+    ) -> Result<Dialed, SendError> {
         if Instant::now() >= deadline {
             return Err(wire::unavailable(
                 "Rex control connection exceeded the read deadline",
             ));
         }
+        let guard = Arc::new(cli.dial_guard(cli.read_permit(deadline).await?));
         timeout_at(deadline, async {
+            if Instant::now() >= deadline {
+                return Err(wire::unavailable(
+                    "Rex control connection deadline elapsed after admission",
+                ));
+            }
             let stream = UnixStream::connect(&live.record.socket)
                 .await
                 .map_err(|_| {
@@ -176,20 +211,40 @@ impl Control {
                         "could not connect to Rex's authenticated local Unix listener",
                     )
                 })?;
+            if Instant::now() >= deadline {
+                return Err(wire::unavailable(
+                    "Rex native peer scan deadline elapsed before scheduling",
+                ));
+            }
             let live = live.clone();
-            tokio::task::spawn_blocking(move || {
+            let scan_guard = Arc::downgrade(&guard);
+            let job = tokio::task::spawn_blocking(move || {
                 // A cancelled waiter must not release admission while the
                 // bounded native descriptor scan is still running.
-                let _guard = guard;
+                let _guard = scan_guard.upgrade().ok_or_else(|| {
+                    wire::unavailable("Rex native peer scan waiter was cancelled")
+                })?;
+                if Instant::now() >= deadline {
+                    return Err(wire::unavailable(
+                        "Rex native peer scan deadline elapsed before execution",
+                    ));
+                }
                 #[cfg(test)]
                 if let Some(scan) = &_guard.scan {
                     scan()?;
                 }
                 let peer = pin_native_peer(&stream, &live)?;
                 Ok((stream, peer))
+            });
+            let _waiting = ScanWait(job.abort_handle());
+            let (stream, peer) = job
+                .await
+                .map_err(|_| wire::unavailable("Rex native peer scan did not complete"))??;
+            Ok(Dialed {
+                stream,
+                peer,
+                guard,
             })
-            .await
-            .map_err(|_| wire::unavailable("Rex native peer scan did not complete"))?
         })
         .await
         .map_err(|_| wire::unavailable("Rex control connection exceeded the read deadline"))?
@@ -197,11 +252,15 @@ impl Control {
 
     pub(super) async fn handshake(
         live: LiveServer,
-        stream: UnixStream,
-        peer: native::Snapshot,
+        dialed: Dialed,
         deadline: Instant,
         probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<Self, SendError> {
+        let Dialed {
+            stream,
+            peer,
+            guard: _guard,
+        } = dialed;
         if Instant::now() >= deadline {
             return Err(wire::unavailable(
                 "Rex control handshake exceeded the read deadline",
@@ -240,6 +299,7 @@ impl Control {
             request,
             Socket {
                 stream,
+                deadline,
                 paste_effect: None,
             },
             Some(config),
@@ -297,6 +357,7 @@ impl Control {
     }
 
     async fn write(&mut self, value: Value, effect: Option<&InputEffect>) -> Result<(), SendError> {
+        self.check_deadline()?;
         let bytes = encode_json(&value, self.limit).map_err(|_| SendError {
             code: "request_too_large".into(),
             message: "encoded input exceeds the pinned Rex control message limit".into(),
@@ -312,6 +373,7 @@ impl Control {
                 .await
                 .map_err(|_| wire::unavailable("Rex control socket closed before paste"))?;
         }
+        self.check_deadline()?;
         self.stream.get_mut().paste_effect = effect.cloned();
         self.close_safe = false;
         let result = self.stream.send(Message::Text(text.into())).await;
@@ -416,6 +478,14 @@ impl Control {
         Ok(())
     }
 
+    fn check_deadline(&self) -> Result<(), SendError> {
+        if Instant::now() >= self.deadline {
+            Err(wire::unavailable("Rex control attempt deadline elapsed"))
+        } else {
+            Ok(())
+        }
+    }
+
     async fn exchange_once(
         &mut self,
         method: &str,
@@ -425,6 +495,7 @@ impl Control {
         // Do not cancel an issued RPC for foreground arrival. Yield only
         // before the next request, including handshake and prerequisites.
         self.probe_yield()?;
+        self.check_deadline()?;
         self.next_id += 1;
         let id = self.next_id.to_string();
         self.write(
@@ -613,6 +684,7 @@ pub(super) struct Attempt<'a> {
 
 impl<'a> Attempt<'a> {
     pub(super) async fn prepare(
+        cli: &Cli,
         live: LiveServer,
         source: &'a VerifiedSender,
         target: &'a ResolvedTarget,
@@ -621,6 +693,7 @@ impl<'a> Attempt<'a> {
     ) -> Result<(Self, Option<ProgramStatus>), SendError> {
         let pins = source_pins(&live, source)?;
         Self::prepare_target(
+            cli,
             live,
             AttemptSource::Local(source),
             target,
@@ -632,6 +705,7 @@ impl<'a> Attempt<'a> {
     }
 
     pub(super) async fn prepare_destination(
+        cli: &Cli,
         live: LiveServer,
         target: &'a ResolvedTarget,
         pins: PinStorage,
@@ -639,6 +713,7 @@ impl<'a> Attempt<'a> {
         policy: &impl InputPolicy,
     ) -> Result<(Self, Option<ProgramStatus>), SendError> {
         Self::prepare_target(
+            cli,
             live,
             AttemptSource::Destination,
             target,
@@ -650,6 +725,7 @@ impl<'a> Attempt<'a> {
     }
 
     async fn prepare_target(
+        cli: &Cli,
         live: LiveServer,
         source: AttemptSource<'a>,
         target: &'a ResolvedTarget,
@@ -665,7 +741,7 @@ impl<'a> Attempt<'a> {
                 "Rex server or terminal generation changed before input",
             ));
         }
-        let mut control = Control::open(live, deadline).await?;
+        let mut control = Control::open(cli, live, deadline).await?;
         control.pins = Some(pins);
         if let AttemptSource::Local(source) = source {
             control.validate_source(source).await?;
@@ -721,12 +797,13 @@ fn blocked_status(state: &Value) -> Option<ProgramStatus> {
 
 impl Control {
     pub(super) async fn prove_source(
+        cli: &Cli,
         live: LiveServer,
         source: &VerifiedSender,
         deadline: Instant,
     ) -> Result<(), SendError> {
         let pins = source_pins(&live, source)?;
-        let mut control = Self::open(live, deadline).await?;
+        let mut control = Self::open(cli, live, deadline).await?;
         control.pins = Some(pins);
         let validated = control.validate_source(source).await;
         control.close().await;

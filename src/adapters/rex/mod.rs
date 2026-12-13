@@ -1,6 +1,11 @@
 //! Local, read-only Rex API31 contract. No hidden fallback or generic RPC entrypoint.
 pub(crate) mod catalog;
 mod cli;
+
+// The daemon has one lifetime writer and one serialized model worker. Every
+// native scan holds an admitted request slot, so those workers cannot consume
+// the execution capacity reserved for the sixteen possible scans.
+pub(crate) const BLOCKING_THREADS: usize = 2 + cli::MAX_REQUESTS;
 mod fence;
 pub mod link;
 pub(crate) mod wire;
@@ -159,7 +164,7 @@ impl RexAdapter {
     pub(crate) async fn startup(&self) -> Result<LiveServer, SendError> {
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
-        control::Control::open(live.clone(), deadline)
+        control::Control::open(self.cli(deadline).await?, live.clone(), deadline)
             .await?
             .close()
             .await;
@@ -350,7 +355,7 @@ impl DeliveryBackend for RexAdapter {
         let _foreground = read::ForegroundRead::enter(&self.foreground);
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
-        control::Control::prove_source(live, source, deadline).await
+        control::Control::prove_source(self.cli(deadline).await?, live, source, deadline).await
     }
 
     async fn revalidate_target(&self, target: &ResolvedTarget) -> Result<(), SendError> {
@@ -375,11 +380,20 @@ impl DeliveryBackend for RexAdapter {
             let live = self.observe_server(deadline).await?;
             match source {
                 Some(source) => {
-                    control::Attempt::prepare(live, source, target, deadline, policy).await
+                    control::Attempt::prepare(
+                        self.cli(deadline).await?,
+                        live,
+                        source,
+                        target,
+                        deadline,
+                        policy,
+                    )
+                    .await
                 }
                 // None is the already checked destination Work, not a caller proof.
                 None => {
                     control::Attempt::prepare_destination(
+                        self.cli(deadline).await?,
                         live,
                         target,
                         self.pins.clone(),

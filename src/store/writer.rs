@@ -279,6 +279,8 @@ pub struct Writer {
     admission_barrier: AdmissionBarrier,
     #[cfg(test)]
     force_ack_barrier: AdmissionBarrier,
+    #[cfg(test)]
+    owner_pin_barrier: AdmissionBarrier,
 }
 
 pub struct WriterTask(JoinHandle<Result<(), DbError>>);
@@ -387,6 +389,19 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_hold_owner_pin(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        assert!(self
+            .owner_pin_barrier
+            .lock()
+            .unwrap()
+            .replace((entered, held))
+            .is_none());
+        (observed, release)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn fixture_sql(&self, sql: &'static str) -> Result<(), DbError> {
         let (reply, receive) = oneshot::channel();
         self.tx
@@ -447,6 +462,10 @@ impl Writer {
         let force_ack_barrier = AdmissionBarrier::default();
         #[cfg(test)]
         let actor_force_ack_barrier = force_ack_barrier.clone();
+        #[cfg(test)]
+        let owner_pin_barrier = AdmissionBarrier::default();
+        #[cfg(test)]
+        let actor_owner_pin_barrier = owner_pin_barrier.clone();
         let confirmed_pins = Arc::new(ConfirmedPins::default());
         let actor_confirmed_pins = confirmed_pins.clone();
         let context = WriterContext {
@@ -509,6 +528,14 @@ impl Writer {
                             let _ = reply.send(result);
                         }
                         Write::OwnerPins(command, retired) => {
+                            #[cfg(test)]
+                            if matches!(&command, OwnerPinCommand::Observe(_)) {
+                                let held = actor_owner_pin_barrier.lock().unwrap().take();
+                                if let Some((entered, release)) = held {
+                                    let _ = entered.send(());
+                                    let _ = release.await;
+                                }
+                            }
                             if let Some((scope, request)) = command.scope_and_request() {
                                 let result = async {
                                     super::owner_pins::apply(
@@ -787,6 +814,8 @@ impl Writer {
                 admission_barrier,
                 #[cfg(test)]
                 force_ack_barrier,
+                #[cfg(test)]
+                owner_pin_barrier,
             },
             WriterTask(task),
             identity,

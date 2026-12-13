@@ -38,8 +38,16 @@ impl DeliveryBackend for Scripted {
         policy: &impl InputPolicy,
         deadline: Instant,
     ) -> InputResult {
-        let prepared =
-            Attempt::prepare(self.0.clone(), source.unwrap(), target, deadline, policy).await;
+        let cli = super::super::Cli::fixture_at(std::path::PathBuf::new());
+        let prepared = Attempt::prepare(
+            &cli,
+            self.0.clone(),
+            source.unwrap(),
+            target,
+            deadline,
+            policy,
+        )
+        .await;
         let (mut attempt, status) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return InputResult::BeforeInput(error),

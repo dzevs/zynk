@@ -12,7 +12,7 @@ use tokio::{
 };
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
-const MAX_REQUESTS: usize = 16;
+pub(super) const MAX_REQUESTS: usize = 16;
 const MAX_LINK_REQUESTS: usize = MAX_REQUESTS / 2;
 
 #[cfg(test)]
@@ -238,7 +238,7 @@ pub(super) fn read_context(
 }
 
 impl Cli {
-    pub(super) fn dial_guard(&self, permit: Option<Arc<ReadPermit>>) -> super::control::DialGuard {
+    pub(super) fn dial_guard(&self, permit: ReadPermit) -> super::control::DialGuard {
         super::control::DialGuard {
             _permit: permit,
             #[cfg(test)]
@@ -277,6 +277,11 @@ impl Cli {
             .clone()
             .try_acquire_owned()
             .map_err(|_| saturated())?;
+        // A semaphore and its timeout can become ready in the same poll.
+        // Admission never permits work after the original absolute deadline.
+        if Instant::now() >= deadline {
+            return Err(unavailable("Rex read deadline elapsed during admission"));
+        }
         Ok(ReadPermit {
             _request: request,
             _link: linked,
@@ -378,6 +383,14 @@ impl Cli {
         self.requests
             .clone()
             .try_acquire_many_owned(MAX_REQUESTS as u32)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_full_links(&self) -> OwnedSemaphorePermit {
+        self.link_requests
+            .clone()
+            .try_acquire_many_owned(MAX_LINK_REQUESTS as u32)
             .unwrap()
     }
 
