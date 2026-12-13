@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::{
@@ -92,6 +93,7 @@ pub(super) struct Control {
     closed: bool,
     close_safe: bool,
     scoped: bool,
+    probe: Option<tokio::sync::watch::Receiver<usize>>,
     // A read-only connection never records owners. An input attempt uses the
     // same refusal store as the already verified source.
     pins: Option<PinStorage>,
@@ -130,6 +132,13 @@ fn pin_native_peer(stream: &UnixStream, live: &LiveServer) -> Result<native::Sna
     }
 }
 
+#[derive(Default)]
+pub(super) struct DialGuard {
+    pub(super) _permit: Option<Arc<super::cli::ReadPermit>>,
+    #[cfg(test)]
+    pub(super) scan: Option<Arc<dyn Fn() -> Result<(), SendError> + Send + Sync>>,
+}
+
 impl Control {
     pub(super) async fn open(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
         timeout_at(deadline, Self::connect(live, deadline))
@@ -145,14 +154,20 @@ impl Control {
     }
 
     async fn connect(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
-        let (stream, peer) = Self::dial(&live, deadline).await?;
-        Self::handshake(live, stream, peer, deadline).await
+        let (stream, peer) = Self::dial(&live, deadline, DialGuard::default()).await?;
+        Self::handshake(live, stream, peer, deadline, None).await
     }
 
     pub(super) async fn dial(
         live: &LiveServer,
         deadline: Instant,
+        guard: DialGuard,
     ) -> Result<(UnixStream, native::Snapshot), SendError> {
+        if Instant::now() >= deadline {
+            return Err(wire::unavailable(
+                "Rex control connection exceeded the read deadline",
+            ));
+        }
         timeout_at(deadline, async {
             let stream = UnixStream::connect(&live.record.socket)
                 .await
@@ -161,8 +176,20 @@ impl Control {
                         "could not connect to Rex's authenticated local Unix listener",
                     )
                 })?;
-            let peer = pin_native_peer(&stream, live)?;
-            Ok((stream, peer))
+            let live = live.clone();
+            tokio::task::spawn_blocking(move || {
+                // A cancelled waiter must not release admission while the
+                // bounded native descriptor scan is still running.
+                let _guard = guard;
+                #[cfg(test)]
+                if let Some(scan) = &_guard.scan {
+                    scan()?;
+                }
+                let peer = pin_native_peer(&stream, &live)?;
+                Ok((stream, peer))
+            })
+            .await
+            .map_err(|_| wire::unavailable("Rex native peer scan did not complete"))?
         })
         .await
         .map_err(|_| wire::unavailable("Rex control connection exceeded the read deadline"))?
@@ -173,8 +200,14 @@ impl Control {
         stream: UnixStream,
         peer: native::Snapshot,
         deadline: Instant,
+        probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<Self, SendError> {
-        timeout_at(deadline, Self::upgrade(live, stream, peer, deadline))
+        if Instant::now() >= deadline {
+            return Err(wire::unavailable(
+                "Rex control handshake exceeded the read deadline",
+            ));
+        }
+        timeout_at(deadline, Self::upgrade(live, stream, peer, deadline, probe))
             .await
             .map_err(|_| wire::unavailable("Rex control handshake exceeded the read deadline"))?
     }
@@ -184,6 +217,7 @@ impl Control {
         stream: UnixStream,
         peer: native::Snapshot,
         deadline: Instant,
+        probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<Self, SendError> {
         // The URL selects the WebSocket resource on the already-connected Unix
         // stream. This build has no WebSocket dialer or TCP fallback.
@@ -234,9 +268,11 @@ impl Control {
             closed: false,
             close_safe: true,
             scoped: false,
+            probe,
             pins: None,
             version: Value::Null,
         };
+        control.probe_yield()?;
         control.write(json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API,"client":{"kind":"cli","name":"zynk"}}), None).await?;
         let welcome = control.receive().await?;
         if welcome["type"] != "welcome"
@@ -323,7 +359,8 @@ impl Control {
         ) && !self.scoped
         {
             self.call("session.attach_all", json!({"event_scope":"session"}))
-                .await?;
+                .await
+                .map_err(|e| super::cli::read_context("session.attach_all", None, e))?;
             self.scoped = true;
         }
         let (method, payload) = read.request();
@@ -345,7 +382,8 @@ impl Control {
         ) && !self.scoped
         {
             self.call("session.attach_all", json!({"event_scope":"session"}))
-                .await?;
+                .await
+                .map_err(|e| super::cli::read_context("session.attach_all", None, e))?;
             self.scoped = true;
         }
         let (method, payload) = read
@@ -365,12 +403,28 @@ impl Control {
             .map_err(|_| wire::unavailable("Rex control attempt deadline elapsed"))?
     }
 
+    fn probe_yield(&self) -> Result<(), SendError> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| *probe.borrow() != 0)
+        {
+            return Err(wire::unavailable(
+                "background Rex link probe yielded to foreground reads",
+            ));
+        }
+        Ok(())
+    }
+
     async fn exchange_once(
         &mut self,
         method: &str,
         payload: Value,
         effect: Option<&InputEffect>,
     ) -> Result<Value, SendError> {
+        // Do not cancel an issued RPC for foreground arrival. Yield only
+        // before the next request, including handshake and prerequisites.
+        self.probe_yield()?;
         self.next_id += 1;
         let id = self.next_id.to_string();
         self.write(

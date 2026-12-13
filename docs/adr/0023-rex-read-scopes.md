@@ -53,3 +53,22 @@ There are no session, resume, hook or same-UID forgery mechanisms here.
 Deterministic process-count, FD-race and protocol controls guard the design;
 native Linux/Mac measurements at 1, 6 and 15 endpoints cover Whoami, local
 Submit and remote Submit in both directions under declared owned load.
+
+Read admission covers setup and each active RPC, rather than the lifetime of
+an idle scope. Link setup/RPCs and link CLI operations share the existing
+eight-slot link budget and sixteen-slot total budget. An idle link scope
+holds no worker lease while its dependent CLI work runs, so link work never
+nests a lease from that pool and always leaves eight slots for local callers.
+The shared slot is released before its link slot, including cancellation.
+
+Admit before dialing or scanning the native peer. Run the bounded native
+scan off the daemon IO thread and retain its admission until the scan ends,
+even if its waiter is cancelled. Failed cached setup releases admission before
+the one CLI locator bootstrap, under the original deadline. An expired dial
+is returned directly; no expired diagnostic or second bootstrap replaces it.
+
+Probes check foreground activity before hello and every subsequent RPC,
+including handshake and attachment prerequisites. Already-issued work runs
+to its reply or deadline; the next request yields. Local opening errors retain
+`control.open` attribution, and an attachment failure retains
+`session.attach_all` rather than naming a later method that never started.

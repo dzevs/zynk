@@ -1,7 +1,7 @@
 //! One operation's read connection. No shared stream, cached endpoint facts or replay.
 use super::{
     catalog::{blocks, sessions, Catalog, Route},
-    cli::{read_context, Cli, LinkRead, Read},
+    cli::{read_context as cli_context, Cli, LinkRead, Read},
     control::Control,
     pin_reported_root, pin_root, reported_root,
     wire::{server, unavailable, Server},
@@ -13,11 +13,26 @@ use crate::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use tokio::{
-    sync::{watch, OwnedSemaphorePermit},
-    time::Instant,
-};
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::{sync::watch, time::Instant};
+
+// A prerequisite owns its attribution; an outer read must not relabel it
+// as a later RPC that never started.
+fn read_context(
+    operation: &str,
+    label: Option<&super::link::RegisteredLabel>,
+    error: SendError,
+) -> SendError {
+    if error
+        .context
+        .as_ref()
+        .is_some_and(|context| context.get("rex_operation").is_some())
+    {
+        error
+    } else {
+        cli_context(operation, label, error)
+    }
+}
 
 pub(super) struct ForegroundRead(watch::Sender<usize>);
 
@@ -51,7 +66,6 @@ pub(crate) struct ReadScope<'a> {
     deadline: Instant,
     failed: bool,
     foreground: Option<ForegroundRead>,
-    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl RexAdapter {
@@ -86,7 +100,6 @@ impl RexAdapter {
         if self.fixture_reads {
             return Ok(ReadScope {
                 adapter: self,
-                permit: Some(cli.read_permit()?),
                 cli,
                 transport: Transport::Fixture,
                 pinned: None,
@@ -101,27 +114,37 @@ impl RexAdapter {
             .lock()
             .map_err(|_| unavailable("Rex locator lock failed"))?
             .clone();
-        let (live, stream, peer) = match cached {
-            Some(live) => match Control::dial(&live, deadline).await {
-                Ok((stream, peer)) => (live, stream, peer),
-                Err(_) => {
+        let (live, stream, peer, permit) = match cached {
+            Some(live) => match admitted_dial(&cli, &live, deadline).await {
+                Ok((stream, peer, permit)) => (live, stream, peer, permit),
+                Err(error) => {
+                    if Instant::now() >= deadline || error.code == "overloaded" {
+                        return Err(read_context("control.open", None, error));
+                    }
                     // No RPC/proof read has started. Rediscover once, using
                     // the original absolute deadline; never retry a read.
                     let live = self.observe_server_with(&cli, deadline).await?;
-                    let (stream, peer) = Control::dial(&live, deadline).await?;
-                    (live, stream, peer)
+                    let (stream, peer, permit) = admitted_dial(&cli, &live, deadline)
+                        .await
+                        .map_err(|e| read_context("control.open", None, e))?;
+                    (live, stream, peer, permit)
                 }
             },
             None => {
                 let live = self.observe_server_with(&cli, deadline).await?;
-                let (stream, peer) = Control::dial(&live, deadline).await?;
-                (live, stream, peer)
+                let (stream, peer, permit) = admitted_dial(&cli, &live, deadline)
+                    .await
+                    .map_err(|e| read_context("control.open", None, e))?;
+                (live, stream, peer, permit)
             }
         };
-        let permit = cli.read_permit()?;
-        let control = Control::handshake(live.clone(), stream, peer, deadline)
-            .await
-            .map_err(|e| read_context("control.open", None, e))?;
+        let control =
+            Control::handshake(live.clone(), stream, peer, deadline, cli.probe_receiver())
+                .await
+                .map_err(|e| read_context("control.open", None, e))?;
+        // An idle connection owns no capacity. Its next RPC takes one
+        // operation lease; dependent CLI work takes its own, never nested.
+        drop(permit);
         let mut scope = ReadScope {
             adapter: self,
             cli,
@@ -131,7 +154,6 @@ impl RexAdapter {
             deadline,
             failed: false,
             foreground,
-            permit: Some(permit),
         };
         let current = scope.observe_server(deadline).await?;
         *self
@@ -140,6 +162,24 @@ impl RexAdapter {
             .map_err(|_| unavailable("Rex locator lock failed"))? = Some(current);
         Ok(scope)
     }
+}
+
+async fn admitted_dial(
+    cli: &Cli,
+    live: &LiveServer,
+    deadline: Instant,
+) -> Result<
+    (
+        tokio::net::UnixStream,
+        Snapshot,
+        Arc<super::cli::ReadPermit>,
+    ),
+    SendError,
+> {
+    let permit = Arc::new(cli.read_permit(deadline).await?);
+    let (stream, peer) =
+        Control::dial(live, deadline, cli.dial_guard(Some(permit.clone()))).await?;
+    Ok((stream, peer, permit))
 }
 
 impl ReadScope<'_> {
@@ -158,7 +198,13 @@ impl ReadScope<'_> {
         let operation = read.request().0;
         self.ready().map_err(|e| read_context(operation, None, e))?;
         let result = match &mut self.transport {
-            Transport::Control(control) => control.read(read).await,
+            Transport::Control(control) => {
+                async {
+                    let _permit = self.cli.read_permit(self.deadline).await?;
+                    control.read(read).await
+                }
+                .await
+            }
             #[cfg(test)]
             Transport::Fixture => self.cli.read(read, self.deadline).await,
         };
@@ -178,7 +224,11 @@ impl ReadScope<'_> {
         self.ready().map_err(|e| read_context(operation, None, e))?;
         let value = match &mut self.transport {
             Transport::Control(control) if read.request().is_some() => {
-                let result = control.read_link(read).await;
+                let result = async {
+                    let _permit = self.cli.read_permit(self.deadline).await?;
+                    control.read_link(read).await
+                }
+                .await;
                 if result.is_err() {
                     self.failed = true;
                 }
@@ -199,7 +249,6 @@ impl ReadScope<'_> {
         }
         self.failed = true;
         self.foreground.take();
-        self.permit.take();
     }
 
     pub(super) async fn link_details(

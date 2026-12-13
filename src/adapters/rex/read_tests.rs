@@ -17,6 +17,8 @@ use std::{
 use tokio::{net::UnixListener, process::Child, sync::oneshot, task::JoinSet};
 use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
 
+mod rrc;
+
 #[test]
 fn rex_read_cost_future_sizes_of_adapter_phases_are_bounded() {
     let adapter = RexAdapter::new();
@@ -73,6 +75,7 @@ struct Fixture {
     children: Vec<Child>,
     roots: Vec<Snapshot>,
     stop: oneshot::Sender<()>,
+    rebind: tokio::sync::mpsc::UnboundedSender<(UnixListener, oneshot::Sender<()>)>,
     server: tokio::task::JoinHandle<()>,
     paths: link::PairPaths,
     mode: Arc<Mutex<&'static str>>,
@@ -80,13 +83,19 @@ struct Fixture {
     connections: Arc<AtomicUsize>,
     entered: tokio::sync::watch::Sender<usize>,
     release: Arc<tokio::sync::Notify>,
+    model: Arc<Mutex<Value>>,
+    frames: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Fixture {
     async fn new(n: usize) -> Self {
+        Self::configured(n, "host", false).await
+    }
+
+    async fn configured(n: usize, host: &str, uuid_routes: bool) -> Self {
         let temp = TestTempDir::new();
         let path = temp.path().join("rex.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let mut listener = UnixListener::bind(&path).unwrap();
         let principal = native::snapshot(std::process::id()).unwrap();
         let mut children = Vec::new();
         let mut roots = Vec::new();
@@ -101,10 +110,18 @@ impl Fixture {
                 .spawn()
                 .unwrap();
             let root = native::snapshot(child.id().unwrap()).unwrap();
-            let session = format!("session:s{i}");
-            let block = format!("block:b{i}");
+            let session = if uuid_routes {
+                format!("session:00000000-0000-0000-0000-{:012}", i + 10)
+            } else {
+                format!("session:s{i}")
+            };
+            let block = if uuid_routes {
+                format!("block:00000000-0000-0000-0000-{:012}", i + 10)
+            } else {
+                format!("block:b{i}")
+            };
             sessions.push(json!({"session_id":session,"label":format!("s{i}")}));
-            pages.insert(session, json!({"blocks":[{"block_id":block,"creator_name":catalog::TERMINAL,"host_id":"host","label":format!("b{i}")}]}));
+            pages.insert(session, json!({"blocks":[{"block_id":block,"creator_name":catalog::TERMINAL,"host_id":host,"label":format!("b{i}")}]}));
             processes.insert(block.clone(), json!({"child":{"pid":root.principal.pid,"user_id":root.uid},"foreground":{"pid":root.principal.pid,"user_id":root.uid},"last_exit":null}));
             statuses.insert(block, json!({"records":[{"app":"pi","owner":{"pid":root.principal.pid},"state":"working"}]}));
             roots.push(root);
@@ -121,7 +138,7 @@ impl Fixture {
         let listen = "block:00000000-0000-0000-0000-000000000002";
         let owner = "client:00000000-0000-0000-0000-000000000001";
         let model = json!({
-            "status":{"pid":principal.principal.pid,"host_id":"host","instance_id":"instance","session_count":n,"api_revision":wire::API,
+            "status":{"pid":principal.principal.pid,"host_id":host,"instance_id":"instance","session_count":n,"api_revision":wire::API,
                 "listeners":[{"endpoint":format!("unix://{}",path.display()),"transport":"unix","admission":"peer_credentials","primary":true,"addresses":[path]}]},
             "who":{"principal":{"kind":"peer","transport":"unix","uid":principal.uid}},
             "version":{"rex_version":wire::VERSION,"dirty":false,"api_revision":wire::API,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"},
@@ -139,19 +156,24 @@ impl Fixture {
                 "listen":{"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":owner}}
         });
         let cli = temp.path().join("read-rex");
-        let encoded = serde_json::to_string(&model).unwrap();
-        fs::write(&cli, format!(r#"#!/usr/bin/python3
+        fs::write(
+            temp.path().join("model.json"),
+            serde_json::to_vec(&model).unwrap(),
+        )
+        .unwrap();
+        let model = Arc::new(Mutex::new(model));
+        fs::write(&cli, r#"#!/usr/bin/python3
 import json,sys,os
-m=json.loads({encoded:?})
+m=json.load(open(os.path.join(os.path.dirname(__file__),'model.json')))
 a=sys.argv[6:]
 linked=a[:1]==['-S']
 if linked:a=a[2:]
 if a[:2]==['hosts','list']:
  with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write('registry\n')
- print(json.dumps({{'warnings':[], 'hosts':[{{'host':{{'label':'owned-peer'}},'held':False}}]}}));sys.exit()
+ print(json.dumps({'warnings':[], 'hosts':[{'host':{'label':'owned-peer'},'held':False}]}));sys.exit()
 if a[:2]==['hosts','check']:
  with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write('hosts check\n')
- print(json.dumps({{'hosts':[{{'label':'owned-peer','status':'reachable'}}]}}));sys.exit()
+ print(json.dumps({'hosts':[{'label':'owned-peer','status':'reachable'}]}));sys.exit()
 if a[:2]==['forward','ls']:
  with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write(('linked:' if linked else 'local:')+'forward ls\n')
  print(json.dumps(m['link']['forwards']));sys.exit()
@@ -170,14 +192,14 @@ elif op=='block.method':
  r=m['processes'][p['block_id']] if p['method']=='process' else m['statuses'][p['block_id']]
 else:raise Exception(op)
 print(json.dumps(r))
-"#)).unwrap();
+"#).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         // Use the production adapter path, rather than the legacy CLI-only
         // fixture constructor. Only discovery's executable is supplied here.
         let mut adapter = RexAdapter::new();
         adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(cli))));
         adapter.pins = PinStorage::fixture_without_writer();
-        adapter.bind_host("host".into()).unwrap();
+        adapter.bind_host(host.into()).unwrap();
         let (stop, mut stopped) = oneshot::channel();
         let mode = Arc::new(Mutex::new(""));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -191,41 +213,63 @@ print(json.dumps(r))
             entered.clone(),
             release.clone(),
         );
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let server_frames = frames.clone();
+        let server_model = model.clone();
+        let (rebind, mut rebindings) =
+            tokio::sync::mpsc::unbounded_channel::<(UnixListener, oneshot::Sender<()>)>();
         let server = tokio::spawn(async move {
             let mut peers = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
+                    Some((replacement,ack)) = rebindings.recv() => {listener=replacement; let _=ack.send(());},
                     Some(result) = peers.join_next(), if !peers.is_empty() => { result.unwrap(); },
                     result = listener.accept() => {
                         let (stream, _) = result.unwrap();
-                        let model = model.clone();
+                        let model = server_model.clone();
+                        let frames = server_frames.clone();
                         let mode=server_mode.clone();
                         let requests=server_requests.clone();
                         let entered=server_entered.clone();
                         let release=server_release.clone();
                         server_connections.fetch_add(1,Ordering::SeqCst);
                         peers.spawn(async move {
-                            let mut ws = accept_hdr_async(stream, |_: &tokio_tungstenite::tungstenite::handshake::server::Request, mut reply: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                            let Ok(mut ws) = accept_hdr_async(stream, |_: &tokio_tungstenite::tungstenite::handshake::server::Request, mut reply: tokio_tungstenite::tungstenite::handshake::server::Response| {
                                 reply.headers_mut().insert("Sec-WebSocket-Protocol", "rex.control.v1".parse().unwrap());
                                 Ok(reply)
-                            }).await.unwrap();
-                            let hello = ws.next().await.unwrap().unwrap();
+                            }).await else { return; };
+                            let Some(Ok(hello)) = ws.next().await else { return; };
                             assert_eq!(serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["type"], "hello");
+                            if *mode.lock().unwrap() == "welcome-held" {
+                                entered.send_modify(|n|*n+=1); release.notified().await;
+                            }
                             ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":wire::API,"limits":{"max_message_bytes":1048576}}).to_string().into())).await.unwrap();
                             let mut session_reads=0;
                             let mut scoped=false;
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let frame: Value = serde_json::from_str(&text).unwrap();
+                                frames.lock().unwrap().push(frame.clone());
                                 let p = &frame["payload"];
                                 let method=frame["method"].as_str().unwrap();
                                 requests.lock().unwrap().push(method.to_owned());
-                                if method=="session.attach_all" { scoped=true; }
+                                if method=="session.attach_all" {
+                                    if p != &json!({"event_scope":"session"}) {
+                                        ws.send(Message::Text(json!({"type":"response","id":frame["id"],"error":{"code":"conflict","message":"event_scope must be session"}}).to_string().into())).await.unwrap();
+                                        continue;
+                                    }
+                                    scoped=true;
+                                }
                                 if matches!(method,"session.list_blocks" | "block.method" | "com.superlogical.tunnel.info") && !scoped {
                                     ws.send(Message::Text(json!({"type":"response","id":frame["id"],"error":{"code":"conflict","message":"session method requires connection scope"}}).to_string().into())).await.unwrap();
                                     continue;
                                 }
                                 let fault=*mode.lock().unwrap();
+                                if (method=="server.version" && fault=="version-held") || (method=="session.attach_all" && fault=="attach-held") {
+                                    entered.send_modify(|n|*n+=1); release.notified().await;
+                                }
+                                if method=="session.attach_all" && fault=="attach-closed" { break; }
+                                if method=="block.method" && p["method"]=="program_status" && fault=="program-closed" { break; }
                                 if method=="session.list" {
                                     session_reads+=1;
                                     match fault {
@@ -239,6 +283,7 @@ print(json.dumps(r))
                                         _=>{},
                                     }
                                 }
+                                let model=model.lock().unwrap().clone();
                                 let mut value = match method {
                                     "server.status" => model["status"].clone(),
                                     "server.whoami" => model["who"].clone(),
@@ -286,6 +331,7 @@ print(json.dumps(r))
             children,
             roots,
             stop,
+            rebind,
             server,
             paths,
             mode,
@@ -293,7 +339,17 @@ print(json.dumps(r))
             connections,
             entered,
             release,
+            model,
+            frames,
         }
+    }
+
+    fn publish_model(&self) {
+        fs::write(
+            self.temp.path().join("model.json"),
+            serde_json::to_vec(&*self.model.lock().unwrap()).unwrap(),
+        )
+        .unwrap();
     }
 
     fn cli_reads(&self) -> String {
@@ -408,6 +464,11 @@ async fn rex_read_cost_unavailable_locator_has_only_one_cli_rediscovery() {
         .await
         .unwrap_err();
     assert_eq!(error.code, "backend_unavailable");
+    assert_eq!(
+        error.context.as_ref().unwrap()["rex_operation"],
+        "control.open"
+    );
+    assert_eq!(error.context.as_ref().unwrap()["rex_scope"], "local");
     let calls = fixture.cli_reads();
     assert_eq!(calls.lines().count(), 4, "{calls}");
     assert_eq!(

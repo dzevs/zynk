@@ -113,6 +113,8 @@ pub(super) struct Cli {
     requests: Arc<Semaphore>,
     link_requests: Arc<Semaphore>,
     link_scope: bool,
+    #[cfg(test)]
+    scan: Option<Arc<dyn Fn() -> Result<(), SendError> + Send + Sync>>,
     probe: Option<watch::Receiver<usize>>,
     #[cfg(test)]
     timed_reads: Option<super::TimedRexRead>,
@@ -121,6 +123,13 @@ pub(super) struct Cli {
 pub(super) struct CaptureFailure {
     pub(super) error: SendError,
     pub(super) started: bool,
+}
+
+// Release the shared slot BEFORE the link slot. The link cap must cover
+// the complete lifetime of its shared slot, including cancellation.
+pub(super) struct ReadPermit {
+    _request: tokio::sync::OwnedSemaphorePermit,
+    _link: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl From<SendError> for CaptureFailure {
@@ -229,11 +238,52 @@ pub(super) fn read_context(
 }
 
 impl Cli {
-    pub(super) fn read_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, SendError> {
-        self.requests
+    pub(super) fn dial_guard(&self, permit: Option<Arc<ReadPermit>>) -> super::control::DialGuard {
+        super::control::DialGuard {
+            _permit: permit,
+            #[cfg(test)]
+            scan: self.scan.clone(),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_scan(
+        mut self,
+        scan: Arc<dyn Fn() -> Result<(), SendError> + Send + Sync>,
+    ) -> Self {
+        self.scan = Some(scan);
+        self
+    }
+
+    pub(super) async fn read_permit(&self, deadline: Instant) -> Result<ReadPermit, SendError> {
+        self.permit_for(self.link_scope, deadline).await
+    }
+
+    async fn permit_for(&self, link: bool, deadline: Instant) -> Result<ReadPermit, SendError> {
+        if Instant::now() >= deadline {
+            return Err(unavailable("Rex read deadline elapsed"));
+        }
+        let linked = if link {
+            Some(
+                timeout_at(deadline, self.link_requests.clone().acquire_owned())
+                    .await
+                    .map_err(|_| unavailable("Rex link read capacity deadline elapsed"))?
+                    .map_err(|_| saturated())?,
+            )
+        } else {
+            None
+        };
+        let request = self
+            .requests
             .clone()
             .try_acquire_owned()
-            .map_err(|_| saturated())
+            .map_err(|_| saturated())?;
+        Ok(ReadPermit {
+            _request: request,
+            _link: linked,
+        })
+    }
+    pub(super) fn probe_receiver(&self) -> Option<watch::Receiver<usize>> {
+        self.probe.clone()
     }
     pub(super) fn probe_yield(&self) -> Result<(), SendError> {
         if self
@@ -282,6 +332,8 @@ impl Cli {
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             link_requests: Arc::new(Semaphore::new(MAX_LINK_REQUESTS)),
             link_scope: false,
+            #[cfg(test)]
+            scan: None,
             probe: None,
             #[cfg(test)]
             timed_reads: None,
@@ -305,6 +357,20 @@ impl Cli {
         let mut cli = Self::at(PathBuf::new());
         cli.timed_reads = Some(read);
         cli
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_with_timed_reads(mut self, read: super::TimedRexRead) -> Self {
+        self.timed_reads = Some(read);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_available_permits(&self) -> (usize, usize) {
+        (
+            self.requests.available_permits(),
+            self.link_requests.available_permits(),
+        )
     }
 
     #[cfg(test)]
@@ -596,16 +662,7 @@ impl Cli {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex read deadline elapsed").into());
         }
-        let _link_permit = if link {
-            Some(
-                timeout_at(deadline, self.link_requests.acquire())
-                    .await
-                    .map_err(|_| unavailable("Rex link read capacity deadline elapsed"))?
-                    .map_err(|_| saturated())?,
-            )
-        } else {
-            None
-        };
+        let _permit = self.permit_for(link, deadline).await?;
         // Yield at the subprocess boundary. A read already issued on the
         // linked Rex route runs to its reply or existing deadline.
         if self
@@ -618,7 +675,6 @@ impl Cli {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex read deadline elapsed while acquiring capacity").into());
         }
-        let _permit = self.requests.try_acquire().map_err(|_| saturated())?;
         #[cfg(test)]
         if let Some(fixture) = &self.timed_reads {
             let (cost, reply) = fixture(args, body.as_deref());
