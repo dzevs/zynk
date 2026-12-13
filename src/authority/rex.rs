@@ -1,18 +1,14 @@
 use super::{
-    codex::{self, Bindings},
     native::{self, Snapshot},
     placement::{excludes_unproven_root, select_root, unverified, Candidate},
-    rex_owner::{has_live_agent_report, reported_session, AgentKind, Classification},
+    rex_owner::Classification,
     rex_pins::{refuse_pinned_ancestor, PinAttempt, PinStorage},
     LocalIngress, VerifiedSender,
 };
-#[cfg(target_os = "linux")]
-use crate::core::protocol::CODEX_HOOK_LIMIT;
 use crate::{
     adapters::rex::{
         catalog::{Catalog, Route},
-        endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RexChange, RexChanges,
-        RootObservation,
+        endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RootObservation,
     },
     core::{
         endpoint::EndpointKey,
@@ -22,31 +18,17 @@ use crate::{
     store::{db::DbError, owner_pins::Retirement, writer::Writer},
 };
 use serde_json::{json, Value};
-use std::{future::Future, time::Duration};
+use std::future::Future;
 use tokio::{sync::watch, time::Instant};
 
 pub struct RexIngress(IngressState<RexAdapter>);
 
 struct IngressState<B> {
     backend: B,
-    bindings: Bindings,
     pins: PinStorage,
 }
 
-enum BindingCheck {
-    Current,
-    Changed,
-    StatusCleared,
-}
-
-trait ChangeStream: Send {
-    fn next_change(&mut self) -> impl Future<Output = Result<RexChange, SendError>> + Send;
-    fn close(self) -> impl Future<Output = Result<(), SendError>> + Send;
-}
-
 trait Observations: Send + Sync {
-    type Changes: ChangeStream;
-    fn changes(&self) -> Result<Self::Changes, SendError>;
     fn observe_server(
         &self,
         deadline: Instant,
@@ -66,28 +48,10 @@ trait Observations: Send + Sync {
         route: &Route,
         deadline: Instant,
     ) -> impl Future<Output = Result<Value, SendError>> + Send;
-    fn resume_records(
-        &self,
-        route: &Route,
-        deadline: Instant,
-    ) -> impl Future<Output = Result<Value, SendError>> + Send;
     fn native(&self, pid: u32) -> Option<Snapshot>;
 }
 
-impl ChangeStream for RexChanges {
-    async fn next_change(&mut self) -> Result<RexChange, SendError> {
-        RexChanges::next_change(self).await
-    }
-    async fn close(self) -> Result<(), SendError> {
-        RexChanges::close(self).await
-    }
-}
-
 impl Observations for RexAdapter {
-    type Changes = RexChanges;
-    fn changes(&self) -> Result<Self::Changes, SendError> {
-        RexAdapter::changes(self)
-    }
     async fn observe_server(&self, deadline: Instant) -> Result<LiveServer, SendError> {
         RexAdapter::observe_server(self, deadline).await
     }
@@ -105,9 +69,6 @@ impl Observations for RexAdapter {
     async fn program_status(&self, route: &Route, deadline: Instant) -> Result<Value, SendError> {
         RexAdapter::program_status(self, route, deadline).await
     }
-    async fn resume_records(&self, route: &Route, deadline: Instant) -> Result<Value, SendError> {
-        RexAdapter::resume_records(self, route, deadline).await
-    }
     fn native(&self, pid: u32) -> Option<Snapshot> {
         native::snapshot(pid)
     }
@@ -117,7 +78,6 @@ impl Observations for RexAdapter {
 pub(crate) struct RexSenderPin {
     pub terminal: PinnedTerminal,
     pub caller: Snapshot,
-    pub codex: Option<codex::Witness>,
     pub(crate) refusal_store: PinStorage,
 }
 
@@ -140,7 +100,6 @@ impl RexIngress {
         Self(IngressState {
             pins: backend.pins.clone(),
             backend,
-            bindings: Bindings::default(),
         })
     }
 
@@ -216,10 +175,10 @@ async fn observe_topology(
             if pin.persist(Retirement::default(), deadline).await.is_ok() {
                 party.agent = Some(owner.agent.label().into());
             } else {
-                party.identity_tier = Some("unverified".into());
+                party.identity_verification = Some("unverified".into());
             }
         } else if pins.check_plain_terminal(&key, deadline).await.is_err() {
-            party.identity_tier = Some("unverified".into());
+            party.identity_verification = Some("unverified".into());
         }
         rows.push(party);
     }
@@ -290,186 +249,6 @@ async fn observe_target(
 }
 
 impl<B: Observations> IngressState<B> {
-    async fn reconcile_bindings(&self, change: RexChange) {
-        let block = match &change {
-            RexChange::Inventory => None,
-            RexChange::Block(id) => Some(id.as_str()),
-        };
-        let mut pending = self.bindings.active(block);
-        const SWEEPS: usize = 3;
-        for sweep in 0..SWEEPS {
-            if pending.is_empty() {
-                return;
-            }
-            if sweep != 0 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            let deadline = RexAdapter::deadline();
-            match self.backend.inventory(deadline).await {
-                Ok((server, catalog)) => {
-                    let mut retry = Vec::new();
-                    for binding in pending {
-                        match self
-                            .compare_binding(&binding, &server, &catalog, deadline)
-                            .await
-                        {
-                            Ok(BindingCheck::Current) => binding.confirm(),
-                            Ok(BindingCheck::Changed) => binding.revoke(),
-                            Ok(BindingCheck::StatusCleared) => binding.quarantine_status_clear(),
-                            Err(_) => {
-                                binding.suspend();
-                                retry.push(binding);
-                            }
-                        }
-                    }
-                    pending = retry;
-                }
-                Err(_) => {
-                    for binding in &pending {
-                        binding.suspend();
-                    }
-                }
-            }
-        }
-        for binding in pending {
-            binding.revoke();
-        }
-    }
-
-    async fn compare_binding(
-        &self,
-        binding: &codex::Witness,
-        server: &LiveServer,
-        catalog: &Catalog,
-        deadline: Instant,
-    ) -> Result<BindingCheck, SendError> {
-        if binding.endpoint.backend_host_id != server.record.epoch.host_id
-            || binding.endpoint.backend_instance_id != server.record.epoch.instance_id
-        {
-            return Ok(BindingCheck::Changed);
-        }
-        let Some(route) = catalog
-            .routes()
-            .iter()
-            .find(|route| route.block == binding.endpoint.endpoint_id)
-        else {
-            return Ok(BindingCheck::Changed);
-        };
-        let root = match self.backend.root(route, server, deadline).await? {
-            RootObservation::Proven(root) => root,
-            RootObservation::NoChild => return Ok(BindingCheck::Changed),
-            RootObservation::Unproven(_) => return Err(unverified()),
-        };
-        if endpoint_key(&server.record.epoch, route, root) != binding.endpoint {
-            return Ok(BindingCheck::Changed);
-        }
-        let status = self.backend.program_status(route, deadline).await?;
-        let classified = self
-            .pins
-            .observe(&binding.endpoint, root, None, &status, |pid| {
-                self.backend.native(pid)
-            });
-        if self
-            .backend
-            .native(binding.owner.principal.pid)
-            .is_some_and(|owner| owner != binding.owner)
-        {
-            return Ok(BindingCheck::Changed);
-        }
-        let (class, pin) = classified?;
-        // Recording an observation never participates in binding validity.
-        drop(pin);
-        let Classification::Agent(owner) = class else {
-            return Ok(
-                if self.backend.native(binding.owner.principal.pid) == Some(binding.owner) {
-                    BindingCheck::StatusCleared
-                } else {
-                    BindingCheck::Changed
-                },
-            );
-        };
-        if owner.native != binding.owner {
-            return Ok(BindingCheck::Changed);
-        }
-        if owner.agent != AgentKind::Codex {
-            return Ok(BindingCheck::Changed);
-        }
-        let reports = self.backend.resume_records(route, deadline).await?;
-        match reported_session(owner.agent, owner.native.principal.pid, &reports) {
-            Err(error) if error.code == "backend_unsupported" => return Ok(BindingCheck::Changed),
-            Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        let observed = self.backend.observe_server(deadline).await?;
-        if observed != *server {
-            return Ok(BindingCheck::Changed);
-        }
-        match self.backend.root(route, server, deadline).await? {
-            RootObservation::Proven(current) if current == root => {}
-            RootObservation::Unproven(_) => return Err(unverified()),
-            _ => return Ok(BindingCheck::Changed),
-        }
-        if self.backend.native(owner.native.principal.pid) != Some(owner.native) {
-            return Err(unverified());
-        }
-        Ok(BindingCheck::Current)
-    }
-
-    async fn open_changes(&self) -> Result<B::Changes, SendError> {
-        let deadline = RexAdapter::deadline();
-        let first = self.backend.observe_server(deadline).await?;
-        let changes = self.backend.changes()?;
-        if !matches!(self.backend.observe_server(deadline).await, Ok(current) if current == first) {
-            changes.close().await?;
-            return Err(unverified());
-        }
-        Ok(changes)
-    }
-
-    async fn watch(&self, mut stop: watch::Receiver<bool>) {
-        while !*stop.borrow() {
-            let changes = tokio::select! {
-                biased;
-                _ = stop.changed() => return,
-                changes = self.open_changes() => changes,
-            };
-            if let Ok(mut changes) = changes {
-                loop {
-                    let change = tokio::select! {
-                        biased;
-                        _ = stop.changed() => break,
-                        change = changes.next_change() => change,
-                    };
-                    let Ok(change) = change else {
-                        break;
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = stop.changed() => break,
-                        _ = self.reconcile_bindings(change) => (),
-                    }
-                }
-                // A continuity loss never preserves stale hook evidence. Only
-                // the exact still-current witnesses can be invalidated.
-                for binding in self.bindings.active(None) {
-                    binding.revoke();
-                }
-                if let Err(error) = changes.close().await {
-                    tracing::warn!(code = %error.code, "could not close Rex event subscription");
-                }
-            } else {
-                for binding in self.bindings.active(None) {
-                    binding.revoke();
-                }
-            }
-            tokio::select! {
-                biased;
-                _ = stop.changed() => return,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => (),
-            }
-        }
-    }
-
     pub(super) async fn prove(
         &self,
         caller: Snapshot,
@@ -477,18 +256,9 @@ impl<B: Observations> IngressState<B> {
         deadline: Instant,
     ) -> Result<VerifiedSender, SendError> {
         let scope_only = match method {
-            Method::Whoami | Method::Inbox { agent: None, .. } => true,
-            Method::Submit(_) | Method::Reconcile { .. } | Method::CodexSessionStart { .. } => {
-                false
-            }
+            Method::Inbox { agent: None, .. } => true,
+            Method::Submit(_) | Method::Reconcile { .. } | Method::Whoami => false,
             _ => return Err(unverified()),
-        };
-        let hook_session = match method {
-            Method::CodexSessionStart { session_id } if codex::valid_session_id(session_id) => {
-                Some(session_id.as_str())
-            }
-            Method::CodexSessionStart { .. } => return Err(unverified()),
-            _ => None,
         };
         let uid = unsafe { libc::geteuid() };
         let inspect = |pid| self.backend.native(pid);
@@ -514,10 +284,8 @@ impl<B: Observations> IngressState<B> {
         let route = catalog.routes().get(index).ok_or_else(unverified)?;
         let endpoint = endpoint_key(&server.record.epoch, route, root);
         let mut party = endpoint.party(None);
-        party.identity_tier = Some("endpoint_verified".into());
         let mut owner_birth = None;
         let mut pin = None;
-        let mut new_binding = None;
         let mut plain_retirement = None;
         let mut plain_losses = Vec::new();
 
@@ -545,67 +313,16 @@ impl<B: Observations> IngressState<B> {
                     return Err(unverified());
                 }
                 self.pins.retire_losses(losses);
-                // A missing resume record or hook binding must not erase the
-                // negative fact that this owner was already seen as an agent.
+                // Preserve an observed agent owner for the existing plain-pane
+                // refusal checks if status subsequently clears.
                 observed_pin.persist(retired, deadline).await?;
             } else {
                 plain_retirement = self.pins.retirement(&endpoint, deadline).await.ok();
                 plain_losses = losses;
             }
-            let observed = match &class {
-                Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
-                    Some(owner.native)
-                }
-                _ => None,
-            };
-            if class == Classification::Plain {
-                self.bindings.status_cleared(&endpoint)?;
-            } else {
-                self.bindings.observe(&endpoint, observed)?;
-            }
-            let reports = self.backend.resume_records(route, deadline).await?;
-            let mut codex = None;
-            match &class {
-                Classification::Plain => {
-                    // Missing owner metadata cannot downgrade an endpoint that
-                    // still has a backend-reported agent session.
-                    if hook_session.is_some() || has_live_agent_report(&reports)? {
-                        return Err(unverified());
-                    }
-                }
-                Classification::Agent(owner) => {
-                    let seen = reported_session(owner.agent, owner.native.principal.pid, &reports)?;
-                    let (tier, source, kind, value) = if owner.agent == AgentKind::Codex {
-                        let id = if let Some(id) = hook_session {
-                            new_binding = Some((owner.native, id));
-                            id.to_owned()
-                        } else {
-                            let current = self.bindings.lookup(&endpoint, owner.native)?;
-                            let id = current.session.clone();
-                            codex = Some(current);
-                            id
-                        };
-                        ("hook_session_verified", "zynk:codex", "id", id)
-                    } else {
-                        if hook_session.is_some() {
-                            return Err(unverified());
-                        }
-                        let session = seen.ok_or_else(unverified)?;
-                        (
-                            "backend_session_verified",
-                            "rex:program_resume",
-                            session.kind,
-                            session.value,
-                        )
-                    };
-                    let agent = owner.agent.label();
-                    owner_birth = Some(owner.native.principal.start_time);
-                    party.agent = Some(agent.into());
-                    party.identity_tier = Some(tier.into());
-                    party.session_provenance = Some("reported_live".into());
-                    party.agent_session =
-                        Some(json!({"agent":agent,"source":source,"kind":kind,"value":value}));
-                }
+            if let Classification::Agent(owner) = &class {
+                owner_birth = Some(owner.native.principal.start_time);
+                party.agent = Some(owner.agent.label().into());
             }
             let current = self.backend.program_status(route, deadline).await?;
             let (current_class, current_pin) = self
@@ -613,32 +330,7 @@ impl<B: Observations> IngressState<B> {
                 .observe(&endpoint, root, None, &current, inspect)?;
             current_pin.check_capacity()?;
             drop(current_pin);
-            let observed = match &current_class {
-                Classification::Agent(owner) if owner.agent == AgentKind::Codex => {
-                    Some(owner.native)
-                }
-                _ => None,
-            };
-            if current_class == Classification::Plain {
-                self.bindings.status_cleared(&endpoint)?;
-            } else {
-                self.bindings.observe(&endpoint, observed)?;
-            }
             if current_class != class {
-                return Err(unverified());
-            }
-            let current = self.backend.resume_records(route, deadline).await?;
-            if let Classification::Agent(owner) = &class {
-                let still_live =
-                    reported_session(owner.agent, owner.native.principal.pid, &current)?;
-                if owner.agent != AgentKind::Codex
-                    && !still_live.is_some_and(|session| {
-                        same_backend_session(party.agent_session.as_ref(), &session)
-                    })
-                {
-                    return Err(unverified());
-                }
-            } else if has_live_agent_report(&current)? {
                 return Err(unverified());
             }
             pin = Some(RexSenderPin {
@@ -648,7 +340,6 @@ impl<B: Observations> IngressState<B> {
                     owner: class,
                 },
                 caller,
-                codex,
                 refusal_store: self.pins.clone(),
             });
         }
@@ -678,8 +369,8 @@ impl<B: Observations> IngressState<B> {
                 Classification::Agent(_) => {}
             }
         }
-        let identity = json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,
-            "tier":party.identity_tier,"provenance":party.session_provenance,"owner_generation":owner_birth});
+        let identity =
+            json!({"endpoint":endpoint,"agent":party.agent,"owner_generation":owner_birth});
         let sender = VerifiedSender {
             rex: pin,
             endpoint,
@@ -687,31 +378,13 @@ impl<B: Observations> IngressState<B> {
             identity,
         };
         sender.validate_policy()?;
-        if let Some((owner, id)) = new_binding {
-            if inspect(owner.principal.pid) != Some(owner) {
-                return Err(unverified());
-            }
-            self.bindings
-                .record(sender.endpoint(), owner, caller.principal, id)?;
-        }
-        if sender
-            .rex_pin()
-            .and_then(|pin| pin.codex.as_ref())
-            .is_some_and(|codex| !codex.current())
-        {
-            return Err(unverified());
-        }
         Ok(sender)
     }
 }
 
-fn same_backend_session(value: Option<&Value>, session: &super::rex_owner::Session) -> bool {
-    value.is_some_and(|value| value["kind"] == session.kind && value["value"] == session.value)
-}
-
 impl LocalIngress for RexIngress {
     async fn observe_until(&self, stop: watch::Receiver<bool>) {
-        tokio::join!(self.0.watch(stop.clone()), self.0.pins.retry_until(stop));
+        self.0.pins.retry_until(stop).await;
     }
 
     async fn caller(
@@ -727,11 +400,7 @@ impl LocalIngress for RexIngress {
                     .and_then(super::linux::PinnedPeer::current)
             };
             let capture = current().ok_or_else(unverified)?;
-            let deadline = if matches!(method, Method::CodexSessionStart { .. }) {
-                Instant::now() + CODEX_HOOK_LIMIT
-            } else {
-                RexAdapter::deadline()
-            };
+            let deadline = RexAdapter::deadline();
             let sender = self.prove(capture, method, deadline).await?;
             if current() != Some(capture) {
                 return Err(unverified());

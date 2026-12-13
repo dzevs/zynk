@@ -3,8 +3,7 @@ use crate::store::retrieval::{QueryFilters, QueryMode};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: &str = "zynk.message";
-pub const MAJOR: u16 = 4;
-pub(crate) const CODEX_HOOK_LIMIT: std::time::Duration = std::time::Duration::from_millis(750);
+pub const MAJOR: u16 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,8 +51,6 @@ pub struct SubmitParams {
     pub request_id: Option<String>,
     #[serde(default)]
     pub force: bool,
-    #[serde(default)]
-    pub hints: crate::authority::CallerHints,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,8 +81,6 @@ pub enum Method {
     Whoami,
     #[serde(rename = "identity.who")]
     Who,
-    #[serde(rename = "identity.codex_session_start")]
-    CodexSessionStart { session_id: String },
     #[serde(rename = "server.status")]
     Status,
     #[serde(rename = "server.stop")]
@@ -113,7 +108,6 @@ impl Method {
                 | Self::Reconcile { .. }
                 | Self::Whoami
                 | Self::Inbox { agent: None, .. }
-                | Self::CodexSessionStart { .. }
         )
     }
 
@@ -128,7 +122,6 @@ impl Method {
             Self::Trace { .. } => "zynk trace",
             Self::Whoami => "zynk whoami",
             Self::Who => "zynk who",
-            Self::CodexSessionStart { .. } => "zynk __internal codex-session-start",
             Self::Status => "zynk status",
             Self::Stop => "zynk server stop",
             Self::IssueId => "zynk request-id",

@@ -11,7 +11,7 @@ use crate::{
 pub(crate) fn message() -> PeerMessage {
     let mut key = fixture_key("origin-a");
     key.backend_host_id = "origin-host".into();
-    let source = fixture_sender_from_key(key, Some("pi"), Some("origin-session"));
+    let source = fixture_sender_from_key(key, Some("pi"));
     let target = fixture_target("b");
     PeerMessage {
         origin_backend_host_id: "origin-host".into(),
@@ -36,68 +36,42 @@ pub(crate) fn message() -> PeerMessage {
 }
 
 pub(crate) fn m3_identity_profiles() -> Vec<PeerMessage> {
-    let mut copies = Vec::new();
-    for (agent, session) in [
-        (Some("codex"), Some("codex-id")),
-        (Some("claude"), Some("claude-id")),
-        (Some("pi"), Some("pi-id")),
-        (Some("pi"), Some("/owned/pi-session")),
-        (None, None),
-    ] {
-        let mut copy = message();
-        copy.from = fixture_sender_from_key(copy.source.clone(), agent, session)
-            .party()
-            .clone();
-        if session == Some("/owned/pi-session") {
-            copy.from.agent_session.as_mut().unwrap()["kind"] = "path".into();
-        }
-        mirror_source(&mut copy);
-        copies.push(copy);
-    }
-    copies
-}
-
-fn mirror_source(copy: &mut PeerMessage) {
-    copy.source_identity = serde_json::json!({
-        "endpoint":copy.source, "agent":copy.from.agent, "session":copy.from.agent_session,
-        "tier":copy.from.identity_tier, "provenance":copy.from.session_provenance,
-    });
+    [Some("codex"), Some("claude"), Some("pi"), Some("agy"), None]
+        .into_iter()
+        .map(|agent| {
+            let mut copy = message();
+            let source = fixture_sender_from_key(copy.source.clone(), agent);
+            copy.from = source.party().clone();
+            copy.source_identity = source.identity().clone();
+            copy
+        })
+        .collect()
 }
 
 pub(crate) fn m3_conflicting_profiles() -> Vec<(&'static str, PeerMessage)> {
     let mut cases = Vec::new();
-    for (case, index, new_kind, new_source, tier) in [
-        ("Codex kind", 0, Some("path"), None, None),
-        ("Claude kind", 1, Some("path"), None, None),
-        ("Claude source", 1, None, Some("zynk:codex"), None),
-        ("Pi relative path", 2, Some("path"), None, None),
-        ("Pi tier", 2, None, None, Some("hook_session_verified")),
-        ("Pi source", 3, None, Some("operator"), None),
-    ] {
-        let mut copy = m3_identity_profiles().remove(index);
-        let session = copy.from.agent_session.as_mut().unwrap();
-        if let Some(kind) = new_kind {
-            session["kind"] = kind.into();
-        }
-        if let Some(source) = new_source {
-            session["source"] = source.into();
-        }
-        if let Some(tier) = tier {
-            copy.from.identity_tier = Some(tier.into());
-        }
-        mirror_source(&mut copy);
-        cases.push((case, copy));
-    }
     let mut copy = message();
-    copy.to.identity_tier = Some("endpoint_verified".into());
-    cases.push(("destination endpoint with an agent", copy));
+    copy.from.agent = Some("unknown".into());
+    cases.push(("unknown source kind", copy));
     let mut copy = message();
-    copy.to = fixture_sender_from_key(copy.target.clone(), Some("pi"), Some("pi-id"))
-        .party()
-        .clone();
-    copy.to.agent_session.as_mut().unwrap()["source"] = "zynk:codex".into();
-    cases.push(("destination Pi source", copy));
+    copy.to.agent = Some("unknown".into());
+    cases.push(("unknown target kind", copy));
+    let mut copy = message();
+    copy.from.identity_tier = Some("backend_session_verified".into());
+    cases.push(("retired source tier", copy));
+    let mut copy = message();
+    copy.to.agent_session = Some(serde_json::json!({"value":"retired"}));
+    cases.push(("retired target session", copy));
     cases
+}
+
+#[test]
+fn pane_identity_peer_profiles_cover_four_kinds_without_sessions() {
+    for copy in m3_identity_profiles() {
+        assert!(copy.from.agent_session.is_none());
+        assert!(copy.from.identity_tier.is_none());
+        copy.validate_record().unwrap();
+    }
 }
 
 pub(crate) async fn m3_copy_counts(conn: &mut SqliteConnection) -> (i64, i64, i64) {

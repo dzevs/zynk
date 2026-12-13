@@ -6,11 +6,10 @@ use crate::{
     },
 };
 use std::{
-    fs::{self, File, OpenOptions, Permissions},
+    fs::{self, OpenOptions, Permissions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(PartialEq, Eq)]
@@ -406,27 +405,6 @@ pub(super) fn remove_managed_skill_dir(path: &Path) -> Result<(), DbError> {
             format!("skill file removed; empty directory cleanup failed: {error}"),
         )),
     }
-}
-
-pub(super) fn backup(state: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
-    let dir = state.join("integration-backups");
-    with_parents(&dir.join("hooks.json"), || backup_file(&dir, bytes))
-}
-
-fn backup_file(dir: &Path, bytes: &[u8]) -> Result<PathBuf, DbError> {
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut file = tempfile::Builder::new()
-        .prefix(&format!("hooks-before-{time}-"))
-        .tempfile_in(dir)
-        .map_err(|error| io(dir, error))?;
-    file.write_all(bytes)
-        .and_then(|()| File::sync_all(file.as_file()))
-        .map_err(|error| io(dir, error))?;
-    let (_, path) = file.keep().map_err(|error| io(dir, error.error))?;
-    Ok(path)
 }
 
 #[cfg(test)]

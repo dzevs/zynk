@@ -11,14 +11,9 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn reported(session: Option<&str>) -> Self {
+    fn reported() -> Self {
         Self {
-            sources: vec![fixture_owner_observation(
-                fixture_key("a"),
-                "pi",
-                session,
-                "owner-1",
-            )],
+            sources: vec![fixture_owner_observation(fixture_key("a"), "pi", "owner-1")],
             targets: vec![fixture_target("b")],
         }
     }
@@ -59,7 +54,7 @@ impl Snapshot {
 }
 
 #[tokio::test]
-async fn gate3_03_origin_revalidates_source_owner_session_and_root_before_contact() {
+async fn gate3_03_origin_revalidates_source_owner_kind_and_root_before_contact() {
     use std::sync::atomic::Ordering;
     let (_ot, origin, adapter, ow) = fixture().await;
     let (_dt, destination, receiver, dw) = fixture_for("remote-host").await;
@@ -70,21 +65,21 @@ async fn gate3_03_origin_revalidates_source_owner_session_and_root_before_contac
             .unwrap()
             .with_peer(peer.clone()),
     );
-    let before = Snapshot::reported(Some("S"));
+    let before = Snapshot::reported();
     let mut results = Vec::new();
-    for (name, session, owner, generation) in [
-        ("owner", "S", "owner-2", "root-a-birth-1"),
-        ("session", "changed", "owner-1", "root-a-birth-1"),
-        ("root", "S", "owner-1", "root-a-birth-2"),
-        ("missing", "S", "owner-1", "root-a-birth-1"),
-        ("duplicate", "S", "owner-1", "root-a-birth-1"),
-        ("unchanged", "S", "owner-1", "root-a-birth-1"),
+    for (name, agent, owner, generation) in [
+        ("owner", "pi", "owner-2", "root-a-birth-1"),
+        ("kind", "codex", "owner-1", "root-a-birth-1"),
+        ("root", "pi", "owner-1", "root-a-birth-2"),
+        ("missing", "pi", "owner-1", "root-a-birth-1"),
+        ("duplicate", "pi", "owner-1", "root-a-birth-1"),
+        ("unchanged", "pi", "owner-1", "root-a-birth-1"),
     ] {
         let expected_contacts = if name == "unchanged" { 1 } else { 0 };
         let mut current = before.clone();
         let mut key = fixture_key("a");
         key.generation = generation.into();
-        current.sources[0] = fixture_owner_observation(key, "pi", Some(session), owner);
+        current.sources[0] = fixture_owner_observation(key, agent, owner);
         if name == "missing" {
             current.sources.clear();
         }
@@ -128,7 +123,7 @@ async fn gate3_03_origin_revalidates_source_owner_session_and_root_before_contac
 #[tokio::test]
 async fn gate3_03_destination_revalidates_generation_after_status_even_with_force() {
     let (_temp, engine, adapter, task) = fixture().await;
-    let before = Snapshot::reported(Some("S"));
+    let before = Snapshot::reported();
     let mut changed = before.clone();
     let mut key = fixture_key("b");
     key.generation = "new-generation".into();
@@ -174,13 +169,12 @@ async fn fake_observation_partial_ambiguous_rotated_and_changed_proofs_never_rea
         "root-reused",
         "backend-instance",
         "owner-change",
-        "session-change",
-        "restored-intent",
+        "kind-change",
         "missing-target",
         "target-reused",
     ] {
         let (_temp, engine, adapter, task) = fixture().await;
-        let before = Snapshot::reported(Some("S"));
+        let before = Snapshot::reported();
         let captured = before.bind(&engine);
         let mut current = before.clone();
         match change {
@@ -193,17 +187,14 @@ async fn fake_observation_partial_ambiguous_rotated_and_changed_proofs_never_rea
                 } else {
                     key.backend_instance_id = "restarted-backend".into();
                 }
-                current.sources[0] = fixture_owner_observation(key, "pi", Some("S"), "owner-1");
+                current.sources[0] = fixture_owner_observation(key, "pi", "owner-1");
             }
             "owner-change" => {
-                current.sources[0] =
-                    fixture_owner_observation(fixture_key("a"), "pi", Some("S"), "owner-2")
+                current.sources[0] = fixture_owner_observation(fixture_key("a"), "pi", "owner-2")
             }
-            "session-change" => {
-                current.sources[0] =
-                    fixture_owner_observation(fixture_key("a"), "pi", Some("new-S"), "owner-1")
+            "kind-change" => {
+                current.sources[0] = fixture_owner_observation(fixture_key("a"), "codex", "owner-1")
             }
-            "restored-intent" => current.sources[0] = crate::authority::fixture_intent_sender("a"),
             "missing-target" => current.targets.clear(),
             "target-reused" => {
                 let mut key = current.targets[0].key().clone();
@@ -227,12 +218,11 @@ async fn fake_observation_partial_ambiguous_rotated_and_changed_proofs_never_rea
 #[tokio::test]
 async fn fake_observation_reordered_partial_inventory_keeps_only_its_proven_endpoint() {
     let (_temp, engine, adapter, task) = fixture().await;
-    let before = Snapshot::reported(Some("S"));
+    let before = Snapshot::reported();
     let mut partial = before.clone();
     partial.sources.push(fixture_owner_observation(
         fixture_key("foreign"),
         "pi",
-        Some("other"),
         "other-owner",
     ));
     partial.targets.push(fixture_target("unrelated"));
@@ -251,8 +241,7 @@ async fn fake_observation_reordered_partial_inventory_keeps_only_its_proven_endp
     // A delayed old observation cannot authorize the captured identity after
     // a replacement. The real adapter's event subscription remains M2.
     let mut replacement = before.clone();
-    replacement.sources[0] =
-        fixture_owner_observation(fixture_key("a"), "pi", Some("S"), "new-owner");
+    replacement.sources[0] = fixture_owner_observation(fixture_key("a"), "pi", "new-owner");
     *adapter.observations.lock().unwrap() = Some(replacement.clone());
     let old = engine.submit(before.bind(&engine)).await.unwrap();
     assert_eq!(old["result"], "failed");
@@ -269,10 +258,9 @@ async fn fake_observation_reordered_partial_inventory_keeps_only_its_proven_endp
 #[tokio::test]
 async fn fake_observation_owner_change_during_status_cannot_borrow_a_blocker_or_force_past_proof() {
     let (_temp, engine, adapter, task) = fixture().await;
-    let before = Snapshot::reported(Some("S"));
+    let before = Snapshot::reported();
     let mut replacement = before.clone();
-    replacement.sources[0] =
-        fixture_owner_observation(fixture_key("a"), "pi", Some("S"), "new-owner");
+    replacement.sources[0] = fixture_owner_observation(fixture_key("a"), "pi", "new-owner");
     *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
         state: "blocked".into(),
         kind: Some("question".into()),
@@ -292,40 +280,23 @@ async fn fake_observation_owner_change_during_status_cannot_borrow_a_blocker_or_
 }
 
 #[tokio::test]
-async fn fake_observation_pi_waits_for_the_first_reported_resume_record() {
+async fn pane_identity_observation_pi_before_first_prompt_can_send() {
     let (_temp, engine, adapter, task) = fixture().await;
-    let early = Snapshot::reported(None);
+    let early = Snapshot::reported();
     *adapter.observations.lock().unwrap() = Some(early.clone());
-    assert_eq!(
-        early.sources[0].party().identity_tier.as_deref(),
-        Some("backend_owner_verified_only")
-    );
-    assert!(early.sources[0].party().agent_session.is_none());
-    for state in ["idle", "working", "blocked", "done", "error"] {
+    assert!(early.sources[0].party().identity_tier.is_none());
+    for state in ["idle", "working", "done"] {
         *adapter.state.lock().unwrap() = Ok(Some(ProgramStatus {
             state: state.into(),
             kind: None,
             msg: None,
         }));
-        let mut input = early.bind(&engine);
-        input.input.force = true;
-        assert_eq!(
-            engine.submit(input).await.unwrap_err().code,
-            "sender_identity_unverified"
-        );
+        let result = engine.submit(early.bind(&engine)).await.unwrap();
+        assert_eq!(result["delivery_status"], "submitted");
+        assert_eq!(result["from"]["agent"], "pi");
+        assert!(result["from"].get("agent_session").is_none());
     }
-    assert!(adapter.writes.lock().unwrap().is_empty());
-    // M0: program_resume_changed follows the first prompt; a notification
-    // alone is never a session. The next request obtains the current record.
-    let reported = Snapshot::reported(Some("reported-after-first-prompt"));
-    *adapter.observations.lock().unwrap() = Some(reported.clone());
-    let result = engine.submit(reported.bind(&engine)).await.unwrap();
-    assert_eq!(result["delivery_status"], "submitted");
-    assert_eq!(
-        result["from"]["agent_session"]["value"],
-        "reported-after-first-prompt"
-    );
-    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    assert_eq!(adapter.writes.lock().unwrap().len(), 3);
     drop(engine);
     task.join().await.unwrap();
 }
@@ -333,12 +304,12 @@ async fn fake_observation_pi_waits_for_the_first_reported_resume_record() {
 #[tokio::test]
 async fn fake_observation_restart_leaves_an_orphaned_tunnel_until_provided_takeover_is_live() {
     let (_temp, engine, adapter, task) = fixture().await;
-    let before = Snapshot::reported(Some("S"));
+    let before = Snapshot::reported();
     let mut current = before.clone();
     let mut source = fixture_key("a");
     source.backend_instance_id = "new-backend-instance".into();
     source.generation = "fresh-root-a".into();
-    current.sources[0] = fixture_owner_observation(source, "pi", Some("new-S"), "fresh-owner");
+    current.sources[0] = fixture_owner_observation(source, "pi", "fresh-owner");
     let mut target = fixture_key("b");
     target.backend_instance_id = "new-backend-instance".into();
     target.generation = "fresh-root-b".into();

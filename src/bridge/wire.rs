@@ -11,7 +11,7 @@ use crate::core::{
 
 pub const APP: &str = "zynk.v4";
 pub const PROTOCOL: &str = "zynk.v4.peer";
-pub const REVISION: u32 = 1;
+pub const REVISION: u32 = 2;
 const FRAME_HEADER_BYTES: usize = 8;
 pub const REQUEST_LIMIT: usize = MAX_REQUEST_BYTES - FRAME_HEADER_BYTES;
 pub const REPLY_LIMIT: usize = MAX_REPLY_BYTES - FRAME_HEADER_BYTES;

@@ -119,7 +119,13 @@ fn daemon_process_kill_reopen_keeps_unknown_requests_without_retyping() {
         let sending = tokio::task::spawn_blocking(move || run_with(
             &["send".into(), "host/rex/b".into(), "--request-id".into(), sent_id, "--".into(), "committed body".into()], &client_locations));
         let deadline = Clock::now() + TARGET_SLOT_LIMIT;
-        while !effects.exists() {
+        loop {
+            match std::fs::read(&effects) {
+                Ok(bytes) if bytes == b"effect\n" => break,
+                Ok(bytes) => assert!(b"effect\n".starts_with(&bytes), "unexpected effect bytes: {bytes:?}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => panic!("read fake input effect: {error}"),
+            }
             assert!(Clock::now() < deadline, "fake input did not reach its committed effect");
             thread::sleep(Duration::from_millis(10));
         }

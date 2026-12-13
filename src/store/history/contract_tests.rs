@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    authority::{fixture_sender, CallerHints},
+    authority::fixture_sender,
     core::{
         endpoint::{fixture_target, ResolvedTarget},
         message::{SendCommand, TraceSpec},
@@ -36,7 +36,7 @@ async fn fixture() -> (TestTempDir, Writer, WriterTask, SqliteConnection) {
 async fn seed(writer: &Writer, target: ResolvedTarget, body: &str) -> String {
     let Admission::New(record) = writer
         .fixture_admit(Arc::new(BoundSend {
-            source: fixture_sender("a", Some("pi"), Some("S")),
+            source: fixture_sender("a", Some("pi")),
             target,
             input: Submission {
                 command: SendCommand::ZynkSend,
@@ -46,7 +46,6 @@ async fn seed(writer: &Writer, target: ResolvedTarget, body: &str) -> String {
                 trace: Some(TraceSpec::Explicit("trace-H".into())),
                 force: false,
                 retry_only: false,
-                hints: CallerHints::default(),
             },
         }))
         .await
@@ -64,6 +63,27 @@ fn ids(response: &InboxResponse) -> Vec<&str> {
         .iter()
         .map(|m| m.message_id.as_str())
         .collect()
+}
+
+#[tokio::test]
+async fn pane_identity_null_participants_and_legacy_history_stay_readable() {
+    let (_temp, writer, task, mut reader) = fixture().await;
+    let id = seed(&writer, fixture_target("b"), "preserved body").await;
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(agent_session_source) + count(agent_session_kind) + count(agent_session_value) FROM conversation_participants"
+    ).fetch_one(&mut reader).await.unwrap();
+    assert_eq!(counts, (2, 0));
+    writer.fixture_sql("UPDATE conversation_participants SET agent_session_source='rex:program_resume', agent_session_kind='id', agent_session_value='historical'").await.unwrap();
+    let history = thread(&mut reader, "ns", &id).await.unwrap();
+    let row = &history.messages.as_ref().unwrap()[0];
+    assert_eq!(row.message_id, id);
+    assert_eq!(row.body, "preserved body");
+    let legacy = serde_json::json!({"agent":"pi", "agent_session":{"agent":"pi","source":"rex:program_resume","kind":"id","value":"historical"}, "identity_tier":"backend_session_verified", "session_provenance":"reported_live"});
+    let party: crate::core::message::Party = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(party).unwrap(), legacy);
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
 }
 
 #[tokio::test]
@@ -139,10 +159,7 @@ async fn history_default_inbox_is_endpoint_only_and_explicit_agent_is_visibly_wi
         .fetch_one(&mut reader)
         .await
         .unwrap();
-    for caller in [
-        fixture_sender("b", Some("pi"), Some("new-session")),
-        fixture_sender("b", None, None),
-    ] {
+    for caller in [fixture_sender("b", Some("pi")), fixture_sender("b", None)] {
         let response = inbox(&mut reader, "ns", None, Some(&caller), 50)
             .await
             .unwrap();
@@ -179,7 +196,7 @@ async fn history_default_inbox_is_endpoint_only_and_explicit_agent_is_visibly_wi
         } else {
             key.backend_instance_id = "new-backend-instance".into();
         }
-        let new_root = crate::authority::fixture_sender_from_key(key, Some("pi"), Some("S"));
+        let new_root = crate::authority::fixture_sender_from_key(key, Some("pi"));
         assert_eq!(new_root.endpoint().address(), "host/rex/b");
         let response = inbox(&mut reader, "ns", None, Some(&new_root), 50)
             .await

@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    authority::{
-        codex::fixture_control_binding, fixture_control_sender, rex_owner::AgentKind,
-        rex_owner::Owner, RexSenderPin,
-    },
+    authority::{fixture_control_sender, rex_owner::AgentKind, rex_owner::Owner, RexSenderPin},
     bridge::{
         AdmittedPeer, PeerClient, PeerDestination, PeerFailure, PeerFuture, PeerMessage,
         PeerReconciliation,
@@ -28,9 +25,6 @@ use std::{
     },
 };
 
-const SESSION: &str = "ae89dd4d-bc0a-47dd-8e31-5b1cff8f9401";
-const CHANGED: &str = "524a2799-7664-4930-8045-23c958cf199c";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     SourceCurrent,
@@ -38,6 +32,7 @@ enum Scenario {
     SourceRevoked,
     DestinationCurrent,
     DestinationStale,
+    DestinationAgyBackground,
     DestinationBlocked,
     DestinationForceChangedKind,
     DestinationRevoked,
@@ -53,10 +48,10 @@ impl Scenario {
     }
 
     fn agent(self) -> AgentKind {
-        if self == Self::SourceRevoked {
-            AgentKind::Codex
-        } else {
-            AgentKind::Pi
+        match self {
+            Self::SourceRevoked => AgentKind::Codex,
+            Self::DestinationAgyBackground => AgentKind::Agy,
+            _ => AgentKind::Pi,
         }
     }
 }
@@ -89,6 +84,18 @@ async fn fixture(
         .spawn()
         .unwrap();
     let root = native::snapshot(child.id().unwrap()).unwrap();
+    // The fake Rex server is the ancestor of the agy root and cannot prove
+    // agy's foreground job, even though it has the same uid.
+    let foreground = if scenario == Scenario::DestinationAgyBackground {
+        server
+    } else {
+        root
+    };
+    let app = if scenario.agent() == AgentKind::Agy {
+        "antigravity"
+    } else {
+        scenario.agent().label()
+    };
     let epoch = wire::Epoch {
         host_id: "host".into(),
         instance_id: "rex-instance".into(),
@@ -173,10 +180,11 @@ esac
                     reads.push(method.to_owned());
                     match method {
                         "process" => json!({"child":{"pid":root.principal.pid,"user_id":root.uid},
-                            "foreground":{"pid":root.principal.pid,"user_id":root.uid},
+                            "foreground":{"pid":foreground.principal.pid,"user_id":foreground.uid},
                             "last_exit": if scenario == Scenario::DestinationStale { json!({"code":0}) } else { Value::Null }}),
                         "program_status" => {
-                            if scenario == Scenario::DestinationRevoked && modes_read
+                            if scenario == Scenario::SourceRevoked
+                                || scenario == Scenario::DestinationRevoked && modes_read
                                 || scenario == Scenario::DestinationAfterAckRevoked
                                     && events.len() == 3
                             {
@@ -192,13 +200,10 @@ esac
                                     Scenario::DestinationForceChangedKind => Some("permission"),
                                     _ => None,
                                 };
-                                json!({"records":[{"app":scenario.agent().label(),"owner":{"pid":root.principal.pid},
+                                json!({"records":[{"app":if scenario == Scenario::SourceStale {"claude"} else {app},"owner":{"pid":root.principal.pid},
                                     "state":if kind.is_some() {"blocked"} else {"working"},"kind":kind}]})
                             }
                         }
-                        "program_resume_records" => json!({"records":[{"program":"pi",
-                            "owner":{"pid":root.principal.pid},
-                            "command":["pi","--session",if scenario == Scenario::SourceStale {CHANGED} else {SESSION}]}]}),
                         "modes" => {
                             modes_read = true;
                             json!({"modes":[{"name":"bracketed_paste","number":2004,"set":true}]})
@@ -275,20 +280,12 @@ async fn source_case(scenario: Scenario, code: &str, dispatches: usize) {
     let temp = TestTempDir::new();
     let (adapter, writer, task, facts, mut child, native) = fixture(&temp, scenario).await;
     let key = endpoint_key(&facts.live.record.epoch, &facts.route, facts.root);
-    let codex = if scenario == Scenario::SourceRevoked {
-        let (witness, revoke) = fixture_control_binding(&key, facts.root, SESSION);
-        revoke(false);
-        Some(witness)
-    } else {
-        None
-    };
     let sender = fixture_control_sender(
         key,
-        Some((scenario.agent().label(), SESSION)),
+        Some(scenario.agent().label()),
         RexSenderPin {
             terminal: terminal(&facts, scenario),
             caller: facts.root,
-            codex,
             refusal_store: adapter.pins.clone(),
         },
     );
@@ -311,7 +308,6 @@ async fn source_case(scenario: Scenario, code: &str, dispatches: usize) {
                 trace: None,
                 force: false,
                 retry_only: false,
-                hints: Default::default(),
             },
         })
         .await
@@ -327,7 +323,7 @@ async fn source_case(scenario: Scenario, code: &str, dispatches: usize) {
         .await
         .unwrap()
         .unwrap();
-    assert!(reads
+    assert!(!reads
         .iter()
         .any(|method| method == "program_resume_records"));
     assert!(events.is_empty());
@@ -384,7 +380,11 @@ async fn destination_case(scenario: Scenario, code: Option<&str>, effects: &[&st
             pins.contains(&OwnerPin::from_native(facts.root).unwrap()),
             "native target owner was not pinned"
         );
-        assert!(reads.iter().any(|method| method == "modes"));
+        assert_eq!(
+            reads.iter().any(|method| method == "modes"),
+            scenario != Scenario::DestinationAgyBackground,
+            "foreground refusal must precede mode reads"
+        );
     }
     if scenario == Scenario::DestinationForceChangedKind {
         assert_eq!(value["status_override"]["kind"], "permission");
@@ -400,12 +400,12 @@ async fn destination_case(scenario: Scenario, code: Option<&str>, effects: &[&st
 }
 
 #[tokio::test]
-async fn m3_smoke_s1_changed_source_session_has_zero_submit() {
+async fn m3_smoke_s1_changed_source_kind_has_zero_submit() {
     source_case(Scenario::SourceStale, "sender_identity_unverified", 0).await;
 }
 
 #[tokio::test]
-async fn m3_smoke_s1_revoked_codex_binding_has_zero_submit() {
+async fn m3_smoke_s1_cleared_codex_status_has_zero_submit() {
     source_case(Scenario::SourceRevoked, "sender_identity_unverified", 0).await;
 }
 
@@ -417,6 +417,16 @@ async fn m3_smoke_s1_current_source_reaches_submit() {
 #[tokio::test]
 async fn m3_smoke_s2_stale_target_has_zero_input() {
     destination_case(Scenario::DestinationStale, Some("target_not_found"), &[]).await;
+}
+
+#[tokio::test]
+async fn agy_backend_destination_without_foreground_has_zero_input() {
+    destination_case(
+        Scenario::DestinationAgyBackground,
+        Some("target_not_foreground"),
+        &[],
+    )
+    .await;
 }
 
 #[tokio::test]

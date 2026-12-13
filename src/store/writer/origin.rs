@@ -290,15 +290,11 @@ pub(super) async fn recorded(
 pub(super) async fn reserve(
     conn: &mut SqliteConnection,
     context: &WriterContext,
-    mut draft: OriginDraft,
+    draft: OriginDraft,
     slots: mpsc::Sender<Completion>,
     cancelled: impl Fn() -> bool,
 ) -> Result<OriginAdmission, DbError> {
     draft.validate(&context.identity)?;
-    draft.source = draft
-        .source
-        .constrain_hints(&draft.input.hints)
-        .map_err(|e| DbError::new("caller_identity_conflict", e.message))?;
     let digest = draft.fingerprint()?;
     let request = &draft.input.request_id;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;

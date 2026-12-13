@@ -484,7 +484,7 @@ async fn peer_engine_lost_reply_is_unknown_and_explicit_reconciliation_only_quer
     assert_eq!(
         origin
             .reconcile(
-                fixture_sender("other", Some("pi"), Some("other-S")),
+                fixture_sender("other", Some("pi")),
                 input.input.request_id.clone()
             )
             .await
@@ -694,8 +694,7 @@ async fn peer_engine_fresh_destination_accepts_the_next_send_with_an_external_pa
     let mut earlier = crate::store::writer::peer::tests::message();
     let mut remote = crate::core::endpoint::fixture_key("b");
     remote.backend_host_id = "remote-host".into();
-    let sender =
-        crate::authority::fixture_sender_from_key(remote.clone(), Some("pi"), Some("remote-S"));
+    let sender = crate::authority::fixture_sender_from_key(remote.clone(), Some("pi"));
     earlier.source = remote.clone();
     earlier.from = sender.party().clone();
     earlier.source_identity = sender.identity().clone();

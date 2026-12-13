@@ -49,14 +49,31 @@ fn query_command() -> Command {
     cmd
 }
 
+#[derive(Clone)]
+struct AgentParser;
+impl clap::builder::TypedValueParser for AgentParser {
+    type Value = integrations::Agent;
+    fn parse_ref(
+        &self,
+        command: &Command,
+        arg: Option<&Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        // Preserve the existing parser and error text; expose only metadata.
+        let parser: fn(&str) -> Result<integrations::Agent, String> = integrations::Agent::parse;
+        parser.parse_ref(command, arg, value)
+    }
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(integrations::Agent::ALL.into_iter().map(
+            |agent| clap::builder::PossibleValue::new(agent.name()),
+        )))
+    }
+}
+
 fn managed_command(name: &'static str) -> Command {
-    let edit = |verb| {
-        command(verb).arg(
-            Arg::new("agent")
-                .value_parser(integrations::Agent::parse)
-                .required(true),
-        )
-    };
+    let edit = |verb| command(verb).arg(Arg::new("agent").value_parser(AgentParser).required(true));
     let mut cmd = command(name)
         .subcommand_required(true)
         .subcommand(read("status"))
@@ -430,7 +447,6 @@ fn parse_send(args: &[String]) -> Result<Action, UsageError> {
             trace,
             request_id,
             force,
-            hints: Default::default(),
         }),
         json: true,
     })
@@ -452,4 +468,32 @@ fn looks_like_since(s: &str) -> bool {
     let month = (b[5] - b'0') * 10 + (b[6] - b'0');
     let day = (b[8] - b'0') * 10 + (b[9] - b'0');
     (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+#[cfg(test)]
+mod agy_backend_tests {
+    use super::*;
+
+    #[test]
+    fn agy_backend_completion_metadata_has_all_four_managed_agents() {
+        let surface = surface();
+        for group in ["skill", "integration"] {
+            let install = surface
+                .find_subcommand(group)
+                .unwrap()
+                .find_subcommand("install")
+                .unwrap();
+            let argument = install
+                .get_arguments()
+                .find(|argument| argument.get_id() == "agent")
+                .unwrap();
+            let values: Vec<_> = argument
+                .get_value_parser()
+                .possible_values()
+                .unwrap()
+                .map(|value| value.get_name().to_owned())
+                .collect();
+            assert_eq!(values, ["claude", "codex", "pi", "agy"]);
+        }
+    }
 }

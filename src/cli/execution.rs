@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{io::Read, path::PathBuf};
 
-pub const HELP: &str = "Zynk message service\n\nUsage: zynk <command> [options]\n\n  send TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  reply TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  send|reply --retry-request ID\n  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact] [filters] [--json]\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--json]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status|backup|adopt|import [--json]\n  db backfill-embeddings [--json]\n  skill install AGENT\n  skill status [--json]\n  integration install|uninstall AGENT\n  integration status [--json]\n  completion SHELL\n  --skill, --default-config, --version, --help\n\nUse the backend CLI for terminals and sessions. V3 and v4 do not route to each other.\n";
+pub const HELP: &str = "Zynk message service\n\nUsage: zynk <command> [options]\n\n  send TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  reply TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] -- TEXT\n  send|reply --retry-request ID\n  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact] [filters] [--json]\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--json]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status|backup|adopt|import [--json]\n  db backfill-embeddings [--json]\n  skill install AGENT\n  skill status [--json]\n  integration install|uninstall AGENT\n  integration status [--json]\n    AGENT: claude, codex, pi, agy\n  completion SHELL\n  --skill, --default-config, --version, --help\n\nUse the backend CLI for terminals and sessions. V3 and v4 do not route to each other.\n";
 
 #[derive(Clone, Debug)]
 pub struct Locations {
@@ -119,11 +119,6 @@ pub(super) fn load_config(locations: &Locations) -> Result<Config, DbError> {
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| DbError::new("config_invalid", "config is not UTF-8"))?;
     Config::parse(text).map_err(|e| DbError::new(e.code, e.message))
-}
-
-/// Called only by the short-lived, fail-open SessionStart process.
-pub fn codex_session_start(socket: &std::path::Path, instance: &str) {
-    super::client::codex_session_start(socket, instance);
 }
 
 pub fn run_with(args: &[String], locations: &Locations) -> Output {

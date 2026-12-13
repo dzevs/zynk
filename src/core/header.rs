@@ -436,7 +436,7 @@ pub fn prepend_header(header: &str, body: &str) -> String {
 /// decision; the proof invariant is unchanged). Uniform across claude/codex/pi: any
 /// agent target gets the header, never an allowlist.
 pub fn is_agent_target(to: &Party) -> bool {
-    to.agent_session.is_some() || to.agent.is_some()
+    to.agent.is_some()
 }
 
 impl Field {
@@ -579,15 +579,6 @@ mod tests {
         HeaderOptions {
             verbose: true,
             max_width: 100,
-        }
-    }
-
-    fn party_with_session(agent: &str) -> Party {
-        Party {
-            agent_session: Some(
-                serde_json::json!({"source":"hook","agent":agent,"kind":"id","value":"v"}),
-            ),
-            ..Party::default()
         }
     }
 
@@ -852,7 +843,10 @@ mod tests {
     fn render_header_renders_dash_for_missing_fields_no_panic() {
         // A sparse `from` (no agent/pane/cwd) must render "-" for each, never panic.
         let from = Party::default();
-        let to = party_with_session("pi");
+        let to = Party {
+            agent: Some("pi".into()),
+            ..Party::default()
+        };
         let h = render_header(&from, &to, &rec(), None, opts(), None);
         assert!(
             h.contains("│ from: - -  cwd: -"),
@@ -1009,15 +1003,18 @@ mod tests {
     }
 
     #[test]
-    fn is_agent_target_true_for_session_or_label() {
-        // An IPC-sourced agent_session is an agent target.
-        assert!(is_agent_target(&party_with_session("pi")));
-        // A detected agent label alone is also an agent target (awareness, not control).
-        let detection_only = Party {
-            agent: Some("codex".into()),
+    fn is_agent_target_uses_only_the_live_kind() {
+        for agent in ["claude", "codex", "pi", "agy"] {
+            assert!(is_agent_target(&Party {
+                agent: Some(agent.into()),
+                ..Party::default()
+            }));
+        }
+        let historical = Party {
+            agent_session: Some(serde_json::json!({"value":"old"})),
             ..Party::default()
         };
-        assert!(is_agent_target(&detection_only));
+        assert!(!is_agent_target(&historical));
     }
 
     #[test]

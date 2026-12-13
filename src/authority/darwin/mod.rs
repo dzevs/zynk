@@ -7,11 +7,7 @@ pub use registrar::run_registrar;
 pub(crate) use registrar::{Client, Registration};
 
 use super::{placement::unverified, RexIngress, VerifiedSender};
-use crate::core::{
-    message::SendError,
-    protocol::{Method, CODEX_HOOK_LIMIT},
-    MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
-};
+use crate::core::{message::SendError, protocol::Method, MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
 pub(crate) use mach::LookupDenied;
 use mach::Port;
 use proof::AuthorityProof;
@@ -84,10 +80,7 @@ impl MachCall {
         method: &Method,
     ) -> Result<VerifiedSender, SendError> {
         let captured = self.proof.validate().ok_or_else(unverified)?;
-        let mut deadline = tokio::time::Instant::from_std(self.proof.deadline);
-        if matches!(method, Method::CodexSessionStart { .. }) {
-            deadline = deadline.min(tokio::time::Instant::now() + CODEX_HOOK_LIMIT);
-        }
+        let deadline = tokio::time::Instant::from_std(self.proof.deadline);
         let sender = ingress.prove(captured, method, deadline).await?;
         if self.proof.validate() != Some(captured) {
             return Err(unverified());

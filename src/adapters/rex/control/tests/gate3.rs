@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     adapters::{DeliveryBackend, InputPolicy},
     authority::{
-        codex::fixture_control_binding,
         fixture_control_sender, fixture_prove_cleared_owner,
         rex_owner::{AgentKind, Owner},
         PinStorage, RexSenderPin,
@@ -24,9 +23,6 @@ use std::sync::{
     Arc,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
-
-const SESSION: &str = "ae89dd4d-bc0a-47dd-8e31-5b1cff8f9401";
-const CHANGED: &str = "524a2799-7664-4930-8045-23c958cf199c";
 
 struct Scripted(LiveServer, Option<Writer>);
 
@@ -235,10 +231,9 @@ async fn scripted_check(case: Scenario) {
         });
     let mut before_switch = replacement.and(after_clear.clone());
     let key = endpoint_key(&live.record.epoch, &source_route, source_fact);
-    let (witness, alter) = fixture_control_binding(&key, original.owner, SESSION);
     let source = fixture_control_sender(
         key,
-        (!plain).then_some((agent.label(), SESSION)),
+        (!plain).then_some(agent.label()),
         RexSenderPin {
             terminal: PinnedTerminal {
                 route: source_route,
@@ -253,7 +248,6 @@ async fn scripted_check(case: Scenario) {
                 },
             },
             caller: original.caller,
-            codex: (!plain && agent == AgentKind::Codex).then_some(witness),
             refusal_store,
         },
     );
@@ -304,6 +298,20 @@ async fn scripted_check(case: Scenario) {
                     "process" => {
                         json!({"child":{"pid":fact.principal.pid,"user_id":fact.uid},"foreground":{"pid":fact.principal.pid,"user_id":fact.uid},"last_exit":null})
                     }
+                    "program_status"
+                        if source
+                            && case.fault == Some("source-transport")
+                            && moved.load(Ordering::Acquire) =>
+                    {
+                        break
+                    }
+                    "program_status"
+                        if source
+                            && case.fault == Some("suspended")
+                            && moved.load(Ordering::Acquire) =>
+                    {
+                        json!({"records":[]})
+                    }
                     "program_status" if source && plain => json!({"records":[]}),
                     "program_status" if !source && churn.is_some() => {
                         let (at, writer, storage, other) = churn.as_ref().unwrap();
@@ -343,7 +351,7 @@ async fn scripted_check(case: Scenario) {
                         } else {
                             fact
                         };
-                        let mut status = json!({"app":if source {agent.label()}else{"pi"},"owner":{"pid":owner.principal.pid},"state":"working"});
+                        let mut status = json!({"app":if source && moved.load(Ordering::Acquire) && matches!(case.fault, Some("session" | "revoked")) {"claude"} else if source {agent.label()}else{"pi"},"owner":{"pid":owner.principal.pid},"state":"working"});
                         if !source {
                             let kind = if reads == 0 { case.before } else { case.after };
                             reads += 1;
@@ -354,17 +362,6 @@ async fn scripted_check(case: Scenario) {
                         }
                         json!({"records":[status]})
                     }
-                    "program_resume_records" if source && agent == AgentKind::Pi => {
-                        json!({"records":[{"program":"pi","owner":{"pid":original.owner.principal.pid},"command":["pi","--session",if moved.load(Ordering::Acquire){CHANGED}else{SESSION}]}]})
-                    }
-                    "program_resume_records"
-                        if source
-                            && case.fault == Some("source-transport")
-                            && moved.load(Ordering::Acquire) =>
-                    {
-                        break
-                    }
-                    "program_resume_records" => json!({"records":[]}),
                     "modes" => {
                         json!({"modes":[{"name":"bracketed_paste","number":2004,"set":true}]})
                     }
@@ -423,7 +420,6 @@ async fn scripted_check(case: Scenario) {
                         trace: None,
                         force: case.force,
                         retry_only: false,
-                        hints: Default::default(),
                     },
                 })
                 .await
@@ -436,9 +432,7 @@ async fn scripted_check(case: Scenario) {
             .unwrap()
             .unwrap();
         match case.fault {
-            Some("revoked") => alter(false),
-            Some("suspended") => alter(true),
-            Some("session" | "source-transport" | "new-source-owner") => {
+            Some("revoked" | "suspended" | "session" | "source-transport" | "new-source-owner") => {
                 moved_session.store(true, Ordering::Release)
             }
             _ => unreachable!(),
@@ -626,7 +620,7 @@ async fn g3_r1_unchanged_kind_or_cleared_block_can_submit() {
     }
 }
 #[tokio::test]
-async fn g3_r2_revoked_source_during_force_audit_refuses() {
+async fn g3_r2_source_kind_change_during_force_audit_refuses() {
     scripted_check(Scenario {
         before: Some("question"),
         after: Some("question"),
@@ -637,7 +631,7 @@ async fn g3_r2_revoked_source_during_force_audit_refuses() {
     .await;
 }
 #[tokio::test]
-async fn g3_r2_suspended_source_during_force_audit_refuses() {
+async fn g3_r2_cleared_source_status_during_force_audit_refuses() {
     scripted_check(Scenario {
         before: Some("question"),
         after: Some("question"),
@@ -648,7 +642,7 @@ async fn g3_r2_suspended_source_during_force_audit_refuses() {
     .await;
 }
 #[tokio::test]
-async fn g3_r2_session_changes_during_force_audit_refuse() {
+async fn g3_r2_pi_kind_change_during_force_audit_refuses() {
     scripted_check(Scenario {
         before: Some("question"),
         after: Some("question"),

@@ -25,7 +25,7 @@ fn scope(host: &str) -> StoreIdentity {
 
 fn draft(writer: &Writer) -> OriginDraft {
     OriginDraft {
-        source: fixture_sender("a", None, None),
+        source: fixture_sender("a", None),
         selector: "peer::pi".into(),
         input: Submission {
             command: SendCommand::ZynkSend,
@@ -35,7 +35,6 @@ fn draft(writer: &Writer) -> OriginDraft {
             trace: Some(TraceSpec::Explicit("m3-two-ledgers".into())),
             force: false,
             retry_only: false,
-            hints: Default::default(),
         },
     }
 }

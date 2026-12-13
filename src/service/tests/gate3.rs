@@ -48,7 +48,7 @@ async fn assert_no_party_or_inbox(path: &std::path::Path) {
     .unwrap();
     assert_eq!(count, 0, "contradictory party must not reach the ledger");
     for id in ["b", "c"] {
-        let caller = fixture_sender(id, Some("pi"), Some("S"));
+        let caller = fixture_sender(id, Some("pi"));
         let result = crate::store::history::inbox(&mut read, "ns", None, Some(&caller), 20)
             .await
             .unwrap();
@@ -62,7 +62,7 @@ async fn gate3_10_shell_target_receives_body_only_local_and_fake_peer() {
     let (_temp, engine, adapter, task) = fixture().await;
     let key = crate::core::endpoint::fixture_key("shell");
     let mut send = send(&engine);
-    send.source = fixture_sender("other-shell", None, None);
+    send.source = fixture_sender("other-shell", None);
     send.target = ResolvedTarget::from_backend(key.clone(), key.party(None)).unwrap();
     let local_text = send.input.body.clone();
     assert_eq!(
@@ -87,12 +87,12 @@ async fn gate3_10_shell_target_receives_body_only_local_and_fake_peer() {
 async fn gate3_10_agent_headers_keep_mandatory_identity_on_local_and_fake_peer_paths() {
     let (_temp, engine, adapter, task) = fixture().await;
     let mut input = send(&engine);
-    input.source = fixture_sender("shell", None, None);
+    input.source = fixture_sender("shell", None);
     let local = engine.submit(input).await.unwrap();
     let mut copy = crate::store::writer::peer::tests::message();
     let mut key = crate::core::endpoint::fixture_key("source-shell");
     key.backend_host_id.clone_from(&copy.origin_backend_host_id);
-    let source = crate::authority::fixture_sender_from_key(key, None, None);
+    let source = crate::authority::fixture_sender_from_key(key, None);
     copy.source = source.endpoint().clone();
     copy.from = source.party().clone();
     copy.source_identity = source.identity().clone();

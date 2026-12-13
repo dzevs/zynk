@@ -100,7 +100,7 @@ pub(super) async fn check(fixture: &OwnedRex) {
     let independent = fixture
         .new_terminal("m2-engine-independent", &["/bin/cat"])
         .await;
-    let sender = fixture_sender_from_key(target(&live, &from).await.key().clone(), None, None);
+    let sender = fixture_sender_from_key(target(&live, &from).await.key().clone(), None);
     let destination = target(&live, &to).await;
     let other = target(&live, &independent).await;
     let store = fixture._temp.path().join("engine-m2-native.db");
@@ -133,7 +133,6 @@ pub(super) async fn check(fixture: &OwnedRex) {
             trace: None,
             force: false,
             retry_only: false,
-            hints: Default::default(),
         },
     };
     let capture = |route: &Route| {

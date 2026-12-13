@@ -965,12 +965,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 value["command"] = method.command().into();
                 value["type"] = "zynk_whoami_result".into();
                 value["socket_namespace"] = namespace.as_ref().into();
-                value["next"] = "identity is live; environment hints cannot grant authority".into();
+                value["next"] =
+                    "identity is the native pane and live Rex program_status kind".into();
                 Ok(value)
-            }
-            Method::CodexSessionStart { .. } => {
-                self.authenticated(origin, method).await?;
-                Ok(serde_json::json!({"result":"ok","command":method.command()}))
             }
             Method::Submit(params) => self.submit(params, method, origin, deadline).await,
             Method::Reconcile { request_id, .. } => {
@@ -1083,7 +1080,6 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             trace: params.trace.clone(),
             force: params.force,
             retry_only: false,
-            hints: params.hints.clone(),
         };
         if remote
             && recorded
@@ -1098,10 +1094,10 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     .await?);
             }
         }
-        let source = async {
+        let source: Result<_, SendError> = async {
             let source = self.authenticated(origin.reborrow(), method).await?;
             source.validate_policy()?;
-            source.constrain_hints(&params.hints)
+            Ok(source)
         }
         .await;
         let source = match source {

@@ -26,13 +26,13 @@ live CLI path, move an operator cohort or promote a branch.
 
 ## 2. Select The Fixture Cohort
 
-- Select the fixture's Claude, Codex and Pi contacts together on both
+- Select the fixture's Claude, Codex, Pi and agy contacts together on both
   hosts. Use their explicit v4 binary and namespace, never an installed
   `zynk` alias and never a v3 integration hook. Record how to restore each
   prior selection. Use the normal session-scoped approvals where needed.
 - Verify the configured CLI and local trace reads with the isolated
   services first. This rehearsal does not substitute shell or read-only
-  fixtures for the real G05 and section 58 agent acceptance in P10.
+  fixtures for the real pane/kind and four-agent acceptance in P10.
   A cohort still on v3 stays on v3, with no automatic bridging either way.
 
 ## 3. Roll Back The Fixture

@@ -50,21 +50,6 @@ impl PeerDestination {
         let fields =
             serde_json::to_value(&party).map_err(|_| "cannot encode peer destination party")?;
         if !crate::core::peer_fields::valid_party_types(&fields)
-            || fields
-                .get("agent_session")
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|session| {
-                    ["agent", "source", "kind", "value"]
-                        .into_iter()
-                        .any(|field| {
-                            session
-                                .get(field)
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|text| {
-                                    text.len() > 4096 || text.chars().any(char::is_control)
-                                })
-                        })
-                })
             || fields.as_object().is_some_and(|party| {
                 party.iter().any(|(name, value)| {
                     let limit = if name == "pane" { 3 * 4096 + 2 } else { 4096 };
@@ -277,11 +262,6 @@ impl PeerMessage {
                         .map_err(|error| invalid(error.to_string()))?,
                 )
             || self.source_identity.get("agent") != Some(&serde_json::json!(self.from.agent))
-            || self.source_identity.get("session")
-                != Some(&serde_json::json!(self.from.agent_session))
-            || self.source_identity.get("tier") != Some(&serde_json::json!(self.from.identity_tier))
-            || self.source_identity.get("provenance")
-                != Some(&serde_json::json!(self.from.session_provenance))
         {
             return Err(invalid("peer copy proof fields or body hash differ"));
         }

@@ -74,10 +74,6 @@ pub(super) fn call(
         namespace: namespace.into(),
         method,
     };
-    if let Method::Submit(params) = method {
-        params.hints = crate::authority::CallerHints::capture()
-            .map_err(|error| DbError::new("caller_identity_conflict", error.message))?;
-    }
     let mut preflight = method.clone();
     if let Method::Submit(params) = &mut preflight {
         if params.request_id.is_none() {
@@ -270,83 +266,6 @@ pub(super) fn mach_overload(value: &serde_json::Value) -> Option<CallError> {
             error.reported = true;
             error
         })
-}
-
-pub(super) fn codex_session_start(path: &std::path::Path, instance: &str) {
-    use crate::core::protocol::CODEX_HOOK_LIMIT;
-    let deadline = tokio::time::Instant::now() + CODEX_HOOK_LIMIT;
-    let Some(namespace) = path.to_str().filter(|_| path.is_absolute()) else {
-        return;
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    let request = |method| Request {
-        protocol: PROTOCOL.into(),
-        major: MAJOR,
-        instance: instance.into(),
-        namespace: namespace.into(),
-        method,
-    };
-    runtime.block_on(async {
-        let _ = tokio::time::timeout_at(deadline, async {
-            #[cfg(target_os = "macos")]
-            let client = crate::authority::darwin::Client::connect(path).ok()?;
-            #[cfg(target_os = "linux")]
-            let mut socket = {
-                let mut socket = custody::connect(path).await.ok()?;
-                if exchange(&mut socket, &request(Method::Hello)).await.ok()?["result"] != "ok" {
-                    return None;
-                }
-                socket
-            };
-            let session_id = tokio::task::spawn_blocking(read_codex_hook).await.ok()??;
-            let outbound = request(Method::CodexSessionStart { session_id });
-            #[cfg(target_os = "macos")]
-            {
-                let bytes = client
-                    .request_authority(&outbound, deadline.into_std())
-                    .ok()?;
-                decode_response(&bytes, &outbound).ok()
-            }
-            #[cfg(target_os = "linux")]
-            exchange(&mut socket, &outbound).await.ok()
-        })
-        .await;
-    });
-    // Only the helper process invokes this path. On timeout a blocked stdin
-    // worker must not keep the process alive or delay the agent.
-    runtime.shutdown_timeout(Duration::ZERO);
-}
-
-fn read_codex_hook() -> Option<String> {
-    use std::io::Read;
-    const LIMIT: usize = 16 * 1024;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > LIMIT {
-        return None;
-    }
-    #[derive(serde::Deserialize)]
-    struct HookInput {
-        hook_event_name: String,
-        source: String,
-        session_id: String,
-    }
-    let input: HookInput = serde_json::from_slice(&bytes).ok()?;
-    (input.hook_event_name == "SessionStart"
-        && matches!(
-            input.source.as_str(),
-            "startup" | "resume" | "clear" | "compact" | "fork"
-        )
-        && crate::authority::codex::valid_session_id(&input.session_id))
-    .then_some(input.session_id)
 }
 
 fn validate_submission_success(

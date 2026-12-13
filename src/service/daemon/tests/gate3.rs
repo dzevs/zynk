@@ -37,7 +37,7 @@ async fn gate3_09_history_and_reply_parent_survive_socket_relocation_not_identit
             first_task.await.unwrap().unwrap();
             options.socket = temp.path().join("run/moved.sock");
             locations.socket = Ok(options.socket.clone());
-            *ingress.source.lock().unwrap() = Ok(fixture_sender("b", Some("pi"), Some("B-S")));
+            *ingress.source.lock().unwrap() = Ok(fixture_sender("b", Some("pi")));
             *backend.resolve_override.lock().unwrap() = Some(Ok(fixture_target("a")));
             let daemon = Daemon::open(options.clone(), backend.clone(), ingress.clone())
                 .await
@@ -56,11 +56,8 @@ async fn gate3_09_history_and_reply_parent_survive_socket_relocation_not_identit
             let fresh = "rotated-root";
             let mut key = crate::core::endpoint::fixture_key("b");
             key.generation = fresh.into();
-            *ingress.source.lock().unwrap() = Ok(crate::authority::fixture_sender_from_key(
-                key,
-                Some("pi"),
-                Some("B-S"),
-            ));
+            *ingress.source.lock().unwrap() =
+                Ok(crate::authority::fixture_sender_from_key(key, Some("pi")));
             let other_root = value(&cli(&locations, &["inbox", "--json"]).await);
             assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
             second_task.await.unwrap().unwrap();

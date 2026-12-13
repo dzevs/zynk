@@ -46,10 +46,9 @@ pub struct Party {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_sha: Option<String>,
-    /// Present only when Codex exported a session hint. Hints constrain the
-    /// pane selected by ZYNK_PANE_ID; they never select or reroute a pane.
+    /// A degraded topology observation. Historical hint verification remains readable.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) identity_verification: Option<crate::authority::hints::CodexHintVerification>,
+    pub(crate) identity_verification: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

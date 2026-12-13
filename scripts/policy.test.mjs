@@ -235,3 +235,20 @@ test('the approved Darwin snapshot adaptation pins both the archive and the dest
   const exact = manifest(row.with(4, 'CARRIED_M0_ARTIFACT'), { archive: history.archive, approval: history.approval });
   assert.ok(inspectManifest(exact, true, correct).length, 'exact-carry still refuses changed bytes');
 });
+
+test('pane identity retires only the two approved M0 resume symbols', () => {
+  const header = 'source_sha\tsource_file\tsource_symbol\tsource_fragment_sha256\tdestination\tclassification\tfirst_commit\tfirst_author\tblame\tapproved_change';
+  for (const symbol of ['Session', 'reported_session']) {
+    const row = ['47c0a8e0d8b0f77f3e3f3c502ff0e213a420c86c77c308f92b568e30dce2249c',
+      'src/backend_owner.rs', symbol, 'b'.repeat(64), '-', 'REMOVED_PANE_IDENTITY',
+      'M0 archive (unborn branch)', 'Zynk M0',
+      '{"lines":"15-81","lineage":"approved M0 prototype"}',
+      'msg_ce1a672c91e8caf0: original carry; msg_bdf3d3613286d7dd: session identity removed'];
+    const text = values => header + '\n' + values.join('\t') + '\n';
+    assert.deepEqual(inspectManifest(text(row)), []);
+    for (const [index, value] of [[1, 'src/principal.rs'], [2, 'Owner'],
+      [4, 'src/authority/rex_owner.rs'], [9, 'msg_ce1a672c91e8caf0: original carry']]) {
+      assert.ok(inspectManifest(text(row.with(index, value))).length, value);
+    }
+  }
+});

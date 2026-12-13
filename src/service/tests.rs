@@ -222,7 +222,7 @@ async fn fixture_for(
 
 fn send(engine: &Engine<FakeAdapter>) -> BoundSend {
     BoundSend {
-        source: fixture_sender("a", Some("pi"), Some("S")),
+        source: fixture_sender("a", Some("pi")),
         target: fixture_target("b"),
         input: Submission {
             command: SendCommand::ZynkSend,
@@ -232,31 +232,19 @@ fn send(engine: &Engine<FakeAdapter>) -> BoundSend {
             trace: None,
             force: false,
             retry_only: false,
-            hints: crate::authority::CallerHints::default(),
         },
     }
 }
 
 #[tokio::test]
-async fn engine_source_policy_missing_session_cannot_downgrade_to_non_agent() {
+async fn pane_identity_engine_accepts_pi_before_first_prompt() {
     let (_temp, engine, adapter, task) = fixture().await;
     let mut input = send(&engine);
-    input.source = fixture_sender("a", Some("pi"), None);
-    let error = engine.submit(input).await.unwrap_err();
-    assert_eq!(error.code, "sender_identity_unverified");
-    assert!(adapter.writes.lock().unwrap().is_empty());
-    drop(engine);
-    task.join().await.unwrap();
-}
-
-#[tokio::test]
-async fn engine_source_policy_restored_intent_never_becomes_live_session_authority() {
-    let (_temp, engine, adapter, task) = fixture().await;
-    let mut input = send(&engine);
-    input.source = crate::authority::fixture_intent_sender("a");
-    let error = engine.submit(input).await.unwrap_err();
-    assert_eq!(error.code, "sender_identity_unverified");
-    assert!(adapter.writes.lock().unwrap().is_empty());
+    input.source = fixture_sender("a", Some("pi"));
+    let result = engine.submit(input).await.unwrap();
+    assert_eq!(result["from"]["agent"], "pi");
+    assert!(result["from"].get("agent_session").is_none());
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
     drop(engine);
     task.join().await.unwrap();
 }
@@ -265,50 +253,12 @@ async fn engine_source_policy_restored_intent_never_becomes_live_session_authori
 async fn engine_proven_non_agent_sender_keeps_its_sparse_party_and_visible_marker() {
     let (_temp, engine, adapter, task) = fixture().await;
     let mut input = send(&engine);
-    input.source = fixture_sender("shell", None, None);
+    input.source = fixture_sender("shell", None);
     let result = engine.submit(input).await.unwrap();
-    assert_eq!(result["from"]["identity_tier"], "endpoint_verified");
+    assert!(result["from"].get("identity_tier").is_none());
     assert!(result["from"].get("agent").is_none());
     assert!(result["from"].get("agent_session").is_none());
     assert!(adapter.writes.lock().unwrap()[0].contains("from: non-agent host/rex/shell"));
-    drop(engine);
-    task.join().await.unwrap();
-}
-
-#[tokio::test]
-async fn engine_codex_hint_conflict_refuses_before_any_message_or_input() {
-    let (_temp, engine, adapter, task) = fixture().await;
-    let mut input = send(&engine);
-    input.source = fixture_sender("a", Some("codex"), Some("real-session"));
-    input.input.hints.codex_session_hint = Some("wrong-session".into());
-    let error = engine.submit(input).await.unwrap_err();
-    assert_eq!(error.code, "caller_identity_conflict");
-    assert!(adapter.writes.lock().unwrap().is_empty());
-    let mut reader = crate::store::db::open_query_readonly_at(&adapter.path)
-        .await
-        .unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
-        .fetch_one(&mut reader)
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    reader.close().await.unwrap();
-    drop(engine);
-    task.join().await.unwrap();
-}
-
-#[tokio::test]
-async fn engine_matching_codex_hint_is_additive_and_absent_hint_stays_absent() {
-    let (_temp, engine, _adapter, task) = fixture().await;
-    let mut input = send(&engine);
-    input.source = fixture_sender("a", Some("codex"), Some("real-session"));
-    input.input.hints.codex_session_hint = Some("real-session".into());
-    let result = engine.submit(input).await.unwrap();
-    assert_eq!(result["from"]["identity_verification"], "verified");
-    let mut input = send(&engine);
-    input.source = fixture_sender("a", Some("codex"), Some("real-session"));
-    let result = engine.submit(input).await.unwrap();
-    assert!(result["from"].get("identity_verification").is_none());
     drop(engine);
     task.join().await.unwrap();
 }

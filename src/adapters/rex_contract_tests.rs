@@ -1,6 +1,6 @@
 use super::rex::{
     catalog::{blocks, sessions, Catalog},
-    wire::{event, pin_cli_version, server, Event},
+    wire::{pin_cli_version, server},
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -84,64 +84,6 @@ fn m2_rex_catalog_cannot_hide_incomplete_or_duplicate_routes() {
     assert!(blocks(&json!({"blocks":[partial]}), "session:a", "home").is_err());
 }
 
-#[test]
-fn m2_rex_events_invalidate_existing_proof_instead_of_supplying_identity() {
-    let mut e = json!({"type":"session_event","payload":{"session_id":"session:a","event":{
-        "type":"block_event", "payload":{"block_id":"block:a", "creator_name":"com.superlogical.terminal",
-        "name":"program_resume_changed","payload":{"ignored":"not an identity"}}
-    }}});
-    assert_eq!(event(&e).unwrap(), Event::Block("block:a".into()));
-    e["payload"]["event"]["payload"]["name"] = json!("program_status_removed");
-    assert_eq!(event(&e).unwrap(), Event::Block("block:a".into()));
-    e["payload"]["event"]["type"] = json!("client_disconnected");
-    assert_eq!(event(&e).unwrap(), Event::Ignore);
-    assert_eq!(
-        event(&json!({"type":"session_destroyed"})).unwrap(),
-        Event::Catalog
-    );
-    assert!(event(&json!({"type":"session_event"})).is_err());
-}
-
-#[test]
-fn g2_m6_drop_notification_invalidates_the_catalog() {
-    assert_eq!(
-        event(&json!({"type":"event_dropped","payload":{"count":1}})).unwrap(),
-        Event::Catalog,
-        "a dropped-event notice was ignored",
-    );
-}
-
-#[test]
-fn m2_observer_does_not_reconcile_its_own_client_or_presentation_events() {
-    for kind in [
-        "client_joined",
-        "client_left",
-        "client_changed",
-        "hosts_changed",
-    ] {
-        assert_eq!(
-            event(&json!({"type":kind})).unwrap(),
-            Event::Ignore,
-            "{kind}"
-        );
-    }
-    for kind in [
-        "block_owner_changed",
-        "active_window_changed",
-        "session_label_changed",
-        "client_connection_changed",
-    ] {
-        let observed = json!({"type":"session_event","payload":{"event":{"type":kind}}});
-        assert_eq!(event(&observed).unwrap(), Event::Ignore, "{kind}");
-    }
-    let view = json!({"type":"session_event","payload":{"event":{"type":"session_view_changed"}}});
-    assert_eq!(event(&view).unwrap(), Event::Catalog);
-    let bell = json!({"type":"session_event","payload":{"event":{
-        "type":"block_event", "payload":{"creator_name":"com.superlogical.terminal","name":"bell","block_id":"block:a"}
-    }}});
-    assert_eq!(event(&bell).unwrap(), Event::Ignore);
-}
-
 #[tokio::test]
 #[ignore = "requires an explicitly owned terminal on the pinned local Rex server"]
 async fn m2_rex_live_read_contract_uses_the_owned_local_terminal() {
@@ -151,7 +93,6 @@ async fn m2_rex_live_read_contract_uses_the_owned_local_terminal() {
     let health = adapter.health().await.unwrap();
     assert_eq!(health["api_revision"], 31);
     assert!(adapter.local_terminal_count().await.unwrap() >= 1);
-    let changes = adapter.changes().unwrap();
     let selected = adapter.resolve_local(&block).await.unwrap();
     assert_eq!(selected.key().endpoint_id, block);
     assert_eq!(
@@ -175,7 +116,6 @@ async fn m2_rex_live_read_contract_uses_the_owned_local_terminal() {
             .code,
         "target_not_found"
     );
-    changes.close().await.unwrap();
     println!(
         "Rex API31 local terminal generation {}, bracketed_paste={mode}",
         selected.key().generation

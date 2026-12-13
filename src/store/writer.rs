@@ -374,11 +374,6 @@ impl Writer {
     }
 
     #[cfg(test)]
-    pub(crate) fn fixture_forget_confirmed_pins(&self) {
-        self.confirmed_pins.fixture_empty();
-    }
-
-    #[cfg(test)]
     pub(crate) fn fixture_hold_force_ack(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (committed, observed) = oneshot::channel();
         let (release, held) = oneshot::channel();
@@ -1645,7 +1640,7 @@ mod tests {
     }
     fn bound(writer: &Writer) -> BoundSend {
         BoundSend {
-            source: fixture_sender("a", Some("pi"), Some("S")),
+            source: fixture_sender("a", Some("pi")),
             target: fixture_target("b"),
             input: Submission {
                 command: SendCommand::ZynkSend,
@@ -1655,7 +1650,6 @@ mod tests {
                 trace: Some(TraceSpec::Explicit("trace-A".into())),
                 force: false,
                 retry_only: false,
-                hints: crate::authority::CallerHints::default(),
             },
         }
     }
@@ -2176,7 +2170,7 @@ mod tests {
             panic!("first request")
         };
         let mut unrelated = bound(&writer);
-        unrelated.source = fixture_sender("c", Some("pi"), Some("C"));
+        unrelated.source = fixture_sender("c", Some("pi"));
         unrelated.input.trace = Some(TraceSpec::Explicit("trace-C".into()));
         let Admission::New(unrelated_record) =
             writer.fixture_admit(Arc::new(unrelated)).await.unwrap()
@@ -2184,7 +2178,7 @@ mod tests {
             panic!("unrelated request")
         };
         let mut reply = bound(&writer);
-        reply.source = fixture_sender("b", Some("pi"), Some("B"));
+        reply.source = fixture_sender("b", Some("pi"));
         reply.target = fixture_target("a");
         reply.input.command = SendCommand::ZynkReply;
         reply.input.trace = Some(TraceSpec::Inherit);
@@ -2245,7 +2239,7 @@ mod tests {
         let first = bound(&writer);
         writer.fixture_admit(Arc::new(first)).await.unwrap();
         let mut other = bound(&writer);
-        other.source = fixture_sender("c", Some("pi"), Some("C"));
+        other.source = fixture_sender("c", Some("pi"));
         other.target = fixture_target("d");
         other.input.trace = Some(TraceSpec::Inherit);
         let Admission::New(record) = writer.fixture_admit(Arc::new(other)).await.unwrap() else {

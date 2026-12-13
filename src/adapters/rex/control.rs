@@ -9,7 +9,7 @@ use crate::{
     authority::{
         native,
         placement::{is_native_descendant, unverified},
-        rex_owner::{has_live_agent_report, records, reported_session, Classification},
+        rex_owner::{records, Classification},
         PinStorage, VerifiedSender,
     },
     core::{endpoint::ResolvedTarget, frame::encode_json, message::SendError, MAX_REQUEST_BYTES},
@@ -601,47 +601,11 @@ impl Control {
         let from = source.rex_pin().ok_or_else(unverified)?;
         self.validate(&from.terminal, Some(from.caller), None)
             .await?;
-        let resume = self
-            .block(&from.terminal.route, "program_resume_records")
-            .await?;
-        match &from.terminal.owner {
-            Classification::Plain => {
-                if has_live_agent_report(&resume)? {
-                    return Err(unverified());
-                }
-            }
-            Classification::Agent(owner) => {
-                let session = reported_session(owner.agent, owner.native.principal.pid, &resume)?;
-                let agrees = source.party().agent_session.as_ref().is_some_and(|actual| {
-                    if owner.agent == crate::authority::rex_owner::AgentKind::Codex {
-                        from.codex.as_ref().is_some_and(|binding| {
-                            binding.current()
-                                && actual["kind"] == "id"
-                                && actual["value"] == binding.session
-                        })
-                    } else {
-                        session.as_ref().is_some_and(|session| {
-                            actual["kind"] == session.kind && actual["value"] == session.value
-                        })
-                    }
-                });
-                if !agrees {
-                    return Err(unverified());
-                }
-            }
-        }
         self.validate(&from.terminal, Some(from.caller), None)
             .await?;
         if from.terminal.owner == Classification::Plain {
             from.check_plain_owner(source.endpoint(), self.deadline)
                 .await?;
-        }
-        if from
-            .codex
-            .as_ref()
-            .is_some_and(|binding| !binding.current())
-        {
-            return Err(unverified());
         }
         Ok(())
     }

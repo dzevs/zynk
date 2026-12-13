@@ -40,11 +40,6 @@ impl ConfirmedPins {
             memo.retain(|(key, pin)| !remove(key, *pin));
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn fixture_empty(&self) {
-        self.forget(|_, _| true);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

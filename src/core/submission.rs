@@ -14,7 +14,6 @@ pub struct Submission {
     pub trace: Option<TraceSpec>,
     pub force: bool,
     pub retry_only: bool,
-    pub hints: crate::authority::CallerHints,
 }
 
 #[derive(Clone, Debug)]

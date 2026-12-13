@@ -1,5 +1,25 @@
 use super::*;
 
+#[test]
+fn pane_identity_peer_revision_two_rejects_revision_one() {
+    let bytes = encode(
+        &Request::Resolve {
+            selector: "agent".into(),
+        },
+        REQUEST_LIMIT,
+    )
+    .unwrap();
+    let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["revision"], 2);
+    envelope["revision"] = 1.into();
+    assert_eq!(
+        decode::<Request>(&serde_json::to_vec(&envelope).unwrap(), REQUEST_LIMIT)
+            .unwrap_err()
+            .code,
+        "protocol_mismatch"
+    );
+}
+
 fn fixture() -> (Scope, Scope, CarrierIds) {
     let scope = |name: &str| Scope {
         host_id: format!("{name}-host"),
@@ -86,7 +106,7 @@ fn m3_peer_wire_app_protocol_revision_take_precedence_over_payload() {
     for (key, value) in [
         ("app", serde_json::json!("rex")),
         ("protocol", serde_json::json!("zynk.v4.cli")),
-        ("revision", serde_json::json!(2)),
+        ("revision", serde_json::json!(1)),
     ] {
         let mut frame =
             serde_json::json!({"app":APP,"protocol":PROTOCOL,"revision":REVISION,"data":4});

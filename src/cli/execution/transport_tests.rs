@@ -90,8 +90,6 @@ fn g3_r4_untrusted_socket_paths_receive_zero_request_bytes() {
             &["send", "host/rex/block:owned", "--", "body"].map(str::to_owned),
             &locations,
         );
-        #[cfg(target_os = "linux")]
-        crate::cli::client::codex_session_start(locations.socket.as_ref().unwrap(), "default");
         stop.store(true, Ordering::Release);
         assert_eq!(
             server.join().unwrap(),

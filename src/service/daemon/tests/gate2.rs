@@ -93,7 +93,7 @@ async fn gate2_m1_recorded_key_never_discloses_ids_without_same_live_source() {
             let sent = value(&cli(&locations, &["send", "host/rex/b", "body"]).await);
             let id = sent["request_id"].as_str().unwrap();
             for source in [
-                Ok(fixture_sender("different", Some("pi"), Some("other-S"))),
+                Ok(fixture_sender("different", Some("pi"))),
                 Err(error("backend_unavailable")),
             ] {
                 *ingress.source.lock().unwrap() = source;
@@ -450,8 +450,8 @@ async fn gate2_minor8_version_and_namespace_checks_precede_strict_methods() {
             for (major, namespace, unexpected) in [
                 (65536, false, false),
                 (3, false, true),
-                (4, true, true),
-                (4, false, true),
+                (i64::from(crate::core::protocol::MAJOR), true, true),
+                (i64::from(crate::core::protocol::MAJOR), false, true),
             ] {
                 let mut client = UnixStream::connect(&options.socket).await.unwrap();
                 let mut data = serde_json::to_value(request(&options, Method::Hello)).unwrap();

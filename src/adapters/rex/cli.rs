@@ -2,10 +2,12 @@ use super::wire::{pin_cli_version, unavailable};
 use crate::core::message::SendError;
 use serde_json::{json, Value};
 use std::{io, path::PathBuf, process::Stdio, sync::Arc};
+#[cfg(test)]
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    sync::{watch, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -98,7 +100,6 @@ pub(super) struct Cli {
     link_requests: Arc<Semaphore>,
     link_scope: bool,
     probe: Option<watch::Receiver<usize>>,
-    subscriber: Arc<Semaphore>,
     #[cfg(test)]
     timed_reads: Option<super::TimedRexRead>,
 }
@@ -135,7 +136,6 @@ pub(super) enum Read<'a> {
     Blocks(&'a str),
     Process(&'a super::catalog::Route),
     ProgramStatus(&'a super::catalog::Route),
-    ResumeRecords(&'a super::catalog::Route),
     Modes(&'a super::catalog::Route),
 }
 
@@ -158,7 +158,6 @@ impl Read<'_> {
             Self::Blocks(session) => ("session.list_blocks", json!({"session_id": session})),
             Self::Process(route) => block_method(route, "process"),
             Self::ProgramStatus(route) => block_method(route, "program_status"),
-            Self::ResumeRecords(route) => block_method(route, "program_resume_records"),
             Self::Modes(route) => block_method(route, "modes"),
         }
     }
@@ -228,7 +227,6 @@ impl Cli {
             link_requests: Arc::new(Semaphore::new(MAX_LINK_REQUESTS)),
             link_scope: false,
             probe: None,
-            subscriber: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             timed_reads: None,
         }
@@ -609,20 +607,6 @@ impl Cli {
             Err(_) => Err(unavailable("Rex read deadline elapsed")),
         }
         .map_err(CaptureFailure::after_spawn)
-    }
-
-    pub(super) fn subscribe(&self) -> Result<(Child, OwnedSemaphorePermit), SendError> {
-        let slot = self
-            .subscriber
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| saturated())?;
-        let child = self
-            .command(&["events", "--all", "--json"])
-            .stdin(Stdio::null())
-            .spawn()
-            .map_err(|_| unavailable("could not start the Rex event subscription"))?;
-        Ok((child, slot))
     }
 }
 

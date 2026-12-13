@@ -491,7 +491,6 @@ async fn increment_conversation_seq(
 }
 
 fn participant_fields(party: &Party) -> ParticipantFields {
-    let (agent_session_source, agent_session_kind, agent_session_value) = session_fields(party);
     let agent_label = party
         .agent
         .as_ref()
@@ -500,61 +499,18 @@ fn participant_fields(party: &Party) -> ParticipantFields {
         .or_else(|| party.pane.as_ref().map(|pane| format!("pane:{pane}")))
         .unwrap_or_else(|| "unknown".to_string());
     let terminal = party.terminal_id.clone().unwrap_or_default();
-    let session_source = agent_session_source.clone().unwrap_or_default();
-    let session_kind = agent_session_kind.clone().unwrap_or_default();
-    let session = agent_session_value.clone().unwrap_or_default();
-    let participant_key = lowercase_hex_sha256(
-        format!("agent={agent_label}\0terminal={terminal}\0source={session_source}\0kind={session_kind}\0session={session}").as_bytes(),
-    );
+    let participant_key =
+        lowercase_hex_sha256(format!("agent={agent_label}\0terminal={terminal}").as_bytes());
     ParticipantFields {
         agent_label,
         pane_id: party.pane.clone(),
         terminal_id: party.terminal_id.clone(),
         terminal_instance_id: None,
-        agent_session_source,
-        agent_session_kind,
-        agent_session_value,
+        agent_session_source: None,
+        agent_session_kind: None,
+        agent_session_value: None,
         participant_key,
     }
-}
-
-fn session_fields(party: &Party) -> (Option<String>, Option<String>, Option<String>) {
-    let Some(value) = party.agent_session.as_ref() else {
-        return (None, None, None);
-    };
-    // Owner coherence (Codex Gate-2 R13): a terminal can carry a persisted session reported for a
-    // DIFFERENT agent than the one it is labeled as (hook authority `pi`, session `zynk:codex`).
-    // That session is not this party's identity — it must never become the portable anchor a
-    // receipt binds to — so it is treated as absent. A session without an owner field (older
-    // reports) is kept as before.
-    let owner = value.get("agent").and_then(|v| v.as_str());
-    if let (Some(owner), Some(label)) = (owner, party.agent.as_deref()) {
-        if owner != label {
-            return (None, None, None);
-        }
-    }
-    let source = value
-        .get("source")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let kind = value
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let session_value = value
-        .get("value")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    // Canonical at persist time as well as at receipt time (Gate-3 round 5): a session is identity
-    // only as a complete (source, kind, value) triple; a partial one is stored as no session at all,
-    // so the participant binds by its terminal instead of by a value fragment.
-    let complete = [&source, &kind, &session_value]
-        .iter()
-        .all(|field| field.as_deref().is_some_and(|s| !s.trim().is_empty()));
-    if !complete {
-        return (None, None, None);
-    }
-    (source, kind, session_value)
 }
 
 pub fn failed_event_payload(message: impl Into<String>) -> serde_json::Value {

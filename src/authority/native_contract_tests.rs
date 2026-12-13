@@ -3,11 +3,29 @@ use super::{
     native::{snapshot, Snapshot},
     placement::{pin_root, select_root, Candidate, ReportedRoot},
     principal::ProcessPrincipal,
-    rex_owner::{reported_session, AgentKind, Classification},
+    rex_owner::{AgentKind, Classification},
 };
 use serde_json::json;
 
 const UID: u32 = 501;
+
+#[test]
+fn pane_identity_agy_uses_the_exact_status_app_and_label() {
+    assert_eq!(AgentKind::reported("antigravity"), Some(AgentKind::Agy));
+    assert_eq!(AgentKind::Agy.label(), "agy");
+    for other in ["agy", "Antigravity", "antigravity_cli"] {
+        assert_eq!(AgentKind::reported(other), None);
+    }
+}
+
+#[test]
+fn pane_identity_unattributable_caller_has_an_actionable_refusal() {
+    let caller = fact(11, 1, 21, UID);
+    let error = select_root(caller, &[], UID, |pid| (pid == 11).then_some(caller)).unwrap_err();
+    assert_eq!(error.code, "caller_outside_backend");
+    assert!(error.message.contains("shared Codex daemon"));
+    assert!(error.message.contains("--no-daemon"));
+}
 
 fn fact(pid: u32, parent: u32, birth: u64, uid: u32) -> Snapshot {
     Snapshot {
@@ -140,27 +158,6 @@ fn m2_backend_owner_ignores_argv_and_never_downgrades_a_failed_agent() {
         Classification::Plain
     );
     assert!(classify(Some(caller), root, UID, &json!({}), inspect).is_err());
-}
-
-#[test]
-fn m2_pi_resume_is_owner_scoped_and_never_inferred_from_saved_intent() {
-    let report = json!({"records":[{"program":"pi", "owner":{"pid":11}, "command":["pi","--session","/probe/thread.jsonl"]}]});
-    assert!(reported_session(AgentKind::Pi, 11, &json!({"records":[]}))
-        .unwrap()
-        .is_none());
-    let selected = reported_session(AgentKind::Pi, 11, &report)
-        .unwrap()
-        .unwrap();
-    assert_eq!(selected.value, "/probe/thread.jsonl");
-    assert_eq!(selected.kind, "path");
-    assert!(reported_session(AgentKind::Pi, 12, &report)
-        .unwrap()
-        .is_none());
-    let mut saved = report;
-    saved["records"][0]["source"] = json!("detected");
-    assert!(reported_session(AgentKind::Pi, 11, &saved)
-        .unwrap()
-        .is_none());
 }
 
 #[cfg(target_os = "linux")]

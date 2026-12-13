@@ -184,7 +184,7 @@ pub(super) fn select_root(
     }
     selected.ok_or_else(|| SendError {
         code: "caller_outside_backend".into(),
-        message: "the local caller has no matching live Rex terminal".into(),
+        message: "the local caller has no matching live Rex terminal; a shared Codex daemon cannot identify its pane, run Codex with --no-daemon or without its shared daemon".into(),
         context: None,
     })
 }

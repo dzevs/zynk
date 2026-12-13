@@ -1,7 +1,5 @@
-pub(crate) mod codex;
 #[cfg(target_os = "macos")]
 pub mod darwin;
-pub(crate) mod hints;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -121,23 +119,6 @@ impl VerifiedSender {
     pub(crate) fn validate_policy(&self) -> Result<(), crate::core::message::SendError> {
         validate_party(&self.endpoint, &self.party)
     }
-    pub(crate) fn constrain_hints(
-        mut self,
-        raw: &CallerHints,
-    ) -> Result<Self, crate::core::message::SendError> {
-        let map_error = |e: hints::CallerIdentityConflict| crate::core::message::SendError {
-            code: e.code.into(),
-            message: e.message,
-            context: None,
-        };
-        let hints = hints::CodexSessionHints::from_values(raw.codex_session_hint.clone(), None)
-            .map_err(map_error)?;
-        let verification = hints
-            .validate_agent_session(self.party.agent_session.as_ref())
-            .map_err(map_error)?;
-        self.party.identity_verification = hints.is_present().then_some(verification);
-        Ok(self)
-    }
     pub fn endpoint(&self) -> &EndpointKey {
         &self.endpoint
     }
@@ -152,171 +133,53 @@ impl VerifiedSender {
     }
 }
 
-// Structural policy only, also checked on a peer assertion. Passing this does
-// not create a VerifiedSender or establish a remote kernel principal.
+// Native placement is established by ingress. Peer profiles carry the same
+// pane and kind contract, without agent conversation or resume metadata.
 pub(crate) fn validate_party(
     endpoint: &EndpointKey,
     party: &Party,
 ) -> Result<(), crate::core::message::SendError> {
-    let fail = || {
-        crate::core::message::SendError {
-            code:"sender_identity_unverified".into(),
-            message:"agent sends require a current reported session under their proven owner; intent cannot become live proof or downgrade to a non-agent".into(),
-            context:None,
-        }
+    let fail = |message: &str| crate::core::message::SendError {
+        code: "sender_identity_unverified".into(),
+        message: message.into(),
+        context: None,
     };
-    endpoint.validate().map_err(|_| fail())?;
-    endpoint
-        .validate_party(party)
-        .map_err(|message| crate::core::message::SendError {
-            code: "sender_identity_unverified".into(),
-            message: message.into(),
-            context: None,
-        })?;
-    match party.agent.as_deref() {
-        None if party.identity_tier.as_deref() == Some("endpoint_verified")
-            && party.agent_session.is_none()
-            && party.session_provenance.is_none() =>
-        {
-            Ok(())
-        }
-        Some(agent) => {
-            let session = party.agent_session.as_ref().ok_or_else(fail)?;
-            if agent.is_empty()
-                || party.session_provenance.as_deref() != Some("reported_live")
-                || session.get("agent").and_then(|v| v.as_str()) != Some(agent)
-            {
-                return Err(fail());
-            }
-            for name in ["source", "kind", "value"] {
-                if !session
-                    .get(name)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|value| {
-                        !value.is_empty()
-                            && value.len() <= 4096
-                            && !value.chars().any(char::is_control)
-                    })
-                {
-                    return Err(fail());
-                }
-            }
-            let (tier, source) = if agent == "codex" {
-                ("hook_session_verified", Some("zynk:codex"))
-            } else {
-                (
-                    "backend_session_verified",
-                    (endpoint.backend == "rex").then_some("rex:program_resume"),
-                )
-            };
-            if party.identity_tier.as_deref() != Some(tier)
-                || source.is_some_and(|source| session["source"] != source)
-            {
-                return Err(fail());
-            }
-            if endpoint.backend == "rex" {
-                let kind = match agent {
-                    "codex" | "claude" => "id",
-                    "pi" if session["value"]
-                        .as_str()
-                        .is_some_and(|value| std::path::Path::new(value).is_absolute()) =>
-                    {
-                        "path"
-                    }
-                    "pi" => "id",
-                    _ => return Err(fail()),
-                };
-                if session["kind"] != kind {
-                    return Err(fail());
-                }
-            }
-            Ok(())
-        }
-        _ => Err(fail()),
+    endpoint.validate().map_err(fail)?;
+    endpoint.validate_party(party).map_err(fail)?;
+    if party.agent_session.is_some()
+        || party.identity_tier.is_some()
+        || party.session_provenance.is_some()
+        || party
+            .agent
+            .as_deref()
+            .is_some_and(|agent| !matches!(agent, "claude" | "codex" | "pi" | "agy"))
+    {
+        return Err(fail(
+            "live identity requires a pane and a supported agent kind without session metadata",
+        ));
     }
+    Ok(())
 }
 
 pub(crate) fn validate_peer_target(
     endpoint: &EndpointKey,
     party: &Party,
 ) -> Result<(), &'static str> {
-    endpoint.validate_party(party)?;
-    if endpoint.backend == "rex" {
-        // Resolve advertises a target label, not a sender session. If a
-        // descriptor claims provenance or a tier, it must be coherent.
-        if party.identity_tier.is_some()
-            || party.agent_session.is_some()
-            || party.session_provenance.is_some()
-        {
-            validate_party(endpoint, party).map_err(|_| "invalid Rex target identity profile")?;
-        } else if party
-            .agent
-            .as_deref()
-            .is_some_and(|agent| !matches!(agent, "codex" | "claude" | "pi"))
-        {
-            return Err("unrecognized Rex target agent label");
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CallerHints {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex_session_hint: Option<String>,
-}
-
-impl CallerHints {
-    pub fn capture() -> Result<Self, crate::core::message::SendError> {
-        let hint = hints::CodexSessionHints::from_process_env().map_err(|e| {
-            crate::core::message::SendError {
-                code: e.code.into(),
-                message: e.message,
-                context: None,
-            }
-        })?;
-        Ok(Self {
-            codex_session_hint: hint.value().map(str::to_owned),
-        })
-    }
+    validate_party(endpoint, party).map_err(|_| "invalid target pane or agent kind")
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_sender(
-    id: &str,
-    agent: Option<&str>,
-    session: Option<&str>,
-) -> VerifiedSender {
-    fixture_sender_from_key(crate::core::endpoint::fixture_key(id), agent, session)
+pub(crate) fn fixture_sender(id: &str, agent: Option<&str>) -> VerifiedSender {
+    fixture_sender_from_key(crate::core::endpoint::fixture_key(id), agent)
 }
 
 #[cfg(test)]
 pub(crate) fn fixture_sender_from_key(
     endpoint: EndpointKey,
     agent: Option<&str>,
-    session: Option<&str>,
 ) -> VerifiedSender {
-    let mut party = endpoint.party(agent.map(str::to_string));
-    party.identity_tier = Some(
-        match agent {
-            Some("codex") => "hook_session_verified",
-            Some(_) => "backend_session_verified",
-            None => "endpoint_verified",
-        }
-        .into(),
-    );
-    if let (Some(agent), Some(session)) = (agent, session) {
-        let source = if agent == "codex" {
-            "zynk:codex"
-        } else {
-            "rex:program_resume"
-        };
-        party.agent_session =
-            Some(serde_json::json!({"source":source,"agent":agent,"kind":"id","value":session}));
-        party.session_provenance = Some("reported_live".into());
-    }
-    let identity = serde_json::json!({"endpoint":endpoint,"agent":party.agent,"session":party.agent_session,"tier":party.identity_tier,"provenance":party.session_provenance});
+    let party = endpoint.party(agent.map(str::to_string));
+    let identity = serde_json::json!({"endpoint":endpoint,"agent":party.agent});
     VerifiedSender {
         rex: None,
         endpoint,
@@ -328,14 +191,10 @@ pub(crate) fn fixture_sender_from_key(
 #[cfg(test)]
 pub(crate) fn fixture_control_sender(
     endpoint: EndpointKey,
-    agent_session: Option<(&str, &str)>,
+    agent: Option<&str>,
     pin: RexSenderPin,
 ) -> VerifiedSender {
-    let mut sender = fixture_sender_from_key(
-        endpoint,
-        agent_session.map(|(agent, _)| agent),
-        agent_session.map(|(_, session)| session),
-    );
+    let mut sender = fixture_sender_from_key(endpoint, agent);
     sender.rex = Some(pin);
     sender
 }
@@ -344,30 +203,17 @@ pub(crate) fn fixture_control_sender(
 pub(crate) fn fixture_owner_observation(
     endpoint: EndpointKey,
     agent: &str,
-    session: Option<&str>,
     owner_generation: &str,
 ) -> VerifiedSender {
-    let mut sender = fixture_sender_from_key(endpoint, Some(agent), session);
-    if session.is_none() {
-        sender.party.identity_tier = Some("backend_owner_verified_only".into());
-        sender.identity["tier"] = "backend_owner_verified_only".into();
-    }
+    let mut sender = fixture_sender_from_key(endpoint, Some(agent));
     // Opaque stand-in for a native owner proof, not a birth field supplied by Rex.
     sender.identity["owner_generation"] = owner_generation.into();
     sender
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_intent_sender(id: &str) -> VerifiedSender {
-    let mut sender = fixture_sender(id, Some("pi"), Some("saved-S"));
-    sender.party.session_provenance = Some("restored_intent".into());
-    sender.identity["provenance"] = serde_json::json!("restored_intent");
-    sender
-}
-
-#[cfg(test)]
 pub(crate) fn fixture_large_display_sender() -> VerifiedSender {
-    let mut sender = fixture_sender("a", Some("pi"), Some("S"));
+    let mut sender = fixture_sender("a", Some("pi"));
     sender.party.cwd = Some("x".repeat(crate::core::MAX_REPLY_BYTES));
     sender
 }

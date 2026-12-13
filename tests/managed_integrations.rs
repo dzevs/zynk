@@ -62,8 +62,29 @@ impl Fixture {
     }
 }
 
-fn group(command: &str) -> Value {
-    json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+#[test]
+fn pane_identity_integrations_are_skill_only_and_preserve_hooks() {
+    let f = Fixture::new();
+    let original = b"{\"hooks\": {\"SessionStart\": [\"legacy-v4\"]}, \"zynk\": \"v3\"}\n";
+    f.write(".codex/hooks.json", original);
+    for agent in ["claude", "codex", "pi", "agy"] {
+        f.ok(&["integration", "install", agent]);
+        let status = f.json(&["integration", "status", "--json"]);
+        assert_eq!(status["integrations"][agent]["hook"], "not_required");
+        assert_eq!(status["integrations"][agent]["skill"], "installed");
+        f.ok(&["integration", "uninstall", agent]);
+        assert_eq!(fs::read(f.path(".codex/hooks.json")).unwrap(), original);
+    }
+}
+
+#[test]
+fn pane_identity_legacy_hook_is_immediate_successful_noop() {
+    let f = Fixture::new();
+    let output = f.run(&["__internal", "codex-session-start"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{}\n");
+    assert!(output.stderr.is_empty());
+    assert!(!f.path("v4").exists());
 }
 
 #[test]
@@ -93,11 +114,11 @@ fn g2_m4_stale_assets_have_a_working_fix_and_user_edits_do_not() {
         stale["integrations"]["codex"]["skill"], "stale",
         "managed binary relocation is not a user edit"
     );
-    assert_eq!(stale["integrations"]["codex"]["hook"], "stale");
+    assert_eq!(stale["integrations"]["codex"]["hook"], "not_required");
     f.ok(&["integration", "install", "codex"]);
     let installed = f.json(&["integration", "status", "--json"]);
     assert_eq!(installed["integrations"]["codex"]["skill"], "installed");
-    assert_eq!(installed["integrations"]["codex"]["hook"], "installed");
+    assert_eq!(installed["integrations"]["codex"]["hook"], "not_required");
     let path = ".agents/skills/zynk-v4/SKILL.md";
     f.write(path, "user-owned adjustment");
     let changed = f.json(&["integration", "status", "--json"]);
@@ -141,9 +162,9 @@ fn g2_m8_agent_profile_overrides_are_used_by_status_and_install() {
         .output()
         .unwrap();
     let value: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert!(f.path("agents/codex/hooks.json").is_file());
+    assert!(!f.path("agents/codex/hooks.json").exists());
     assert!(!f.path(".codex").exists() && !f.path(".agents").exists());
-    assert_eq!(value["integrations"]["codex"]["hook"], "installed");
+    assert_eq!(value["integrations"]["codex"]["hook"], "not_required");
     assert_eq!(value["integrations"]["pi"]["skill"], "installed");
 }
 
@@ -165,66 +186,6 @@ fn g2_m9_unsafe_parent_status_does_not_claim_the_daemon_is_absent() {
 }
 
 #[test]
-fn g2_m10_hook_edit_reports_documented_json_normalisation() {
-    let f = Fixture::new();
-    f.write(
-        ".codex/hooks.json",
-        b"{\"hooks\":{\"SessionStart\":[]},\"unknown\": 123}",
-    );
-    let result = f.json(&["integration", "install", "codex"]);
-    assert_eq!(
-        result["hook_change"]["json_format"], "normalized",
-        "hook edit did not disclose normalization"
-    );
-    let value: Value =
-        serde_json::from_slice(&fs::read(f.path(".codex/hooks.json")).unwrap()).unwrap();
-    assert_eq!(value["unknown"], 123);
-}
-
-#[test]
-fn g3_r6_lossy_numeric_values_refuse_before_writing() {
-    for number in ["18446744073709551617", "0.12345678901234567890123456789"] {
-        let f = Fixture::new();
-        let before = format!("{{\"hooks\":{{\"SessionStart\":[]}},\"unrelated\":{number}}}");
-        f.write(".codex/hooks.json", &before);
-        let output = f.run(&["integration", "install", "codex"]);
-        assert_eq!(
-            fs::read(f.path(".codex/hooks.json")).unwrap(),
-            before.as_bytes(),
-            "precision-losing edit modified hooks.json for {number}"
-        );
-        assert!(!f.path("v4/integration-backups").exists());
-        assert!(!f.path(".agents").exists());
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(value["code"], "integration_conflict");
-        assert!(value["message"].as_str().unwrap().contains("manual"));
-    }
-}
-
-#[test]
-fn g3_r6_safe_numbers_survive_normalization_and_duplicate_keys_refuse() {
-    let f = Fixture::new();
-    f.write(
-        ".codex/hooks.json",
-        br#"{"hooks":{},"keep":[18446744073709551615,1.25,"quoted: 1e50"]}"#,
-    );
-    f.ok(&["integration", "install", "codex"]);
-    let got = fs::read_to_string(f.path(".codex/hooks.json")).unwrap();
-    assert!(got.contains("18446744073709551615") && got.contains("1.25"));
-    assert!(got.contains("quoted: 1e50"));
-    let duplicate = br#"{"hooks":{},"nested":{"key":1,"key":2}}"#;
-    f.write(".codex/hooks.json", duplicate);
-    let output = f.run(&["integration", "install", "codex"]);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "duplicate keys would be lost by normalization"
-    );
-    assert_eq!(fs::read(f.path(".codex/hooks.json")).unwrap(), duplicate);
-}
-
-#[test]
 fn g2_m11_uninstall_has_no_empty_managed_skill_or_session_start() {
     let f = Fixture::new();
     f.ok(&["integration", "install", "codex"]);
@@ -238,25 +199,6 @@ fn g2_m11_uninstall_has_no_empty_managed_skill_or_session_start() {
         let value: Value = serde_json::from_slice(&fs::read(hooks).unwrap()).unwrap();
         assert!(value.pointer("/hooks/SessionStart").is_none());
     }
-}
-
-#[test]
-fn g2_m11_partial_install_discloses_the_committed_hook_and_preserves_the_failed_skill() {
-    let f = Fixture::new();
-    let dir = f.path(".agents/skills/zynk-v4");
-    fs::create_dir_all(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-    let output = f.run(&["integration", "install", "codex"]);
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(failure["message"]
-        .as_str()
-        .unwrap()
-        .contains("partial integration edit: Codex hook change committed"));
-    assert!(f.path(".codex/hooks.json").exists());
-    assert!(!dir.join("SKILL.md").exists());
-    f.ok(&["integration", "uninstall", "codex"]);
 }
 
 fn non_utf8_path(f: &Fixture) -> std::ffi::OsString {
@@ -394,6 +336,7 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
         ("claude", ".claude/skills"),
         ("codex", ".agents/skills"),
         ("pi", ".pi/agent/skills"),
+        ("agy", ".gemini/config/skills"),
     ] {
         f.ok(&["skill", "install", agent]);
         f.ok(&["skill", "install", agent]);
@@ -433,81 +376,16 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
 }
 
 #[test]
-fn m2_managed_hook_append_and_removal_preserve_neighbor_groups() {
-    let f = Fixture::new();
-    let path = ".codex/hooks.json";
-    let before = json!({"hooks": {"SessionStart": [group("/v3"), group("/rex")],
-        "Stop":[group("/existing-stop")]}, "extra": {"retain":true}});
-    let original = serde_json::to_vec_pretty(&before).unwrap();
-    f.write(path, &original);
-    let trust_path = f.path(".codex/config.toml");
-    symlink(f.path("unreadable-policy"), &trust_path).unwrap();
-    f.ok(&["integration", "install", "codex"]);
-    f.ok(&["integration", "install", "codex"]);
-    let after: Value = serde_json::from_slice(&fs::read(f.path(path)).unwrap()).unwrap();
-    let start = after["hooks"]["SessionStart"].as_array().unwrap();
-    assert_eq!(start.len(), 3);
-    assert_eq!(
-        start[..2],
-        *before["hooks"]["SessionStart"].as_array().unwrap()
-    );
-    assert_eq!(start[2]["hooks"][0]["timeout"], 10);
-    let command = start[2]["hooks"][0]["command"].as_str().unwrap();
-    assert!(command.contains("__internal codex-session-start"));
-    assert!(command.contains(f.path("v4/api.sock").to_str().unwrap()));
-    let installed = f.json(&["integration", "status", "--json"]);
-    assert_eq!(installed["integrations"]["codex"]["hook"], "installed");
-    assert_eq!(installed["integrations"]["codex"]["trust"], "unknown");
-    assert!(installed["integrations"]["codex"]["trust_fix"]
-        .as_str()
-        .unwrap()
-        .contains("/hooks"));
-    assert_eq!(installed["integrations"]["pi"]["hook"], "not_required");
-    assert_eq!(installed["integrations"]["claude"]["hook"], "not_required");
-    let mut changed = after;
-    changed["hooks"]["Stop"]
-        .as_array_mut()
-        .unwrap()
-        .push(group("/new-stop"));
-    f.write(path, serde_json::to_vec(&changed).unwrap());
-    f.ok(&["integration", "uninstall", "codex"]);
-    let remaining: Value = serde_json::from_slice(&fs::read(f.path(path)).unwrap()).unwrap();
-    changed["hooks"]["SessionStart"]
-        .as_array_mut()
-        .unwrap()
-        .pop();
-    assert_eq!(remaining, changed);
-    assert!(trust_path.is_symlink());
-    assert!(!f.path("v4/api.sock").exists());
-    assert!(fs::read_dir(f.path("v4/integration-backups"))
-        .unwrap()
-        .any(|file| { fs::read(file.unwrap().path()).unwrap() == original }));
-}
-
-#[test]
-fn m2_managed_removal_refuses_modified_or_position_sensitive_assets() {
+fn m2_managed_removal_preserves_modified_skill_assets() {
     let f = Fixture::new();
     let path = ".codex/hooks.json";
     f.write(
         path,
-        serde_json::to_vec(&json!({"hooks": {"SessionStart": [group("/rex")]}})).unwrap(),
+        serde_json::to_vec(&json!({"hooks": {"SessionStart": [{"hooks":[{"type":"command","command":"/rex","timeout":10}]}]}})).unwrap(),
     );
     f.ok(&["integration", "install", "codex"]);
-    let owned = fs::read(f.path(path)).unwrap();
-    let mut other: Value = serde_json::from_slice(&owned).unwrap();
-    other["hooks"]["SessionStart"]
-        .as_array_mut()
-        .unwrap()
-        .push(group("/new-hook"));
-    let changed = serde_json::to_vec(&other).unwrap();
-    f.write(path, &changed);
-    assert!(!f
-        .run(&["integration", "uninstall", "codex"])
-        .status
-        .success());
-    assert_eq!(fs::read(f.path(path)).unwrap(), changed);
-    assert!(f.path(".agents/skills/zynk-v4/SKILL.md").is_file());
-    f.write(path, owned);
+    f.ok(&["integration", "uninstall", "codex"]);
+    f.ok(&["integration", "install", "codex"]);
     f.write(".agents/skills/zynk-v4/SKILL.md", "user-edited");
     assert_eq!(
         f.json(&["integration", "status", "--json"])["integrations"]["codex"]["skill"],
@@ -536,13 +414,13 @@ fn m2_managed_status_lists_integrations_even_when_the_daemon_is_down() {
     let value = f.json(&["status", "--json"]);
     assert_eq!(value["running"], false);
     assert_eq!(value["integrations"]["codex"]["skill"], "missing");
-    assert_eq!(value["integrations"]["codex"]["hook"], "missing");
-    assert_eq!(value["integrations"]["codex"]["trust"], "unknown");
+    assert_eq!(value["integrations"]["codex"]["hook"], "not_required");
+    assert!(value["integrations"]["codex"].get("trust").is_none());
     assert_eq!(value["integrations"]["pi"]["hook"], "not_required");
     let output = f.run(&["status"]);
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("codex: skill missing, hook missing, trust unknown"));
+    assert!(text.contains("codex: skill missing, hook not required"));
     assert!(text.contains("claude: skill missing, hook not required"));
     assert!(!f.path("v4").exists());
 }
@@ -575,6 +453,7 @@ fn m2_codex_hook_absent_service_is_quiet_even_with_unreadable_stdin() {
     let output = child.wait_with_output().unwrap();
     drop(stdin);
     assert!(output.status.success(), "Codex hook should fail open");
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(output.stdout, b"{}\n");
+    assert!(output.stderr.is_empty());
     assert!(!f.path("v4").exists());
 }

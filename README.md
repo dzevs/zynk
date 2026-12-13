@@ -1,6 +1,6 @@
 # Zynk V4 Message Service
 
-M3 in development: cross-host delivery through the pinned Rex adapter,
+Pane and agent-kind identity in development: cross-host delivery through the pinned Rex adapter,
 with each host proving its callers and recording its own ledger.
 This tree is not an installed replacement for the live v3 runtime.
 
@@ -32,12 +32,32 @@ foreign-store administrative state as running but not ready; only explicit
 db adopt/backup/import may relocate that foreign bundle, never import its
 contents or touch v3 history.
 
-On Linux and macOS, run Codex without the shared background daemon. Set
-`daemon_auto_start = false` in Codex's `[features]` table, or start the session
-with `codex --no-daemon` (also avoids an already-running shared daemon). Approve
-the installed zynk SessionStart hook in Codex `/hooks`, then start a new
-session. An approved command running outside the live Rex terminal still
-refuses; approval is not proof of placement.
+Identity is the native caller-to-pane result and that pane's live Rex
+program_status agent kind. Claude, Codex, Pi and agy are supported. Exact
+app `antigravity` maps to `agy`. With `AGY_CLI_OSC7501=off`, a fresh agy
+endpoint is plain and receives body-only input. whoami, who, status and
+new headers no longer show agent session IDs or session tiers/provenance.
+Zynk does not read resume records; resume belongs to Rex. The operator and
+his same-user agents cooperate; review covers correct attribution and
+delivery. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
+
+All integrations are skill-only, with `hook=not_required`. The legacy
+`__internal codex-session-start` command immediately returns `{}` as a
+successful no-op. Integration install/status/uninstall leave hooks.json
+untouched, including legacy v4 and v3 entries.
+
+Codex works with any launch flags when its tools remain attributable to
+the requesting pane. A shared app-server daemon can place tools outside
+that pane's process tree; zynk then refuses with `caller_outside_backend`.
+Run Codex with `--no-daemon` or without its shared daemon. Setting
+`daemon_auto_start = false` in `[features]` prevents automatic daemon
+startup. Thread IDs and inherited `REX_BLOCK`/`REX_SERVER` never select a pane.
+
+Both hosts must run peer revision 2 together. CLI and daemon must also
+upgrade together to local IPC major 5. Mixed versions refuse before input.
+Historical rows stay readable without migration, with new session columns
+NULL. A request retained across this pre-cutover identity change may return
+`request_conflict`; retries never silently retype input.
 
 When Codex's sandbox blocks local zynk access, use an on-request approval
 policy and approve the specific command once, or save approval limited to

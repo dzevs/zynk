@@ -1,7 +1,7 @@
 use super::query_with_model as query;
 use super::*;
 use crate::{
-    authority::{fixture_sender, CallerHints},
+    authority::fixture_sender,
     core::{
         endpoint::fixture_target,
         message::{SendCommand, TraceSpec},
@@ -33,7 +33,7 @@ async fn fixture() -> (TestTempDir, Writer, WriterTask) {
 
 async fn seed(writer: &Writer, body: &str, trace: Option<&str>) -> String {
     let send = BoundSend {
-        source: fixture_sender("a", Some("pi"), Some("S")),
+        source: fixture_sender("a", Some("pi")),
         target: fixture_target("b"),
         input: Submission {
             command: SendCommand::ZynkSend,
@@ -43,7 +43,6 @@ async fn seed(writer: &Writer, body: &str, trace: Option<&str>) -> String {
             trace: trace.map(|id| TraceSpec::Explicit(id.into())),
             force: false,
             retry_only: false,
-            hints: CallerHints::default(),
         },
     };
     let Admission::New(record) = writer.fixture_admit(Arc::new(send)).await.unwrap() else {

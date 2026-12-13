@@ -16,11 +16,7 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "__internal")
         && args.get(1).is_some_and(|arg| arg == "codex-session-start")
     {
-        if let [_, _, socket, instance] = args.as_slice() {
-            if let Some(instance) = instance.to_str() {
-                zynk::cli::execution::codex_session_start(std::path::Path::new(socket), instance);
-            }
-        }
+        let _ = std::io::stdout().lock().write_all(b"{}\n");
         return;
     }
     let args = args

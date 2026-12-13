@@ -95,9 +95,13 @@ fi
 case "$1 ${{2-}}" in
   'hosts check') scope=linked;;
   'forward new')
-    if [ -f "$root/active" ]; then : > "$root/replaced"; fi
-    : > "$root/active"
-    printf '%s\n' "$$" > "$root/forward-pid"
+    # Both readiness markers must describe the PID from this launch.
+    printf '%s\n' "$$" > "$root/forward-pid.tmp" && /bin/mv "$root/forward-pid.tmp" "$root/forward-pid" || exit 1
+    if [ -f "$root/active" ]; then
+      : > "$root/replaced"
+    else
+      : > "$root/active"
+    fi
     if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
     exec /bin/sleep 30;;
 esac
@@ -122,8 +126,11 @@ orphan() {{
 }}
 case "$scope $*" in
   'local hosts list --json')
+    if [ -f "$root/fail-registry" ]; then
+      : > "$root/registry-failed"
+      exit 1
+    fi
     : > "$root/registry-seen"
-    [ ! -f "$root/fail-registry" ]
     printf '%s\n' '{registry}';;
   'linked hosts check {LABEL} --json') printf '%s\n' '{reachable}';;
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
@@ -169,7 +176,10 @@ case "$scope $*" in
       out "$info"
     fi;;
   'linked forward close '*) : > "$root/closed";;
-  'linked api call session.destroy -') /bin/cat > "$root/destroy-params"; printf '%s\n' '{{}}';;
+  'linked api call session.destroy -')
+    /bin/cat > "$root/destroy-params.tmp"
+    /bin/mv "$root/destroy-params.tmp" "$root/destroy-params"
+    printf '%s\n' '{{}}';;
   *) exit 2;;
 esac
 "#,
@@ -209,6 +219,8 @@ esac
             )
             .await;
         *runtime.holder.lock().await = Holder::Held(Box::new(held.unwrap()), None);
+        // Spawning the child can return before the shell publishes its state.
+        assert!(self.wait_file("active", Duration::from_secs(5)).await);
     }
 
     fn mark(&self, name: &str) {
@@ -280,7 +292,14 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
     let f = Fixture::new().await;
     f.mark("fail-registry");
     let (stop, maintenance, actor) = f.maintain_job().await;
-    assert!(f.wait_file("registry-seen", Duration::from_secs(5)).await);
+    assert!(f.wait_file("registry-failed", Duration::from_secs(5)).await);
+    timeout(Duration::from_secs(2), async {
+        while !matches!(&*f.runtime.holder.lock().await, Holder::Away(Some(_))) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(f.inspect().await.is_err());
     fs::remove_file(f.temp.path().join("fail-registry")).unwrap();
     let started = f.wait_file("active", Duration::from_secs(6)).await;
@@ -297,7 +316,7 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
 async fn after_owned_child_loss(changed: bool) {
     let f = Fixture::new().await;
     let (stop, maintenance, actor) = Box::pin(f.maintain_job()).await;
-    assert!(f.wait_file("forward-pid", Duration::from_secs(5)).await);
+    assert!(f.wait_file("active", Duration::from_secs(5)).await);
     timeout(Duration::from_secs(1), async {
         while !matches!(&*f.runtime.holder.lock().await, Holder::Held(..)) {
             sleep(Duration::from_millis(5)).await;
@@ -323,6 +342,13 @@ async fn after_owned_child_loss(changed: bool) {
     assert!(Box::pin(f.inspect()).await.is_err());
     let replaced = f.wait_file("replaced", Duration::from_secs(7)).await;
     if replaced && !changed {
+        timeout(Duration::from_secs(2), async {
+            while !matches!(&*f.runtime.holder.lock().await, Holder::Held(_, None)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         let (fresh, _) = Box::pin(
             f.runtime
                 .context(RexAdapter::deadline(), Inspection::Outbound),
@@ -464,10 +490,16 @@ async fn arrive_during_inspection(startup: bool) {
         })
     };
     fixture.entered().await;
+    let mut foreground = fixture.runtime.foreground.subscribe();
     let started = Instant::now();
     let (inspected, ()) = tokio::join!(fixture.inspect(), async {
-        // One poll of the foreground future occurs while the probe is barred.
-        sleep(Duration::from_millis(40)).await;
+        timeout(
+            Duration::from_secs(3),
+            foreground.wait_for(|&readers| readers > 0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         fixture.mark("release");
     });
     let elapsed = started.elapsed();
@@ -526,10 +558,7 @@ async fn m3_link_latency_reports_the_linked_operation_not_a_local_read() {
     fixture.mark("hold-hosts-check");
     let error = fixture
         .runtime
-        .context(
-            Instant::now() + Duration::from_secs(1),
-            Inspection::Outbound,
-        )
+        .context(RexAdapter::deadline(), Inspection::Outbound)
         .await
         .err()
         .unwrap();
@@ -559,4 +588,80 @@ async fn m3_last_slice_attached_empty_inventory_is_unregistered() {
         .unwrap();
     assert_eq!(error.code, "backend_host_unregistered", "{error:?}");
     assert!(!fixture.temp.path().join("peer/peer-out.sock").exists());
+}
+
+#[tokio::test]
+async fn m3_fixture_forward_pid_is_published_atomically() {
+    let fixture = Fixture::new().await;
+    let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
+    let publications: Vec<_> = script
+        .lines()
+        .filter(|line| line.contains("forward-pid"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        publications,
+        [
+            r#"printf '%s\n' "$$" > "$root/forward-pid.tmp" && /bin/mv "$root/forward-pid.tmp" "$root/forward-pid" || exit 1"#
+        ]
+    );
+}
+
+#[tokio::test]
+async fn m3_fixture_forward_pid_precedes_readiness_markers() {
+    let fixture = Fixture::new().await;
+    let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
+    let (_, forward) = script.split_once("  'forward new')\n").unwrap();
+    let (forward, _) = forward.split_once(";;").unwrap();
+    let line_for = |statement: &str| {
+        forward
+            .lines()
+            .position(|line| line.contains(statement))
+            .unwrap_or_else(|| panic!("missing forward statement: {statement}"))
+    };
+    let publish = line_for(r#"/bin/mv "$root/forward-pid.tmp" "$root/forward-pid""#);
+    for marker in ["active", "replaced", "hold-linked"] {
+        let ready = line_for(&format!(r#": > "$root/{marker}""#));
+        assert!(
+            publish < ready,
+            "{marker} is visible before the current PID"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m3_fixture_destroy_reply_follows_atomic_params() {
+    let fixture = Fixture::new().await;
+    let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
+    let (_, destroy) = script
+        .split_once("  'linked api call session.destroy -')")
+        .unwrap();
+    let (destroy, _) = destroy.split_once(";;").unwrap();
+    let commands: Vec<_> = destroy
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            r#"/bin/cat > "$root/destroy-params.tmp""#,
+            r#"/bin/mv "$root/destroy-params.tmp" "$root/destroy-params""#,
+            r#"printf '%s\n' '{}'"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn m3_fixture_registry_failure_precedes_failure_readiness() {
+    let fixture = Fixture::new().await;
+    let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
+    let (_, registry) = script.split_once("  'local hosts list --json')\n").unwrap();
+    let (registry, _) = registry.split_once(";;").unwrap();
+    assert!(
+        registry.contains(
+            "if [ -f \"$root/fail-registry\" ]; then\n      : > \"$root/registry-failed\"\n      exit 1\n    fi"
+        ),
+        "failure readiness did not follow a fixed failure decision"
+    );
 }

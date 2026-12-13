@@ -132,14 +132,9 @@ impl<A: DeliveryBackend> Engine<A> {
     }
 
     pub async fn submit(&self, send: BoundSend) -> Result<serde_json::Value, DbError> {
-        let mut send = send;
         send.source
             .validate_policy()
             .map_err(|e| DbError::new("sender_identity_unverified", e.message))?;
-        send.source = send
-            .source
-            .constrain_hints(&send.input.hints)
-            .map_err(|e| DbError::new("caller_identity_conflict", e.message))?;
         if !self.supervisor.lock().map_err(|_| internal())?.accepting {
             return Err(DbError::new(
                 "shutting_down",

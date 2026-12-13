@@ -215,7 +215,7 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
     });
     let ingress = Arc::new(Ingress {
         online,
-        source: Mutex::new(Ok(fixture_sender("a", Some("pi"), Some("S")))),
+        source: Mutex::new(Ok(fixture_sender("a", Some("pi")))),
     });
     (options, locations, backend, ingress)
 }

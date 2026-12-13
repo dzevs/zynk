@@ -52,6 +52,12 @@ function validM0Provenance(row, history, artifact) {
   if (!range || Number(range[1]) > Number(range[2]) || typeof history.lineage !== 'string'
       || !history.lineage.trim() || row.first_commit !== 'M0 archive (unborn branch)'
       || !row.approved_change.includes(m2CarryVerdict)) return false;
+  if (row.classification === 'REMOVED_PANE_IDENTITY') {
+    return row.source_file === 'src/backend_owner.rs'
+      && ['Session', 'reported_session'].includes(row.source_symbol)
+      && row.destination === '-'
+      && row.approved_change.includes('msg_bdf3d3613286d7dd');
+  }
   if (row.source_file === 'src/arguments.rs') {
     return row.classification === 'NOT_SELECTED_M2' && row.destination === '-';
   }

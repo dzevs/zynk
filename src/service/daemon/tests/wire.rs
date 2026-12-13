@@ -70,7 +70,6 @@ pub(super) fn submit() -> Method {
         trace: None,
         request_id: Some(Epoch::random().unwrap().issue().unwrap().as_str().into()),
         force: false,
-        hints: crate::authority::CallerHints::default(),
     })
 }
 
@@ -191,48 +190,6 @@ async fn daemon_wire_reply_preflight_refuses_oversized_backend_metadata_before_p
 }
 
 #[tokio::test]
-async fn daemon_wire_hint_conflict_and_unreported_agent_refuse_before_target_lookup() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let (_temp, options, locations, backend, ingress) = fixture();
-            *ingress.source.lock().unwrap() =
-                Ok(fixture_sender("a", Some("codex"), Some("real-S")));
-            let daemon = Daemon::open(options.clone(), backend.clone(), ingress.clone())
-                .await
-                .unwrap();
-            let task = tokio::task::spawn_local(daemon.run());
-            let mut stream = UnixStream::connect(&options.socket).await.unwrap();
-            assert_eq!(
-                exchange(&mut stream, &request(&options, Method::Hello)).await["result"],
-                "ok"
-            );
-            let mut method = submit();
-            if let Method::Submit(params) = &mut method {
-                params.hints.codex_session_hint = Some("wrong-S".into());
-            }
-            assert_eq!(
-                exchange(&mut stream, &request(&options, method)).await["error"]["code"],
-                "caller_identity_conflict"
-            );
-            *ingress.source.lock().unwrap() = Ok(fixture_sender("a", Some("pi"), None));
-            assert_eq!(
-                exchange(&mut stream, &request(&options, submit())).await["error"]["code"],
-                "sender_identity_unverified"
-            );
-            assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
-            assert!(backend.writes.lock().unwrap().is_empty());
-            drop(stream);
-            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
-            tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-        })
-        .await;
-}
-
-#[tokio::test]
 async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_a_failed_agent() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -267,13 +224,13 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
             }
             assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);
             assert!(backend.writes.lock().unwrap().is_empty());
-            *ingress.source.lock().unwrap() = Ok(fixture_sender("shell", None, None));
+            *ingress.source.lock().unwrap() = Ok(fixture_sender("shell", None));
             let to_v3 = cli(&locations, &["send", "wA:p1", "no cross-runtime route"]).await;
             assert_eq!(to_v3.code, 1);
             assert_eq!(value(&to_v3)["error"]["code"], "target_not_found");
             assert!(backend.writes.lock().unwrap().is_empty());
             for endpoint in ["shell", "human-script"] {
-                *ingress.source.lock().unwrap() = Ok(fixture_sender(endpoint, None, None));
+                *ingress.source.lock().unwrap() = Ok(fixture_sender(endpoint, None));
                 for command in ["send", "reply"] {
                     let sent = cli(
                         &locations,
@@ -282,7 +239,7 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
                     .await;
                     assert_eq!(sent.code, 0, "{sent:?}");
                     let sent = value(&sent);
-                    assert_eq!(sent["from"]["identity_tier"], "endpoint_verified");
+                    assert!(sent["from"].get("identity_tier").is_none());
                     assert!(sent["from"].get("agent").is_none());
                     assert!(sent["from"].get("agent_session").is_none());
                 }

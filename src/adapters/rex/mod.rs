@@ -36,9 +36,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, ChildStdout},
-    sync::{OnceCell, OwnedSemaphorePermit},
+    sync::OnceCell,
     time::{timeout_at, Instant},
 };
 
@@ -47,7 +45,6 @@ const READ_LIMIT: Duration = Duration::from_secs(4);
 #[cfg(test)]
 pub(crate) type TimedRexRead =
     Arc<dyn Fn(&[&str], Option<&[u8]>) -> (Duration, serde_json::Value) + Send + Sync>;
-const EVENT_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct RexAdapter {
@@ -271,17 +268,6 @@ impl RexAdapter {
             .await
     }
 
-    pub(crate) async fn resume_records(
-        &self,
-        route: &Route,
-        deadline: Instant,
-    ) -> Result<Value, SendError> {
-        self.cli(deadline)
-            .await?
-            .read(Read::ResumeRecords(route), deadline)
-            .await
-    }
-
     pub async fn health(&self) -> Result<Value, SendError> {
         let live = self.startup().await?;
         Ok(
@@ -349,23 +335,6 @@ impl RexAdapter {
             return Err(unavailable("the selected Rex terminal generation changed"));
         }
         wire::paste_mode(&modes)
-    }
-
-    pub fn changes(&self) -> Result<RexChanges, SendError> {
-        let cli = self
-            .cli
-            .get()
-            .ok_or_else(|| unavailable("local Rex has not been discovered"))?;
-        let (mut child, slot) = cli.subscribe()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| unavailable("Rex event stream pipe unavailable"))?;
-        Ok(RexChanges {
-            child,
-            stdout: BufReader::new(stdout),
-            _slot: slot,
-        })
     }
 }
 
@@ -533,50 +502,4 @@ fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, Send
         });
     }
     Ok(first)
-}
-
-/// Announced change, not an inventory patch or an authority assertion.
-#[derive(Debug, PartialEq, Eq)]
-pub enum RexChange {
-    Inventory,
-    Block(String),
-}
-
-pub struct RexChanges {
-    child: Child,
-    stdout: BufReader<ChildStdout>,
-    _slot: OwnedSemaphorePermit,
-}
-
-impl RexChanges {
-    pub async fn next_change(&mut self) -> Result<RexChange, SendError> {
-        loop {
-            let mut line = Vec::new();
-            let size = (&mut self.stdout)
-                .take(EVENT_LIMIT + 1)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| unavailable("Rex event subscription was interrupted"))?;
-            if size == 0 || size as u64 > EVENT_LIMIT || line.last() != Some(&b'\n') {
-                return Err(unavailable(
-                    "Rex event subscription disconnected or exceeded its record budget",
-                ));
-            }
-            let data =
-                serde_json::from_slice(&line).map_err(|_| unavailable("invalid Rex event JSON"))?;
-            match wire::event(&data)? {
-                wire::Event::Ignore => (),
-                wire::Event::Catalog => return Ok(RexChange::Inventory),
-                wire::Event::Block(id) => return Ok(RexChange::Block(id)),
-            }
-        }
-    }
-
-    pub async fn close(mut self) -> Result<(), SendError> {
-        let stop = async { self.child.kill().await };
-        timeout_at(RexAdapter::deadline(), stop)
-            .await
-            .map_err(|_| unavailable("Rex event subscriber did not stop by its deadline"))?
-            .map_err(|_| unavailable("could not reap the Rex event subscriber"))
-    }
 }
