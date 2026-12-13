@@ -1,0 +1,55 @@
+# ADR 0023: Rex reads use one control connection per phase
+
+Status: implementing the read-cost Gate-1 approved after pane identity.
+
+At six sessions and six terminal blocks, a warm Whoami started 35 Rex CLI
+processes and local Submit started 68. Each inventory alone started
+10 + 2S processes. Serial CLI startup under contention exhausted the four
+second read budget while Rex itself remained responsive. Measurements of
+the existing native control client showed that an ephemeral connection,
+including the native peer scan, cost much less than repeated CLI startup.
+
+Use the existing authenticated local Unix `rex.control.v1` transport for
+typed local reads. Each admission, resolution or revalidation phase owns
+its connection and absolute deadline. There is no shared read stream,
+pool, multiplexing or cache of catalog, status, process or identity facts.
+Only the last verified socket locator is retained across phases. Every
+phase authenticates the current native peer and server on its connection.
+Version and connection principal are immutable connection facts checked
+once; status and native facts remain fresh observations.
+
+Before a request names a session, request `session.attach_all` with
+`event_scope=session`. This supplies method access without joining a session
+or taking any block ownership, as documented by the
+[Rex API](https://www.superlogical.com/rex/docs/reference/api).
+
+CLI bootstrap discovers the locator. A stale locator or failed native
+connection may cause one CLI rediscovery before proof reads, under the same
+deadline. Established reads are never retried. Input keeps its separate,
+non-reconnecting connection and existing effect/uncertainty rules. Neither
+READ_LIMIT, the target slot nor the outer call budget is widened.
+
+Keep both complete normalized catalog reads: Rex API31 has no catalog
+generation, and a server instance is not a topology generation. Keep the
+status recheck after refusal-pin persistence. Only the consecutive duplicate
+source validation is removed. Local read and input scopes use the existing
+foreground counter so background link probes yield and resume on scope
+completion, error or cancellation; holder lifecycle work is not cancelled.
+
+Link inspection uses the same transport for its local RPCs. Registered
+linked reads still use `rex -S` through the typed CLI boundary. The CLI-only
+forward inventory also stays on that path: two local forward queries remain
+on an attached inspection. No registry or carrier ownership rule changes.
+
+Linux enumerates the server's descriptors to find its primary listener.
+A descriptor can vanish between enumeration and readlink. Skip only
+NotFound from the entry or query, count it toward MAX_FDS, and propagate
+all other errors. Success still requires a live matching listener inode;
+a vanished listener refuses. Darwin's peer proof uses credentials on its
+held Unix stream and native process snapshots, without descriptor listing.
+
+The cooperative operator model and pane/kind contract are unchanged.
+There are no session, resume, hook or same-UID forgery mechanisms here.
+Deterministic process-count, FD-race and protocol controls guard the design;
+native Linux/Mac measurements at 1, 6 and 15 endpoints cover Whoami, local
+Submit and remote Submit in both directions under declared owned load.

@@ -6,11 +6,15 @@ pub mod link;
 pub(crate) mod wire;
 pub(super) use fence::RexSubmission;
 mod control;
+mod read;
+pub(crate) use read::ReadScope;
 #[cfg(test)]
 mod fence_tests;
+#[cfg(test)]
+mod read_tests;
 
 use self::{
-    catalog::{blocks, sessions, Catalog, Route},
+    catalog::{Catalog, Route},
     cli::{Cli, Read},
     wire::{pin_server_version, server, unavailable, Server},
 };
@@ -31,12 +35,11 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
-    sync::OnceCell,
+    sync::{watch, OnceCell},
     time::{timeout_at, Instant},
 };
 
@@ -51,6 +54,10 @@ pub struct RexAdapter {
     cli: Arc<OnceCell<Cli>>,
     bound_host: Arc<OnceLock<String>>,
     pub(crate) pins: PinStorage,
+    locator: Arc<Mutex<Option<LiveServer>>>,
+    pub(crate) foreground: watch::Sender<usize>,
+    #[cfg(test)]
+    fixture_reads: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +107,10 @@ impl RexAdapter {
             cli: Arc::new(OnceCell::new()),
             bound_host: Arc::new(OnceLock::new()),
             pins: PinStorage::default(),
+            locator: Arc::new(Mutex::new(None)),
+            foreground: watch::channel(0).0,
+            #[cfg(test)]
+            fixture_reads: false,
         }
     }
 
@@ -107,6 +118,7 @@ impl RexAdapter {
     pub(crate) fn fixture_cli(path: std::path::PathBuf) -> Self {
         let mut adapter = Self::new();
         adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(path))));
+        adapter.fixture_reads = true;
         adapter
     }
 
@@ -114,6 +126,7 @@ impl RexAdapter {
     pub(crate) fn fixture_timed_reads(read: TimedRexRead) -> Self {
         let mut adapter = Self::new();
         adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_timed_reads(read))));
+        adapter.fixture_reads = true;
         adapter
     }
 
@@ -154,8 +167,10 @@ impl RexAdapter {
     }
 
     pub(crate) async fn observe_server(&self, deadline: Instant) -> Result<LiveServer, SendError> {
-        let cli = self.cli(deadline).await?;
-        self.observe_server_with(cli, deadline).await
+        let mut scope = self.read_scope(deadline).await?;
+        let result = scope.observe_server(deadline).await;
+        scope.close().await;
+        result
     }
 
     async fn observe_server_with(
@@ -196,76 +211,10 @@ impl RexAdapter {
         &self,
         deadline: Instant,
     ) -> Result<(LiveServer, Catalog), SendError> {
-        let first = self.observe_server(deadline).await?;
-        let catalog = self.read_catalog(&first.record, deadline).await?;
-        // Session list order is not a generation. Compare two complete normalized
-        // reads, and never publish a partial set or one from a rotated server.
-        let repeated = self.read_catalog(&first.record, deadline).await?;
-        let last = self.observe_server(deadline).await?;
-        if first != last || catalog != repeated {
-            return Err(unavailable("Rex inventory changed during the local read"));
-        }
-        Ok((last, catalog))
-    }
-
-    async fn read_catalog(&self, server: &Server, deadline: Instant) -> Result<Catalog, SendError> {
-        let cli = self.cli(deadline).await?;
-        let selected = sessions(&cli.read(Read::Sessions, deadline).await?)?;
-        let mut pages = BTreeMap::new();
-        for session in selected.keys() {
-            let rows = cli.read(Read::Blocks(session), deadline).await?;
-            pages.insert(
-                session.clone(),
-                blocks(&rows, session, &server.epoch.host_id)?,
-            );
-        }
-        Catalog::complete(server.clone(), selected, pages)
-    }
-
-    pub(crate) async fn root(
-        &self,
-        route: &Route,
-        server: &LiveServer,
-        deadline: Instant,
-    ) -> Result<Option<Snapshot>, SendError> {
-        let read = self
-            .cli(deadline)
-            .await?
-            .read(Read::Process(route), deadline)
-            .await?;
-        pin_root(&read, server)
-    }
-
-    pub(crate) async fn observe_root(
-        &self,
-        route: &Route,
-        server: &LiveServer,
-        deadline: Instant,
-    ) -> Result<RootObservation, SendError> {
-        let read = self
-            .cli(deadline)
-            .await?
-            .read(Read::Process(route), deadline)
-            .await?;
-        let Some(root) = reported_root(&read)? else {
-            return Ok(RootObservation::NoChild);
-        };
-        let pid = root.pid;
-        Ok(match pin_reported_root(root, server) {
-            Ok(fact) => RootObservation::Proven(fact),
-            Err(_) => RootObservation::Unproven(pid),
-        })
-    }
-
-    pub(crate) async fn program_status(
-        &self,
-        route: &Route,
-        deadline: Instant,
-    ) -> Result<Value, SendError> {
-        self.cli(deadline)
-            .await?
-            .read(Read::ProgramStatus(route), deadline)
-            .await
+        let mut scope = self.read_scope(deadline).await?;
+        let result = scope.inventory(deadline).await;
+        scope.close().await;
+        result
     }
 
     pub async fn health(&self) -> Result<Value, SendError> {
@@ -283,22 +232,29 @@ impl RexAdapter {
 
     pub async fn resolve_local(&self, selector: &str) -> Result<ResolvedTarget, SendError> {
         let deadline = Self::deadline();
-        let (live, inventory) = self.inventory(deadline).await?;
-        let result = resolve(&inventory, selector)?;
-        let target = self.target_at(result, &live, deadline).await?;
-        if self.observe_server(deadline).await? != live {
-            return Err(unavailable("the selected Rex terminal generation changed"));
+        let mut scope = self.read_scope(deadline).await?;
+        let result = async {
+            let (live, inventory) = scope.inventory(deadline).await?;
+            let route = resolve(&inventory, selector)?;
+            let target = self.target_at(&mut scope, route, &live, deadline).await?;
+            if scope.observe_server(deadline).await? != live {
+                return Err(unavailable("the selected Rex terminal generation changed"));
+            }
+            Ok(target)
         }
-        Ok(target)
+        .await;
+        scope.close().await;
+        result
     }
 
     async fn target_at(
         &self,
+        scope: &mut ReadScope<'_>,
         result: &Route,
         live: &LiveServer,
         deadline: Instant,
     ) -> Result<ResolvedTarget, SendError> {
-        let terminal = observe_rex_target(self, result, live, deadline).await?;
+        let terminal = observe_rex_target(scope, result, live, deadline).await?;
         let key = endpoint_key(&live.record.epoch, result, terminal.root);
         let label = match &terminal.owner {
             Classification::Plain => None,
@@ -315,26 +271,27 @@ impl RexAdapter {
 
     pub async fn bracketed_paste(&self, target: &ResolvedTarget) -> Result<bool, SendError> {
         let deadline = Self::deadline();
-        let (live, inventory) = self.inventory(deadline).await?;
-        let route = resolve(&inventory, &target.key().address())?;
-        let root = self
-            .root(route, &live, deadline)
-            .await?
-            .ok_or_else(|| unavailable("the selected Rex terminal has no current process root"))?;
-        if endpoint_key(&live.record.epoch, route, root) != *target.key() {
-            return Err(unavailable("the selected Rex terminal generation changed"));
+        let mut scope = self.read_scope(deadline).await?;
+        let result = async {
+            let (live, inventory) = scope.inventory(deadline).await?;
+            let route = resolve(&inventory, &target.key().address())?;
+            let root = scope.root(route, &live, deadline).await?.ok_or_else(|| {
+                unavailable("the selected Rex terminal has no current process root")
+            })?;
+            if endpoint_key(&live.record.epoch, route, root) != *target.key() {
+                return Err(unavailable("the selected Rex terminal generation changed"));
+            }
+            let modes = scope.read(Read::Modes(route)).await?;
+            if scope.root(route, &live, deadline).await? != Some(root)
+                || scope.observe_server(deadline).await? != live
+            {
+                return Err(unavailable("the selected Rex terminal generation changed"));
+            }
+            wire::paste_mode(&modes)
         }
-        let modes = self
-            .cli(deadline)
-            .await?
-            .read(Read::Modes(route), deadline)
-            .await?;
-        if self.root(route, &live, deadline).await? != Some(root)
-            || self.observe_server(deadline).await? != live
-        {
-            return Err(unavailable("the selected Rex terminal generation changed"));
-        }
-        wire::paste_mode(&modes)
+        .await;
+        scope.close().await;
+        result
     }
 }
 
@@ -390,6 +347,7 @@ impl DeliveryBackend for RexAdapter {
     }
 
     async fn revalidate_source(&self, source: &VerifiedSender) -> Result<(), SendError> {
+        let _foreground = read::ForegroundRead::enter(&self.foreground);
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
         control::Control::prove_source(live, source, deadline).await
@@ -412,6 +370,7 @@ impl DeliveryBackend for RexAdapter {
         policy: &impl InputPolicy,
         deadline: Instant,
     ) -> InputResult {
+        let _foreground = read::ForegroundRead::enter(&self.foreground);
         let preflight = async {
             let live = self.observe_server(deadline).await?;
             match source {
@@ -452,23 +411,35 @@ impl LocalBackend for RexAdapter {
 
     async fn topology(&self) -> Result<Vec<Party>, SendError> {
         let deadline = Self::deadline();
-        let (live, catalog) = self.inventory(deadline).await?;
-        observe_rex_topology(self, catalog.routes(), &live, deadline).await
+        let mut scope = self.read_scope(deadline).await?;
+        let result = async {
+            let (live, catalog) = scope.inventory(deadline).await?;
+            observe_rex_topology(&mut scope, catalog.routes(), &live, deadline).await
+        }
+        .await;
+        scope.close().await;
+        result
     }
 
     async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
         let deadline = Self::deadline();
-        let (server, catalog) = self.inventory(deadline).await?;
-        let mut addresses = Vec::new();
-        for route in catalog.routes().iter().filter(|route| route.label == label) {
-            if let Some(root) = self.root(route, &server, deadline).await? {
-                addresses.push(endpoint_key(&server.record.epoch, route, root).address());
-                if addresses.len() == 32 {
-                    break;
+        let mut scope = self.read_scope(deadline).await?;
+        let result = async {
+            let (server, catalog) = scope.inventory(deadline).await?;
+            let mut addresses = Vec::new();
+            for route in catalog.routes().iter().filter(|route| route.label == label) {
+                if let Some(root) = scope.root(route, &server, deadline).await? {
+                    addresses.push(endpoint_key(&server.record.epoch, route, root).address());
+                    if addresses.len() == 32 {
+                        break;
+                    }
                 }
             }
+            Ok(addresses)
         }
-        Ok(addresses)
+        .await;
+        scope.close().await;
+        result
     }
 
     async fn health(&self) -> Result<Value, SendError> {

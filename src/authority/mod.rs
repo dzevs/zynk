@@ -12,6 +12,8 @@ pub(crate) mod rex_owner;
 mod rex_pins;
 #[cfg(test)]
 pub(crate) use rex::fixture_prove_cleared_owner;
+#[cfg(test)]
+pub(crate) use rex::fixture_read_sender;
 pub use rex::RexIngress;
 pub(crate) use rex::{observe_rex_target, observe_rex_topology, RexSenderPin};
 #[cfg(test)]

@@ -101,3 +101,78 @@ async fn m2_linux_rex_connected_path_and_actual_listener_fd_are_required() {
         .unwrap();
     assert!(fd_result.unwrap_err().to_string().contains("does not hold"));
 }
+
+#[test]
+fn rex_read_cost_vanished_fd_entry_does_not_hide_a_live_listener() {
+    let entries = [
+        Err(io::Error::from(io::ErrorKind::NotFound)),
+        Ok(PathBuf::from("listener")),
+    ];
+    let mut queried = Vec::new();
+    require_listener_fd_in(entries, 42, |path| {
+        queried.push(path.to_owned());
+        Ok(PathBuf::from("socket:[42]"))
+    })
+    .expect("an unrelated descriptor disappeared during enumeration");
+    assert_eq!(queried, [PathBuf::from("listener")]);
+}
+
+#[test]
+fn rex_read_cost_fd_vanishes_between_listing_and_readlink() {
+    let entries = [Ok(PathBuf::from("gone")), Ok(PathBuf::from("listener"))];
+    let mut queried = Vec::new();
+    require_listener_fd_in(entries, 42, |path| {
+        queried.push(path.to_owned());
+        if path == Path::new("gone") {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        } else {
+            Ok(PathBuf::from("socket:[42]"))
+        }
+    })
+    .expect("the retained listing entry vanished before its query");
+    assert_eq!(queried, [PathBuf::from("gone"), PathBuf::from("listener")]);
+}
+
+#[test]
+fn rex_read_cost_vanished_listener_still_refuses() {
+    let error = require_listener_fd_in([Ok(PathBuf::from("listener"))], 42, |_| {
+        Err(io::Error::from(io::ErrorKind::NotFound))
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error
+        .to_string()
+        .contains("does not hold its primary listener inode"));
+}
+
+#[test]
+fn rex_read_cost_fd_scan_preserves_non_missing_errors() {
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::Other,
+    ] {
+        let error = require_listener_fd_in([Err(io::Error::from(kind))], 42, |_| {
+            panic!("query must not run after a listing error")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let error = require_listener_fd_in([Ok(PathBuf::from("fd"))], 42, |_| {
+            Err(io::Error::from(kind))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+}
+
+#[test]
+fn rex_read_cost_vanished_entries_still_count_toward_max_fds() {
+    let entries = std::iter::repeat_with(|| Err(io::Error::from(io::ErrorKind::NotFound)))
+        .take(MAX_FDS)
+        .chain(std::iter::once(Ok(PathBuf::from("listener"))));
+    let error = require_listener_fd_in(entries, 42, |_| {
+        panic!("a query beyond the descriptor budget is forbidden")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("descriptor scan exceeds"));
+}

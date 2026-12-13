@@ -95,6 +95,7 @@ pub(super) struct Control {
     // A read-only connection never records owners. An input attempt uses the
     // same refusal store as the already verified source.
     pins: Option<PinStorage>,
+    version: Value,
 }
 
 fn native_peer_unchanged(stream: &UnixStream, live: &LiveServer, peer: native::Snapshot) -> bool {
@@ -144,12 +145,46 @@ impl Control {
     }
 
     async fn connect(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
-        let stream = UnixStream::connect(&live.record.socket)
+        let (stream, peer) = Self::dial(&live, deadline).await?;
+        Self::handshake(live, stream, peer, deadline).await
+    }
+
+    pub(super) async fn dial(
+        live: &LiveServer,
+        deadline: Instant,
+    ) -> Result<(UnixStream, native::Snapshot), SendError> {
+        timeout_at(deadline, async {
+            let stream = UnixStream::connect(&live.record.socket)
+                .await
+                .map_err(|_| {
+                    wire::unavailable(
+                        "could not connect to Rex's authenticated local Unix listener",
+                    )
+                })?;
+            let peer = pin_native_peer(&stream, live)?;
+            Ok((stream, peer))
+        })
+        .await
+        .map_err(|_| wire::unavailable("Rex control connection exceeded the read deadline"))?
+    }
+
+    pub(super) async fn handshake(
+        live: LiveServer,
+        stream: UnixStream,
+        peer: native::Snapshot,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
+        timeout_at(deadline, Self::upgrade(live, stream, peer, deadline))
             .await
-            .map_err(|_| {
-                wire::unavailable("could not connect to Rex's authenticated local Unix listener")
-            })?;
-        let peer = pin_native_peer(&stream, &live)?;
+            .map_err(|_| wire::unavailable("Rex control handshake exceeded the read deadline"))?
+    }
+
+    async fn upgrade(
+        live: LiveServer,
+        stream: UnixStream,
+        peer: native::Snapshot,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
         // The URL selects the WebSocket resource on the already-connected Unix
         // stream. This build has no WebSocket dialer or TCP fallback.
         let mut request = "ws://localhost/api/control"
@@ -200,6 +235,7 @@ impl Control {
             close_safe: true,
             scoped: false,
             pins: None,
+            version: Value::Null,
         };
         control.write(json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API,"client":{"kind":"cli","name":"zynk"}}), None).await?;
         let welcome = control.receive().await?;
@@ -217,7 +253,9 @@ impl Control {
             .filter(|n| *n >= 65536)
             .map(|n| n.min(MAX_REQUEST_BYTES))
             .ok_or_else(|| wire::unavailable("Rex control welcome has no usable message limit"))?;
-        wire::pin_server_version(&control.call("server.version", json!({})).await?)?;
+        let version = control.call("server.version", json!({})).await?;
+        wire::pin_server_version(&version)?;
+        control.version = version;
         control.check_instance().await?;
         Ok(control)
     }
@@ -270,6 +308,50 @@ impl Control {
 
     async fn call(&mut self, method: &str, payload: Value) -> Result<Value, SendError> {
         self.exchange(method, payload, None).await
+    }
+
+    pub(super) async fn read(&mut self, read: super::cli::Read<'_>) -> Result<Value, SendError> {
+        if matches!(read, super::cli::Read::Version) {
+            return Ok(self.version.clone());
+        }
+        if matches!(
+            read,
+            super::cli::Read::Blocks(_)
+                | super::cli::Read::Process(_)
+                | super::cli::Read::ProgramStatus(_)
+                | super::cli::Read::Modes(_)
+        ) && !self.scoped
+        {
+            self.call("session.attach_all", json!({"event_scope":"session"}))
+                .await?;
+            self.scoped = true;
+        }
+        let (method, payload) = read.request();
+        self.call(method, payload).await
+    }
+
+    pub(super) async fn read_link(
+        &mut self,
+        read: super::cli::LinkRead<'_>,
+    ) -> Result<Value, SendError> {
+        if matches!(read, super::cli::LinkRead::Version) {
+            return Ok(self.version.clone());
+        }
+        if matches!(
+            read,
+            super::cli::LinkRead::Blocks(_)
+                | super::cli::LinkRead::Clients
+                | super::cli::LinkRead::Tunnel(_, _)
+        ) && !self.scoped
+        {
+            self.call("session.attach_all", json!({"event_scope":"session"}))
+                .await?;
+            self.scoped = true;
+        }
+        let (method, payload) = read
+            .request()
+            .ok_or_else(|| wire::unavailable("forward inventory requires the Rex CLI"))?;
+        self.call(method, payload).await
     }
 
     async fn exchange(
@@ -599,8 +681,6 @@ impl Control {
 
     async fn validate_source(&mut self, source: &VerifiedSender) -> Result<(), SendError> {
         let from = source.rex_pin().ok_or_else(unverified)?;
-        self.validate(&from.terminal, Some(from.caller), None)
-            .await?;
         self.validate(&from.terminal, Some(from.caller), None)
             .await?;
         if from.terminal.owner == Classification::Plain {

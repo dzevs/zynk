@@ -13,6 +13,29 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[test]
+fn rex_read_cost_future_sizes_of_source_read_phases_are_bounded() {
+    let ingress = RexIngress::new(RexAdapter::new());
+    let caller = native::snapshot(std::process::id()).unwrap();
+    let whoami = Method::Whoami;
+    let submit = send();
+    let deadline = RexAdapter::deadline();
+    let sizes = [
+        (
+            "whoami",
+            std::mem::size_of_val(&ingress.prove(caller, &whoami, deadline)),
+        ),
+        (
+            "submit_source",
+            std::mem::size_of_val(&ingress.prove(caller, &submit, deadline)),
+        ),
+    ];
+    eprintln!("source read future sizes (bytes): {sizes:?}");
+    for (name, bytes) in sizes {
+        assert!(bytes <= 32 * 1024, "{name} future is {bytes} bytes");
+    }
+}
+
 #[derive(Clone)]
 struct Fake(Arc<Mutex<Facts>>);
 struct Facts {
@@ -55,11 +78,11 @@ fn value(queue: &mut VecDeque<Value>) -> Value {
     }
 }
 impl Observations for Fake {
-    async fn observe_server(&self, _: Instant) -> Result<LiveServer, SendError> {
+    async fn observe_server(&mut self, _: Instant) -> Result<LiveServer, SendError> {
         let facts = self.0.lock().unwrap();
         Ok(facts.next_server.as_ref().unwrap_or(&facts.server).clone())
     }
-    async fn inventory(&self, _: Instant) -> Result<(LiveServer, Catalog), SendError> {
+    async fn inventory(&mut self, _: Instant) -> Result<(LiveServer, Catalog), SendError> {
         let (server, catalog, pause) = {
             let mut facts = self.0.lock().unwrap();
             facts.inventory_reads += 1;
@@ -80,7 +103,7 @@ impl Observations for Fake {
         Ok((server, catalog))
     }
     async fn root(
-        &self,
+        &mut self,
         route: &Route,
         _: &LiveServer,
         _: Instant,
@@ -117,7 +140,7 @@ impl Observations for Fake {
         }
         Ok(root)
     }
-    async fn program_status(&self, _: &Route, _: Instant) -> Result<Value, SendError> {
+    async fn program_status(&mut self, _: &Route, _: Instant) -> Result<Value, SendError> {
         let mut facts = self.0.lock().unwrap();
         if facts.status_failures > 0 {
             facts.status_failures -= 1;
@@ -561,7 +584,7 @@ async fn g3f_f1_sql_failure_then_status_clear_refuses_without_a_durable_row() {
         (facts.server.clone(), facts.routes[0].clone())
     };
     let rows = observe_topology(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         std::slice::from_ref(&route),
         &server,
@@ -572,7 +595,7 @@ async fn g3f_f1_sql_failure_then_status_clear_refuses_without_a_durable_row() {
     assert_eq!(rows[0].identity_verification.as_deref(), Some("unverified"));
     assert_eq!(rows[0].agent, None);
     let target = observe_target(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         &route,
         &server,
@@ -690,7 +713,7 @@ async fn g3f_f1_target_recheck_error_keeps_the_already_verified_owner() {
     };
     service.edit(|facts| facts.fail_root_after = Some(1));
     assert!(observe_target(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         &route,
         &server,
@@ -720,7 +743,7 @@ async fn g3f_f1_topology_abort_keeps_a_prior_routes_verified_owner() {
     };
     service.edit(|facts| facts.unproven_root = Some(1));
     assert!(observe_topology(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         &routes,
         &server,
@@ -891,7 +914,7 @@ async fn g3d_d2_target_only_observed_owner_is_pinned_before_any_sender_proof() {
         (facts.server.clone(), facts.routes[0].clone())
     };
     let target = observe_target(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         &route,
         &server,
@@ -922,7 +945,7 @@ async fn g3e_e3_topology_degrades_only_the_route_with_a_failed_pin() {
         (facts.server.clone(), [facts.routes[0].clone(), sibling])
     };
     let rows = observe_topology(
-        &service.backend,
+        &mut service.backend.clone(),
         &service.pins,
         &routes,
         &server,
@@ -938,7 +961,7 @@ async fn g3e_e3_topology_degrades_only_the_route_with_a_failed_pin() {
     assert_eq!(rows[1].agent.as_deref(), Some("codex"));
     assert_eq!(
         observe_target(
-            &service.backend,
+            &mut service.backend.clone(),
             &service.pins,
             &routes[0],
             &server,

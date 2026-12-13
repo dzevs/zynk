@@ -199,6 +199,7 @@ impl Runtime {
                 "cannot pin the dedicated Rex ingress socket",
             )
         })?;
+        let foreground = rex.foreground.clone();
         Ok(Self {
             config,
             store,
@@ -206,7 +207,7 @@ impl Runtime {
             socket,
             pin,
             holder: tokio::sync::Mutex::new(Holder::Away(None)),
-            foreground: watch::channel(0).0,
+            foreground,
             announced: Mutex::new(None),
             inspections: AtomicU64::new(1),
         })

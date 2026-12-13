@@ -25,6 +25,20 @@ mod capacity_tests {
     };
 
     #[tokio::test]
+    async fn rex_read_cost_spawn_error_retains_kind_and_errno() {
+        let dir = crate::test_support::TestTempDir::new();
+        let cli = Cli::fixture_at(dir.path().join("missing-rex"));
+        let error = cli
+            .read(Read::Status, super::super::RexAdapter::deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "backend_unavailable");
+        assert!(error.message.contains("could not start the pinned Rex CLI"));
+        assert!(error.message.contains("kind=NotFound"), "{error:?}");
+        assert!(error.message.contains("raw_os_error=Some(2)"), "{error:?}");
+    }
+
+    #[tokio::test]
     async fn m3_g2_l3_link_reads_cannot_consume_every_local_rex_permit() {
         let dir = crate::test_support::TestTempDir::new();
         let exe = dir.path().join("rex-fixture");
@@ -149,7 +163,7 @@ pub(super) enum LinkRead<'a> {
 }
 
 impl Read<'_> {
-    fn request(&self) -> (&'static str, Value) {
+    pub(super) fn request(&self) -> (&'static str, Value) {
         match *self {
             Self::Version => ("server.version", json!({})),
             Self::Status => ("server.status", json!({})),
@@ -160,6 +174,22 @@ impl Read<'_> {
             Self::ProgramStatus(route) => block_method(route, "program_status"),
             Self::Modes(route) => block_method(route, "modes"),
         }
+    }
+}
+
+impl LinkRead<'_> {
+    pub(super) fn request(&self) -> Option<(&'static str, Value)> {
+        Some(match *self {
+            Self::Status => Read::Status.request(),
+            Self::Version => Read::Version.request(),
+            Self::Blocks(session) => Read::Blocks(session).request(),
+            Self::Clients => ("client.list", json!({})),
+            Self::Tunnel(session, block) => (
+                "com.superlogical.tunnel.info",
+                json!({"session_id":session,"block_id":block,"args":{}}),
+            ),
+            Self::Forwards => return None,
+        })
     }
 }
 
@@ -180,7 +210,11 @@ fn saturated() -> SendError {
 
 type LinkLabel<'a> = Option<&'a super::link::RegisteredLabel>;
 
-fn read_context(operation: &str, label: LinkLabel<'_>, mut error: SendError) -> SendError {
+pub(super) fn read_context(
+    operation: &str,
+    label: LinkLabel<'_>,
+    mut error: SendError,
+) -> SendError {
     let (scope, target) = match label {
         Some(label) => ("linked", format!("registered Rex host {}", label.as_str())),
         None => ("local", "the local Rex server".into()),
@@ -195,6 +229,28 @@ fn read_context(operation: &str, label: LinkLabel<'_>, mut error: SendError) -> 
 }
 
 impl Cli {
+    pub(super) fn read_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, SendError> {
+        self.requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| saturated())
+    }
+    pub(super) fn probe_yield(&self) -> Result<(), SendError> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| *probe.borrow() != 0)
+        {
+            return Err(unavailable(
+                "background Rex link probe yielded to foreground reads",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_probe(&self) -> bool {
+        self.probe.is_some()
+    }
     pub(super) async fn discover(deadline: Instant) -> Result<Self, SendError> {
         let path = std::env::var_os("PATH")
             .into_iter()
@@ -581,7 +637,15 @@ impl Cli {
             .command(args)
             .stdin(stdin_mode)
             .spawn()
-            .map_err(|_| unavailable("could not start the pinned Rex CLI"))?;
+            .map_err(|error| {
+                tracing::debug!(target: "zynk::rex_cli", kind = ?error.kind(), raw_os_error = ?error.raw_os_error(),
+                    "could not start the pinned Rex CLI");
+                unavailable(&format!(
+                    "could not start the pinned Rex CLI (kind={:?}, raw_os_error={:?})",
+                    error.kind(),
+                    error.raw_os_error()
+                ))
+            })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| {
             CaptureFailure::after_spawn(unavailable("Rex response pipe unavailable"))
@@ -611,7 +675,8 @@ impl Cli {
 }
 
 pub(super) async fn read_bounded(mut input: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut buffer = [0u8; 8192];
+    // Keep the chunk off the nested read/inspection futures' debug stacks.
+    let mut buffer = vec![0u8; 8192];
     let mut output = Vec::new();
     loop {
         let n = input.read(&mut buffer).await?;

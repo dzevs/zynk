@@ -2,7 +2,7 @@
 use super::{
     cli::LinkRead,
     wire::{self, pin_server_version},
-    LiveServer, RexAdapter,
+    LiveServer, ReadScope, RexAdapter,
 };
 use crate::{
     authority::native,
@@ -96,7 +96,7 @@ pub struct CandidatePair {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-struct ServerStamp {
+pub(super) struct ServerStamp {
     host_id: String,
     instance_id: String,
     pid: u32,
@@ -293,32 +293,56 @@ impl RexAdapter {
         deadline: Instant,
         probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<LinkReadback, SendError> {
+        Box::pin(self.inspect_link_phase(side, paths, deadline, probe)).await
+    }
+
+    async fn inspect_link_phase(
+        &self,
+        side: LinkSide<'_>,
+        paths: &PairPaths,
+        deadline: Instant,
+        probe: Option<tokio::sync::watch::Receiver<usize>>,
+    ) -> Result<LinkReadback, SendError> {
         let cli = self.cli(deadline).await?.for_link(probe);
-        let local = self.observe_server_with(&cli, deadline);
-        let pair = inspect_pair_middle(&cli, side, paths, deadline);
-        let (local, middle) = if matches!(side, LinkSide::Holder { .. }) {
-            // The pinned local server and the registered peer are independent.
-            // Let any issued read finish even if the other bracket fails.
-            let (local, middle) = tokio::join!(local, pair);
-            (local?, middle?)
+        let local = async {
+            let mut scope = self.read_scope_with(cli.clone(), deadline).await?;
+            let live = scope.observe_server(deadline).await?;
+            Ok::<_, SendError>((scope, live))
+        };
+        let (mut reads, local, middle) = if matches!(side, LinkSide::Holder { .. }) {
+            let (local, middle) = tokio::join!(
+                local,
+                inspect_pair_middle(&cli, None, side, paths, deadline),
+            );
+            let (reads, live) = local?;
+            (reads, live, middle?)
         } else {
-            (local.await?, pair.await?)
+            let (mut reads, live) = local.await?;
+            let middle = inspect_pair_middle(&cli, Some(&mut reads), side, paths, deadline).await?;
+            (reads, live, middle)
         };
         let label = middle.label.as_ref();
         let read_error = |error| scoped_read_error(label.is_some(), error);
         // Once the middle reads finish, pair, generation and registry are
         // independent final observations. None can authorize a carrier alone.
-        let (repeated, after, local_last, registered) = tokio::join!(
-            cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
-            cli.read_link::<ServerStamp>(label, LinkRead::Status, deadline),
-            cli.read(super::Read::Status, deadline),
-            async {
-                if let Some(label) = label {
+        let (repeated, after, local_last, registered) = if let Some(label) = label {
+            tokio::join!(
+                cli.read_link::<Inventory>(Some(label), LinkRead::Forwards, deadline),
+                cli.read_link::<ServerStamp>(Some(label), LinkRead::Status, deadline),
+                reads.read(super::Read::Status),
+                async {
                     cli.registry(deadline).await?.exact(label.as_str())?;
-                }
-                Ok::<_, SendError>(())
-            },
-        );
+                    Ok::<_, SendError>(())
+                },
+            )
+        } else {
+            let (repeated, (after, local_last)) = tokio::join!(
+                cli.read_link::<Inventory>(None, LinkRead::Forwards, deadline),
+                reads.link_final_status(),
+            );
+            (repeated, after, local_last, Ok(()))
+        };
+        reads.close().await;
         let owned_session = match side {
             LinkSide::Holder { owned_session, .. } => Some(owned_session),
             LinkSide::Attached => None,
@@ -370,6 +394,7 @@ struct InspectedPair {
 
 async fn inspect_pair_middle(
     cli: &super::cli::Cli,
+    mut local: Option<&mut ReadScope<'_>>,
     side: LinkSide<'_>,
     paths: &PairPaths,
     deadline: Instant,
@@ -386,26 +411,44 @@ async fn inspect_pair_middle(
     };
     let label = registered.as_ref();
     let read_error = |error| scoped_read_error(label.is_some(), error);
-    let (first_status, reachable) = tokio::join!(
-        cli.read_link::<ServerStamp>(label, LinkRead::Status, deadline),
-        async {
-            if let Some(label) = label {
+    let (first_status, reachable) = if let Some(label) = label {
+        tokio::join!(
+            cli.read_link::<ServerStamp>(Some(label), LinkRead::Status, deadline),
+            async {
                 cli.check_label(label, deadline)
                     .await
                     .map_err(route_read_error)?
-                    .require(label)?;
-            }
-            Ok::<_, SendError>(())
-        },
-    );
+                    .require(label)
+            },
+        )
+    } else {
+        (
+            local
+                .as_deref_mut()
+                .ok_or_else(|| uncertain("no local Rex read scope"))?
+                .link_read::<ServerStamp>(LinkRead::Status)
+                .await,
+            Ok(()),
+        )
+    };
     reachable?;
     let before = first_status.map_err(read_error)?;
     // Independent reads stay between the first Status and the final
     // pair/Status check. Interpret the version before using the inventory.
-    let (version, inventory) = tokio::join!(
-        cli.read_link(label, LinkRead::Version, deadline),
-        cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
-    );
+    let (version, inventory) = if label.is_some() {
+        tokio::join!(
+            cli.read_link(label, LinkRead::Version, deadline),
+            cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
+        )
+    } else {
+        tokio::join!(
+            local
+                .as_deref_mut()
+                .ok_or_else(|| uncertain("no local Rex read scope"))?
+                .link_read(LinkRead::Version),
+            cli.read_link::<Inventory>(None, LinkRead::Forwards, deadline),
+        )
+    };
     pin_server_version(&version.map_err(read_error)?).map_err(read_error)?;
     if !wire::id(&before.host_id)
         || !wire::id(&before.instance_id)
@@ -425,12 +468,19 @@ async fn inspect_pair_middle(
     }
     let pair = inventory.select(paths, owned_session)?;
     let ids = pair.ids();
-    let (blocks, clients, dial, listen) = tokio::join!(
-        cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
-        cli.read_link(label, LinkRead::Clients, deadline),
-        cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
-        cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
-    );
+    let (blocks, clients, dial, listen) = if label.is_some() {
+        tokio::join!(
+            cli.read_link(label, LinkRead::Blocks(&ids.session), deadline),
+            cli.read_link(label, LinkRead::Clients, deadline),
+            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.dial), deadline),
+            cli.read_link(label, LinkRead::Tunnel(&ids.session, &ids.listen), deadline),
+        )
+    } else {
+        local
+            .ok_or_else(|| uncertain("no local Rex read scope"))?
+            .link_details(&ids.session, &ids.dial, &ids.listen)
+            .await
+    };
     let ids = pair.confirm(
         &blocks.map_err(read_error)?,
         &clients.map_err(read_error)?,

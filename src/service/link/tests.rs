@@ -7,6 +7,67 @@ use tokio::time::{sleep, timeout};
 mod loaded;
 mod recovery;
 
+#[tokio::test]
+async fn rex_read_cost_future_size_of_prepare_outbound_is_bounded() {
+    let fixture = Fixture::new().await;
+    let phase = fixture.runtime.prepare_outbound(
+        Qualifier::Peer,
+        "owned".into(),
+        Instant::now() + Duration::from_secs(35),
+    );
+    let bytes = std::mem::size_of_val(&phase);
+    // The measured future is never polled: the owned fixture only supplies
+    // its receiver, and no inspection/Hello/Resolve/Submit is executed.
+    eprintln!("prepare_outbound future size (bytes): {bytes}");
+    assert!(
+        bytes <= 32 * 1024,
+        "prepare_outbound future is {bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn rex_read_cost_local_scope_suppresses_background_probe_and_releases_it() {
+    let fixture = Fixture::new_role(RexLinkRole::Attached).await;
+    fs::write(fixture.temp.path().join("hold-local"), b"").unwrap();
+    let rex = fixture.runtime.rex.clone();
+    let local = tokio::spawn(async move { rex.inventory(RexAdapter::deadline()).await });
+    assert!(fixture.wait_file("entered", Duration::from_secs(3)).await);
+    let during = *fixture.runtime.foreground.borrow();
+    let probe = fixture
+        .runtime
+        .rex
+        .inspect_link(
+            LinkSide::Attached,
+            &PairPaths::from(&fixture.runtime.config),
+            RexAdapter::deadline(),
+            Some(fixture.runtime.foreground.subscribe()),
+        )
+        .await
+        .err()
+        .expect("background probe must yield");
+    fs::write(fixture.temp.path().join("release"), b"").unwrap();
+    // This data fixture deliberately has no terminal catalog; the read's
+    // error must release suppression just as a successful scope would.
+    assert!(local.await.unwrap().is_err());
+    assert_eq!(during, 1);
+    assert!(probe.message.contains("yielded"), "{probe:?}");
+    assert_eq!(*fixture.runtime.foreground.borrow(), 0);
+}
+
+#[tokio::test]
+async fn rex_read_cost_cancelled_local_scope_releases_probe_suppression() {
+    let fixture = Fixture::new_role(RexLinkRole::Attached).await;
+    fs::write(fixture.temp.path().join("hold-local"), b"").unwrap();
+    let rex = fixture.runtime.rex.clone();
+    let local = tokio::spawn(async move { rex.inventory(RexAdapter::deadline()).await });
+    assert!(fixture.wait_file("entered", Duration::from_secs(3)).await);
+    let during = *fixture.runtime.foreground.borrow();
+    local.abort();
+    assert!(local.await.unwrap_err().is_cancelled());
+    assert_eq!(during, 1);
+    assert_eq!(*fixture.runtime.foreground.borrow(), 0);
+}
+
 const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
 const DIAL: &str = "block:00000000-0000-0000-0000-000000000001";
 const LISTEN: &str = "block:00000000-0000-0000-0000-000000000002";

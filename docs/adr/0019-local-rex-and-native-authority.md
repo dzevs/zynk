@@ -5,8 +5,16 @@ msg_431aaea2a471d8fc. Darwin caller dispatch, Codex hook custody and the
 user-service and ordinary-tab cohort still have their own M2 acceptance.
 
 Pin Rex CLI/server 1.0.1/API31 at fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0.
-Use its documented local CLI with no autostart, target selectors or arbitrary
-RPC. The `server.version`, `server.status` and `server.whoami` observations
+Local read transport is superseded by [ADR 0023](0023-rex-read-scopes.md):
+one authenticated Unix control connection per phase replaces per-read CLI
+processes. CLI discovery, registered linked reads and forward inventory
+retain their explicit CLI boundary. The native and input fences below stay;
+the session-layer passages are superseded by ADR 0022.
+
+Use documented typed CLI operations for bootstrap and links, with no
+autostart or inherited target selector, and the authenticated control
+connection for local reads. There is no generic caller RPC surface.
+The `server.version`, `server.status` and `server.whoami` observations
 verify the local backend; the whoami PID is a connection fact, never a caller
 of zynk. Compare current host, instance and native server around observations.
 Installed API31 schemas and M0 ordinary-tab records take precedence over later

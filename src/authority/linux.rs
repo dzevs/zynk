@@ -6,7 +6,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio::net::UnixStream;
 
@@ -134,14 +134,38 @@ fn kernel_listener_inode(path: &Path) -> io::Result<u64> {
 }
 
 fn require_listener_fd(pid: u32, inode: u64) -> io::Result<()> {
+    require_listener_fd_in(
+        fs::read_dir(format!("/proc/{pid}/fd"))?.map(|entry| entry.map(|entry| entry.path())),
+        inode,
+        |path| fs::read_link(path),
+    )
+}
+
+fn require_listener_fd_in(
+    entries: impl IntoIterator<Item = io::Result<PathBuf>>,
+    inode: u64,
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> io::Result<()> {
     let expected = format!("socket:[{inode}]");
-    for (index, entry) in fs::read_dir(format!("/proc/{pid}/fd"))?.enumerate() {
+    for (index, entry) in entries.into_iter().enumerate() {
         if index == MAX_FDS {
             return Err(custody_error(
                 "Rex descriptor scan exceeds the custody budget",
             ));
         }
-        if fs::read_link(entry?.path())?.as_os_str() == expected.as_str() {
+        let path = match entry {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let target = match read_link(&path) {
+            Ok(target) => target,
+            // A client may close an unrelated descriptor after readdir.
+            // Only a live matching listener can satisfy this proof.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if target.as_os_str() == expected.as_str() {
             return Ok(());
         }
     }
