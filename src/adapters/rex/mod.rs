@@ -17,6 +17,8 @@ pub(crate) use read::ReadScope;
 mod fence_tests;
 #[cfg(test)]
 mod read_tests;
+#[cfg(test)]
+mod test_readiness;
 
 use self::{
     catalog::{Catalog, Route},
@@ -154,7 +156,8 @@ impl RexAdapter {
             self.cli.get_or_try_init(|| Cli::discover(deadline)),
         )
         .await
-        .map_err(|_| unavailable("local Rex CLI discovery deadline elapsed"))?
+        .unwrap_or_else(|_| Err(unavailable("local Rex CLI discovery deadline elapsed")))
+        .map_err(|error| read::read_context("control.open", None, error))
     }
 
     pub(crate) fn deadline() -> Instant {

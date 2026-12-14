@@ -23,7 +23,6 @@ mod engine_contract;
 mod gate2;
 mod gate3;
 mod peer_delivery;
-pub(super) mod readiness;
 
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {

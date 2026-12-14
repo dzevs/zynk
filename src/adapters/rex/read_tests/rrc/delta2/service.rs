@@ -141,6 +141,7 @@ impl ServiceRun {
 
 mod owner_chain;
 mod receipts;
+mod silent_paste;
 
 async fn counts(fixture: &Fixture) -> (i64, i64, i64) {
     let mut conn =

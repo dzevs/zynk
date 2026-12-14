@@ -42,6 +42,11 @@ pub struct ReceivedEffect {
 }
 
 impl OriginExchange {
+    #[cfg(test)]
+    pub(crate) fn fixture_read_wakes(&mut self) -> tokio::sync::watch::Receiver<usize> {
+        self.socket.fixture_read_wakes()
+    }
+
     pub fn peer(&self) -> &Scope {
         &self.peer
     }
@@ -158,6 +163,15 @@ impl OriginExchange {
 }
 
 impl ResolvedExchange {
+    #[cfg(test)]
+    pub(crate) fn fixture_deadline(&self) -> Instant {
+        self.resolved_at + TARGET_SLOT_LIMIT
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_read_wakes(&mut self) -> tokio::sync::watch::Receiver<usize> {
+        self.link.socket.fixture_read_wakes()
+    }
+
     pub async fn submit(
         mut self,
         copy: PeerMessage,

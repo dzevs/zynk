@@ -61,7 +61,7 @@ impl AsyncRead for Socket {
     ) -> Poll<io::Result<()>> {
         #[cfg(test)]
         if let Some(wake) = self.read_wake.clone() {
-            return tests::readiness::poll_observed(&mut self.stream, cx, buf, wake);
+            return super::test_readiness::poll_observed(&mut self.stream, cx, buf, wake);
         }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }

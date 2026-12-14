@@ -402,3 +402,5 @@ async fn rrc_06_actual_submit_epoch_change_after_status_persistence_has_no_input
     task.join().await.unwrap();
     fixture.close().await;
 }
+
+mod rrc3;

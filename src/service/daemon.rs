@@ -183,12 +183,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
     }
     #[cfg(test)]
     pub(crate) fn fixture_effect_polls(&self) -> super::PollControl {
-        super::PollControl {
-            held: self.service.engine.effect_polls.held.clone(),
-            deadline: self.service.engine.effect_polls.deadline.subscribe(),
-            completed: self.service.engine.effect_polls.completed.subscribe(),
-            active: self.service.engine.active.clone(),
-        }
+        self.service.engine.fixture_effect_polls()
     }
 
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {

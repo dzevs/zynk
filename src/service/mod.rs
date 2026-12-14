@@ -122,6 +122,16 @@ pub struct Engine<A> {
 }
 
 impl<A: DeliveryBackend> Engine<A> {
+    #[cfg(test)]
+    pub(crate) fn fixture_effect_polls(&self) -> PollControl {
+        PollControl {
+            held: self.effect_polls.held.clone(),
+            deadline: self.effect_polls.deadline.subscribe(),
+            completed: self.effect_polls.completed.subscribe(),
+            active: self.active.clone(),
+        }
+    }
+
     pub fn new(writer: Writer, adapter: Arc<A>, header: HeaderConfig) -> Self {
         Self {
             #[cfg(test)]

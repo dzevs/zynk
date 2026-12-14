@@ -47,6 +47,8 @@ pub struct CarrierSocket {
     carrier: CarrierIds,
     native: Snapshot,
     path: PathBuf,
+    #[cfg(test)]
+    read_wakes: Option<tokio::sync::watch::Sender<usize>>,
 }
 
 fn uid() -> u32 {
@@ -199,11 +201,20 @@ impl CarrierIdentity {
             carrier: self.ids().clone(),
             native: self.native,
             path: path.to_owned(),
+            #[cfg(test)]
+            read_wakes: None,
         }
     }
 }
 
 impl CarrierSocket {
+    #[cfg(test)]
+    pub(crate) fn fixture_read_wakes(&mut self) -> tokio::sync::watch::Receiver<usize> {
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        self.read_wakes = Some(tx);
+        rx
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_stream(&mut self) -> &mut UnixStream {
         &mut self.stream
@@ -256,12 +267,34 @@ impl CarrierSocket {
         if Instant::now() >= deadline {
             return Err(expired());
         }
+        #[cfg(not(test))]
         let read = timeout_at(deadline, read_frame_async(&mut self.stream, limit)).await;
+        #[cfg(test)]
+        let read = timeout_at(
+            deadline,
+            read_frame_async(
+                &mut super::super::test_readiness::Reader {
+                    stream: &mut self.stream,
+                    wakes: self.read_wakes.clone(),
+                },
+                limit,
+            ),
+        )
+        .await;
         if !self.peer.current() {
             return Err(stale_forwarder());
         }
+        // timeout_at can poll the completed read before its timer. A
+        // frame first read or decoded at expiry cannot settle this exchange.
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
         let read = read.map_err(|_| expired())?;
-        wire::decode(&read.map_err(read_failure)?, limit)
+        let frame = wire::decode(&read.map_err(read_failure)?, limit);
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        frame
     }
 
     pub async fn write_request(

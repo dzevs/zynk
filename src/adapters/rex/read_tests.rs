@@ -290,8 +290,9 @@ print(json.dumps(r))
                                     if p["event"]["type"]=="key" {enter_edges+=1;}
                                 }
                                 let held_status=method=="block.method" && p["method"]=="program_status"
-                                    && pasted && ((fault=="final-status-held" && enter_edges==2)
-                                    || (fault=="pre-enter-status-held" && enter_edges==0));
+                                    && (fault=="source-status-held" || (pasted
+                                    && ((fault=="final-status-held" && enter_edges==2)
+                                    || (fault=="pre-enter-status-held" && enter_edges==0))));
                                 if held_status {entered.send_modify(|n|*n+=1);release.notified().await;}
                                 if method=="server.status" { status_reads+=1; }
                                 if (method=="server.version" && fault=="version-held") || (method=="session.attach_all" && fault=="attach-held") {

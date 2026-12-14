@@ -87,8 +87,8 @@ and releases admission. It checks the original deadline before native work begin
 a running scan retains its strong lease until completion. Admission and every
 RPC recheck the absolute deadline after waits. The underlying socket also
 refuses writes after expiry, including a request after attachment. No new
-budget or replay path is introduced. Opening authentication preserves more
-specific prerequisite context and otherwise reports `control.open/local`.
+budget or replay path is introduced. Opening and cold CLI discovery preserve
+more specific prerequisite context and otherwise report `control.open/local`.
 
 Replies are checked against the absolute deadline after the socket read and
 JSON decode, before they can authorize further work. Input receipt creation
@@ -99,6 +99,13 @@ proof obtained before expiry remains valid if persistence or cleanup is late.
 Accepted input does not await graceful socket cleanup before returning its
 proof. These checks keep the existing four-second read and five-second target
 budgets, with no retry or replay.
+
+The peer carrier also checks the exchange deadline after reading and
+decoding a frame. An expired Resolve reply cannot authorize a Submit or
+seal its origin intent. After Submit dispatch, an Outcome or Refused first
+observed at expiry leaves the origin unknown and releases the slot. A
+timely matching receipt survives delayed persistence. An explicit same-ID
+Query can later record the destination's retained result without input.
 
 Opt-in debug diagnostics record request ID, role, phase and elapsed time for
 source proof, remote preflight, revalidation, input and the peer round trip.
