@@ -41,10 +41,12 @@ Zynk does not read resume records; resume belongs to Rex. The operator and
 his same-user agents cooperate; review covers correct attribution and
 delivery. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
 
-The agent label is the kind in the Rex status record, for that record's
-report-time owner, verified live natively by birth and UID with caller
-descent. Labeling does not require current-foreground equality. The
-unchanged target input fence separately requires the current foreground
+The agent label is the kind in the Rex status record. Zynk pins the current
+PID, birth and UID of that record's owner, with sender-specific descent.
+This does not establish historical generation continuity: it does not prove
+that the same process existed at report time. Labeling does not require
+current-foreground equality. The unchanged target input fence separately
+requires the current foreground
 to be the owner or its descendant. Supported use requires the agent to
 be the foreground owner when it reports: launch it directly from a shell,
 as the pane command, or via `exec` (including npm shims). A wrapper
@@ -65,7 +67,13 @@ the requesting pane. A shared app-server daemon can place tools outside
 that pane's process tree; zynk then refuses with `caller_outside_backend`.
 Run Codex with `--no-daemon` or without its shared daemon. Setting
 `daemon_auto_start = false` in `[features]` prevents automatic daemon
-startup. Thread IDs and inherited `REX_BLOCK`/`REX_SERVER` never select a pane.
+startup. On macOS, changing that setting while a Codex daemon is already
+running can open an "incompatible feature settings" dialog. Thread IDs and
+inherited `REX_BLOCK`/`REX_SERVER` never select a pane.
+
+In agy 1.5.30, Ctrl-Z followed by `fg` does not re-enable bracketed paste
+(mode 2004). Zynk then refuses with `target_bracketed_paste_required`
+(`effect=not_submitted`, zero input) until agy is restarted.
 
 Both hosts must run peer revision 2 together. CLI and daemon must also
 upgrade together to local IPC major 5. Mixed versions refuse before input.

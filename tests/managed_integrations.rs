@@ -448,8 +448,16 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     assert!(guide.contains(env!("CARGO_PKG_VERSION")));
     assert!(guide.contains("zynk send"));
     for instruction in [
+        "current PID, birth and UID",
+        "no historical generation continuity",
         "codex --no-daemon",
         "daemon_auto_start = false",
+        "incompatible feature settings",
+        "Ctrl-Z followed by fg",
+        "bracketed paste (2004)",
+        "target_bracketed_paste_required",
+        "not_submitted, zero input",
+        "restart agy",
         "Unix socket on Linux",
         "Mach lookup on macOS",
         "Keep the sandbox enabled",
@@ -459,6 +467,7 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
             "missing guide text: {instruction}"
         );
     }
+    assert!(!guide.contains("report-time owner, verified"));
     assert!(!f.path(".codex/hooks.json").exists());
     assert!(!f.path("v4/api.sock").exists());
     assert_eq!(

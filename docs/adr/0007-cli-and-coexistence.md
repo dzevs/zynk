@@ -164,8 +164,10 @@ active v3 ledger cannot change through ordinary messaging after that window.
 
 User documentation retains these explicit qualifications:
 - On both OSes Codex tools must run inside their Rex agent's native tree.
-  Configure `[features] daemon_auto_start = false`, or use `codex --no-daemon`
-  for the session, including when a shared daemon is already running. The
+  Use `codex --no-daemon` for the session. Setting
+  `[features] daemon_auto_start = false` prevents automatic daemon startup;
+  on macOS, changing it while a daemon is already running can open an
+  "incompatible feature settings" dialog. The
   Mac control (msg_c6c6daaa326e8fd7) observed an approved call from the shared
   daemon refuse as `caller_outside_backend`; local `--no-daemon` preserved
   owner/root ancestry and admitted a real G05 binding and submitted send.

@@ -20,14 +20,15 @@ Codex, Pi and agy use this same model. The exact app string antigravity
 maps to the label agy. Without OSC 7501 status, a fresh agy endpoint is
 plain and receives body-only input.
 
-Gate-3 dispositions msg_24360b5894f809c5 and msg_54825a287fdd61b9 make
-the status contract explicit: the label is the kind in the Rex status
-record, for that record's report-time owner, verified live natively by
-birth and UID with caller descent. There is no current-foreground
-equality for labeling. This does not prove that the reporting process
-remains alive: Rex API31 attributes a report to the foreground process
-when it arrived; OSC 7501 keeps done/error across process exit and shell
-prompt, and may keep idle.
+Gate-3 dispositions msg_24360b5894f809c5 and msg_54825a287fdd61b9, clarified
+by D3-01 in msg_69c92d287b8d2d35, make the status contract explicit: the
+label is the kind in the Rex status record. Zynk pins the current PID,
+birth and UID of that record's owner, with sender-specific descent. These
+current pins do not establish historical generation continuity or prove
+that the same process existed at report time. There is no
+current-foreground equality for labeling. Rex API31 attributes a report
+to the foreground process when it arrived; OSC 7501 keeps done/error
+across process exit and shell prompt, and may keep idle.
 
 The target input fence is unchanged: the current foreground must be the
 owner or its descendant (ADR 0019). Separately, the supported-use
