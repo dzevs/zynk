@@ -4,6 +4,7 @@ use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::time::{sleep, timeout};
 
+mod hardening;
 mod loaded;
 mod recovery;
 

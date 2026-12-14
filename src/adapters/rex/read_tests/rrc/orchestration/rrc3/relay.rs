@@ -5,6 +5,7 @@ use crate::bridge::wire::{Request, Response};
 pub(super) enum Hold {
     Resolve,
     Outcome,
+    LostOutcome,
     Refused,
 }
 
@@ -48,12 +49,12 @@ impl Relay {
             );
             let (response, issued) = match hold {
                 Hold::Resolve => (resolved, 0),
-                Hold::Outcome | Hold::Refused => {
+                Hold::Outcome | Hold::LostOutcome | Hold::Refused => {
                     client.write_response(&resolved, limit).await.unwrap();
                     let submit = client.read_request(limit).await.unwrap();
                     assert!(matches!(&submit, Request::Submit { .. }));
                     match hold {
-                        Hold::Outcome => {
+                        Hold::Outcome | Hold::LostOutcome => {
                             upstream.write_request(&submit, limit).await.unwrap();
                             let result = upstream.read_response(limit).await.unwrap();
                             assert!(matches!(&result, Response::Outcome(receipt)
@@ -75,6 +76,9 @@ impl Relay {
             };
             waiting.send(()).unwrap();
             proceed.await.unwrap();
+            if matches!(hold, Hold::LostOutcome) {
+                return issued;
+            }
             client.write_response(&response, limit).await.unwrap();
             if issued == 0 {
                 if let Ok(next) = client.read_request(limit).await {

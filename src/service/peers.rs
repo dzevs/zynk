@@ -174,6 +174,9 @@ impl<A: DeliveryBackend> Engine<A> {
             Ok(Ok(reply)) if reply.query == query => reply,
             _ => return Ok(record.value),
         };
+        if Instant::now() >= deadline {
+            return Ok(record.value);
+        }
         match timeout_at(deadline, self.writer.complete(record.id, reply.outcome)).await {
             Ok(Ok(value)) => Ok(value),
             _ => Ok(record.value),

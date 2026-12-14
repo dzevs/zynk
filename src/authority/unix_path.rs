@@ -14,9 +14,16 @@ use std::{
 pub(crate) struct CheckedPath {
     directories: Vec<(File, (u64, u64))>,
     socket: (libc::dev_t, libc::ino_t),
+    #[cfg(test)]
+    verify_cost: Option<std::time::Duration>,
 }
 
 impl CheckedPath {
+    #[cfg(test)]
+    pub(crate) fn fixture_verify_cost(&mut self, cost: std::time::Duration) {
+        self.verify_cost = Some(cost);
+    }
+
     #[cfg(test)]
     pub(crate) fn contains_directory(&self, expected: (u64, u64)) -> bool {
         self.directories.iter().any(|(_, inode)| *inode == expected)
@@ -34,6 +41,13 @@ impl CheckedPath {
             return Err(invalid(
                 "v4 socket or its directory changed while connecting",
             ));
+        }
+        #[cfg(test)]
+        if let Some(cost) = self.verify_cost {
+            use futures_util::FutureExt;
+            // The clock advances on the first poll. Drop the scheduler yield
+            // to model synchronous verification finishing at the later time.
+            let _ = tokio::time::advance(cost).now_or_never();
         }
         Ok(())
     }
@@ -68,6 +82,8 @@ pub(crate) fn inspect_with_owner(
     Ok(CheckedPath {
         directories,
         socket: (leaf.st_dev, leaf.st_ino),
+        #[cfg(test)]
+        verify_cost: None,
     })
 }
 

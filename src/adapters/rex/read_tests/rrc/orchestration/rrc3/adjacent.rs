@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::message::TargetResolution;
 
-async fn refusal(late: bool) {
+async fn refusal(late: bool, query_absent: bool) {
     let pair = Pair::new().await;
     let (prepared, id) = pair.prepared().await;
     let (dial, mut relay) = Relay::new(&pair, Hold::Refused).await;
@@ -78,17 +78,51 @@ async fn refusal(late: bool) {
     );
     assert_eq!(pair.query.queries.load(Ordering::SeqCst), 0);
     assert!(effects(&pair.origin).is_empty() && effects(&pair.destination).is_empty());
+    if query_absent {
+        assert!(late);
+        let mut conn = crate::store::db::open_query_readonly_at(
+            &pair.destination.temp.path().join("messages.db"),
+        )
+        .await
+        .unwrap();
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM v4_attempts), (SELECT count(*) FROM messages)",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        use sqlx::Connection;
+        conn.close().await.unwrap();
+        assert_eq!(counts, (0, 0), "the destination must have no recorded ID");
+
+        // QueryOnly opens a new owned carrier and invokes the real destination
+        // Engine. Its absent-row response is NotRecorded.
+        let reconciled = pair
+            .engine
+            .reconcile(pair.source.clone(), id.clone())
+            .await
+            .unwrap();
+        pair.engine.writer.ready().await.unwrap();
+        assert_eq!(
+            reconciled, result,
+            "NotRecorded changed the original unknown result"
+        );
+        assert_unknown(&reconciled);
+        assert_eq!(Pair::state(&pair.origin, &id).await.0, "unknown");
+        assert_eq!(pair.query.queries.load(Ordering::SeqCst), 1);
+        assert!(effects(&pair.origin).is_empty() && effects(&pair.destination).is_empty());
+    }
     pair.close().await;
 }
 
 #[tokio::test]
 async fn rrc3_late_refused_is_unknown_after_dispatch() {
-    refusal(true).await;
+    refusal(true, false).await;
 }
 
 #[tokio::test]
 async fn rrc3_timely_refused_keeps_definite_effect_and_context() {
-    refusal(false).await;
+    refusal(false, false).await;
 }
 
 #[tokio::test]
@@ -142,4 +176,9 @@ async fn rrc3_late_resolved_does_not_seal_or_dispatch() {
     assert!(effects(&pair.origin).is_empty() && effects(&pair.destination).is_empty());
     assert_eq!(pair.query.queries.load(Ordering::SeqCst), 0);
     pair.close().await;
+}
+
+#[tokio::test]
+async fn rrc4_late_refused_query_not_recorded_stays_unknown() {
+    refusal(true, true).await;
 }

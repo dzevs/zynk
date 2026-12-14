@@ -110,3 +110,12 @@ Query can later record the destination's retained result without input.
 Opt-in debug diagnostics record request ID, role, phase and elapsed time for
 source proof, remote preflight, revalidation, input and the peer round trip.
 They contain no message body and add no cache or scheduling policy.
+
+
+After a timely peer Hello, holder lock admission and outbound path
+verification must also finish before the original Hello deadline. Recheck
+that deadline before returning the exchange for Resolve. Explicit same-ID
+reconciliation checks its enclosing deadline before persisting a Query
+reply. A reply first accepted after that deadline leaves the recorded
+unknown result available for a later explicit reconciliation. An absent
+destination result also keeps the original unknown result.

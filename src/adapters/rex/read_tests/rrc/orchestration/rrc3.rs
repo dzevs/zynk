@@ -9,6 +9,7 @@ use crate::{
 };
 mod adjacent;
 mod receipts;
+mod recovery_deadline;
 mod relay;
 use relay::{Hold, Relay};
 

@@ -7,7 +7,7 @@ use crate::{
         RexAdapter,
     },
     adapters::InputEffect,
-    authority::unix_path::require_absent_leaf,
+    authority::unix_path::{require_absent_leaf, CheckedPath},
     bridge::{
         addressing::{select_channel, Candidate, Qualifier},
         channel::{Announcement, Context, OriginExchange, ResolvedExchange},
@@ -518,17 +518,30 @@ impl Runtime {
         let exchange =
             OriginExchange::open(socket, context, announcement.as_ref(), deadline).await?;
         if self.config.role == RexLinkRole::Holder {
-            let mut holder = timeout_at(deadline, self.holder.lock())
-                .await
-                .map_err(|_| {
-                    unreachable_link("the checked Rex holder did not settle after Hello")
-                })?;
-            let Holder::Held(held, _) = &mut *holder else {
-                return Err(holder.unavailable());
-            };
-            held.remember_outbound(&custody, path_pin)?;
+            self.remember_hello(&custody, path_pin, deadline).await?;
         }
         Ok(exchange)
+    }
+
+    async fn remember_hello(
+        &self,
+        custody: &CarrierIdentity,
+        path_pin: CheckedPath,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        let mut holder = timeout_at(deadline, self.holder.lock())
+            .await
+            .map_err(|_| unreachable_link("the checked Rex holder did not settle after Hello"))?;
+        let Holder::Held(held, _) = &mut *holder else {
+            return Err(holder.unavailable());
+        };
+        held.remember_outbound(custody, path_pin)?;
+        if Instant::now() >= deadline {
+            return Err(unreachable_link(
+                "the checked Rex holder did not settle after Hello",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn ingress(
