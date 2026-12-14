@@ -71,9 +71,10 @@ startup. On macOS, changing that setting while a Codex daemon is already
 running can open an "incompatible feature settings" dialog. Thread IDs and
 inherited `REX_BLOCK`/`REX_SERVER` never select a pane.
 
-In agy 1.5.30, Ctrl-Z followed by `fg` does not re-enable bracketed paste
-(mode 2004). Zynk then refuses with `target_bracketed_paste_required`
-(`effect=not_submitted`, zero input) until agy is restarted.
+In agy 1.5.30, Ctrl-Z followed by `fg` can leave bracketed paste
+(mode 2004) disabled. While it is disabled, Zynk refuses multiline input
+(including agent headers) with `target_bracketed_paste_required` before typing
+(`effect=not_submitted`, zero input). Restart agy to restore it.
 
 Both hosts must run peer revision 2 together. CLI and daemon must also
 upgrade together to local IPC major 5. Mixed versions refuse before input.

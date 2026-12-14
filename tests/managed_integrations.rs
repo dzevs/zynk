@@ -455,6 +455,7 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
         "incompatible feature settings",
         "Ctrl-Z followed by fg",
         "bracketed paste (2004)",
+        "refuses multiline input",
         "target_bracketed_paste_required",
         "not_submitted, zero input",
         "restart agy",
@@ -468,6 +469,8 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
         );
     }
     assert!(!guide.contains("report-time owner, verified"));
+    assert!(!guide.contains("until agy is restarted"));
+    assert!(!guide.contains("until you restart agy"));
     assert!(!f.path(".codex/hooks.json").exists());
     assert!(!f.path("v4/api.sock").exists());
     assert_eq!(
