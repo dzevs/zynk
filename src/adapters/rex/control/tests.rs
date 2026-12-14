@@ -18,6 +18,7 @@ use tokio::{
 };
 use tokio_tungstenite::accept_hdr_async;
 
+mod deadline;
 mod engine_contract;
 mod gate2;
 mod gate3;
