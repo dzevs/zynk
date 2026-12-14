@@ -82,9 +82,24 @@ admitted scans (eighteen threads maximum). Eight held link scans therefore
 leave eight actual execution slots for local scans, as well as admission.
 
 Unstarted scans are aborted when their waiter disappears. A queued job holds
-only a weak lease and checks the original deadline before native work begins;
+only a weak pending handoff; cancellation promptly closes its unclaimed socket
+and releases admission. It checks the original deadline before native work begins;
 a running scan retains its strong lease until completion. Admission and every
 RPC recheck the absolute deadline after waits. The underlying socket also
 refuses writes after expiry, including a request after attachment. No new
 budget or replay path is introduced. Opening authentication preserves more
 specific prerequisite context and otherwise reports `control.open/local`.
+
+Replies are checked against the absolute deadline after the socket read and
+JSON decode, before they can authorize further work. Input receipt creation
+also checks that deadline. A final status reply at or after expiry cannot
+produce a submitted proof: after Enter the outcome is unknown and the same
+ID reconciles without input; before Enter it remains Enter-withheld. A valid
+proof obtained before expiry remains valid if persistence or cleanup is late.
+Accepted input does not await graceful socket cleanup before returning its
+proof. These checks keep the existing four-second read and five-second target
+budgets, with no retry or replay.
+
+Opt-in debug diagnostics record request ID, role, phase and elapsed time for
+source proof, remote preflight, revalidation, input and the peer round trip.
+They contain no message body and add no cache or scheduling policy.

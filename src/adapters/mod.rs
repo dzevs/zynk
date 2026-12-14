@@ -16,10 +16,13 @@ impl InputProof {
 
     pub(crate) const REX_SUBMISSION: &'static str = "rex.block.event+send-key";
 
-    fn from_rex(_: rex::RexSubmission) -> Self {
-        Self {
-            operation: Self::REX_SUBMISSION,
+    fn from_rex(_: rex::RexSubmission, deadline: Instant) -> Option<Self> {
+        if Instant::now() >= deadline {
+            return None;
         }
+        Some(Self {
+            operation: Self::REX_SUBMISSION,
+        })
     }
 
     pub(crate) fn accepts_operation(operation: &str) -> bool {

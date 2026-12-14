@@ -65,7 +65,7 @@ impl DeliveryBackend for Scripted {
                         .await
                         .unwrap();
                 }
-                fence::complete(&mut attempt, text, &effect).await
+                fence::complete(deadline, &mut attempt, text, &effect).await
             }
             Err(error) => InputResult::BeforeInput(error),
         };

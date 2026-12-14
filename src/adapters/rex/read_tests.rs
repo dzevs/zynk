@@ -86,6 +86,7 @@ struct Fixture {
     model: Arc<Mutex<Value>>,
     frames: Arc<Mutex<Vec<Value>>>,
     active: tokio::sync::watch::Sender<usize>,
+    reply_sent: tokio::sync::watch::Sender<usize>,
 }
 
 struct ActivePeer(tokio::sync::watch::Sender<usize>);
@@ -223,6 +224,8 @@ print(json.dumps(r))
         );
         let frames = Arc::new(Mutex::new(Vec::new()));
         let server_frames = frames.clone();
+        let reply_sent = tokio::sync::watch::channel(0).0;
+        let server_reply_sent = reply_sent.clone();
         let active = tokio::sync::watch::channel(0).0;
         let server_active = active.clone();
         let server_model = model.clone();
@@ -243,6 +246,7 @@ print(json.dumps(r))
                         let requests=server_requests.clone();
                         let entered=server_entered.clone();
                         let release=server_release.clone();
+                        let reply_sent=server_reply_sent.clone();
                         server_connections.fetch_add(1,Ordering::SeqCst);
                         server_active.send_modify(|n| *n += 1);
                         let active_peer = ActivePeer(server_active.clone());
@@ -261,6 +265,8 @@ print(json.dumps(r))
                             let mut session_reads=0;
                             let mut status_reads=0;
                             let mut scoped=false;
+                            let mut pasted=false;
+                            let mut enter_edges=0;
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let frame: Value = serde_json::from_str(&text).unwrap();
                                 frames.lock().unwrap().push(frame.clone());
@@ -279,6 +285,14 @@ print(json.dumps(r))
                                     continue;
                                 }
                                 let fault=*mode.lock().unwrap();
+                                if method=="block.event" {
+                                    if p["event"]["type"]=="paste" {pasted=true;}
+                                    if p["event"]["type"]=="key" {enter_edges+=1;}
+                                }
+                                let held_status=method=="block.method" && p["method"]=="program_status"
+                                    && pasted && ((fault=="final-status-held" && enter_edges==2)
+                                    || (fault=="pre-enter-status-held" && enter_edges==0));
+                                if held_status {entered.send_modify(|n|*n+=1);release.notified().await;}
                                 if method=="server.status" { status_reads+=1; }
                                 if (method=="server.version" && fault=="version-held") || (method=="session.attach_all" && fault=="attach-held") {
                                     entered.send_modify(|n|*n+=1); release.notified().await;
@@ -334,6 +348,7 @@ print(json.dumps(r))
                                     value["instance_id"]="changed-instance".into();
                                 }
                                 if ws.send(Message::Text(json!({"type":"response","id":frame["id"],"payload":value}).to_string().into())).await.is_err() { break; }
+                                if held_status {reply_sent.send_modify(|n|*n+=1);}
                             }
                         });
                     }
@@ -363,6 +378,7 @@ print(json.dumps(r))
             model,
             frames,
             active,
+            reply_sent,
         }
     }
 

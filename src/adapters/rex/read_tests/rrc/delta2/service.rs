@@ -30,6 +30,10 @@ impl LocalIngress for ReadIngress {
     }
 }
 struct ServiceRun {
+    held: tokio::sync::watch::Sender<bool>,
+    deadline: tokio::sync::watch::Receiver<Option<Instant>>,
+    completed: tokio::sync::watch::Receiver<Option<&'static str>>,
+    active: Arc<Mutex<std::collections::HashSet<String>>>,
     options: ServiceOptions,
     writer: Writer,
     stop: oneshot::Sender<()>,
@@ -59,12 +63,17 @@ impl ServiceRun {
             .await
             .unwrap();
         let writer = daemon.fixture_writer();
+        let polls = daemon.fixture_effect_polls();
         fixture.adapter.pins.attach(writer.clone()).unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::task::spawn_local(daemon.run_until(async {
             let _ = stopped.await;
         }));
         Self {
+            held: polls.held,
+            deadline: polls.deadline,
+            active: polls.active,
+            completed: polls.completed,
             options,
             writer,
             stop,
@@ -129,6 +138,9 @@ impl ServiceRun {
             .unwrap();
     }
 }
+
+mod owner_chain;
+mod receipts;
 
 async fn counts(fixture: &Fixture) -> (i64, i64, i64) {
     let mut conn =

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::{
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use tokio::{
@@ -49,6 +49,8 @@ struct Socket {
     stream: UnixStream,
     deadline: Instant,
     paste_effect: Option<InputEffect>,
+    #[cfg(test)]
+    read_wake: Option<tokio::sync::watch::Sender<usize>>,
 }
 
 impl AsyncRead for Socket {
@@ -57,6 +59,10 @@ impl AsyncRead for Socket {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(test)]
+        if let Some(wake) = self.read_wake.clone() {
+            return tests::readiness::poll_observed(&mut self.stream, cx, buf, wake);
+        }
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
@@ -175,7 +181,10 @@ impl Control {
     }
 
     #[cfg(test)]
-    async fn open_fixture(live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
+    pub(super) async fn open_fixture(
+        live: LiveServer,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
         let cli = Cli::fixture_at(std::path::PathBuf::new());
         let mut control = Self::open(&cli, live, deadline).await?;
         control.pins = Some(PinStorage::fixture_without_writer());
@@ -184,7 +193,14 @@ impl Control {
 
     async fn connect(cli: &Cli, live: LiveServer, deadline: Instant) -> Result<Self, SendError> {
         let dialed = Self::dial(cli, &live, deadline).await?;
-        Self::handshake(live, dialed, deadline, cli.probe_receiver()).await
+        let control = Self::handshake(live, dialed, deadline, cli.probe_receiver()).await?;
+        #[cfg(test)]
+        let control = {
+            let mut control = control;
+            control.stream.get_mut().read_wake = cli.fixture_read_wakes();
+            control
+        };
+        Ok(control)
     }
 
     pub(super) async fn dial(
@@ -216,35 +232,45 @@ impl Control {
                     "Rex native peer scan deadline elapsed before scheduling",
                 ));
             }
-            let live = live.clone();
-            let scan_guard = Arc::downgrade(&guard);
+            // Queued work owns no descriptor or lease. Cancellation drops
+            // this pending handoff immediately; a running worker atomically
+            // takes the stream and retains it through the native scan.
+            let pending = Arc::new(Mutex::new(Some((stream, live.clone(), guard))));
+            let queued = Arc::downgrade(&pending);
             let job = tokio::task::spawn_blocking(move || {
                 // A cancelled waiter must not release admission while the
                 // bounded native descriptor scan is still running.
-                let _guard = scan_guard.upgrade().ok_or_else(|| {
+                let pending = queued.upgrade().ok_or_else(|| {
                     wire::unavailable("Rex native peer scan waiter was cancelled")
                 })?;
+                let (stream, live, guard) = pending
+                    .lock()
+                    .map_err(|_| wire::unavailable("Rex native peer handoff failed"))?
+                    .take()
+                    .ok_or_else(|| wire::unavailable("Rex native peer handoff is absent"))?;
+                drop(pending);
                 if Instant::now() >= deadline {
                     return Err(wire::unavailable(
                         "Rex native peer scan deadline elapsed before execution",
                     ));
                 }
                 #[cfg(test)]
-                if let Some(scan) = &_guard.scan {
+                if let Some(scan) = &guard.scan {
                     scan()?;
                 }
                 let peer = pin_native_peer(&stream, &live)?;
-                Ok((stream, peer))
+                Ok(Dialed {
+                    stream,
+                    peer,
+                    guard,
+                })
             });
             let _waiting = ScanWait(job.abort_handle());
-            let (stream, peer) = job
+            let result = job
                 .await
-                .map_err(|_| wire::unavailable("Rex native peer scan did not complete"))??;
-            Ok(Dialed {
-                stream,
-                peer,
-                guard,
-            })
+                .map_err(|_| wire::unavailable("Rex native peer scan did not complete"))?;
+            drop(pending);
+            result
         })
         .await
         .map_err(|_| wire::unavailable("Rex control connection exceeded the read deadline"))?
@@ -301,6 +327,8 @@ impl Control {
                 stream,
                 deadline,
                 paste_effect: None,
+                #[cfg(test)]
+                read_wake: None,
             },
             Some(config),
         )
@@ -386,15 +414,18 @@ impl Control {
         for _ in 0..EVENTS_PER_REPLY {
             let error =
                 || wire::unavailable("no complete Rex control reply on the pinned connection");
-            match self
+            let reply = self
                 .stream
                 .next()
                 .await
                 .ok_or_else(error)?
-                .map_err(|_| error())?
-            {
+                .map_err(|_| error())?;
+            self.check_deadline()?;
+            match reply {
                 Message::Text(text) => {
-                    return serde_json::from_str(text.as_str()).map_err(|_| error())
+                    let value = serde_json::from_str(text.as_str()).map_err(|_| error())?;
+                    self.check_deadline()?;
+                    return Ok(value);
                 }
                 Message::Ping(_) => self.stream.flush().await.map_err(|_| error())?,
                 Message::Pong(_) => {}
@@ -550,7 +581,8 @@ impl Control {
         if !self.scoped {
             // Rex requires a request scope without a per-session attachment.
             self.call("session.attach_all", json!({"event_scope":"session"}))
-                .await?;
+                .await
+                .map_err(|error| super::read::read_context("session.attach_all", None, error))?;
             self.scoped = true;
         }
         self.call(
@@ -762,12 +794,19 @@ impl<'a> Attempt<'a> {
     }
 
     #[cfg(test)]
-    fn fixture(control: Control, target: &'a PinnedTerminal) -> Self {
+    pub(super) fn fixture(control: Control, target: &'a PinnedTerminal) -> Self {
         Self {
             control,
             target,
             source: AttemptSource::Fixture,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_read_wakes(&mut self) -> tokio::sync::watch::Receiver<usize> {
+        let (sender, receiver) = tokio::sync::watch::channel(0);
+        self.control.stream.get_mut().read_wake = Some(sender);
+        receiver
     }
 
     pub(super) async fn close(&mut self) {

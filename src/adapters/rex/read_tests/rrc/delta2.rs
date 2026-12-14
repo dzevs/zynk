@@ -7,12 +7,12 @@ mod execution;
 mod queued;
 mod service;
 
-struct HeldWork(Arc<(Mutex<bool>, std::sync::Condvar)>);
+pub(super) struct HeldWork(Arc<(Mutex<bool>, std::sync::Condvar)>);
 impl HeldWork {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
     }
-    fn blocker(&self) -> Arc<dyn Fn() + Send + Sync> {
+    pub(super) fn blocker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let state = self.0.clone();
         Arc::new(move || {
             let (lock, wake) = &*state;
@@ -22,7 +22,7 @@ impl HeldWork {
             );
         })
     }
-    fn release(&self) {
+    pub(super) fn release(&self) {
         *self.0 .0.lock().unwrap() = true;
         self.0 .1.notify_all();
     }

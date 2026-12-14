@@ -112,6 +112,7 @@ async fn g2_m2_multiline_native_paste_requires_bracketed_mode() {
             .unwrap();
             let mut attempt = Attempt::fixture(control, &target);
             let completed = fence::complete(
+                attempt.control.deadline,
                 &mut attempt,
                 "G2_LINE_ONE\nG2_LINE_TWO".into(),
                 &InputEffect::default(),
@@ -157,7 +158,13 @@ async fn g2_m5_local_input_does_not_attach_a_presentation_client() {
             let (control, target) = owned_target(rex, &route).await;
             let mut attempt = Attempt::fixture(control, &target);
             assert!(matches!(
-                fence::complete(&mut attempt, "G2_NO_CLIENT".into(), &InputEffect::default()).await,
+                fence::complete(
+                    attempt.control.deadline,
+                    &mut attempt,
+                    "G2_NO_CLIENT".into(),
+                    &InputEffect::default()
+                )
+                .await,
                 InputResult::Accepted(_)
             ));
             let during = rex

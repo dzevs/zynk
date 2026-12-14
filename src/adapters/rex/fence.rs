@@ -3,6 +3,7 @@ use crate::{
     core::message::SendError,
 };
 use std::future::Future;
+use tokio::time::Instant;
 
 pub(in crate::adapters) struct RexSubmission(());
 
@@ -29,6 +30,7 @@ pub(super) trait FencedInput: Send {
 }
 
 pub(super) async fn complete(
+    deadline: Instant,
     input: &mut impl FencedInput,
     text: String,
     effect: &InputEffect,
@@ -43,11 +45,14 @@ pub(super) async fn complete(
             }
         };
     }
-    if input.recheck().await.is_err() {
+    if input.recheck().await.is_err() || Instant::now() >= deadline {
         return InputResult::UnsubmittedText;
     }
     if input.enter().await.is_err() || input.recheck().await.is_err() {
         return InputResult::Unknown;
     }
-    InputResult::Accepted(InputProof::from_rex(RexSubmission(())))
+    match InputProof::from_rex(RexSubmission(()), deadline) {
+        Some(proof) => InputResult::Accepted(proof),
+        None => InputResult::Unknown,
+    }
 }

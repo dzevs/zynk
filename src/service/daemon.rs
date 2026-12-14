@@ -181,6 +181,15 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
     pub(crate) fn fixture_writer(&self) -> Writer {
         self.service.engine.writer.clone()
     }
+    #[cfg(test)]
+    pub(crate) fn fixture_effect_polls(&self) -> super::PollControl {
+        super::PollControl {
+            held: self.service.engine.effect_polls.held.clone(),
+            deadline: self.service.engine.effect_polls.deadline.subscribe(),
+            completed: self.service.engine.effect_polls.completed.subscribe(),
+            active: self.service.engine.active.clone(),
+        }
+    }
 
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
         let service = Arc::get_mut(&mut self.service).ok_or_else(|| {
@@ -1103,12 +1112,14 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     .await?);
             }
         }
+        let proof_started = Instant::now();
         let source: Result<_, SendError> = async {
             let source = self.authenticated(origin.reborrow(), method).await?;
             source.validate_policy()?;
             Ok(source)
         }
         .await;
+        tracing::debug!(target:"zynk::rex_phase", request_id=id.as_str(), phase="source_proof", elapsed_us=proof_started.elapsed().as_micros() as u64, ok=source.is_ok(), "Rex send phase");
         let source = match source {
             Ok(source) => source,
             Err(error) => {
@@ -1285,6 +1296,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             OriginAdmission::New(owned) => owned,
             OriginAdmission::Existing(value) => return Ok(value),
         };
+        let phase_started = Instant::now();
         let route = async {
             crate::bridge::wire::preview_submit(
                 prepared.source(),
@@ -1316,6 +1328,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             Ok::<_, SendError>(exchange)
         }
         .await;
+        tracing::debug!(target:"zynk::rex_phase", request_id=prepared.input().request_id.as_str(), phase="remote_preflight", elapsed_us=phase_started.elapsed().as_micros() as u64, ok=route.is_ok(), "Rex send phase");
         let exchange = match route {
             Ok(exchange) => exchange,
             Err(error) => {

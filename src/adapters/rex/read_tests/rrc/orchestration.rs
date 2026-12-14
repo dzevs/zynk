@@ -191,6 +191,40 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
     let pasted = events[0]["event"]["payload"]["text"].as_str().unwrap();
     assert!(pasted.ends_with(&body), "wrong paste body: {pasted:?}");
     assert_eq!(pasted.matches(&body).count(), 1);
+    // Reconstruct the destination's header from durable metadata and the
+    // independently resolved parties, never from the captured paste.
+    let mut conn =
+        crate::store::db::open_query_readonly_at(&destination.temp.path().join("messages.db"))
+            .await
+            .unwrap();
+    use sqlx::Row;
+    let row=sqlx::query("SELECT id,conversation_id,conversation_seq,body_hash,runtime_session_id,socket_namespace,json_extract(meta_json,'$.trace_id') AS trace_id FROM messages WHERE id=?")
+        .bind(message_id).fetch_one(&mut conn).await.unwrap();
+    let record = crate::store::persistence::PersistedSend {
+        message_id: row.get("id"),
+        conversation_id: row.get("conversation_id"),
+        conversation_seq: row.get("conversation_seq"),
+        body_hash: row.get("body_hash"),
+        runtime_session_id: row.get("runtime_session_id"),
+        socket_namespace: row.get("socket_namespace"),
+        trace_id: row.get("trace_id"),
+    };
+    let header = crate::core::header::render_message_header(
+        &expected_source,
+        &expected_target,
+        &record,
+        None,
+        &crate::core::header_config::HeaderConfig::default(),
+        crate::core::header::display_home().as_deref(),
+    );
+    assert_eq!(
+        pasted,
+        crate::core::header::prepend_header(&header, &body),
+        "full destination paste differs"
+    );
+    use sqlx::Connection;
+    conn.close().await.unwrap();
+
     for (event, action) in events[1..].iter().zip(["press", "release"]) {
         assert_eq!(
             event["event"],

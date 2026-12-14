@@ -115,6 +115,8 @@ pub(super) struct Cli {
     link_scope: bool,
     #[cfg(test)]
     scan: Option<Arc<dyn Fn() -> Result<(), SendError> + Send + Sync>>,
+    #[cfg(test)]
+    read_wake: Option<watch::Sender<usize>>,
     probe: Option<watch::Receiver<usize>>,
     #[cfg(test)]
     timed_reads: Option<super::TimedRexRead>,
@@ -238,6 +240,15 @@ pub(super) fn read_context(
 }
 
 impl Cli {
+    #[cfg(test)]
+    pub(super) fn fixture_with_read_wakes(mut self, wake: watch::Sender<usize>) -> Self {
+        self.read_wake = Some(wake);
+        self
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_read_wakes(&self) -> Option<watch::Sender<usize>> {
+        self.read_wake.clone()
+    }
     pub(super) fn dial_guard(&self, permit: ReadPermit) -> super::control::DialGuard {
         super::control::DialGuard {
             _permit: permit,
@@ -339,6 +350,8 @@ impl Cli {
             link_scope: false,
             #[cfg(test)]
             scan: None,
+            #[cfg(test)]
+            read_wake: None,
             probe: None,
             #[cfg(test)]
             timed_reads: None,

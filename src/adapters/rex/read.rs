@@ -123,7 +123,10 @@ impl RexAdapter {
                     }
                     // No RPC/proof read has started. Rediscover once, using
                     // the original absolute deadline; never retry a read.
-                    let live = self.observe_server_with(&cli, deadline).await?;
+                    let live = self
+                        .observe_server_with(&cli, deadline)
+                        .await
+                        .map_err(|error| read_context("control.open", None, error))?;
                     let dialed = Control::dial(&cli, &live, deadline)
                         .await
                         .map_err(|e| read_context("control.open", None, e))?;
@@ -131,7 +134,10 @@ impl RexAdapter {
                 }
             },
             None => {
-                let live = self.observe_server_with(&cli, deadline).await?;
+                let live = self
+                    .observe_server_with(&cli, deadline)
+                    .await
+                    .map_err(|error| read_context("control.open", None, error))?;
                 let dialed = Control::dial(&cli, &live, deadline)
                     .await
                     .map_err(|e| read_context("control.open", None, e))?;

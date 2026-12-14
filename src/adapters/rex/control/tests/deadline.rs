@@ -10,6 +10,7 @@ async fn rrc_n1_expired_ready_socket_cannot_write_handshake_bytes() {
         stream,
         deadline,
         paste_effect: None,
+        read_wake: None,
     };
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(5)).await;

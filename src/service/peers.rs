@@ -58,6 +58,20 @@ pub(super) enum Work {
 }
 
 impl Work {
+    pub(super) fn request_id(&self) -> &str {
+        match self {
+            Self::Local(send) => send.input.request_id.as_str(),
+            Self::Destination(copy) => copy.message.request_id.as_str(),
+            Self::Origin(_, copy) => copy.request_id.as_str(),
+        }
+    }
+    pub(super) fn role(&self) -> &'static str {
+        match self {
+            Self::Local(_) => "local",
+            Self::Destination(_) => "destination",
+            Self::Origin(..) => "origin",
+        }
+    }
     pub(super) fn source(&self) -> Option<&crate::authority::VerifiedSender> {
         match self {
             Self::Local(send) => Some(&send.source),

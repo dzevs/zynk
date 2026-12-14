@@ -27,6 +27,10 @@ use tokio::{
 };
 
 pub mod daemon;
+#[cfg(test)]
+mod test_polling;
+#[cfg(test)]
+pub(crate) use test_polling::PollControl;
 mod link;
 mod peer_wire;
 mod socket;
@@ -106,6 +110,8 @@ impl Drop for Slot {
 }
 
 pub struct Engine<A> {
+    #[cfg(test)]
+    effect_polls: test_polling::Pacer,
     pub writer: Writer,
     adapter: Arc<A>,
     header: HeaderConfig,
@@ -118,6 +124,8 @@ pub struct Engine<A> {
 impl<A: DeliveryBackend> Engine<A> {
     pub fn new(writer: Writer, adapter: Arc<A>, header: HeaderConfig) -> Self {
         Self {
+            #[cfg(test)]
+            effect_polls: test_polling::Pacer::default(),
             writer,
             adapter,
             header,
@@ -284,11 +292,13 @@ impl<A: DeliveryBackend> Engine<A> {
                 Some((pending, record, slot, permit))
             } else {
                 while supervisor.jobs.try_join_next().is_some() {}
+                #[cfg(test)]
+                let effect_polls = self.effect_polls.clone();
                 supervisor.jobs.spawn(async move {
                     let observed = worker_observation;
                     // Timeout drops the effect future before inspecting its
                     // phase. A separate task could race the observation.
-                    let outcome = match timeout_at(
+                    let action = timeout_at(
                         deadline,
                         catch_action(deliver(
                             adapter,
@@ -302,13 +312,18 @@ impl<A: DeliveryBackend> Engine<A> {
                             },
                             peer,
                         )),
-                    )
-                    .await
-                    {
+                    );
+                    #[cfg(test)]
+                    let action = effect_polls.wait(action, deadline);
+                    let outcome = match action.await {
                         Ok(Ok(outcome)) => outcome,
                         Ok(Err(_)) => interrupted(&observed, unavailable_before_input()),
                         Err(_) => interrupted(&observed, expired()),
                     };
+                    #[cfg(test)]
+                    effect_polls
+                        .completed
+                        .send_replace(Some(outcome.fixture_state()));
                     let result = pending.finish(record.recovery, outcome, deadline).await;
                     drop(slot);
                     drop(permit);
@@ -370,7 +385,10 @@ async fn deliver<A: DeliveryBackend>(
     if Instant::now() >= deadline {
         return expired();
     }
-    if let Err(error) = send.revalidate(&*adapter).await {
+    let started = Instant::now();
+    let checked = send.revalidate(&*adapter).await;
+    tracing::debug!(target:"zynk::rex_phase", request_id=send.request_id(), role=send.role(), phase="revalidate", elapsed_us=started.elapsed().as_micros() as u64, ok=checked.is_ok(), "Rex send phase");
+    if let Err(error) = checked {
         return FinalOutcome::engine_refused(error);
     }
     if let peers::Work::Origin(_, copy) = send {
@@ -397,15 +415,20 @@ async fn deliver<A: DeliveryBackend>(
             .unwrap_or_else(|e| e.into_inner())
             .effect
             .clone();
-        return peers::outcome(peer.deliver(copy, deadline, effect).await, &query);
+        let started = Instant::now();
+        let delivered = peer.deliver(copy, deadline, effect).await;
+        tracing::debug!(target:"zynk::rex_phase", request_id=send.request_id(), role=send.role(), phase="peer_delivery", elapsed_us=started.elapsed().as_micros() as u64, ok=delivered.is_ok(), "Rex send phase");
+        return peers::outcome(delivered, &query);
     }
     let Some(target) = send.local_target() else {
         return unavailable_before_input();
     };
-    let outcome = match adapter
+    let started = Instant::now();
+    let attempted = adapter
         .attempt(send.source(), target, text, &policy, deadline)
-        .await
-    {
+        .await;
+    tracing::debug!(target:"zynk::rex_phase", request_id=send.request_id(), role=send.role(), phase="input", elapsed_us=started.elapsed().as_micros() as u64, accepted=matches!(&attempted, InputResult::Accepted(_)), "Rex send phase");
+    let outcome = match attempted {
         InputResult::Accepted(proof) => FinalOutcome::submitted(proof, now_rfc3339()),
         InputResult::BeforeInput(error) => FinalOutcome::engine_refused(error),
         InputResult::Refused(error) if error.code != "delivery_unknown" => {

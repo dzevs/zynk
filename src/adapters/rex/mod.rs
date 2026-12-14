@@ -410,10 +410,14 @@ impl DeliveryBackend for RexAdapter {
             Err(error) => return InputResult::BeforeInput(error),
         };
         let outcome = match policy.before_paste(status).await {
-            Ok(effect) => fence::complete(&mut attempt, text, &effect).await,
+            Ok(effect) => fence::complete(deadline, &mut attempt, text, &effect).await,
             Err(error) => InputResult::BeforeInput(error),
         };
-        attempt.close().await;
+        // The proof is already decided inside the slot. Drop its completed
+        // connection without an await that could turn slow cleanup into unknown.
+        if !matches!(&outcome, InputResult::Accepted(_)) {
+            attempt.close().await;
+        }
         outcome
     }
 }

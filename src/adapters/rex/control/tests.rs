@@ -23,6 +23,7 @@ mod engine_contract;
 mod gate2;
 mod gate3;
 mod peer_delivery;
+pub(super) mod readiness;
 
 #[tokio::test]
 async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
@@ -434,7 +435,7 @@ async fn native_cases(fixture: &mut OwnedRex) {
             at,
             keys: 0,
         };
-        let result = fence::complete(&mut input, text.clone(), &effect).await;
+        let result = fence::complete(control_deadline, &mut input, text.clone(), &effect).await;
         match (at, result) {
             (BreakAt::Never, InputResult::Accepted(proof)) => {
                 assert_eq!(proof.operation(), "rex.block.event+send-key")

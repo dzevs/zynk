@@ -64,7 +64,7 @@ impl DeliveryBackend for OwnedInput {
             // The original connection never receives an Enter or a retry.
             std::future::pending().await
         } else {
-            fence::complete(&mut input, text, &effect).await
+            fence::complete(deadline, &mut input, text, &effect).await
         }
     }
 }

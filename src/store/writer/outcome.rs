@@ -89,6 +89,10 @@ pub struct FinalOutcome {
 }
 
 impl FinalOutcome {
+    #[cfg(test)]
+    pub(crate) fn fixture_state(&self) -> &'static str {
+        self.state()
+    }
     fn new(disposition: Disposition, source: Source) -> Self {
         Self {
             disposition,
