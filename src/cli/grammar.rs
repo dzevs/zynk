@@ -1,4 +1,4 @@
-use super::{integrations, Action, UsageError};
+use super::{integrations, pane, Action, UsageError};
 use crate::{
     core::{
         message::{parse_type_trace_and_text, validate_trace_id, SendCommand, TraceSpec},
@@ -129,6 +129,7 @@ pub(super) fn surface() -> Command {
         db = db.subcommand(read(name));
     }
     root = root.subcommand(db);
+    root = root.subcommand(pane_surface()).subcommand(wait_surface());
     // This declaration also feeds shell completion. Execution uses the carried
     // leading-option parser so literal flags inside a send body stay literal.
     for name in ["send", "reply"] {
@@ -176,6 +177,12 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
             return Ok(Action::Help);
         }
         return parse_send(args);
+    }
+    if args[0] == "pane" {
+        return parse_pane(&args[1..]);
+    }
+    if args[0] == "wait" {
+        return parse_wait(&args[1..]);
     }
     if args
         .iter()
@@ -486,6 +493,563 @@ fn looks_like_since(s: &str) -> bool {
     let month = (b[5] - b'0') * 10 + (b[6] - b'0');
     let day = (b[8] - b'0') * 10 + (b[9] - b'0');
     (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn pane_surface() -> Command {
+    let source =
+        || value("source").value_parser(["visible", "recent", "recent-unwrapped", "detection"]);
+    command("pane")
+        .subcommand_required(true)
+        .subcommand(read("list").arg(value("workspace")))
+        .subcommand(read("get").arg(Arg::new("id").required(true)))
+        .subcommand(
+            command("read")
+                .arg(Arg::new("id").required(true))
+                .arg(source())
+                .arg(value("lines"))
+                .arg(value("format").value_parser(["text", "ansi"]))
+                .arg(flag("ansi"))
+                .arg(flag("raw")),
+        )
+        .subcommand(
+            command("run")
+                .arg(Arg::new("id").required(true))
+                .arg(Arg::new("command").num_args(1..).trailing_var_arg(true)),
+        )
+        .subcommand(
+            command("split")
+                .arg(Arg::new("id").required(true))
+                .arg(value("direction").value_parser(["right", "down"]))
+                .arg(value("cwd"))
+                .arg(flag("json"))
+                .arg(Arg::new("command").num_args(0..).trailing_var_arg(true)),
+        )
+        .subcommand(
+            command("send-text")
+                .arg(Arg::new("id").required(true))
+                .arg(Arg::new("text").num_args(1..).trailing_var_arg(true)),
+        )
+        .subcommand(
+            command("send-keys")
+                .arg(Arg::new("id").required(true))
+                .arg(Arg::new("key").num_args(1..).trailing_var_arg(true)),
+        )
+        .subcommand(command("close").arg(Arg::new("id").required(true)))
+}
+
+fn wait_surface() -> Command {
+    command("wait")
+        .subcommand_required(true)
+        .subcommand(
+            command("output")
+                .arg(Arg::new("id").required(true))
+                .arg(value("match"))
+                .arg(value("regex"))
+                .arg(value("source").value_parser([
+                    "visible",
+                    "recent",
+                    "recent-unwrapped",
+                    "detection",
+                ]))
+                .arg(value("lines"))
+                .arg(value("timeout")),
+        )
+        .subcommand(
+            command("agent-status")
+                .arg(Arg::new("id").required(true))
+                .arg(
+                    value("status")
+                        .value_parser(["idle", "working", "blocked", "done", "unknown"])
+                        .required(true),
+                )
+                .arg(value("timeout")),
+        )
+}
+
+fn expand_equals(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut after_barrier = false;
+    for arg in args {
+        if !after_barrier && arg == "--" {
+            after_barrier = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if !after_barrier {
+            if let Some((flag, val)) = arg.split_once('=') {
+                if value_flags.contains(&flag) {
+                    out.push(flag.to_owned());
+                    out.push(val.to_owned());
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn has_help_before_barrier(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| matches!(a.as_str(), "--help" | "-h"))
+}
+
+fn parse_pane(args: &[String]) -> Result<Action, UsageError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(UsageError::Syntax(
+            "pane requires a subcommand (list, get, read, run, split, send-text, send-keys, close)"
+                .into(),
+        ));
+    };
+    if matches!(sub, "--help" | "-h" | "help") {
+        return Ok(Action::Help);
+    }
+    let rest = &args[1..];
+    if rest.len() == 1 && matches!(rest[0].as_str(), "--help" | "-h") {
+        return Ok(Action::Help);
+    }
+    let command = match sub {
+        "list" => {
+            if has_help_before_barrier(rest) {
+                return Ok(Action::Help);
+            }
+            let expanded = expand_equals(rest, &["--workspace"]);
+            let mut json = false;
+            let mut workspace = None;
+            let mut i = 0;
+            while i < expanded.len() {
+                match expanded[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--workspace" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --workspace".into())
+                        })?;
+                        workspace = Some(val.clone());
+                        i += 2;
+                    }
+                    other => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown argument for pane list: {other}"
+                        )))
+                    }
+                }
+            }
+            pane::PaneCommand::List { json, workspace }
+        }
+        "get" => {
+            if has_help_before_barrier(rest) {
+                return Ok(Action::Help);
+            }
+            let mut id = None;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown option for pane get: {other}"
+                        )))
+                    }
+                    positional => {
+                        if id.replace(positional.to_owned()).is_some() {
+                            return Err(UsageError::Syntax(format!(
+                                "unexpected argument for pane get: {positional}"
+                            )));
+                        }
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| UsageError::Syntax("usage: zynk pane get <id>".into()))?;
+            pane::PaneCommand::Get { id, json }
+        }
+        "read" => {
+            if has_help_before_barrier(rest) {
+                return Ok(Action::Help);
+            }
+            let expanded = expand_equals(rest, &["--source", "--lines", "--format"]);
+            let mut id = None;
+            let mut source = pane::ReadSource::Recent;
+            let mut lines = None;
+            let mut format = pane::ReadFormat::Text;
+            let mut i = 0;
+            while i < expanded.len() {
+                match expanded[i].as_str() {
+                    "--source" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --source".into())
+                        })?;
+                        source = pane::ReadSource::parse(val).map_err(UsageError::Syntax)?;
+                        i += 2;
+                    }
+                    "--lines" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --lines".into())
+                        })?;
+                        let parsed = val.parse::<usize>().map_err(|_| {
+                            UsageError::Syntax("--lines must be a non-negative integer".into())
+                        })?;
+                        lines = Some(parsed);
+                        i += 2;
+                    }
+                    "--format" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --format".into())
+                        })?;
+                        format = pane::ReadFormat::parse(val).map_err(UsageError::Syntax)?;
+                        i += 2;
+                    }
+                    "--ansi" | "--raw" => {
+                        format = pane::ReadFormat::Ansi;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown option for pane read: {other}"
+                        )))
+                    }
+                    positional => {
+                        if id.replace(positional.to_owned()).is_some() {
+                            return Err(UsageError::Syntax(format!(
+                                "unexpected argument for pane read: {positional}"
+                            )));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| {
+                UsageError::Syntax(
+                    "usage: zynk pane read <id> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi]"
+                        .into(),
+                )
+            })?;
+            pane::PaneCommand::Read {
+                id,
+                source,
+                lines,
+                format,
+            }
+        }
+        "run" => {
+            let (id, payload) =
+                parse_id_and_payload(rest, "usage: zynk pane run <id> <command...>")?;
+            pane::PaneCommand::Run {
+                id,
+                command: payload.join(" "),
+            }
+        }
+        "split" => {
+            if has_help_before_barrier(rest) {
+                return Ok(Action::Help);
+            }
+            let expanded = expand_equals(rest, &["--direction", "--cwd"]);
+            let mut id = None;
+            let mut direction = pane::SplitDirection::Right;
+            let mut cwd = None;
+            let mut json = false;
+            let mut command = Vec::new();
+            let mut i = 0;
+            while i < expanded.len() {
+                match expanded[i].as_str() {
+                    "--" => {
+                        command.extend_from_slice(&expanded[i + 1..]);
+                        break;
+                    }
+                    "--direction" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --direction".into())
+                        })?;
+                        direction = pane::SplitDirection::parse(val).map_err(UsageError::Syntax)?;
+                        i += 2;
+                    }
+                    "--cwd" => {
+                        let val = expanded
+                            .get(i + 1)
+                            .ok_or_else(|| UsageError::Syntax("missing value for --cwd".into()))?;
+                        cwd = Some(val.clone());
+                        i += 2;
+                    }
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown option for pane split: {other}"
+                        )))
+                    }
+                    positional => {
+                        if id.replace(positional.to_owned()).is_some() {
+                            return Err(UsageError::Syntax(format!(
+                                "unexpected argument for pane split: {positional} (pass commands after --)"
+                            )));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| {
+                UsageError::Syntax(
+                    "usage: zynk pane split <id> [--direction right|down] [--cwd DIR] [-- command...]"
+                        .into(),
+                )
+            })?;
+            pane::PaneCommand::Split {
+                id,
+                direction,
+                cwd,
+                command,
+                json,
+            }
+        }
+        "send-text" => {
+            let (id, payload) =
+                parse_id_and_payload(rest, "usage: zynk pane send-text <id> <text>")?;
+            pane::PaneCommand::SendText {
+                id,
+                text: payload.join(" "),
+            }
+        }
+        "send-keys" => {
+            let (id, keys) =
+                parse_id_and_payload(rest, "usage: zynk pane send-keys <id> <key...>")?;
+            pane::PaneCommand::SendKeys { id, keys }
+        }
+        "close" => {
+            if has_help_before_barrier(rest) {
+                return Ok(Action::Help);
+            }
+            let [id] = rest else {
+                return Err(UsageError::Syntax("usage: zynk pane close <id>".into()));
+            };
+            if id.starts_with('-') {
+                return Err(UsageError::Syntax(format!(
+                    "unknown option for pane close: {id}"
+                )));
+            }
+            pane::PaneCommand::Close { id: id.clone() }
+        }
+        other => {
+            return Err(UsageError::Syntax(format!(
+                "unrecognized pane subcommand '{other}'"
+            )))
+        }
+    };
+    Ok(Action::Pane { command })
+}
+
+fn parse_id_and_payload(rest: &[String], usage: &str) -> Result<(String, Vec<String>), UsageError> {
+    let Some(id) = rest.first() else {
+        return Err(UsageError::Syntax(usage.into()));
+    };
+    if id.starts_with('-') {
+        return Err(UsageError::Syntax(usage.into()));
+    }
+    let tail = &rest[1..];
+    let payload = if tail.first().is_some_and(|a| a == "--") {
+        &tail[1..]
+    } else {
+        tail
+    };
+    if payload.is_empty() {
+        return Err(UsageError::Syntax(usage.into()));
+    }
+    Ok((id.clone(), payload.to_vec()))
+}
+
+fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(UsageError::Syntax(
+            "wait requires a subcommand (output, agent-status)".into(),
+        ));
+    };
+    if matches!(sub, "--help" | "-h" | "help") {
+        return Ok(Action::Help);
+    }
+    let rest = &args[1..];
+    if has_help_before_barrier(rest) {
+        return Ok(Action::Help);
+    }
+    let command = match sub {
+        "output" => {
+            let expanded = expand_equals(rest, &["--match", "--source", "--lines", "--timeout"]);
+            let mut id = None;
+            let mut match_value: Option<String> = None;
+            let mut regex_value: Option<String> = None;
+            let mut regex_flag = false;
+            let mut source = pane::ReadSource::Recent;
+            let mut lines = None;
+            let mut timeout_ms = None;
+            let mut i = 0;
+            while i < expanded.len() {
+                let token = expanded[i].as_str();
+                if let Some(val) = token.strip_prefix("--regex=") {
+                    if regex_value.replace(val.to_owned()).is_some() {
+                        return Err(UsageError::Syntax(
+                            "--regex specified more than once".into(),
+                        ));
+                    }
+                    i += 1;
+                    continue;
+                }
+                match token {
+                    "--match" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --match".into())
+                        })?;
+                        match_value = Some(val.clone());
+                        i += 2;
+                    }
+                    "--regex" => {
+                        let takes_value = match_value.is_none()
+                            && id.is_some()
+                            && expanded
+                                .get(i + 1)
+                                .is_some_and(|next| !next.starts_with('-'));
+                        if takes_value {
+                            regex_value = Some(expanded[i + 1].clone());
+                            i += 2;
+                        } else {
+                            regex_flag = true;
+                            i += 1;
+                        }
+                    }
+                    "--source" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --source".into())
+                        })?;
+                        source = pane::ReadSource::parse(val).map_err(UsageError::Syntax)?;
+                        i += 2;
+                    }
+                    "--lines" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --lines".into())
+                        })?;
+                        lines = Some(val.parse::<usize>().map_err(|_| {
+                            UsageError::Syntax("--lines must be a non-negative integer".into())
+                        })?);
+                        i += 2;
+                    }
+                    "--timeout" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --timeout".into())
+                        })?;
+                        timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                            UsageError::Syntax("--timeout must be a non-negative integer".into())
+                        })?);
+                        i += 2;
+                    }
+                    "--raw" => {
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown option for wait output: {other}"
+                        )))
+                    }
+                    positional => {
+                        if id.replace(positional.to_owned()).is_some() {
+                            return Err(UsageError::Syntax(format!(
+                                "unexpected argument for wait output: {positional}"
+                            )));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| {
+                UsageError::Syntax(
+                    "usage: zynk wait output <id> (--match S | --regex R) [--source visible|recent|recent-unwrapped|detection] [--lines N] [--timeout MS]"
+                        .into(),
+                )
+            })?;
+            let matcher = match (match_value, regex_value, regex_flag) {
+                (Some(_), Some(_), _) => {
+                    return Err(UsageError::Syntax(
+                        "use either --match or --regex, not both".into(),
+                    ))
+                }
+                (None, Some(pattern), _) => pane::OutputMatch::Regex(pattern),
+                (Some(pattern), None, true) => pane::OutputMatch::Regex(pattern),
+                (Some(needle), None, false) => pane::OutputMatch::Substring(needle),
+                (None, None, _) => {
+                    return Err(UsageError::Syntax(
+                        "missing required --match or --regex".into(),
+                    ))
+                }
+            };
+            pane::WaitCommand::Output {
+                id,
+                matcher,
+                source,
+                lines,
+                timeout_ms,
+            }
+        }
+        "agent-status" => {
+            let expanded = expand_equals(rest, &["--status", "--timeout"]);
+            let mut id = None;
+            let mut status = None;
+            let mut timeout_ms = None;
+            let mut i = 0;
+            while i < expanded.len() {
+                match expanded[i].as_str() {
+                    "--status" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --status".into())
+                        })?;
+                        status = Some(pane::AgentStatus::parse(val).map_err(UsageError::Syntax)?);
+                        i += 2;
+                    }
+                    "--timeout" => {
+                        let val = expanded.get(i + 1).ok_or_else(|| {
+                            UsageError::Syntax("missing value for --timeout".into())
+                        })?;
+                        timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                            UsageError::Syntax("--timeout must be a non-negative integer".into())
+                        })?);
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(UsageError::Syntax(format!(
+                            "unknown option for wait agent-status: {other}"
+                        )))
+                    }
+                    positional => {
+                        if id.replace(positional.to_owned()).is_some() {
+                            return Err(UsageError::Syntax(format!(
+                                "unexpected argument for wait agent-status: {positional}"
+                            )));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let id = id.ok_or_else(|| {
+                UsageError::Syntax(
+                    "usage: zynk wait agent-status <id> --status idle|working|blocked|done|unknown [--timeout MS]"
+                        .into(),
+                )
+            })?;
+            let status =
+                status.ok_or_else(|| UsageError::Syntax("missing required --status".into()))?;
+            pane::WaitCommand::AgentStatus {
+                id,
+                status,
+                timeout_ms,
+            }
+        }
+        other => {
+            return Err(UsageError::Syntax(format!(
+                "unrecognized wait subcommand '{other}'"
+            )))
+        }
+    };
+    Ok(Action::Wait { command })
 }
 
 #[cfg(test)]

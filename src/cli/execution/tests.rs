@@ -177,7 +177,7 @@ fn cli_entrypoint_routes_static_config_and_removed_usage_without_runtime_discove
         config.retrieval.embedding,
         crate::core::embedding::EmbeddingProvider::Off
     );
-    let removed = run(&strings(&["pane", "list"]));
+    let removed = run(&strings(&["tab", "list"]));
     assert_eq!(removed.code, 2);
     assert!(removed.stderr.contains("Usage:"));
     assert!(removed.stdout.is_empty());

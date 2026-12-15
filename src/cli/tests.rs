@@ -170,15 +170,15 @@ fn cli_status_and_server_lifecycle_are_distinct_and_backfill_is_explicit() {
 }
 
 #[test]
-fn legacy_pane_send_text_is_explicitly_unsupported() {
-    assert!(parse(&args(&["pane", "send-text", "w1:p1", "hello"])).is_err());
+fn unsupported_legacy_commands_remain_rejected() {
+    assert!(parse(&args(&["pane", "move", "301fae"])).is_err());
+    assert!(parse(&args(&["pane", "focus", "301fae"])).is_err());
     for command in [
         "workspace",
         "worktree",
         "tab",
         "session",
         "agent",
-        "wait",
         "update",
         "channel",
         "message-received",
@@ -210,6 +210,131 @@ fn db_import_is_removed_with_adopt_guidance_and_help_explains_adopt() {
     assert!(execution::HELP.contains("db backup"));
     assert!(execution::HELP.contains("db adopt"));
     assert!(execution::HELP.contains("empty"));
+}
+
+#[test]
+fn cli_pane_and_wait_parse_all_in_scope_commands() {
+    assert!(matches!(
+        parse(&args(&["pane", "list", "--json"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::List {
+                json: true,
+                workspace: None
+            }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["pane", "get", "301fae"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::Get { .. }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&[
+            "pane",
+            "read",
+            "301fae",
+            "--source",
+            "recent-unwrapped",
+            "--lines",
+            "25",
+            "--format",
+            "ansi"
+        ]))
+        .unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::Read {
+                source: pane::ReadSource::RecentUnwrapped,
+                lines: Some(25),
+                format: pane::ReadFormat::Ansi,
+                ..
+            }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["pane", "run", "301fae", "--", "--help"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::Run { ref command, .. }
+        } if command == "--help"
+    ));
+    assert!(matches!(
+        parse(&args(&[
+            "pane",
+            "split",
+            "301fae",
+            "--direction",
+            "down",
+            "--cwd",
+            "/tmp",
+            "--",
+            "sh",
+            "-c",
+            "echo hi"
+        ]))
+        .unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::Split {
+                direction: pane::SplitDirection::Down,
+                ..
+            }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["pane", "send-text", "301fae", "hello"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::SendText { .. }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["pane", "send-keys", "301fae", "ctrl+c", "enter"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::SendKeys { .. }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["pane", "close", "301fae"])).unwrap(),
+        Action::Pane {
+            command: pane::PaneCommand::Close { .. }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&[
+            "wait",
+            "output",
+            "301fae",
+            "--regex",
+            "done-[0-9]+",
+            "--timeout",
+            "500"
+        ]))
+        .unwrap(),
+        Action::Wait {
+            command: pane::WaitCommand::Output {
+                matcher: pane::OutputMatch::Regex(_),
+                timeout_ms: Some(500),
+                ..
+            }
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&[
+            "wait",
+            "agent-status",
+            "301fae",
+            "--status",
+            "idle",
+            "--timeout",
+            "1000"
+        ]))
+        .unwrap(),
+        Action::Wait {
+            command: pane::WaitCommand::AgentStatus {
+                status: pane::AgentStatus::Idle,
+                timeout_ms: Some(1000),
+                ..
+            }
+        }
+    ));
 }
 
 #[test]

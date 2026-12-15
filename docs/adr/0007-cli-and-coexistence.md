@@ -223,3 +223,27 @@ still invokes the absolute installed binary with `--skill`.
 
 The guide also states that `--force` types into a blocked target and its Enter
 can answer the dialog shown there; use it only deliberately.
+
+## Client-side `pane` and `wait` Rex wrappers (2026-12-16)
+
+To preserve daily operator and agent habits without reintroducing a multiplexer
+or widening daemon authority, the CLI adds client-side wrappers over `rex` on
+`PATH` for `zynk pane list|get|read|run|split|send-text|send-keys|close` and
+`zynk wait output|agent-status`. They make no daemon, IPC, protocol or
+message-authority changes. `tab`, `workspace`, `pane move` and `pane focus`
+remain absent.
+
+Targets are resolved across all local sessions via `rex ls --json` and
+`rex block ls -s SESSION --json` by full `block:<uuid>` (or bare `<uuid>`),
+exact Rex block label, or a hex suffix of at least 6 characters
+(case-insensitive). Ambiguous matches across any combination of selector kinds
+refuse before any input and list `{id, label, session_label}` candidates;
+session names are never selectors. V3 pane IDs such as `w4:p10` fail explicitly
+and direct callers to `zynk pane list`.
+`pane read` always passes `-s ID -b ID` to `rex capture`, maps `--format ansi`
+to `--format vt`, adds `--unwrap` for `recent-unwrapped`, slices `visible` to
+terminal rows, and maps `detection` to `visible`. `pane list`/`get` and
+`wait agent-status` map Rex `program_status` `state` values to v3 `agent_status`
+(`idle`->`idle`, `working`->`working`, `blocked`->`blocked`, `done`/`error`->`done`,
+empty/unknown->`unknown`; any `blocked` record takes precedence over the root
+record).

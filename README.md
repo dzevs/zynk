@@ -128,6 +128,44 @@ non-destructively and initializes a fresh empty v4 store; v4 has no `db import`
 command and never imports v3 history automatically. `thread`, `trace`, `inbox`
 and `query` read local history.
 
+## Pane and wait wrappers
+
+For convenience, zynk provides thin client-side wrappers over `rex` on `PATH`
+without touching the daemon, IPC protocol or message-service authority:
+
+- `zynk pane list [--workspace SESSION] [--json]` lists every Rex block across
+  sessions with full `block:<uuid>` ID, 6-character short ID, session/window
+  labels (in the v3 `workspace_id`/`tab_id` slots), block label, child/foreground
+  `cwd`, mapped `agent` (`claude`/`codex`/`pi`/`agy`), and `agent_status`.
+- `zynk pane get ID [--json]` returns the same object for one block.
+- `zynk pane read ID [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi]`
+  wraps `rex capture -s ID -b ID` (`--format ansi` passes `--format vt`;
+  `recent-unwrapped` adds `--unwrap`; `visible` slices to current screen rows;
+  `recent` includes scrollback; `detection` maps to `visible`).
+- `zynk pane run ID [--] COMMAND...` sends text via `rex send`, pauses briefly,
+  and sends `enter` via `rex send-key`.
+- `zynk pane split ID [--direction right|down] [--cwd DIR] [--json] [-- COMMAND...]`
+  wraps `rex split` (`down` maps to `--split below`) and prints the new block ID.
+- `zynk pane send-text ID [--] TEXT...`, `zynk pane send-keys ID [--] KEY...`,
+  and `zynk pane close ID` wrap `rex send`, `rex send-key`, and `rex block close`.
+- `zynk wait output ID (--match S | --regex R) [--source ...] [--lines N] [--timeout MS]`
+  polls `rex capture` until a line matches (exiting 0 with the matched line, or
+  1 with a JSON `timeout` error).
+- `zynk wait agent-status ID --status idle|working|blocked|done|unknown [--timeout MS]`
+  polls Rex `program_status` and maps Rex states to the v3 `agent_status`
+  vocabulary: `idle` -> `idle`, `working` -> `working`, `blocked` -> `blocked`,
+  `done` and `error` -> `done`, and absent/unknown -> `unknown` (any `blocked`
+  record takes precedence; otherwise the root record is used).
+
+Targets are resolved across all local Rex sessions by full `block:<uuid>` (or
+bare `<uuid>`), exact Rex block label, or a hex suffix of at least 6 characters
+(case-insensitive). Ambiguous selectors — whether from duplicate labels,
+duplicate suffixes, or a label colliding with another block's suffix — refuse
+before any input and list `{id, label, session_label}` candidates. Session names
+are never a selector. V3 pane IDs such as `w4:p10` fail with an explicit error
+pointing to `zynk pane list`. `tab`, `workspace`, `pane move` and `pane focus`
+are not included; use `rex` directly for tabs, sessions and layout changes.
+
 ## Cross-host and retrieval
 
 Rex links are opt-in. The holder uses an existing registered host label;

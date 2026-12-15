@@ -86,7 +86,7 @@ fn child_probe(root: &Path, explicit: bool) {
         serde_json::from_str::<serde_json::Value>(&server.stdout).unwrap()["code"],
         "backend_unavailable"
     );
-    let removed = run(&args(&["pane", "list"]));
+    let removed = run(&args(&["tab", "list"]));
     assert_eq!(removed.code, 2);
     assert!(removed.stderr.contains("Usage:"));
     assert!(!state.exists());

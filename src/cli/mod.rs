@@ -5,6 +5,7 @@ pub(crate) use client::fixture_exchange_frame;
 pub mod execution;
 mod grammar;
 pub mod integrations;
+pub mod pane;
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -13,6 +14,8 @@ pub enum Action {
     Version,
     SkillGuide,
     Integration { command: integrations::Action },
+    Pane { command: pane::PaneCommand },
+    Wait { command: pane::WaitCommand },
     DefaultConfig,
     ConfigCheck,
     Completion { shell: String },
