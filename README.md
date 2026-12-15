@@ -82,7 +82,9 @@ environment values never select a pane.
 
 Keep Codex's sandbox enabled. If it blocks local zynk access, use on-request
 approval for the specific command or a saved rule limited to that command
-prefix. Mac lookup denial gives authority_approval_required before dispatch,
+prefix. `zynk --skill` directs agents to run bare `zynk` when `PATH` resolves
+to the same canonical binary, and prints the absolute path only when they
+differ. Mac lookup denial gives authority_approval_required before dispatch,
 without a Unix fallback.
 
 In agy 1.5.30, Ctrl-Z followed by fg can leave bracketed paste (mode 2004)
@@ -104,9 +106,11 @@ keep the canonical pane. Optional type and trace fields remain metadata;
 headers never enter the stored body or body hash.
 
 A positive result means submitted, not read or understood. A live blocked
-report refuses without typing unless explicit audited force applies.
-Force never overrides ownership or routing. Dialog-opening races and drafts
-remain documented input limits. There are no receipt hooks.
+report refuses without typing unless explicit audited force applies. `--force`
+types into a blocked target and its Enter can answer the dialog shown there;
+use it only deliberately. Force never overrides ownership or routing.
+Dialog-opening races and drafts remain documented input limits. There are no
+receipt hooks.
 
 Keep the request ID for delivery_unknown. Explicit `--retry-request ID`
 queries the stored outcome without sending input again. An absent old-epoch

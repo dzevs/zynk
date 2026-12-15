@@ -211,3 +211,15 @@ owned copy; its backup folds in the WAL. Preserve message bodies and hashes,
 rebuild FTS, skip embeddings, and create no attempts or pending input effects.
 The initial operation is a staging dry run; import into final state requires
 the cutover gate. V3 and v4 still have no live message bridge.
+
+## Guide invocation and force warning (2026-12-15)
+
+`zynk --skill` directs agents to run bare `zynk` when the `PATH`-resolved
+`zynk` executable has the same canonical path as the running binary, and
+prints the quoted absolute path only when they differ or `zynk` is absent
+from `PATH`. Using bare `zynk` when `PATH` matches keeps Codex command-prefix
+allow rules working without requiring absolute paths. The managed skill stub
+still invokes the absolute installed binary with `--skill`.
+
+The guide also states that `--force` types into a blocked target and its Enter
+can answer the dialog shown there; use it only deliberately.

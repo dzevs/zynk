@@ -27,10 +27,14 @@ impl Fixture {
         fs::write(path, data).unwrap();
     }
 
+    fn binary() -> std::path::PathBuf {
+        std::env::var_os("NEXTEST_BIN_EXE_zynk")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_zynk").into())
+            .into()
+    }
+
     fn command(&self) -> Command {
-        let binary = std::env::var_os("NEXTEST_BIN_EXE_zynk")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_zynk").into());
-        let mut command = Command::new(binary);
+        let mut command = Command::new(Self::binary());
         command
             .env("HOME", self.path(""))
             .env("ZYNK_CONFIG", self.path("config.toml"))
@@ -560,4 +564,111 @@ fn m2_codex_hook_absent_service_is_quiet_even_with_unreadable_stdin() {
     assert_eq!(output.stdout, b"{}\n");
     assert!(output.stderr.is_empty());
     assert!(!f.path("v4").exists());
+}
+
+#[test]
+fn codex_guide_uses_bare_zynk_when_path_resolves_to_running_binary() {
+    let f = Fixture::new();
+    let binary = Fixture::binary().canonicalize().unwrap();
+    let match_bin = f.path("match-bin");
+    fs::create_dir_all(&match_bin).unwrap();
+    symlink(&binary, match_bin.join("zynk")).unwrap();
+
+    // Non-executable files and directories earlier on PATH do not shadow the
+    // running binary.
+    let non_exec = f.path("non-exec");
+    f.write("non-exec/zynk", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(non_exec.join("zynk"), fs::Permissions::from_mode(0o644)).unwrap();
+    let dir_shadow = f.path("dir-shadow");
+    fs::create_dir_all(dir_shadow.join("zynk")).unwrap();
+
+    for path_env in [
+        std::env::join_paths([&match_bin]).unwrap(),
+        std::env::join_paths([&non_exec, &dir_shadow, &match_bin]).unwrap(),
+    ] {
+        let output = f
+            .command()
+            .env("PATH", &path_env)
+            .args(["--skill"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let guide = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            guide.contains("Use `zynk` directly for the commands below."),
+            "expected bare zynk guidance for PATH={path_env:?}: {guide}"
+        );
+        assert!(
+            !guide.contains(&binary.display().to_string()),
+            "bare zynk guide must not print the absolute binary path: {guide}"
+        );
+        assert!(
+            !guide.contains("not a v3 binary on PATH"),
+            "retired v3-on-PATH wording should be removed: {guide}"
+        );
+        assert!(
+            guide.contains(
+                "`--force` types into a blocked target and its Enter can answer the dialog shown there; use it only deliberately."
+            ),
+            "missing Addendum 1 --force sentence: {guide}"
+        );
+    }
+}
+
+#[test]
+fn codex_guide_prints_absolute_path_when_path_differs_or_is_absent() {
+    let f = Fixture::new();
+    let binary = Fixture::binary().canonicalize().unwrap();
+    let match_bin = f.path("match-bin");
+    fs::create_dir_all(&match_bin).unwrap();
+    symlink(&binary, match_bin.join("zynk")).unwrap();
+
+    let other_bin = f.path("other-bin");
+    f.write("other-bin/zynk", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(other_bin.join("zynk"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let empty_bin = f.path("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+
+    let expected = format!(
+        "Use '{}' wherever `zynk` appears below.",
+        binary.display().to_string().replace('\'', "'\"'\"'")
+    );
+
+    for path_env in [
+        Some(std::env::join_paths([&other_bin, &match_bin]).unwrap()),
+        Some(std::env::join_paths([&empty_bin]).unwrap()),
+        None,
+    ] {
+        let mut command = f.command();
+        match &path_env {
+            Some(value) => {
+                command.env("PATH", value);
+            }
+            None => {
+                command.env_remove("PATH");
+            }
+        }
+        let output = command.args(["--skill"]).output().unwrap();
+        assert!(output.status.success());
+        let guide = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            guide.contains(&expected),
+            "expected absolute path guidance ({expected}) for PATH={path_env:?}: {guide}"
+        );
+        assert!(
+            !guide.contains("Use `zynk` directly"),
+            "mismatched/absent PATH must not advise bare zynk: {guide}"
+        );
+        assert!(
+            !guide.contains("not a v3 binary on PATH"),
+            "retired v3-on-PATH wording should be removed: {guide}"
+        );
+        assert!(
+            guide.contains(
+                "`--force` types into a blocked target and its Enter can answer the dialog shown there; use it only deliberately."
+            ),
+            "missing Addendum 1 --force sentence: {guide}"
+        );
+    }
 }

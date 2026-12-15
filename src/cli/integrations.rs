@@ -118,23 +118,64 @@ fn skill_stub(binary: &str) -> String {
     )
 }
 
+fn current_executable() -> Result<PathBuf, DbError> {
+    std::env::current_exe()
+        .map_err(|error| DbError::new("integration_io", format!("current executable: {error}")))
+}
+
 fn invocation() -> Result<String, DbError> {
-    let binary = std::env::current_exe()
-        .map_err(|error| DbError::new("integration_io", format!("current executable: {error}")))?;
-    quoted(&binary)
+    quoted(&current_executable()?)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: c_path is a valid NUL-terminated path for access(2).
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn path_resolves_to(current: &Path, path_env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_env) = path_env.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Ok(canonical_current) = std::fs::canonicalize(current) else {
+        return false;
+    };
+    for dir in std::env::split_paths(path_env) {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from("zynk")
+        } else {
+            dir.join("zynk")
+        };
+        if is_executable_file(&candidate) {
+            return std::fs::canonicalize(&candidate)
+                .is_ok_and(|resolved| resolved == canonical_current);
+        }
+    }
+    false
 }
 
 pub(super) fn guide() -> Result<String, DbError> {
-    let binary = invocation()?;
+    let current = current_executable()?;
+    let binary = quoted(&current)?;
+    let command_line = if path_resolves_to(&current, std::env::var_os("PATH").as_deref()) {
+        "Use `zynk` directly for the commands below.".to_string()
+    } else {
+        format!("Use {binary} wherever `zynk` appears below.")
+    };
     Ok(format!(
         "# Zynk v4 message guide ({})\n\n\
-         Use {binary} wherever `zynk` appears below, not a v3 binary on PATH.\n\
+         {command_line}\n\
          For a non-default installation use the v4 service's configured namespace.\n\n\
          - `zynk who` lists proven live Rex message targets; `unavailable` lists omitted endpoints with fixed reason codes. A backend read failure still refuses the command. `zynk whoami` proves your sender.\n\
          - `zynk send TARGET [--type TYPE] [--trace ID] -- TEXT` starts or continues a conversation. Local TARGET accepts `block:<uuid>`, bare `<uuid>`, exact Rex pane label, or a >=6-char hex UUID suffix (ambiguous matches refuse with candidates; session names are never selectors; linked targets keep qualified syntax).\n\
          - `zynk reply TARGET [--type TYPE] -- TEXT` replies in that conversation. Local headers show `<agent> <label> (<short>)` (or `<agent> <short>` for empty/`shell`); storage, JSON and replies keep the canonical pane.\n\
          - `zynk inbox`, `zynk thread ID` and `zynk trace ID` read history.\n\
-         - A blocked target needs its operator to answer the dialog. Ordinary sends refuse without typing.\n\
+         - A blocked target needs its operator to answer the dialog. Ordinary sends refuse without typing. `--force` types into a blocked target and its Enter can answer the dialog shown there; use it only deliberately.\n\
          - For `delivery_unknown`, keep the request ID and reconcile with `--retry-request ID`.\n\
          - Claude, Codex, Pi and agy use native pane attribution and live Rex program_status. Agent session IDs are absent from whoami, who, status and headers; resume belongs to Rex.\n\
          - The label is the kind in the Rex status record. Zynk pins the current PID, birth and UID of that record's owner, with sender-specific descent. This provides no historical generation continuity with the process that existed at report time. Labeling has no current-foreground equality. Separately, the unchanged target input fence requires the current foreground to be the owner or its descendant. Supported use requires the agent to be the foreground owner when it reports: launch directly (from a shell or as the pane command) or via exec, including npm shims. A surviving non-exec wrapper is outside that boundary: Rex may retain its exited child's done/error or idle label until the next status change, so another branch can inherit that label and a message can be typed into the wrapper's terminal. Zynk adds no process-name, hook, session or environment heuristic for this case.\n\
