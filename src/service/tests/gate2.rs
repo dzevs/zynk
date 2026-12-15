@@ -214,7 +214,11 @@ async fn gate2_minor5_shutdown_after_admission_is_not_target_overload() {
     };
     engine.shutdown().await.unwrap();
     let result = engine
-        .execute(super::super::peers::Work::Local(input), record)
+        .execute(
+            super::super::peers::Work::Local(input),
+            record,
+            super::super::admission::Budget::call(Instant::now() + crate::core::CALL_LIMIT),
+        )
         .await
         .unwrap();
     assert!(adapter.writes.lock().unwrap().is_empty());

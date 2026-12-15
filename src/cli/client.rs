@@ -6,13 +6,12 @@ use crate::{
         peer_fields::{object_strings, valid_party_types, valid_submission_time},
         protocol::{Method, Request, Response, MAJOR, PROTOCOL},
         request_id::RequestId,
-        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
+        CALL_LIMIT, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
     },
     store::db::DbError,
 };
-use std::{borrow::Cow, time::Duration};
+use std::borrow::Cow;
 
-const CALL_LIMIT: Duration = Duration::from_secs(35);
 mod custody;
 
 #[derive(Debug)]
@@ -673,7 +672,7 @@ mod tests {
                     child.wait().unwrap();
                     panic!("isolated overload fixture exceeded its existing eight-case bound");
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let output = child.wait_with_output().unwrap();
             assert!(

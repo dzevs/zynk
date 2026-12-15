@@ -10,7 +10,7 @@ use crate::{
         protocol::{Method, Request, Response, SubmitParams, MAJOR, PROTOCOL},
         request_id::RequestId,
         submission::{BoundSend, Submission},
-        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
+        CALL_LIMIT, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
     },
     store::{
         db::DbError,
@@ -28,7 +28,6 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
-const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
 
 #[doc(hidden)]
 pub fn init_foreground_diagnostics() {
@@ -743,6 +742,18 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         stop: &mut watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<(), FrameError> {
+        // An admitted waiter has a definite no-input shutdown result. Give
+        // that reply its bounded drain instead of turning it into EOF/unknown.
+        if data["error"]["code"] == "shutting_down"
+            && data["error"]["context"]["effect"] == "not_submitted"
+        {
+            return timeout_at(
+                deadline.min(Instant::now() + TARGET_SLOT_LIMIT),
+                self.respond(stream, data),
+            )
+            .await
+            .map_err(|_| FrameError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)))?;
+        }
         tokio::select! {
             biased;
             _=stop.wait_for(|stopped| *stopped) => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
@@ -1256,7 +1267,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 return Ok(record.value.clone());
             }
             preview_submission_reply(&send.source, send.target.party(), id.as_str())?;
-            Ok(self.engine.submit(send).await?)
+            Ok(self.engine.submit_with_deadline(send, deadline).await?)
         }
         .await;
         let Err(reason) = result else { return result };
@@ -1345,7 +1356,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         };
         Ok(self
             .engine
-            .submit_prepared_exchange(prepared, exchange)
+            .submit_prepared_exchange_with_deadline(prepared, exchange, call_deadline)
             .await?)
     }
 }

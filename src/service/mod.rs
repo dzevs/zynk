@@ -8,7 +8,7 @@ use crate::{
         header_config::HeaderConfig,
         message::{now_rfc3339, SendError},
         submission::BoundSend,
-        TARGET_SLOT_LIMIT,
+        CALL_LIMIT, TARGET_SLOT_LIMIT,
     },
     store::{
         db::DbError,
@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{
-    sync::{oneshot, Semaphore, TryAcquireError},
+    sync::{oneshot, Semaphore},
     task::JoinSet,
     time::{timeout_at, Instant},
 };
@@ -32,6 +32,7 @@ pub mod daemon;
 mod test_polling;
 #[cfg(test)]
 pub(crate) use test_polling::PollControl;
+mod admission;
 mod link;
 mod peer_wire;
 mod socket;
@@ -46,6 +47,7 @@ struct Supervisor {
 struct Slot {
     active: Arc<Mutex<HashSet<String>>>,
     key: String,
+    _target: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
@@ -113,12 +115,16 @@ impl Drop for Slot {
 pub struct Engine<A> {
     #[cfg(test)]
     effect_polls: test_polling::Pacer,
+    #[cfg(test)]
+    admission_waiting: tokio::sync::watch::Sender<usize>,
     pub writer: Writer,
     adapter: Arc<A>,
     header: HeaderConfig,
     peer_label: Option<String>,
     active: Arc<Mutex<HashSet<String>>>,
     workers: Arc<Semaphore>,
+    queues: admission::Queues,
+    admission_stop: tokio::sync::watch::Sender<bool>,
     supervisor: Mutex<Supervisor>,
     peer: Option<Arc<dyn crate::bridge::PeerClient>>,
 }
@@ -138,12 +144,16 @@ impl<A: DeliveryBackend> Engine<A> {
         Self {
             #[cfg(test)]
             effect_polls: test_polling::Pacer::default(),
+            #[cfg(test)]
+            admission_waiting: tokio::sync::watch::channel(0).0,
             writer,
             adapter,
             header,
             peer_label: None,
             active: Arc::new(Mutex::new(HashSet::new())),
             workers: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            queues: admission::Queues::default(),
+            admission_stop: tokio::sync::watch::channel(false).0,
             supervisor: Mutex::new(Supervisor {
                 accepting: true,
                 jobs: JoinSet::new(),
@@ -152,12 +162,35 @@ impl<A: DeliveryBackend> Engine<A> {
         }
     }
 
+    #[cfg(test)]
+    fn fixture_admission_waiting(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.admission_waiting.subscribe()
+    }
+    #[cfg(test)]
+    async fn fixture_submit_before(
+        &self,
+        send: BoundSend,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, DbError> {
+        self.submit_with_deadline(send, deadline).await
+    }
+
     pub(crate) fn with_peer_label(mut self, label: Option<String>) -> Self {
         self.peer_label = label;
         self
     }
 
     pub async fn submit(&self, send: BoundSend) -> Result<serde_json::Value, DbError> {
+        self.submit_with_deadline(send, Instant::now() + CALL_LIMIT)
+            .await
+    }
+
+    pub(crate) async fn submit_with_deadline(
+        &self,
+        send: BoundSend,
+        call_deadline: Instant,
+    ) -> Result<serde_json::Value, DbError> {
+        let budget = admission::Budget::call(call_deadline);
         send.source
             .validate_policy()
             .map_err(|e| DbError::new("sender_identity_unverified", e.message))?;
@@ -183,7 +216,9 @@ impl<A: DeliveryBackend> Engine<A> {
             };
             return match self.writer.prepare_origin(draft).await? {
                 OriginAdmission::Existing(value) => Ok(value),
-                OriginAdmission::New(prepared) => self.submit_prepared(prepared, target).await,
+                OriginAdmission::New(prepared) => {
+                    self.submit_origin(prepared, target, budget).await
+                }
             };
         }
         let send = Arc::new(send);
@@ -191,18 +226,33 @@ impl<A: DeliveryBackend> Engine<A> {
             Admission::Existing(value) => return Ok(value),
             Admission::New(record) => record,
         };
-        self.execute(peers::Work::Local(send), record).await
+        self.execute(peers::Work::Local(send), record, budget).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn submit_prepared(
         &self,
         prepared: crate::store::writer::PreparedOrigin,
         target: crate::bridge::PeerDestination,
     ) -> Result<serde_json::Value, DbError> {
+        self.submit_origin(
+            prepared,
+            target,
+            admission::Budget::call(Instant::now() + CALL_LIMIT),
+        )
+        .await
+    }
+
+    async fn submit_origin(
+        &self,
+        prepared: crate::store::writer::PreparedOrigin,
+        target: crate::bridge::PeerDestination,
+        budget: admission::Budget,
+    ) -> Result<serde_json::Value, DbError> {
         let source = Arc::new(prepared.source().clone());
         let record = self.writer.seal_origin(prepared, target).await?;
         let copy = record.peer.clone().ok_or_else(internal)?;
-        self.execute(peers::Work::Origin(source, copy), record)
+        self.execute(peers::Work::Origin(source, copy), record, budget)
             .await
     }
 
@@ -210,6 +260,16 @@ impl<A: DeliveryBackend> Engine<A> {
         &self,
         prepared: crate::store::writer::PreparedOrigin,
         exchange: crate::bridge::channel::ResolvedExchange,
+    ) -> Result<serde_json::Value, DbError> {
+        self.submit_prepared_exchange_with_deadline(prepared, exchange, Instant::now() + CALL_LIMIT)
+            .await
+    }
+
+    pub(crate) async fn submit_prepared_exchange_with_deadline(
+        &self,
+        prepared: crate::store::writer::PreparedOrigin,
+        exchange: crate::bridge::channel::ResolvedExchange,
+        call_deadline: Instant,
     ) -> Result<serde_json::Value, DbError> {
         let source = Arc::new(prepared.source().clone());
         let record = self
@@ -220,7 +280,10 @@ impl<A: DeliveryBackend> Engine<A> {
         self.execute_until(
             peers::Work::Origin(source, copy),
             record,
-            Instant::now() + TARGET_SLOT_LIMIT,
+            admission::Budget::peer(
+                (Instant::now() + TARGET_SLOT_LIMIT)
+                    .min(admission::Budget::call(call_deadline).finish),
+            ),
             Some(Arc::new(peers::PreparedClient::new(exchange))),
         )
         .await
@@ -230,21 +293,17 @@ impl<A: DeliveryBackend> Engine<A> {
         &self,
         work: peers::Work,
         record: AttemptRecord,
+        budget: admission::Budget,
     ) -> Result<serde_json::Value, DbError> {
-        self.execute_until(
-            work,
-            record,
-            Instant::now() + TARGET_SLOT_LIMIT,
-            self.peer.clone(),
-        )
-        .await
+        self.execute_until(work, record, budget, self.peer.clone())
+            .await
     }
 
     async fn execute_until(
         &self,
         work: peers::Work,
         mut record: AttemptRecord,
-        deadline: Instant,
+        budget: admission::Budget,
         peer: Option<Arc<dyn crate::bridge::PeerClient>>,
     ) -> Result<serde_json::Value, DbError> {
         let send = Arc::new(work);
@@ -254,35 +313,45 @@ impl<A: DeliveryBackend> Engine<A> {
             attempt_id: record.attempt_id.clone(),
             observed: observed.clone(),
         };
-        if Instant::now() >= deadline {
-            return Ok(pending.finish(record.recovery, expired(), deadline).await);
+        let key = send.target_slot_key();
+        let wait_started = Instant::now();
+        tracing::debug!(target:"zynk::admission", request_id=send.request_id(), role=send.role(), phase="waiting", "send admission");
+        let mut stop = self.admission_stop.subscribe();
+        #[cfg(test)]
+        let waiting = admission::Waiting::enter(&self.admission_waiting);
+        let target = self.queues.target(&key)?;
+        let admitted = async {
+            let target = admission::acquire(target, &mut stop, budget.wait).await?;
+            let worker = admission::acquire(self.workers.clone(), &mut stop, budget.wait).await?;
+            Ok::<_, admission::Refusal>((target, worker))
         }
-        let permit = match self.workers.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::Closed) => {
+        .await;
+        #[cfg(test)]
+        drop(waiting);
+        let (target, permit) = match admitted {
+            Ok(leases) => leases,
+            Err(reason) => {
+                let outcome = match reason {
+                    admission::Refusal::Expired => busy(),
+                    admission::Refusal::Stopped => shutting_down(),
+                };
                 return Ok(pending
-                    .finish(record.recovery, shutting_down(), deadline)
+                    .finish(record.recovery, outcome, budget.finish)
                     .await);
             }
-            Err(TryAcquireError::NoPermits) => {
-                return Ok(pending.finish(record.recovery, busy(), deadline).await);
-            }
         };
-        let key = send.target_slot_key();
+        tracing::debug!(target:"zynk::admission", request_id=send.request_id(), role=send.role(), phase="admitted", waited_us=wait_started.elapsed().as_micros() as u64, "send admission");
+        let deadline = budget.attempt();
         let slot = {
             let mut active = self.active.lock().map_err(|_| internal())?;
-            if active.insert(key.clone()) {
-                Some(Slot {
-                    active: self.active.clone(),
-                    key,
-                })
-            } else {
-                None
+            if !active.insert(key.clone()) {
+                return Err(internal());
             }
-        };
-        let Some(slot) = slot else {
-            drop(permit);
-            return Ok(pending.finish(record.recovery, busy(), deadline).await);
+            Slot {
+                active: self.active.clone(),
+                key,
+                _target: target,
+            }
         };
         let adapter = self.adapter.clone();
         let text = if matches!(&*send, peers::Work::Origin(..)) {
@@ -367,6 +436,7 @@ impl<A: DeliveryBackend> Engine<A> {
         let mut jobs = {
             let mut supervisor = self.supervisor.lock().map_err(|_| internal())?;
             supervisor.accepting = false;
+            self.admission_stop.send_replace(true);
             self.workers.close();
             std::mem::take(&mut supervisor.jobs)
         };
@@ -552,7 +622,7 @@ fn expired() -> FinalOutcome {
 fn busy() -> FinalOutcome {
     FinalOutcome::engine_refused(SendError {
         code: "overloaded".into(),
-        message: "target busy or adapter worker limit reached; retry explicitly".into(),
+        message: "target or adapter capacity did not become available within the bounded wait; nothing was typed".into(),
         context: Some(serde_json::json!({"target_busy":true})),
     })
 }

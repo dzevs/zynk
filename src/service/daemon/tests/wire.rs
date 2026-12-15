@@ -384,3 +384,85 @@ async fn who_wire_keeps_participant_bytes_and_reports_an_empty_unavailable_list(
         })
         .await;
 }
+
+#[tokio::test]
+async fn send_wait_ipc_shutdown_returns_definite_refusal_to_a_queued_caller() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, _, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let held = daemon
+                .service
+                .engine
+                .workers
+                .clone()
+                .acquire_many_owned(super::super::super::MAX_ACTIVE as u32)
+                .await
+                .unwrap();
+            let mut waiting = daemon.service.engine.fixture_admission_waiting();
+            let id = daemon.fixture_writer().epoch().issue().unwrap();
+            let server = tokio::task::spawn_local(daemon.run());
+            let mut client = UnixStream::connect(&options.socket).await.unwrap();
+            assert_eq!(
+                exchange(&mut client, &request(&options, Method::Hello)).await["result"],
+                "ok"
+            );
+            let mut method = submit();
+            if let Method::Submit(params) = &mut method {
+                params.request_id = Some(id.as_str().into());
+            }
+            let frame = request(&options, method);
+            write_frame_async(
+                &mut client,
+                &encode_json(&frame, MAX_REQUEST_BYTES).unwrap(),
+                MAX_REQUEST_BYTES,
+            )
+            .await
+            .unwrap();
+            let mut response = Box::pin(async {
+                let bytes = read_frame_async(&mut client, MAX_REPLY_BYTES).await?;
+                Ok::<_, crate::core::frame::FrameError>(
+                    serde_json::from_slice::<Response>(&bytes).unwrap().data,
+                )
+            });
+            let early = tokio::select! {
+                biased;
+                value=&mut response=>Some(value),
+                value=waiting.wait_for(|n|*n>0)=>{value.unwrap();None},
+            };
+            let mut stop = UnixStream::connect(&options.socket).await.unwrap();
+            exchange(&mut stop, &request(&options, Method::Hello)).await;
+            assert_eq!(
+                exchange(&mut stop, &request(&options, Method::Stop)).await["result"],
+                "ok"
+            );
+            let result = match early {
+                Some(value) => value,
+                None => tokio::time::timeout(TARGET_SLOT_LIMIT, &mut response)
+                    .await
+                    .unwrap(),
+            };
+            drop(response);
+            drop(held);
+            server.await.unwrap().unwrap();
+            assert!(backend.writes.lock().unwrap().is_empty());
+            let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+                .await
+                .unwrap();
+            let row: (String, Option<String>) =
+                sqlx::query_as("SELECT state,error_code FROM v4_attempts WHERE request_id=?")
+                    .bind(id.as_str())
+                    .fetch_one(&mut reader)
+                    .await
+                    .unwrap();
+            reader.close().await.unwrap();
+            assert_eq!(row, ("failed".into(), Some("shutting_down".into())));
+            let result = result.expect("an admitted unstarted caller must receive F4, not EOF");
+            assert_eq!(result["error"]["code"], "shutting_down");
+            assert_eq!(result["error"]["context"]["effect"], "not_submitted");
+            assert_eq!(result["request_id"], id.as_str());
+        })
+        .await;
+}

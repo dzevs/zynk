@@ -355,9 +355,15 @@ async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_querie
         .unwrap()
         .unwrap()
         .forget();
-    let busy = origin.submit(remote_send()).await.unwrap();
-    assert_eq!(busy["error"]["code"], "overloaded");
-    assert_eq!(busy["error"]["context"]["effect"], "not_submitted");
+    let queued_send = remote_send();
+    let e = origin.clone();
+    let mut queued = tokio::spawn(async move { e.submit(queued_send).await });
+    assert!(
+        super::waiting::waiting_or_result(&origin, &mut queued, 1)
+            .await
+            .is_none(),
+        "a concurrent send must wait instead of refusing immediately"
+    );
     assert_eq!(peer.inner.delivered.load(Ordering::SeqCst), 1);
     tokio::time::pause();
     tokio::time::advance(TARGET_SLOT_LIMIT + std::time::Duration::from_millis(1)).await;
@@ -370,16 +376,23 @@ async fn m3_last_slice_origin_slot_releases_on_missing_ack_and_retry_only_querie
     assert_eq!(unknown["error"]["code"], "delivery_unknown");
     assert_eq!(unknown["error"]["context"]["effect"], "unknown");
     assert!(unknown.get("proof").is_none());
+    let queued = tokio::time::timeout(wait, queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued["delivery_status"], "submitted");
+    assert_ne!(queued["message_id"], unknown["message_id"]);
     let next = origin.submit(remote_send()).await.unwrap();
     assert_eq!(next["delivery_status"], "submitted");
     assert_ne!(next["message_id"], unknown["message_id"]);
     let observed = origin.reconcile(sender, id).await.unwrap();
     assert_eq!(observed["delivery_status"], "submitted");
     assert_eq!(observed["message_id"], unknown["message_id"]);
-    assert_eq!(peer.inner.delivered.load(Ordering::SeqCst), 2);
+    assert_eq!(peer.inner.delivered.load(Ordering::SeqCst), 3);
     assert_eq!(peer.inner.queries.load(Ordering::SeqCst), 1);
     assert!(ob.writes.lock().unwrap().is_empty());
-    assert_eq!(db.writes.lock().unwrap().len(), 2);
+    assert_eq!(db.writes.lock().unwrap().len(), 3);
     drop(origin);
     drop(peer);
     drop(destination);
@@ -783,17 +796,31 @@ async fn peer_engine_destination_unknown_releases_the_same_slot_for_local_and_ne
     let original = old.clone();
     let pending = tokio::spawn(async move { clone.receive_peer(original).await });
     adapter.started.acquire().await.unwrap().forget();
-    assert_eq!(
-        engine.submit(send(&engine)).await.unwrap()["error"]["code"],
-        "overloaded"
+    let e = engine.clone();
+    let queued_send = send(&engine);
+    let mut queued = tokio::spawn(async move { e.submit(queued_send).await });
+    assert!(
+        super::waiting::waiting_or_result(&engine, &mut queued, 1)
+            .await
+            .is_none(),
+        "the local caller must wait for the destination slot"
     );
+    assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+    *adapter.behavior.lock().unwrap() = Behavior::Accepted;
     tokio::time::pause();
     tokio::time::advance(TARGET_SLOT_LIMIT).await;
     tokio::time::resume();
     let unknown = pending.await.unwrap().unwrap();
     assert_eq!(unknown["error"]["code"], "delivery_unknown");
-    *adapter.behavior.lock().unwrap() = Behavior::Accepted;
+    let queued = queued.await.unwrap().unwrap();
+    assert_eq!(queued["delivery_status"], "submitted");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 2);
     assert_eq!(engine.receive_peer(old).await.unwrap(), unknown);
+    assert_eq!(
+        adapter.writes.lock().unwrap().len(),
+        2,
+        "reconcile must not retype"
+    );
     assert_eq!(
         engine.submit(send(&engine)).await.unwrap()["delivery_status"],
         "submitted"
@@ -807,7 +834,7 @@ async fn peer_engine_destination_unknown_releases_the_same_slot_for_local_and_ne
             .unwrap()["delivery_status"],
         "submitted"
     );
-    assert_eq!(adapter.writes.lock().unwrap().len(), 3);
+    assert_eq!(adapter.writes.lock().unwrap().len(), 4);
     drop(engine);
     task.join().await.unwrap();
 }

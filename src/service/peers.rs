@@ -223,7 +223,12 @@ impl<A: DeliveryBackend> Engine<A> {
             Admission::New(record) => record,
             Admission::Existing(value) => return Ok(value),
         };
-        self.execute_until(Work::Destination(copy), record, deadline, None)
-            .await
+        self.execute_until(
+            Work::Destination(copy),
+            record,
+            super::admission::Budget::peer(deadline),
+            None,
+        )
+        .await
     }
 }

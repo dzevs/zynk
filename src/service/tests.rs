@@ -19,6 +19,7 @@ mod gate3;
 pub(super) mod history;
 mod observations;
 mod peers;
+mod waiting;
 
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -35,6 +36,8 @@ struct FakeAdapter {
     valid: Mutex<bool>,
     writes: Mutex<Vec<String>>,
     started: Semaphore,
+    hold_next_input: std::sync::atomic::AtomicBool,
+    input_release: Semaphore,
     invalidate_on_status: Mutex<bool>,
     observations: Mutex<Option<observations::Snapshot>>,
     replace_on_status: Mutex<Option<observations::Snapshot>>,
@@ -148,6 +151,12 @@ impl DeliveryBackend for FakeAdapter {
         }
         self.writes.lock().unwrap().push(text);
         self.started.add_permits(1);
+        if self
+            .hold_next_input
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.input_release.acquire().await.unwrap().forget();
+        }
         match behavior {
             Behavior::Accepted => InputResult::Accepted(InputProof::fake()),
             Behavior::LostAck => {
@@ -205,6 +214,8 @@ async fn fixture_for(
         valid: Mutex::new(true),
         writes: Mutex::new(Vec::new()),
         started: Semaphore::new(0),
+        hold_next_input: false.into(),
+        input_release: Semaphore::new(0),
         invalidate_on_status: Mutex::new(false),
         observations: Mutex::new(None),
         replace_on_status: Mutex::new(None),
@@ -412,15 +423,17 @@ async fn engine_definite_refusal_and_adapter_panic_have_different_effects() {
 }
 
 #[tokio::test]
-async fn engine_busy_target_refuses_without_stalling_an_independent_target() {
+async fn engine_busy_target_waits_without_stalling_an_independent_target() {
     let (_temp, engine, adapter, task) = fixture().await;
     *adapter.behavior.lock().unwrap() = Behavior::LostAck;
     let input = send(&engine);
     let clone = engine.clone();
     let pending = tokio::spawn(async move { clone.submit(input).await });
     adapter.started.acquire().await.unwrap().forget();
-    let busy = engine.submit(send(&engine)).await.unwrap();
-    assert_eq!(busy["error"]["code"], "overloaded");
+    let clone = engine.clone();
+    let queued_input = send(&engine);
+    let mut queued = tokio::spawn(async move { clone.submit(queued_input).await });
+    let early = waiting::waiting_or_result(&engine, &mut queued, 1).await;
     *adapter.behavior.lock().unwrap() = Behavior::Accepted;
     let mut other = send(&engine);
     other.target = fixture_target("c");
@@ -435,7 +448,12 @@ async fn engine_busy_target_refuses_without_stalling_an_independent_target() {
         pending.await.unwrap().unwrap()["error"]["code"],
         "delivery_unknown"
     );
-    assert_eq!(adapter.writes.lock().unwrap().len(), 2);
+    let queued = match early {
+        Some(value) => value,
+        None => queued.await.unwrap().unwrap(),
+    };
+    assert_eq!(queued["delivery_status"], "submitted");
+    assert_eq!(adapter.writes.lock().unwrap().len(), 3);
     drop(engine);
     task.join().await.unwrap();
 }
