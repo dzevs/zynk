@@ -4,7 +4,7 @@ use sqlx::{Row, SqliteConnection};
 /// Maximum filtered rows scored by exact cosine distance before disclosing an
 /// incomplete vector leg. Keeps filtered vector/hybrid queries bounded on large
 /// stores while covering typical scoped filters completely.
-pub const FILTERED_CANDIDATE_CAP: i64 = 20_000;
+pub const FILTERED_CANDIDATE_CAP: i64 = 100_000;
 
 /// The outcome of a vector-side KNN attempt. `functional` is the honesty signal:
 /// `true` ONLY when the vector index was actually usable end-to-end (model row +

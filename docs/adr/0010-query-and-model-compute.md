@@ -61,7 +61,7 @@ When any row filter (--workspace, --conversation, --agent, --since, --type,
 distances over the filtered subset in one SQL statement (row filters first, then
 `vec_distance_cosine` over the stored `vec0` embeddings, ordered by distance and
 bounded to the candidate window). To bound query latency on broad filters, the
-filtered subset is capped at 20,000 rows (`FILTERED_CANDIDATE_CAP`) with no
+filtered subset is capped at 100,000 rows (`FILTERED_CANDIDATE_CAP`) with no
 schema change: filtered queries within the cap report `complete=true` (and
 `ready=true` when no embedding jobs are pending), while filtered subsets
 exceeding the cap preserve the honest `complete=false`, `ready=false` and

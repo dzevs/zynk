@@ -35,7 +35,7 @@ lexical expression for auto/fts/hybrid; vector plus --exact is a usage error.
 Unfiltered vector and hybrid queries use the vec0 KNN index directly. Filtered
 queries (--workspace, --conversation, --agent, --since, --type, --branch, --cwd,
 --trace) filter rows first and compute exact cosine distances over the matching
-subset in one SQL statement, bounded at 20,000 filtered rows. Complete filtered
+subset in one SQL statement, bounded at 100,000 filtered rows. Complete filtered
 results report complete=true (and ready=true when no embedding jobs are pending);
 if the filtered subset exceeds the cap, results honestly report complete=false,
 ready=false and candidate_limit.
