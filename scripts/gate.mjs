@@ -36,7 +36,7 @@ if (mode === '--commit-message' || mode === '--subject') {
   if (!readFileSync('LICENSE', 'utf8').includes('Apache License')) failures.push({ rule: 'app-license' });
   if (failures.length) throw new Error(JSON.stringify(failures, null, 2));
   console.log(JSON.stringify({ tree_files: files.length, history_commits: history.commits,
-    history_blobs: history.blobs, history_scope: history.logOpts,
+    history_scanner_commits: history.scannerCommits, history_blobs: history.blobs, history_scope: history.logOpts,
     promotion_boundary: history.promotionBoundary, private_content: 'PASS', provenance_shape: 'PASS' }));
 
   const temp = mkdtempSync(join(tmpdir(), 'zv4-public-'));
@@ -50,7 +50,7 @@ if (mode === '--commit-message' || mode === '--subject') {
       writeFileSync(destination, bytes);
     }
     // Policy checks messages; gitleaks reads file diffs, including merge results.
-    scanSecrets(root, tree, history.logOpts, ignores);
+    scanSecrets(root, tree, history.logOpts, ignores, history.scannerCommits);
   } finally { rmSync(temp, { recursive: true, force: true }); }
   const metadata = JSON.parse(capture('cargo', ['metadata', '--locked', '--offline', '--format-version=1']));
   const app = metadata.packages.find(p => p.name === 'zynk');

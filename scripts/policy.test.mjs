@@ -448,7 +448,7 @@ function scanFixtureSecrets(f, head) {
   const history = f.scan('HEAD');
   assert.deepEqual(history.failures, []);
   const empty = join(f.root, 'empty-hooks');
-  return policy.scanSecrets(f.root, empty, history.logOpts, empty);
+  return policy.scanSecrets(f.root, empty, history.logOpts, empty, history.scannerCommits);
 }
 
 test('og00b g3 policy reads canonical blobs despite replace refs', t => {
@@ -518,3 +518,117 @@ test('og00b g3 gitleaks reads canonical blobs despite replace refs', t => {
     assert.throws(() => scanFixtureSecrets(f, cleaned), /gitleaks gate failed: 1/);
   });
 });
+
+
+function scannerProcess(f, history) {
+  const empty = join(f.root, 'empty-hooks');
+  const args = [f.root, empty, history.logOpts, empty, history.scannerCommits];
+  const code = 'import {scanSecrets} from ' + JSON.stringify(new URL('./policy.mjs', import.meta.url).href)
+    + '; try { scanSecrets(...' + JSON.stringify(args) + '); } catch(error) { console.error(error.message); process.exitCode=1; }';
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    env: cleanGitEnvironment(process.env), encoding: 'utf8', timeout: 30000,
+  });
+  assert.ifError(result.error);
+  const output = (result.stdout + result.stderr).replace(/\x1b\[[0-9;]*m/g, '');
+  return { ...result, output };
+}
+
+function missingCredential(t, boundary) {
+  const f = lineageFixture(t);
+  const key = ['AK', 'IA'].join('') + 'Q7W2E9R4T6Y8U3I5';
+  const secret = f.tree({ 'credential.txt': 'aws_access_key_id = "' + key + '"\n' });
+  let head, options = f.options, owner;
+  if (boundary) {
+    owner = f.make(secret, [], 'docs: excluded old credential');
+    options = {excludeBase: owner, expectedRoot: f.v4Root};
+    head = f.make(f.clean, [owner, f.tip], 'chore: promotion missing old blob');
+  } else {
+    owner = f.make(secret, [f.tip], 'docs: credential before damage');
+    head = f.make(f.clean, [owner], 'docs: remove credential');
+  }
+  f.git('update-ref', 'refs/heads/fixture', head);
+  const history = scanHistory(f.root, 'HEAD', options);
+  assert.deepEqual(history.failures, []);
+  const blob = f.git('rev-parse', owner + ':credential.txt').trim();
+  // This loose object was created by this fixture and is not borrowed from another repository.
+  rmSync(join(f.root, '.git/objects', blob.slice(0, 2), blob.slice(2)));
+  return {f, history};
+}
+
+test('og00b d1 complete empty and merge history has the pinned fragment count', t => {
+  const f = lineageFixture(t);
+  const left = f.make(f.tree({'README.md':'left\n'}), [f.tip], 'docs: left text');
+  const right = f.make(f.tree({'README.md':'right\n'}), [f.tip], 'docs: right text');
+  const mergedTree = f.tree({'README.md':'resolved text\n'});
+  const merged = f.make(mergedTree, [left, right], 'chore: ordinary merge result');
+  const head = f.make(mergedTree, [merged], 'docs: empty after merge');
+  f.git('update-ref', 'refs/heads/fixture', head);
+  const history = f.scan('HEAD');
+  assert.deepEqual(history.failures, []);
+  assert.equal(history.commits, 6); // Root, empty tip, both branches, merge, empty tail.
+  assert.equal(history.scannerCommits, 4); // Text hunks only; empty commits yield no fragments.
+  const result = scannerProcess(f, history);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /4 commits scanned\./);
+});
+
+test('og00b d1 scanner refuses an invalid range despite exit zero and no findings', t => {
+  const f = lineageFixture(t);
+  f.git('update-ref', 'refs/heads/fixture', f.tip);
+  const history = {...f.scan('HEAD'), logOpts: 'f'.repeat(40) + '..HEAD'};
+  const result = scannerProcess(f, history);
+  assert.match(result.output, /ERR.*[Ii]nvalid revision range/);
+  assert.match(result.output, /0 commits scanned/);
+  assert.match(result.output, /no leaks found/);
+  assert.doesNotMatch(result.output, /leaks found:\s*[1-9]/);
+  assert.equal(result.status, 1, result.output);
+});
+
+for (const [name, boundary] of [['missing secret blob', false], ['missing excluded promotion-boundary blob', true]]) {
+  test('og00b d1 scanner refuses ' + name + ' without findings', t => {
+    const {f, history} = missingCredential(t, boundary);
+    const result = scannerProcess(f, history);
+    assert.match(result.output, /ERR.*unable to read/);
+    assert.match(result.output, /no leaks found/);
+    assert.doesNotMatch(result.output, /leaks found:\s*[1-9]/);
+    assert.equal(result.status, 1, result.output);
+  });
+}
+
+function fakeScanner(f, dirError, count) {
+  const bin = join(f.root, 'scanner-bin'); mkdirSync(bin);
+  const journal = join(bin, 'calls');
+  const source = '#!' + process.execPath + '\n'
+    + 'const fs=require("node:fs"); const mode=process.argv[2]; fs.appendFileSync(' + JSON.stringify(journal) + ',mode+"\\n");'
+    + 'process.stderr.write(mode==="dir" ? ' + JSON.stringify(dirError ? '5:00PM ERR owned directory source error\n' : '5:00PM INF no leaks found\n')
+    + ' : ' + JSON.stringify(count === null ? '5:00PM INF no leaks found\n' : '5:00PM INF ' + count + ' commits scanned.\n5:00PM INF no leaks found\n') + ');';
+  writeFileSync(join(bin, 'gitleaks'), source, {mode:0o700});
+  return {bin, journal};
+}
+
+test('og00b d1 directory error-level output refuses even with exit zero', t => {
+  const f = lineageFixture(t);
+  f.git('update-ref', 'refs/heads/fixture', f.tip);
+  const history = f.scan('HEAD');
+  const {bin, journal} = fakeScanner(f, true, 1);
+  withEnvironment({PATH:bin + ':' + process.env.PATH}, () => {
+    const result = scannerProcess(f, history);
+    assert.match(result.output, /ERR owned directory source error/);
+    assert.equal(result.status, 1, result.output);
+    assert.equal(readFileSync(journal,'utf8'), 'dir\n', 'no git scan starts after an incomplete dir scan');
+  });
+});
+
+for (const [name, count] of [['missing', null], ['under', 0], ['over', 2]]) {
+  test('og00b d1 refuses ' + name + ' reported commit count without an error log', t => {
+    const f = lineageFixture(t);
+    f.git('update-ref', 'refs/heads/fixture', f.tip);
+    const history = f.scan('HEAD');
+    const {bin} = fakeScanner(f, false, count);
+    withEnvironment({PATH:bin + ':' + process.env.PATH}, () => {
+      const result = scannerProcess(f, history);
+      assert.doesNotMatch(result.output, /\bERR\b/);
+      assert.equal(result.status, 1, result.output);
+    });
+  });
+}

@@ -216,7 +216,25 @@ export function scanHistory(root, ref = 'HEAD', options = {}) {
       if (boundary.tree !== treeByCommit.get(boundary.parents[1])) fail('promotion-tree-mismatch');
     }
   }
-  return { commits: commits.length, blobs: seen.size, logOpts: scope.logOpts,
+  // Pinned gitleaks counts commits yielding text hunks, not empty, deleted-file
+  // or binary-only diffs. This is count metadata; the validated range is unchanged.
+  const scannerCommits = new Set();
+  let current;
+  const stats = git(root, 'log', '--format=commit:%H', '--numstat', '--diff-merges=first-parent',
+    '--diff-filter=d', '--end-of-options', scope.revListSpec).toString('utf8');
+  for (const line of stats.split('\n')) {
+    const header = /^commit:([a-f0-9]{40})$/.exec(line);
+    if (header) {
+      current = header[1];
+      if (!commitSet.has(current)) throw new Error('unexpected-scanner-commit');
+    }
+    const diff = /^(\d+)\t(\d+)\t/.exec(line);
+    if (diff && (Number(diff[1]) > 0 || Number(diff[2]) > 0)) {
+      if (!current) throw new Error('missing-scanner-commit');
+      scannerCommits.add(current);
+    }
+  }
+  return { commits: commits.length, scannerCommits: scannerCommits.size, blobs: seen.size, logOpts: scope.logOpts,
     promotionBoundary: scope.excludedBase !== null ? boundaries[0]?.commit ?? null : null, failures };
 }
 
@@ -242,15 +260,27 @@ export function validateObservation(o) {
   return failures;
 }
 
-export function scanSecrets(root, tree, logOpts, ignores) {
+export function scanSecrets(root, tree, logOpts, ignores, expectedCommits) {
   for (const name of ['.gitleaks.toml', '.gitleaksignore']) {
     if (lstatSync(resolve(root, name), { throwIfNoEntry: false })) throw new Error('scanner-input: ' + name);
   }
   const env = cleanGitEnvironment(process.env);
-  const common = ['--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores];
+  const common = ['--no-banner', '--no-color', '--log-level=info', '--redact',
+    '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores];
   for (const args of [['dir', tree, ...common],
     ['git', root, '--log-opts=--diff-merges=first-parent ' + logOpts, ...common]]) {
-    const result = spawnSync('gitleaks', args, { env, stdio: 'inherit', timeout: 300000 });
+    const result = spawnSync('gitleaks', args, { env, encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
+    process.stdout.write(result.stdout ?? ''); process.stderr.write(result.stderr ?? '');
     if (result.error || result.status !== 0) throw new Error(`gitleaks gate failed: ${result.status}, ${result.error ?? ''}`);
+    const output = (result.stdout ?? '') + '\n' + (result.stderr ?? '');
+    if (/^\S+\s+(?:ERR|FTL|PNC)\b/m.test(output)) throw new Error('gitleaks ' + args[0] + ' incomplete: error-level output');
+    if (args[0] === 'git') {
+      const counts = [...output.matchAll(/^\S+\s+INF\s+(\d+) commits scanned\.\s*$/gm)];
+      if (!Number.isSafeInteger(expectedCommits) || expectedCommits < 0 || counts.length !== 1
+          || Number(counts[0][1]) !== expectedCommits) {
+        throw new Error('gitleaks git incomplete: commit count does not match ' + expectedCommits);
+      }
+    }
   }
 }
