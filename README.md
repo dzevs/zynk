@@ -1,141 +1,124 @@
-# Zynk V4 Message Service
+# Zynk v4 message service
 
-Pane and agent-kind identity in development: cross-host delivery through the pinned Rex adapter,
-with each host proving its callers and recording its own ledger.
-This tree is not an installed replacement for the live v3 runtime.
+Zynk delivers messages between coding agents and plain endpoints through
+Rex, records local history, and reports uncertain effects honestly.
+The current source version is **4.0.0-dev.0**, under Apache-2.0. Promotion,
+installation and release remain separate operator decisions.
 
-Binding specification: V4-SPEC-V5.md, SHA-256
-da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c,
-plus V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6) and the accepted
-V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f),
-V4-DB-ADMIN-DELTA-V1.md (2cf9b372), and the accepted internal peer/0007
-external-parent contract (msg_0ae42884b7c4b26d). M1 authority:
-operator "mulai M1 sekarang", relayed in msg_44ac201e75517f3f.
+## Build and start
 
-V3 and v4 are separate messaging worlds. Migrate communicating cohorts
-together; no bridge or automatic v3 history import is provided. V3.2.0 stays
-available through its preserved binary, configuration and database.
+Supported targets are Linux x86_64 and macOS arm64. The backend pin is
+Rex 1.0.1 / API31. Use the Rust toolchain in rust-toolchain.toml and the
+author tools pinned in scripts/ci-tools.mjs. Native Mac evidence uses
+SDK 15.5 with MACOSX_DEPLOYMENT_TARGET=15.0 and an explicit SDKROOT.
 
-The store uses SQLite WAL with synchronous=NORMAL. Process-crash consistency
-does not promise durability of every acknowledged write across power loss.
-Unknown delivery is never silently retyped. Request IDs are issued by the
-running daemon; an absent old-epoch ID cannot initiate a new effect.
-Explicit same-ID reconciliation queries stored outcomes, never resends input.
-Each host keeps its own ledger/order; a copy whose parent is not local retains
-an origin-only parent reference without fetching, syncing or a placeholder.
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d)/target"
+cargo build --release --locked
+"$CARGO_TARGET_DIR/release/zynk" --help
+```
 
-The release artifact has no fake ingress, adapter or peer mode. Effects
-require the pinned local Rex backend. Static help/config/completion and
-client-side failures remain available without autostart. Explicit historical
-reads from a bound v4 store still work when Rex is down. Status names a
-foreign-store administrative state as running but not ready; only explicit
-db adopt/backup/import may relocate that foreign bundle, never import its
-contents or touch v3 history.
+Use that absolute binary for the following commands. Print a starting
+configuration with `zynk --default-config`, configure the v4 instance and
+namespace, and validate it with `zynk config check`. Run the configured
+service with `zynk server run`; `--instance NAME` asserts the configured
+instance rather than selecting a new store. `zynk status --json` and
+`zynk db status --json` report readiness and store state.
 
-Identity is the native caller-to-pane result and that pane's live Rex
-program_status agent kind. Claude, Codex, Pi and agy are supported. Exact
-app `antigravity` maps to `agy`. With `AGY_CLI_OSC7501=off`, a fresh agy
-endpoint is plain and receives body-only input. whoami, who, status and
-new headers no longer show agent session IDs or session tiers/provenance.
-Zynk does not read resume records; resume belongs to Rex. The operator and
-his same-user agents cooperate; review covers correct attribution and
-delivery. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
+ZYNK_V4_CONFIG, ZYNK_V4_STATE and ZYNK_V4_SOCKET select the v4 namespace.
+V3 and v4 are separate messaging worlds: there is no bridge or automatic
+history import. Move a communicating cohort together only after an approved
+cutover. The rollback rehearsal is in [docs/ROLLBACK.md](docs/ROLLBACK.md).
 
-The agent label is the kind in the Rex status record. Zynk pins the current
-PID, birth and UID of that record's owner, with sender-specific descent.
-This does not establish historical generation continuity: it does not prove
-that the same process existed at report time. Labeling does not require
-current-foreground equality. The unchanged target input fence separately
-requires the current foreground
-to be the owner or its descendant. Supported use requires the agent to
-be the foreground owner when it reports: launch it directly from a shell,
-as the pane command, or via `exec` (including npm shims). A wrapper
-that survives its agent is outside that boundary: Rex can retain the
-child's done/error or idle label under the live wrapper until the next
-status change. Zynk can then label another branch under that wrapper as
-the agent, or type a message into the wrapper's terminal. Zynk does not
-add process-name, hook, session or environment heuristics to distinguish
-that case. Use a direct launch or `exec`.
+## Agents and identity
 
-All integrations are skill-only, with `hook=not_required`. The legacy
-`__internal codex-session-start` command immediately returns `{}` as a
-successful no-op. Integration install/status/uninstall leave hooks.json
-untouched, including legacy v4 and v3 entries.
+The supported labels are claude, codex, pi and agy. Identity is native pane
+attribution plus the agent kind in live Rex program_status. Exact app
+`antigravity` maps to agy. Resume belongs to Rex; agent conversation IDs
+are not part of identity. A fresh agy endpoint with AGY_CLI_OSC7501=off is
+plain and receives body only.
 
-Codex works with any launch flags when its tools remain attributable to
-the requesting pane. A shared app-server daemon can place tools outside
-that pane's process tree; zynk then refuses with `caller_outside_backend`.
-Run Codex with `--no-daemon` or without its shared daemon. Setting
-`daemon_auto_start = false` in `[features]` prevents automatic daemon
-startup. On macOS, changing that setting while a Codex daemon is already
-running can open an "incompatible feature settings" dialog. Thread IDs and
-inherited `REX_BLOCK`/`REX_SERVER` never select a pane.
+Zynk pins the current PID, birth and UID of the status record's owner, with
+sender-specific descent. Those pins do not establish historical generation continuity.
+Labeling has no current-foreground equality. The target input fence separately
+requires the current foreground to be the owner or its descendant.
+Supported use requires the agent to be the foreground owner when it reports:
+launch directly from a shell, as the pane command, or via exec, including
+npm shims. A wrapper that survives its agent is outside this boundary.
+Rex can retain that child's done/error or idle label, so another branch may
+inherit the label and input may reach the wrapper. See [ADR 0022](docs/adr/0022-pane-and-agent-identity.md).
 
-In agy 1.5.30, Ctrl-Z followed by `fg` can leave bracketed paste
-(mode 2004) disabled. While it is disabled, Zynk refuses multiline input
-(including agent headers) with `target_bracketed_paste_required` before typing
-(`effect=not_submitted`, zero input). Restart agy to restore it.
+All integrations are skill-only, with hook=not_required. Use
+`zynk integration install AGENT`, `zynk integration status` or
+`zynk integration uninstall AGENT` to manage the owned skill. They leave hooks.json untouched. The legacy internal
+codex-session-start command returns an immediate successful no-op.
 
-Both hosts must run peer revision 2 together. CLI and daemon must also
-upgrade together to local IPC major 5. Mixed versions refuse before input.
-Historical rows stay readable without migration, with new session columns
-NULL. A request retained across this pre-cutover identity change may return
-`request_conflict`; retries never silently retype input.
+Codex tools must remain attributable to the requesting pane. A shared
+app-server daemon can put tools outside its tree, causing caller_outside_backend.
+Use `codex --no-daemon` or run without the shared daemon. Setting
+`daemon_auto_start = false` in `[features]` prevents automatic startup;
+on macOS, changing it while a daemon is running can open an
+"incompatible feature settings" dialog. Thread IDs and inherited Rex
+environment values never select a pane.
 
-When Codex's sandbox blocks local zynk access, use an on-request approval
-policy and approve the specific command once, or save approval limited to
-the exact zynk command prefix. On Linux this permits access to the local Unix
-socket; on macOS it permits lookup of the local Mach service. Keep the sandbox
-enabled. On macOS, a denied lookup returns `authority_approval_required`
-before dispatch; it does not fall back to the Unix socket.
-The label-less side's origin host ID is announced rather than independently authenticated. That is accepted (G12, same uid trusted).
+Keep Codex's sandbox enabled. If it blocks local zynk access, use on-request
+approval for the specific command or a saved rule limited to that command
+prefix. Mac lookup denial gives authority_approval_required before dispatch,
+without a Unix fallback.
 
-Cross-host delivery is opt-in. In `[backend.rex.link]`, use `role = "holder"`
-with an existing Rex host `label` on the side that holds the registration.
-Use `role = "attached"` without a label on the other side. Both use
-`holder_dir` and `attached_dir` for the dedicated canonical Unix socket
-directories and `peer_instance` for the other zynk store's configured instance.
-The holder owns a dedicated Rex session and paired forwards. No zynk command
-adds a host registration or uses an alternate route.
-After the forward child dies, takeover waits for Rex to mark the pair
-orphaned (about 60 seconds in the native run, not a fixed time). Until
-takeover and a fresh Hello succeed, status shows the link is not live and
-remote sends refuse explicitly. No send is replayed.
+In agy 1.5.30, Ctrl-Z followed by fg can leave bracketed paste (mode 2004)
+disabled. While disabled, zynk refuses multiline input (including agent headers)
+with target_bracketed_paste_required before typing: not_submitted, zero input.
+Restart agy to restore the mode.
 
-On the holder, address a remote target as `LABEL::SELECTOR`. On the
-attached side, use `peer::SELECTOR` for the one admitted channel.
-Use a canonical `HOST/rex/ENDPOINT` address for a literal local label
-containing `::`, even if links are disabled.
-`HOST/rex/ENDPOINT` stays canonical. Bare selectors and all history
-queries are local. Use explicit `--retry-request` to reconcile by the
-original ID; it never repeats a send.
+## Send and reconcile
 
-Remote messages must fit the 1 MiB encoded peer frame. Before contacting
-Rex, zynk reserves 64 KiB for the resolved destination plus the JSON
-envelope, frame header and worst-case parent and trace fields. The
-resulting body allowance is below 960 KiB and can shrink with JSON
-escaping and sender metadata. An oversized send refuses before contact.
+`zynk who --json` lists targets; `zynk whoami --json` reports the caller's
+pane and kind. Send with `zynk send TARGET -- TEXT` and continue with
+`zynk reply TARGET -- TEXT`. Optional type and trace fields remain metadata;
+headers never enter the stored body or body hash.
 
-Use [the rollback runbook](docs/ROLLBACK.md) to rehearse the isolated native
-services, absolute CLI selection and preservation of both stores before a
-real cohort switch. `zynk db status --json` diagnoses the configured v4
-store only; it does not look for or open v3 history.
+A positive result means submitted, not read or understood. A live blocked
+report refuses without typing unless explicit audited force applies.
+Force never overrides ownership or routing. Dialog-opening races and drafts
+remain documented input limits. There are no receipt hooks.
 
-Embedding is off by default: no model download, jobs or lazy vec table. Explicit
-fastembed/backfill is opt-in; vector/hybrid while off refuses embeddings_off.
-Query adds --mode auto|fts|vector|hybrid (default auto); --exact remains a lexical
-phrase option and cannot be combined with vector-only. The receiving daemon
-owns model computation and all indexing writes. See docs/EMBEDDINGS.md for
-explicit provisioning; enabling the provider never silently backfills history.
-Headers are receiving-host config, full/compact with selectable fields, mandatory
-sender/non-agent marking and both hosts on a cross-host message. A positive
-blocked report refuses loudly unless the caller explicitly uses audited force;
-other states do not hold a message. A draft or a dialog-opening race remains
-an accepted risk. No receipt or acknowledgement hook is provided.
+Keep the request ID for delivery_unknown. Explicit `--retry-request ID`
+queries the stored outcome without sending input again. An absent old-epoch
+ID cannot start an effect. Both hosts must run peer revision 2 together;
+CLI and daemon upgrade together to local IPC major 5. Mixed versions refuse
+before input. Historical rows stay readable; new session fields are NULL.
 
-See WORKFLOW.md and docs/adr/. PROVENANCE.tsv is the approved maximum carry
-allowlist; docs/EXTRACTION.tsv records the actual selected subset and functional
-adaptations at this checkpoint. Provenance is recorded per function; owner
-integrity is carried and upstream-dependent plumbing independently replaced.
-Only isolated test services are in scope for M3. No live path switch or ref
-push is authorized.
+The SQLite ledger uses WAL and synchronous=NORMAL. Process-crash consistency
+does not promise every acknowledged write survives power loss. Foreign stores
+fail closed; explicit administration may relocate them but never imports
+v3 history. `thread`, `trace`, `inbox` and `query` read local history.
+
+## Cross-host and retrieval
+
+Rex links are opt-in. The holder uses an existing registered host label;
+the attached side uses the one configured peer channel. Configure the pair
+and peer instance under `[backend.rex.link]`, as described in
+[ADR 0020](docs/adr/0020-rex-links-and-origin-intents.md).
+Zynk adds no Rex registration or alternate transport.
+
+Use LABEL::SELECTOR from the holder and peer::SELECTOR from the attached
+side. HOST/rex/ENDPOINT is canonical, including literal local labels with
+`::`. Bare selectors and history queries are local. The label-less origin
+host ID is announced within the cooperative same-user model, not independently
+authenticated. Each host retains its own ledger and order. Remote bodies
+must fit the encoded 1 MiB peer frame, with space reserved for metadata.
+An unavailable or orphaned carrier refuses; it never queues a send for replay.
+
+Embedding is off by default: no model download, jobs or lazy vector table.
+Explicit fastembed provisioning and backfill are described in
+[docs/EMBEDDINGS.md](docs/EMBEDDINGS.md). Query modes are auto, fts, vector
+and hybrid; vector-only never silently becomes lexical search.
+
+## Development
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md), [WORKFLOW.md](WORKFLOW.md),
+[AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md). License/source policy is
+in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md); decisions and provenance
+are under docs/adr/ and docs/EXTRACTION*.tsv. See [CHANGELOG.md](CHANGELOG.md)
+and [SECURITY.md](SECURITY.md) for history and private reporting.

@@ -13,7 +13,8 @@ The lock contains no rsa, and the selected default/fastembed artifacts are
 checked independently; no RustSec ignore is configured.
 
 The advisory audit uses a fresh, separately pinned RustSec DB, with no ignore,
-target exclusion or severity threshold. The M1 remediation audit exits 0.
+target exclusion or severity threshold. Record the source, lockfile and advisory
+DB revision for each audit.
 RUSTSEC-2024-0436 is the recorded informational unmaintained warning for
 paste 1.0.15, in the optional fastembed closure only, not a hidden exception.
 
@@ -33,5 +34,5 @@ work and source-availability rules are described in Mozilla's MPL FAQ Q8/Q13:
 https://www.mozilla.org/en-US/MPL/2.0/FAQ/. No MPL code is copied into zynk files.
 The optional webpki root data keeps CDLA-Permissive-2.0, also listed explicitly.
 
-Author checks and dependency smoke are not the final milestone Major evidence
-or a product-release claim. The latter follows code review under WORKFLOW.md.
+The approved review tier determines the required native and release evidence.
+A source/license check is not release approval; see WORKFLOW.md.

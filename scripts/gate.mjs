@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { git, inspectEntry, inspectManifest, scanHistory, validateSubject } from './policy.mjs';
+import { git, inspectEntry, inspectManifest, scanHistory, validateSubject,
+  PROMOTION_OLD_MAIN, V4_ORPHAN_ROOT } from './policy.mjs';
 
 const root = process.cwd();
 const [mode, argument] = process.argv.slice(2);
@@ -24,7 +25,9 @@ if (mode === '--commit-message' || mode === '--subject') {
     failures.push(...inspectEntry(path, bytes, mode));
     contents.set(path, bytes);
   }
-  const history = scanHistory(root);
+  const history = scanHistory(root, 'HEAD', {
+    excludeBase: PROMOTION_OLD_MAIN, expectedRoot: V4_ORPHAN_ROOT,
+  });
   failures.push(...history.failures);
   for (const [path, artifact] of [['docs/EXTRACTION.tsv', false], ['docs/EXTRACTION-ARTIFACTS.tsv', true]]) {
     failures.push(...inspectManifest(readFileSync(path, 'utf8'), artifact, name => contents.get(name))
@@ -33,7 +36,8 @@ if (mode === '--commit-message' || mode === '--subject') {
   if (!readFileSync('LICENSE', 'utf8').includes('Apache License')) failures.push({ rule: 'app-license' });
   if (failures.length) throw new Error(JSON.stringify(failures, null, 2));
   console.log(JSON.stringify({ tree_files: files.length, history_commits: history.commits,
-    history_blobs: history.blobs, private_content: 'PASS', provenance_shape: 'PASS' }));
+    history_blobs: history.blobs, history_scope: history.logOpts,
+    promotion_boundary: history.promotionBoundary, private_content: 'PASS', provenance_shape: 'PASS' }));
 
   const temp = mkdtempSync(join(tmpdir(), 'zv4-public-'));
   try {
@@ -49,8 +53,8 @@ if (mode === '--commit-message' || mode === '--subject') {
     delete env.GITLEAKS_CONFIG; delete env.GITLEAKS_CONFIG_TOML;
     const common = ['--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores];
     run('gitleaks', ['dir', tree, ...common], env);
-    // HEAD includes the complete orphan lineage, including removed files.
-    run('gitleaks', ['git', root, '--log-opts=HEAD', ...common], env);
+    // Use the same validated range, including removed v4 files and messages.
+    run('gitleaks', ['git', root, '--log-opts=' + history.logOpts, ...common], env);
   } finally { rmSync(temp, { recursive: true, force: true }); }
   const metadata = JSON.parse(capture('cargo', ['metadata', '--locked', '--offline', '--format-version=1']));
   const app = metadata.packages.find(p => p.name === 'zynk');

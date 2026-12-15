@@ -1,79 +1,89 @@
-# V4 Development and Evidence: M2
+# V4 development and review workflow
 
-Codex implements; Claude reviews Gate-1/Gate-2; independent reviewers perform
-bounded specification-bound Gate-3; the operator gates promotion, push, install,
-tag, publish and release separately. No self-approval or hook bypass.
+An operator assigns implementation and review roles and authorizes external
+or irreversible actions. The implementer authors and verifies the change;
+Gate-2 reviews the exact implementation; independent Gate-3 reviewers check
+its declared scope. Nobody approves their own work.
 
-P10 was approved by the operator on 2026-12-08 (msg_2c7866cbdcff5632) for v4
-milestones only. It does not change the paused upstream-catch-up workflow.
+## Plan and tier
 
-Frozen M1 source of truth: V4-SPEC-V5.md, sha256
-da59f5e7f23d871d70d7da870cae0086c67808762076a92011020c4969f4030c.
-The accepted V4-REQUEST-EPOCH-DELTA-V1.md (d5b64ca6) is also binding.
-The accepted V4-DB-ADMIN-DELTA-V1.md (2cf9b372), msg_cff750d4699922f5,
-adds the leased foreign administrative state and explicit relocation only.
-The internal fake-peer contract V2 (a4f12613) and exact 0007 DDL (504840c5)
-are accepted in msg_0ae42884b7c4b26d. M1 includes the store/engine destination
-copy, local order and query-only peer reconciliation contracts, with
-peer_record_invalid and external-parent projections. Actual transport remains
-M3; there is no M1 peer IPC method or release fake producer.
-The accepted V4-CONFIG-HEADER-STATUS-DELTA-V1.md (d5d20c5f),
-msg_eab0e98d1220a999, adds config-only instance, full/compact fields and explicit
-off/fastembed. Fake embedding/input providers are test-only. Default off neither
-enqueues work nor creates vec tables; vector/hybrid while off refuses explicitly.
-Retrieval refinement msg_2f0d8d6089ed73ee adds explicit query modes, model_dir
-and writer-only backfill. Model work is in-process, one bounded call; a deadline
-discards late results without starting another call, and runtime shutdown is
-bounded before process exit. No hidden model-child CLI/protocol is authorized.
-M1 closed on e7307d314e549a659190140a13b0de177335c313, msg_be81fdeb59121371.
-M2 authority: operator "mulai M2 sekarang", msg_ba8d080952a42fa6. The M2 design,
-selection manifest V4 and 0009 DDL are approved with conditions in
-msg_ce1a672c91e8caf0. M0/M1 source archives and evidence remain immutable.
-Main's WORKFLOW is not changed.
+Record the goal, base SHA, paths, contracts, risks and required evidence before
+implementation. A reviewer confirms the tier or raises it. The current
+operator decision overrides generic defaults; never downgrade silently.
 
-Before any commit containing carried v3 code, Claude approves its per-function,
-artifact, history/blame and dependency manifest. Before appended migrations
-are implemented, their final DDL receives Major review. Fresh v4 code can be
-written red-first during document/manifest review. No review approval is inferred
-from the author's checks or a previous milestone's unchanged claims.
+| Tier | Scope and gates |
+| --- | --- |
+| Light | Bounded docs or fixes without a contract change; first reviewer reply is Gate-1, followed by just check, just gate and Gate-2 diff review |
+| Standard | Bounded behavior or tooling; short Gate-1 proposal, red-first evidence, Gate-2 and one bounded read-only Gate-3 with an arbiter and at most three lanes |
+| Major | Identity, wire/schema, architectural or release-line changes; full Gate-1 and frozen acceptance specification, Gate-2 and specification-bound Gate-3 |
 
-For behavior changes retain red-first evidence, final-source focused Linux/native
-parity and check results. Freeze each submitted candidate during consolidated
-Gate-2 and Gate-3/delta review; review probes stay outside the candidate.
+Each tier retains the operator gate for push, merge, promotion, tags, version
+changes, installation, publication and release. A proposal or passing check
+does not grant those actions. Hosted CI runs only after the applicable push
+decision; it is evidence, not permission to merge.
 
-After code approval, run full Major evidence once on the final milestone SHA:
-Linux lint/check/gate/parity/FULL/release-audit, complete native pre-push including
-Clippy/check/release audit/Mach-O arm64/minos 15.0/standalone/Unix refusal, selected
-causal faults (cap 20), one separately authorized candidate push and hosted Linux
-and Mac run, then signed Layer B. A correction needs red-first/delta review and
-a new exact SHA. Check every gating exit before push, freeze or submission.
-Never silently rerun a failed acceptance step.
-Source-mutated diagnostic/fault worktrees use separate build targets, never the
-normal worktree's cache. Before accepting staged test binaries, verify dep-info
-names the intended source root as well as checking source/artifact hashes.
+## Implement and verify
 
-M2 covers local Rex authority, input, integrations, services and the local
-three-agent matrix on both hosts. Follow the milestone-to-AC partitions: fake
-tests never close real M2/M3 product rows. The order is authority and Rex
-reads, input/proofs and offline store, hooks/services, then the native cohorts.
-Wrong-generation input in a native causal check is a named STOP, not unknown
-acceptance. Local signed commits are allowed after
-the carry manifest gate; pushes/hosted need the operator's word at that point.
-Build under an isolated /scratch target after mount/space preflight; native
-builds use the zynk account/pinned SDK and execute as zevs. Record ambient HOME
-and TMPDIR for every native run and the actual user-service environment. Never
-override them to canonical paths in native evidence. Owned M2 hooks and jobs
-follow the kickoff's append/backup/remove-only custody; no credential copy or
-default-root DB in fixtures. Record v3 before/after hashes. Pin agent versions
-per cohort row and re-pin at P10.
+Use an assigned branch and worktree, an absolute isolated CARGO_TARGET_DIR,
+and short owned test roots. Keep installed runtimes, databases, config and
+other projects untouched. Write red controls before changed behavior and
+keep the failed log. Use precise staged paths, signed lowercase conventional
+subjects and the normal hooks; no bypass is allowed.
 
-Submit one frozen SHA for consolidated Gate-2, then Claude arranges the bounded
-specification-bound Gate-3. Freeze through consolidated verdicts; probes use
-isolated copies. Full Major evidence runs once after code approval per P10.
-Stop on evidentiary failures; pure tooling/hygiene fixes are retained/reported,
-not silently retried or sent back through Gate-1. Layer C is off.
+Run just check and just gate on the final candidate. Gate-1 states any extra
+native, optional-feature, release-audit, fault or performance evidence.
+Standard evidence is a plain command/exit/count record plus red/green logs;
+use a simple signed manifest when required. Release audit is needed when
+update/release behavior changes, not for every docs change.
 
-M3 and later require a separate kickoff. No main move, install for real use,
-tag, publish, release, live v3 change or A2 resume is authorized by M2. Known
-proof gaps refuse, never fall back to labels, another transport or an
-unreported session. No cross-host work in M2; never change Rex host entries.
+Major evidence runs once on the code-approved final SHA: required Linux and
+native Mac lanes, full default/optional suites, release audit, declared native
+P10 rows and bounded faults, then authorized hosted checks and the signed
+completion record. The acceptance specification controls the exact matrix;
+fixtures never substitute for real native acceptance. Additional evidence
+machinery is opt-in rather than an implicit requirement.
+
+Declare CPU measurement schedules and resource counts before measuring.
+Use owned load and record host context; never ask another project to pause.
+Native Mac evidence uses the pinned SDK 15.5 and deployment floor 15.0;
+record the actual environment and preserve build/executor separation where
+required. Review mutations use separate copies and targets so a shared cache
+cannot silently substitute an old artifact.
+
+## Review and stops
+
+Submit one exact signed SHA with its diff and evidence. Freeze the branch and
+worktree through the consolidated verdict. Reviewers experiment in isolated
+copies. Changes after a verdict form one bounded successor with the required
+delta review. Unreviewed work is IMPLEMENTED / PENDING VERIFICATION.
+
+A failed gate is a stop, not a reason to bypass it. Deterministic author-tool
+or fixture hygiene can be corrected with the failed log and diagnosis retained;
+no assertion may be weakened. Product failures, flakes and uncertain evidence
+need one reviewer disposition before another attempt. Escalate repeated stops
+or an exceeded agreed budget to the operator instead of silently retrying.
+
+Use the audited messaging conversation for proposals and verdicts. Discover
+the installed surface and target before sending; a submission receipt does
+not prove comprehension. Address the same messaging world as the request.
+
+## Public history and promotion
+
+just gate scans the selected working tree without exclusions and validates
+provenance manifests, public content, default secret rules, application
+license and dependency sources. Historical checks cover the complete v4
+lineage before promotion and the validated old-main-excluded range after it.
+The pinned root, parent order and tree equality prevent a different history
+from becoming an implicit exclusion. See ADR 0016's promotion addendum.
+
+The planned promotion is a separately approved two-parent commit: pinned
+old main first, reviewed v4 tip second, and exactly the v4 tip's tree.
+Preservation of v3/maintenance belongs to that gate. No automatic bridge,
+history import or live path switch accompanies a source change.
+
+V4 Checks runs Linux and macOS 15 arm64 jobs plus check-required. Both native
+jobs must execute and pass for promotion; an unacquired Mac runner is not
+floor evidence. The exact frozen promotion candidate needs its native Mac
+check and a green hosted floor before it can move forward. The unchanged
+pull_request synthetic-merge edge is documented in the ADR addendum; any
+workflow remedy needs its own reviewed decision.

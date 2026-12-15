@@ -1,6 +1,6 @@
 # Optional Local Embeddings
 
-M1 implementation is pending review; no installed v3 configuration is changed.
+Embedding is opt-in and uses the configured v4 namespace.
 Off is the default. It uses real FTS/BM25, reports provider=off, creates no model
 jobs or vec tables, and leaves any existing vectors inert rather than deleting
 them. Explicit vector/hybrid requests refuse with embeddings_off. No fake
@@ -40,7 +40,7 @@ not message delivery. zynk status shows busy/stalled and the last model error.
 Shutdown bounds its runtime wait and exits; it does not claim to cancel a stuck
 native call. Automatic job retries are capped; explicit backfill is available.
 
-The M1 optional-feature offline check sets ORT_SKIP_DOWNLOAD=1 and
+The optional-feature offline check sets ORT_SKIP_DOWNLOAD=1 and
 CARGO_NET_OFFLINE=true. This proves compilation/Clippy without a download; it
 does not prove ONNX linking or model inference. Default tests use cfg(test)
 embedders with no network, including a blocking model and late-result controls.

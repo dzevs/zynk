@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inspectEntry, inspectManifest, scanHistory, validateSubject, validateObservation } from './policy.mjs';
 import { cleanGitEnvironment } from './git-env.mjs';
+import * as policy from './policy.mjs';
 
 const privateValues = [
   ['native home', '/' + ['home', 'maintainer', 'project'].join('/')],
@@ -80,6 +81,171 @@ function fixture(t) {
   };
   return { root, git, commit };
 }
+
+function lineageFixture(t) {
+  const f = fixture(t);
+  const tree = files => {
+    f.git('read-tree', '--empty');
+    for (const [path, body] of Object.entries(files)) {
+      mkdirSync(dirname(join(f.root, path)), { recursive: true });
+      writeFileSync(join(f.root, path), body);
+      f.git('add', '--', path);
+    }
+    const oid = f.git('write-tree').trim();
+    // A historical config must not become gitleaks' working-tree config.
+    for (const path of Object.keys(files)) rmSync(join(f.root, path));
+    return oid;
+  };
+  const make = (tree, parents, subject) => f.git('commit-tree', tree,
+    ...parents.flatMap(parent => ['-p', parent]), '-m', subject).trim();
+  const clean = tree({ 'README.md': 'clean v4 fixture\n' });
+  const archived = tree({ NOTICE: 'archived tree', 'vendor/old.rs': 'archived source',
+    '.pi/state': 'archived state', '.gitleaks.toml': '# historical config\n' });
+  const oldRoot = make(archived, [], 'ci: archived root');
+  const oldMain = make(archived, [oldRoot], 'ci: archived main');
+  const v4Root = make(clean, [], 'docs: v4 root');
+  const tip = make(clean, [v4Root], 'docs: v4 tip');
+  const reconcile = (second = tip, first = oldMain, value = clean, extra = []) =>
+    make(value, [first, second, ...extra], 'chore: reconcile v4');
+  const options = { excludeBase: oldMain, expectedRoot: v4Root };
+  const scan = head => scanHistory(f.root, head, options);
+  return { ...f, tree, make, clean, archived, oldRoot, oldMain, v4Root, tip, reconcile, options, scan };
+}
+
+const hasRule = (result, rule) => result.failures.some(failure => failure.rule === rule);
+
+test('og00b policy pins immutable promotion anchors', () => {
+  assert.equal(policy.PROMOTION_OLD_MAIN, '590c0f821cfc4e264c92bc911ccd2af35d9575c1');
+  assert.equal(policy.V4_ORPHAN_ROOT, 'd4b2ae5fb3b360c9653d3d75ed72952a6c9be1b2');
+});
+
+test('og00b policy accepts exact promotion and its ordinary descendants', t => {
+  const f = lineageFixture(t);
+  const boundary = f.reconcile();
+  for (const [head, count] of [[boundary, 3], [f.make(f.clean, [boundary], 'docs: after promotion'), 4]]) {
+    const result = f.scan(head);
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.commits, count);
+    assert.equal(result.logOpts, f.oldMain + '..' + head);
+    assert.equal(result.promotionBoundary, boundary);
+  }
+});
+
+test('og00b policy keeps deleted v4 paths and content before and after promotion', t => {
+  const f = lineageFixture(t);
+  for (const [path, body, rule] of [['.pi/state', 'ordinary', 'private-path'],
+    ['removed.txt', privateValues[0][1], 'private-content']]) {
+    const dirty = f.tree({ [path]: body });
+    const before = f.make(dirty, [f.v4Root], 'docs: before boundary');
+    const cleaned = f.make(f.clean, [before], 'docs: remove fixture');
+    assert.ok(hasRule(f.scan(f.reconcile(cleaned)), rule));
+    const boundary = f.reconcile();
+    const after = f.make(dirty, [boundary], 'docs: after boundary');
+    assert.ok(hasRule(f.scan(f.make(f.clean, [after], 'docs: clean again')), rule));
+  }
+});
+
+test('og00b policy rejects changed reconciliation trees and reversed or extra parents', t => {
+  const f = lineageFixture(t);
+  const evil = f.tree({ 'README.md': 'clean v4 fixture\n', 'extra.txt': 'unreviewed merge delta' });
+  assert.ok(hasRule(f.scan(f.reconcile(f.tip, f.oldMain, evil)), 'promotion-tree-mismatch'));
+  const reversed = f.make(f.clean, [f.tip, f.oldMain], 'chore: reversed boundary');
+  assert.ok(hasRule(f.scan(reversed), 'promotion-parent-order'));
+  const side = f.make(f.clean, [f.v4Root], 'docs: extra branch');
+  assert.ok(hasRule(f.scan(f.reconcile(f.tip, f.oldMain, f.clean, [side])), 'promotion-parent-count'));
+});
+
+test('og00b policy rejects laundering and a second old-history boundary', t => {
+  const f = lineageFixture(t);
+  const laundered = scanHistory(f.root, f.tip, { excludeBase: f.v4Root, expectedRoot: f.v4Root });
+  assert.ok(hasRule(laundered, 'v4-root-mismatch'));
+  assert.ok(hasRule(laundered, 'promotion-parent-count'));
+  const boundary = f.reconcile();
+  const again = f.make(f.clean, [boundary, f.oldRoot], 'chore: second old boundary');
+  assert.ok(hasRule(f.scan(again), 'promotion-boundary-count'));
+});
+
+test('og00b policy rejects side roots before and after promotion', t => {
+  const f = lineageFixture(t);
+  const side = f.make(f.clean, [], 'docs: independent side root');
+  const mixed = f.make(f.clean, [f.tip, side], 'chore: add unrelated lineage');
+  for (const head of [mixed, f.reconcile(mixed)]) {
+    assert.ok(hasRule(f.scan(head), 'v4-root-mismatch'));
+  }
+});
+
+test('og00b policy rejects an advanced or older promotion first parent', t => {
+  const f = lineageFixture(t);
+  const advanced = f.make(f.clean, [f.oldMain], 'docs: changed old main');
+  assert.ok(hasRule(f.scan(f.reconcile(f.tip, advanced)), 'promotion-parent-count'));
+  assert.ok(hasRule(f.scan(f.reconcile(f.tip, f.oldRoot)), 'v4-root-mismatch'));
+});
+
+test('og00b policy keeps complete orphan history when the old pin is absent', t => {
+  const f = lineageFixture(t);
+  f.git('update-ref', 'refs/heads/fixture', f.tip);
+  const result = scanHistory(f.root, 'HEAD', { excludeBase: 'a'.repeat(40), expectedRoot: f.v4Root });
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.commits, 2);
+  assert.equal(result.logOpts, 'HEAD');
+  assert.equal(result.promotionBoundary, null);
+});
+
+test('og00b policy rejects shallow history and invalid or empty-range pins', t => {
+  const f = lineageFixture(t);
+  f.git('update-ref', 'refs/heads/fixture', f.tip);
+  const shallow = join(f.root, 'shallow');
+  execFileSync('git', ['clone', '--quiet', '--depth=1', 'file://' + f.root, shallow], {
+    cwd: f.root, env: cleanGitEnvironment(process.env), stdio: 'pipe',
+  });
+  assert.throws(() => scanHistory(shallow), /shallow-history/);
+  for (const excludeBase of ['main', '--all', 'HEAD~1', 'a'.repeat(39)]) {
+    assert.throws(() => scanHistory(f.root, f.tip, { excludeBase }), /invalid-history-pin/);
+  }
+  assert.throws(() => scanHistory(f.root, f.tip, { expectedRoot: 'main' }), /invalid-history-pin/);
+  assert.throws(() => scanHistory(f.root, f.oldMain, f.options), /promotion-base-is-head/);
+});
+
+test('og00b gitleaks uses the same scope and still finds deleted v4 secrets', t => {
+  const f = lineageFixture(t);
+  // Distinct characters make the entropy deterministic; assemble at runtime
+  // so the scanner needs no exception for its own regression fixture.
+  const token = ['gh', 'p_'].join('') + Array.from({ length: 36 }, (_, i) => {
+    const n = i * 17 % 36; // Avoid the default alphabet stopword.
+    return String.fromCharCode(n < 26 ? 65 + n : 48 + n - 26);
+  }).join('');
+  const secret = f.tree({ 'credential.txt': 'credential = "' + token + '"\n' });
+  const old = f.make(secret, [], 'ci: historical credential');
+  const options = { excludeBase: old, expectedRoot: f.v4Root };
+  const head = second => f.make(f.clean, [old, second], 'chore: scoped secret smoke');
+  const ignores = join(f.root, 'empty-hooks');
+  const env = cleanGitEnvironment(process.env);
+  delete env.GITLEAKS_CONFIG; delete env.GITLEAKS_CONFIG_TOML;
+  const check = (second, expected) => {
+    const value = head(second);
+    f.git('update-ref', 'refs/heads/fixture', value);
+    const history = scanHistory(f.root, 'HEAD', options);
+    const result = spawnSync('gitleaks', ['git', f.root, '--log-opts=' + (history.logOpts ?? 'HEAD'),
+      '--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores],
+    { env, encoding: 'utf8', timeout: 30000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, expected, result.stdout + result.stderr);
+  };
+  check(f.tip, 0);
+  const before = f.make(secret, [f.v4Root], 'docs: fixture credential');
+  check(f.make(f.clean, [before], 'docs: remove credential'), 1);
+  const boundary = head(f.tip);
+  const after = f.make(secret, [boundary], 'docs: later credential');
+  const cleaned = f.make(f.clean, [after], 'docs: remove later credential');
+  // Scan the ordinary post-promotion descendant, without a second boundary.
+  f.git('update-ref', 'refs/heads/fixture', cleaned);
+  const history = scanHistory(f.root, 'HEAD', options);
+  const result = spawnSync('gitleaks', ['git', f.root, '--log-opts=' + (history.logOpts ?? 'HEAD'),
+    '--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores],
+  { env, encoding: 'utf8', timeout: 30000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+});
 
 test('history includes content removed from the current tree and commit messages', t => {
   const { root, commit } = fixture(t);

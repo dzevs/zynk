@@ -1,7 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cleanGitEnvironment } from './git-env.mjs';
 import { rustDeclarations } from './rust-declarations.mjs';
+
+export const PROMOTION_OLD_MAIN = '590c0f821cfc4e264c92bc911ccd2af35d9575c1';
+export const V4_ORPHAN_ROOT = 'd4b2ae5fb3b360c9653d3d75ed72952a6c9be1b2';
 
 const privatePaths = [
   'CLAUDE.local.md', '.codex', '.pi', '.local', '.zed', 'backlog', 'website',
@@ -126,13 +129,58 @@ export function git(root, ...args) {
   });
 }
 
-export function scanHistory(root, ref = 'HEAD') {
-  const commits = git(root, 'rev-list', '--reverse', '--end-of-options', ref)
+function gitStatus(root, ...args) {
+  const result = spawnSync('git', args, { cwd: root, timeout: 30000,
+    env: cleanGitEnvironment(process.env), stdio: 'ignore' });
+  if (result.error || result.status === null) throw result.error ?? new Error('history-git-failed');
+  return result.status;
+}
+
+export function resolveHistoryScope(root, ref = 'HEAD', {
+  excludeBase = PROMOTION_OLD_MAIN, expectedRoot = null,
+} = {}) {
+  for (const pin of [excludeBase, expectedRoot]) {
+    if (pin !== null && (typeof pin !== 'string' || !/^[0-9a-f]{40}$/.test(pin))) {
+      throw new Error('invalid-history-pin');
+    }
+  }
+  if (git(root, 'rev-parse', '--is-shallow-repository').toString().trim() !== 'false') {
+    throw new Error('shallow-history');
+  }
+  const head = git(root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').toString().trim();
+  let ancestor = false;
+  if (excludeBase !== null && gitStatus(root, 'cat-file', '-e', excludeBase + '^{commit}') === 0) {
+    const status = gitStatus(root, 'merge-base', '--is-ancestor', '--end-of-options', excludeBase, head);
+    if (status !== 0 && status !== 1) throw new Error('history-ancestry-query-failed');
+    ancestor = status === 0;
+  }
+  if (ancestor && head === excludeBase) throw new Error('promotion-base-is-head');
+  const range = ancestor ? excludeBase + '..' + head : head;
+  return { revListSpec: range, logOpts: ancestor ? range : ref === 'HEAD' ? 'HEAD' : head,
+    excludedBase: ancestor ? excludeBase : null, expectedRoot };
+}
+
+export function scanHistory(root, ref = 'HEAD', options = {}) {
+  const scope = resolveHistoryScope(root, ref, options);
+  const commits = git(root, 'rev-list', '--reverse', '--end-of-options', scope.revListSpec)
     .toString('utf8').trim().split('\n').filter(Boolean);
+  if (!commits.length) throw new Error('empty-history');
+  const commitSet = new Set(commits);
+  const treeByCommit = new Map();
+  const roots = [];
+  const boundaries = [];
   const seen = new Set();
   const failures = [];
   for (const commit of commits) {
-    const message = git(root, 'show', '-s', '--format=%B', commit);
+    const record = git(root, 'show', '-s', '--format=%T%x00%P%x00%B', commit);
+    const first = record.indexOf(0), second = record.indexOf(0, first + 1);
+    if (first < 0 || second < 0) throw new Error('invalid-history-record');
+    const tree = record.subarray(0, first).toString();
+    const parents = record.subarray(first + 1, second).toString().split(' ').filter(Boolean);
+    const message = record.subarray(second + 1);
+    treeByCommit.set(commit, tree);
+    if (!parents.length) roots.push(commit);
+    if (parents.some(parent => !commitSet.has(parent))) boundaries.push({ commit, tree, parents });
     failures.push(...inspectEntry('<commit-message>', message).map(f => ({ commit, ...f })));
     failures.push(...validateSubject(message.toString().split('\n')[0]).map(f => ({ commit, ...f })));
     const entries = git(root, 'ls-tree', '-r', '-z', commit).toString('utf8').split('\0').filter(Boolean);
@@ -147,7 +195,25 @@ export function scanHistory(root, ref = 'HEAD') {
         .map(f => ({ commit, ...f })));
     }
   }
-  return { commits: commits.length, blobs: seen.size, failures };
+  if (scope.expectedRoot !== null && (roots.length !== 1 || roots[0] !== scope.expectedRoot)) {
+    failures.push({ rule: 'v4-root-mismatch' });
+  }
+  if (scope.excludedBase === null) {
+    if (boundaries.length) failures.push({ rule: 'unexpected-history-boundary' });
+  } else {
+    if (!roots.length) failures.push({ rule: 'missing-v4-root' });
+    if (boundaries.length !== 1) failures.push({ rule: 'promotion-boundary-count' });
+    for (const boundary of boundaries) {
+      const fail = rule => failures.push({ commit: boundary.commit, rule });
+      if (boundary.parents.length !== 2) fail('promotion-parent-count');
+      if (boundary.parents[0] !== scope.excludedBase || !commitSet.has(boundary.parents[1])) {
+        fail('promotion-parent-order');
+      }
+      if (boundary.tree !== treeByCommit.get(boundary.parents[1])) fail('promotion-tree-mismatch');
+    }
+  }
+  return { commits: commits.length, blobs: seen.size, logOpts: scope.logOpts,
+    promotionBoundary: scope.excludedBase !== null ? boundaries[0]?.commit ?? null : null, failures };
 }
 
 export function validateObservation(o) {

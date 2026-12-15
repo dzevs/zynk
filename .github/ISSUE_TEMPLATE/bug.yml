@@ -1,0 +1,22 @@
+name: Bug report
+description: Report incorrect behavior in the v4 message service.
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and platform
+      description: Include the zynk commit/version, operating system, architecture and Rex version/API.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Give minimal steps in an owned fixture, expected behavior and observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relevant evidence
+      description: Include redacted refusals, request IDs and test results. Keep credentials, personal paths and real host labels private. Use SECURITY.md for sensitive reports.
