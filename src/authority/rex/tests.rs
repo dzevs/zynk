@@ -54,6 +54,8 @@ struct Facts {
     snapshots: Vec<Snapshot>,
     unproven_root: Option<u32>,
     roots: HashMap<String, VecDeque<RootFixture>>,
+    root_fault: Option<(String, usize, SendError)>,
+    status_fault: Option<(String, SendError)>,
     fail_root_after: Option<usize>,
     pause_root: Option<(String, usize, Arc<Notify>, Arc<Notify>)>,
     inventory_reads: usize,
@@ -118,6 +120,14 @@ impl Observations for Fake {
     ) -> Result<RootObservation, SendError> {
         let (root, pause) = {
             let mut f = self.0.lock().unwrap();
+            if let Some((block, remaining, _)) = &mut f.root_fault {
+                if *block == route.block {
+                    if *remaining == 0 {
+                        return Err(f.root_fault.take().unwrap().2);
+                    }
+                    *remaining -= 1;
+                }
+            }
             if let Some(remaining) = &mut f.fail_root_after {
                 if *remaining == 0 {
                     f.fail_root_after = None;
@@ -161,8 +171,15 @@ impl Observations for Fake {
         }
         Ok(root)
     }
-    async fn program_status(&mut self, _: &Route, _: Instant) -> Result<Value, SendError> {
+    async fn program_status(&mut self, route: &Route, _: Instant) -> Result<Value, SendError> {
         let mut facts = self.0.lock().unwrap();
+        if facts
+            .status_fault
+            .as_ref()
+            .is_some_and(|(block, _)| *block == route.block)
+        {
+            return Err(facts.status_fault.take().unwrap().1);
+        }
         if facts.status_failures > 0 {
             facts.status_failures -= 1;
             facts.pause_inventory = facts.pause_after_status_error.take();
@@ -216,6 +233,8 @@ impl IngressState<Fake> {
                 snapshots: vec![server, root, owner, caller],
                 unproven_root: None,
                 roots: HashMap::new(),
+                root_fault: None,
+                status_fault: None,
                 fail_root_after: None,
                 pause_root: None,
                 inventory_reads: 0,

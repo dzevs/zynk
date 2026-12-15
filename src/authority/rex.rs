@@ -9,7 +9,7 @@ use crate::{
     adapters::{
         rex::{
             catalog::{Catalog, Route},
-            endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RootObservation,
+            endpoint_key, missing_block, LiveServer, PinnedTerminal, RexAdapter, RootObservation,
         },
         Topology, UnavailableReason, UnavailableTerminal,
     },
@@ -176,10 +176,15 @@ async fn observe_topology(
     let mut unavailable = Vec::new();
     for route in routes {
         let omitted = |reason| UnavailableTerminal {
-            endpoint: format!("{}/rex/{}", server.record.epoch.host_id, route.block),
+            endpoint: route.block.clone(),
+            pane: format!("{}/rex/{}", server.record.epoch.host_id, route.block),
             reason,
         };
-        let root = match backend.root(route, server, deadline).await? {
+        let Some(root) = roster_read(backend.root(route, server, deadline).await)? else {
+            unavailable.push(omitted(UnavailableReason::Closed));
+            continue;
+        };
+        let root = match root {
             RootObservation::Proven(root) => root,
             RootObservation::NoChild => {
                 unavailable.push(omitted(UnavailableReason::NoLiveProcess));
@@ -190,7 +195,10 @@ async fn observe_topology(
                 continue;
             }
         };
-        let status = backend.program_status(route, deadline).await?;
+        let Some(status) = roster_read(backend.program_status(route, deadline).await)? else {
+            unavailable.push(omitted(UnavailableReason::Closed));
+            continue;
+        };
         let key = endpoint_key(&server.record.epoch, route, root);
         let (owner, pin) = match pins.observe(&key, root, None, &status, |pid| backend.native(pid))
         {
@@ -205,7 +213,13 @@ async fn observe_topology(
             root,
             owner,
         };
-        if !same_root(backend, route, server, terminal.root, deadline).await? {
+        let Some(unchanged) =
+            roster_read(same_root(backend, route, server, terminal.root, deadline).await)?
+        else {
+            unavailable.push(omitted(UnavailableReason::Closed));
+            continue;
+        };
+        if !unchanged {
             unavailable.push(omitted(UnavailableReason::RootChanged));
             continue;
         }
@@ -239,6 +253,25 @@ async fn observe_topology(
         participants: rows,
         unavailable,
     })
+}
+
+fn roster_read<T>(result: Result<T, SendError>) -> Result<Option<T>, SendError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if missing_block(
+                error
+                    .context
+                    .as_ref()
+                    .and_then(|context| context["rex_operation"].as_str())
+                    .unwrap_or(""),
+                &error,
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn target_unavailable() -> SendError {

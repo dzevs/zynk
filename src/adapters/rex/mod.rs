@@ -55,6 +55,15 @@ use tokio::{
 
 const READ_LIMIT: Duration = Duration::from_secs(4);
 
+pub(crate) fn missing_block(operation: &str, error: &SendError) -> bool {
+    operation == "block.method"
+        && error.code == "backend_unavailable"
+        && error
+            .context
+            .as_ref()
+            .is_some_and(|context| context["rex_api_code"] == "not_found")
+}
+
 #[cfg(test)]
 pub(crate) type TimedRexRead =
     Arc<dyn Fn(&[&str], Option<&[u8]>) -> (Duration, serde_json::Value) + Send + Sync>;

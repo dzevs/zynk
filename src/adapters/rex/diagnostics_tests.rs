@@ -554,3 +554,20 @@ async fn h4_a2_control_malformed_and_mismatched_replies_stay_definite_refusals()
         }
     }
 }
+
+#[tokio::test]
+async fn who_f2_control_preserves_api_code_only_for_a_matching_error_response() {
+    let (error, logs) = refused_control("error_response", "not_found", json!(404)).await;
+    assert_private(&error, &logs);
+    assert_eq!(error.context.as_ref().unwrap()["rex_api_code"], "not_found");
+    for kind in ["id_mismatch", "unexpected_type", "malformed_error"] {
+        let (error, logs) = refused_control(kind, "not_found", json!(404)).await;
+        assert_private(&error, &logs);
+        assert!(error
+            .context
+            .as_ref()
+            .unwrap()
+            .get("rex_api_code")
+            .is_none());
+    }
+}

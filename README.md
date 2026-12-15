@@ -42,7 +42,9 @@ together only after an approved cutover. The rollback rehearsal is in [docs/ROLL
 
 `zynk who --json` returns proven live targets in `participants`. Terminals
 without a proven live process are omitted there and listed in `unavailable`
-as `{endpoint, reason}`. Reasons are `no_live_process`, `root_unproven`,
+as `{endpoint, pane, reason}`: endpoint is the bare block id, and pane is
+the full address, matching participant fields. Reasons are `closed`,
+`no_live_process`, `root_unproven`,
 `owner_unverified` or `root_changed`. Backend read errors, a changed server
 or an expired deadline still fail the command; send/reply/whoami keep their
 existing admission checks.

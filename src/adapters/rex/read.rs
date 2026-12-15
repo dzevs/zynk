@@ -197,7 +197,13 @@ impl ReadScope<'_> {
             #[cfg(test)]
             Transport::Fixture => self.cli.read(read, self.deadline).await,
         };
-        if result.is_err() {
+        // A correlated application refusal consumed its complete response.
+        // The roster may omit that closed block and continue on this stream;
+        // transport/proof failures still invalidate the scope.
+        if result
+            .as_ref()
+            .is_err_and(|error| !super::missing_block(operation, error))
+        {
             self.failed = true;
         }
         let result = result.map_err(|e| read_context(operation, None, e))?;

@@ -267,6 +267,7 @@ print(json.dumps(r))
                             let mut scoped=false;
                             let mut pasted=false;
                             let mut enter_edges=0;
+                            let mut missing_process_reads=0;
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let frame: Value = serde_json::from_str(&text).unwrap();
                                 frames.lock().unwrap().push(frame.clone());
@@ -285,6 +286,19 @@ print(json.dumps(r))
                                     continue;
                                 }
                                 let fault=*mode.lock().unwrap();
+                                if method=="block.method" && p["block_id"]=="block:b1" {
+                                    if p["method"]=="process" { missing_process_reads+=1; }
+                                    let missing=match fault {
+                                        "who-closed-root" => p["method"]=="process" && missing_process_reads==1,
+                                        "who-closed-status" => p["method"]=="program_status",
+                                        "who-closed-recheck" => p["method"]=="process" && missing_process_reads==2,
+                                        _ => false,
+                                    };
+                                    if missing {
+                                        ws.send(Message::Text(json!({"type":"response","id":frame["id"],"error":{"code":"not_found","status":404,"message":"private owned terminal has closed"}}).to_string().into())).await.unwrap();
+                                        continue;
+                                    }
+                                }
                                 if method=="block.event" {
                                     if p["event"]["type"]=="paste" {pasted=true;}
                                     if p["event"]["type"]=="key" {enter_edges+=1;}
@@ -758,4 +772,44 @@ async fn rex_read_cost_catalog_scope_precedes_session_block_pages() {
         .any(|method| matches!(method.as_str(), "session.attach" | "session.own_block")));
     assert!(fixture.cli_reads().is_empty());
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn who_f2_owned_control_keeps_other_routes_usable_without_replay() {
+    for (mode, expected_reads) in [
+        ("who-closed-root", vec!["process"]),
+        ("who-closed-status", vec!["process", "program_status"]),
+        (
+            "who-closed-recheck",
+            vec!["process", "program_status", "process"],
+        ),
+    ] {
+        let fixture = Fixture::new(2).await;
+        *fixture.mode.lock().unwrap() = mode;
+        let result = fixture.adapter.topology().await;
+        let calls = fixture
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| f["method"] == "block.method" && f["payload"]["block_id"] == "block:b1")
+            .map(|f| f["payload"]["method"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let connections = fixture.connections.load(Ordering::SeqCst);
+        let cli = fixture.cli_reads();
+        fixture.close().await;
+        let roster = serde_json::to_value(
+            result.expect("a correlated missing block must not poison the read connection"),
+        )
+        .unwrap();
+        assert_eq!(roster["participants"].as_array().unwrap().len(), 1);
+        assert_eq!(roster["participants"][0]["endpoint"], "block:b0");
+        assert_eq!(
+            roster["unavailable"],
+            json!([{"endpoint":"block:b1","pane":"host/rex/block:b1","reason":"closed"}])
+        );
+        assert_eq!(calls, expected_reads);
+        assert_eq!(connections, 1);
+        assert!(cli.is_empty(), "no rediscovery or CLI read fallback: {cli}");
+    }
 }

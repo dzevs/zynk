@@ -555,9 +555,12 @@ impl Control {
             let api = super::diagnostics::ApiError::from_value(&reply["error"]);
             tracing::debug!(target: "zynk::rex_control", reply_kind,
                 api_status = api.status, api_code = api.code, "Rex control reply refused");
-            return Err(wire::unavailable(
-                "Rex refused or did not acknowledge the current control request",
-            ));
+            let mut error =
+                wire::unavailable("Rex refused or did not acknowledge the current control request");
+            if let ("error_response", Some(_), Some(code)) = (reply_kind, api.status, api.code) {
+                error.context = Some(json!({"rex_api_code":code}));
+            }
+            return Err(error);
         }
         Err(wire::unavailable("Rex control event budget exhausted"))
     }

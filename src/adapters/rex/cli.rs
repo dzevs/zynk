@@ -240,6 +240,11 @@ pub(super) fn read_context(
     label: LinkLabel<'_>,
     mut error: SendError,
 ) -> SendError {
+    let api_code = error
+        .context
+        .as_ref()
+        .and_then(|context| context.get("rex_api_code"))
+        .cloned();
     let (scope, target) = match label {
         Some(label) => ("linked", format!("registered Rex host {}", label.as_str())),
         None => ("local", "the local Rex server".into()),
@@ -250,6 +255,9 @@ pub(super) fn read_context(
         "rex_scope":scope,
         "rex_label":label.map(super::link::RegisteredLabel::as_str),
     }));
+    if let (Some(code), Some(Value::Object(context))) = (api_code, &mut error.context) {
+        context.insert("rex_api_code".into(), code);
+    }
     error
 }
 

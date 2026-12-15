@@ -33,7 +33,7 @@ fn omitted(value: &Value, reason: &str) {
     assert_eq!(value["participants"][0]["pane"], "host/rex/block:a");
     assert_eq!(
         value["unavailable"],
-        json!([{"endpoint":"host/rex/block:other","reason":reason}])
+        json!([{"endpoint":"block:other","pane":"host/rex/block:other","reason":reason}])
     );
 }
 
@@ -205,5 +205,90 @@ async fn who_live_owner_pin_is_durable_with_the_omitted_route_in_either_position
         drop(service);
         drop(writer);
         join_pin_store(actor).await;
+    }
+}
+
+fn route_error(api_code: Option<&str>) -> SendError {
+    SendError {
+        code: "backend_unavailable".into(),
+        message: "private backend diagnostic says not found".into(),
+        context: Some(
+            json!({"rex_operation":"block.method","rex_scope":"local","rex_api_code":api_code}),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn who_f2_closed_during_root_status_or_recheck_omits_only_that_endpoint() {
+    for phase in ["root", "status", "recheck"] {
+        let (service, server, routes) = roster_fixture();
+        service.edit(|f| {
+            let error = route_error(Some("not_found"));
+            if phase == "status" {
+                f.status_fault = Some(("block:other".into(), error));
+            } else {
+                f.root_fault = Some(("block:other".into(), usize::from(phase == "recheck"), error));
+            }
+        });
+        omitted(&roster(&service, &server, &routes).await, "closed");
+    }
+}
+
+#[tokio::test]
+async fn who_f2_other_codes_and_message_only_not_found_remain_global() {
+    for code in [
+        Some("method_not_found"),
+        Some("internal"),
+        Some("timeout"),
+        None,
+    ] {
+        for phase in ["root", "status", "recheck"] {
+            let (service, server, routes) = roster_fixture();
+            let expected = route_error(code);
+            service.edit(|f| {
+                if phase == "status" {
+                    f.status_fault = Some(("block:other".into(), expected.clone()));
+                } else {
+                    f.root_fault = Some((
+                        "block:other".into(),
+                        usize::from(phase == "recheck"),
+                        expected.clone(),
+                    ));
+                }
+            });
+            let error = observe_topology(
+                &mut service.backend.clone(),
+                &service.pins,
+                &routes,
+                &server,
+                RexAdapter::deadline(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, expected.code);
+            assert_eq!(error.message, expected.message);
+            assert_eq!(error.context, expected.context);
+        }
+    }
+}
+
+#[tokio::test]
+async fn who_f2_prerequisite_not_found_remains_global() {
+    for operation in ["control.open", "session.attach_all", "server.status"] {
+        let (service, server, routes) = roster_fixture();
+        let mut expected = route_error(Some("not_found"));
+        expected.context.as_mut().unwrap()["rex_operation"] = json!(operation);
+        service.edit(|f| f.root_fault = Some(("block:other".into(), 0, expected.clone())));
+        let error = observe_topology(
+            &mut service.backend.clone(),
+            &service.pins,
+            &routes,
+            &server,
+            RexAdapter::deadline(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.context, expected.context);
+        assert_eq!(error.message, expected.message);
     }
 }

@@ -258,12 +258,14 @@ pub struct Topology {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct UnavailableTerminal {
     pub endpoint: String,
+    pub pane: String,
     pub reason: UnavailableReason,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
+    Closed,
     NoLiveProcess,
     RootUnproven,
     OwnerUnverified,
