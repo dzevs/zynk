@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { git, inspectEntry, inspectManifest, scanHistory, validateSubject,
+import { git, inspectEntry, inspectManifest, scanHistory, scanSecrets, validateSubject,
   PROMOTION_OLD_MAIN, V4_ORPHAN_ROOT } from './policy.mjs';
 
 const root = process.cwd();
@@ -49,12 +49,8 @@ if (mode === '--commit-message' || mode === '--subject') {
       mkdirSync(dirname(destination), { recursive: true });
       writeFileSync(destination, bytes);
     }
-    const env = { ...process.env };
-    delete env.GITLEAKS_CONFIG; delete env.GITLEAKS_CONFIG_TOML;
-    const common = ['--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores];
-    run('gitleaks', ['dir', tree, ...common], env);
-    // Use the same validated range, including removed v4 files and messages.
-    run('gitleaks', ['git', root, '--log-opts=' + history.logOpts, ...common], env);
+    // Policy checks messages; gitleaks reads file diffs, including merge results.
+    scanSecrets(root, tree, history.logOpts, ignores);
   } finally { rmSync(temp, { recursive: true, force: true }); }
   const metadata = JSON.parse(capture('cargo', ['metadata', '--locked', '--offline', '--format-version=1']));
   const app = metadata.packages.find(p => p.name === 'zynk');

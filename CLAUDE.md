@@ -13,9 +13,9 @@ Linux x86_64 and macOS arm64 are supported. Native Mac evidence uses SDK 15.5
 and MACOSX_DEPLOYMENT_TARGET=15.0; build.rs requires an explicit SDKROOT.
 
 Set an absolute isolated CARGO_TARGET_DIR before building or committing.
-Use a short owned ZYNK_TEST_ROOT for socket fixtures. Keep native HOME and
-TMPDIR intact when gathering host evidence; use the explicit test-root and
-v4 namespace settings for isolation.
+Use a short owned TMPDIR for isolated socket-fixture runs. Preserve native HOME and TMPDIR
+when gathering host evidence; use explicit v4 namespace settings for runtime
+isolation and record the actual environment.
 
 | Command | Purpose |
 | --- | --- |

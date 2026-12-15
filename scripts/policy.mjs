@@ -1,5 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { cleanGitEnvironment } from './git-env.mjs';
 import { rustDeclarations } from './rust-declarations.mjs';
 
@@ -139,6 +141,8 @@ function gitStatus(root, ...args) {
 export function resolveHistoryScope(root, ref = 'HEAD', {
   excludeBase = PROMOTION_OLD_MAIN, expectedRoot = null,
 } = {}) {
+  const grafts = git(root, 'rev-parse', '--git-path', 'info/grafts').toString().trim();
+  if (lstatSync(resolve(root, grafts), { throwIfNoEntry: false })) throw new Error('legacy-grafts');
   for (const pin of [excludeBase, expectedRoot]) {
     if (pin !== null && (typeof pin !== 'string' || !/^[0-9a-f]{40}$/.test(pin))) {
       throw new Error('invalid-history-pin');
@@ -236,4 +240,17 @@ export function validateObservation(o) {
     && o.send?.effect === 'not_submitted' && o.send?.proofAbsent === true
     && o.send?.statusAbsent === true, 'send-f4-refusal');
   return failures;
+}
+
+export function scanSecrets(root, tree, logOpts, ignores) {
+  for (const name of ['.gitleaks.toml', '.gitleaksignore']) {
+    if (lstatSync(resolve(root, name), { throwIfNoEntry: false })) throw new Error('scanner-input: ' + name);
+  }
+  const env = cleanGitEnvironment(process.env);
+  const common = ['--no-banner', '--redact', '--ignore-gitleaks-allow', '--gitleaks-ignore-path', ignores];
+  for (const args of [['dir', tree, ...common],
+    ['git', root, '--log-opts=--diff-merges=first-parent ' + logOpts, ...common]]) {
+    const result = spawnSync('gitleaks', args, { env, stdio: 'inherit', timeout: 300000 });
+    if (result.error || result.status !== 0) throw new Error(`gitleaks gate failed: ${result.status}, ${result.error ?? ''}`);
+  }
 }

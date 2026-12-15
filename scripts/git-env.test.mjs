@@ -10,8 +10,9 @@ import { cleanGitEnvironment } from './git-env.mjs';
 test('hook and Git fixture environments remove every inherited GIT selector', () => {
   const env = { PATH: '/usr/bin:/bin', CARGO_TARGET_DIR: '/isolated/target' };
   for (const key of ['DIR', 'INDEX_FILE', 'WORK_TREE', 'OBJECT_DIRECTORY', 'COMMON_DIR',
-    'ALTERNATE_OBJECT_DIRECTORIES', 'CONFIG_COUNT', 'CONFIG_KEY_0', 'PREFIX', 'FUTURE_SELECTOR']) env['GIT_' + key] = 'must not survive';
-  assert.deepEqual(cleanGitEnvironment(env), { PATH: '/usr/bin:/bin', CARGO_TARGET_DIR: '/isolated/target' });
+    'NO_REPLACE_OBJECTS', 'ALTERNATE_OBJECT_DIRECTORIES', 'CONFIG_COUNT', 'CONFIG_KEY_0', 'PREFIX', 'FUTURE_SELECTOR']) env['GIT_' + key] = 'must not survive';
+  assert.deepEqual(cleanGitEnvironment(env), { PATH: '/usr/bin:/bin', CARGO_TARGET_DIR: '/isolated/target',
+    GIT_NO_REPLACE_OBJECTS: '1' });
 });
 
 test('an actual owned outer hook cannot redirect nested Git fixtures into its repository', t => {
@@ -54,4 +55,10 @@ test('an actual owned outer hook cannot redirect nested Git fixtures into its re
   assert.deepEqual(readFileSync(join(root, '.git/config')), config);
   assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'one intentional outer change\n');
   assert.equal(git('rev-list', '--count', 'HEAD').trim(), '2');
+});
+
+test('og00b g3 canonical environment drops scanner configuration overrides', () => {
+  const env = cleanGitEnvironment({ PATH: '/usr/bin:/bin', GIT_NO_REPLACE_OBJECTS: '0',
+    GITLEAKS_CONFIG: '/fixture/allow-all', GITLEAKS_CONFIG_TOML: '[allowlist]' });
+  assert.deepEqual(env, { PATH: '/usr/bin:/bin', GIT_NO_REPLACE_OBJECTS: '1' });
 });

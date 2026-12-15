@@ -25,7 +25,7 @@ decision; it is evidence, not permission to merge.
 ## Implement and verify
 
 Use an assigned branch and worktree, an absolute isolated CARGO_TARGET_DIR,
-and short owned test roots. Keep installed runtimes, databases, config and
+and a short owned TMPDIR for isolated socket fixtures. Keep installed runtimes, databases, config and
 other projects untouched. Write red controls before changed behavior and
 keep the failed log. Use precise staged paths, signed lowercase conventional
 subjects and the normal hooks; no bypass is allowed.
@@ -46,7 +46,7 @@ machinery is opt-in rather than an implicit requirement.
 Declare CPU measurement schedules and resource counts before measuring.
 Use owned load and record host context; never ask another project to pause.
 Native Mac evidence uses the pinned SDK 15.5 and deployment floor 15.0;
-record the actual environment and preserve build/executor separation where
+preserve native HOME and TMPDIR, record the actual environment and preserve build/executor separation where
 required. Review mutations use separate copies and targets so a shared cache
 cannot silently substitute an old artifact.
 
@@ -69,7 +69,7 @@ not prove comprehension. Address the same messaging world as the request.
 
 ## Public history and promotion
 
-just gate scans the selected working tree without exclusions and validates
+just gate scans tracked/indexed files plus non-ignored untracked working bytes and validates
 provenance manifests, public content, default secret rules, application
 license and dependency sources. Historical checks cover the complete v4
 lineage before promotion and the validated old-main-excluded range after it.

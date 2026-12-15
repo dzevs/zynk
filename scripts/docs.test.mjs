@@ -58,3 +58,30 @@ test('promotion history addendum retains unchanged CI and exact-root constraints
   assert.match(text, /synthetic merge/);
   assert.match(text, /unchanged/);
 });
+
+
+test('og00b g3 docs pin the supported direct or exec launch boundary', () => {
+  const text = read('SECURITY.md');
+  assert.match(text, /foreground owner when it reports/);
+  assert.match(text, /directly|direct/);
+  assert.match(text, /exec/);
+  assert.match(text, /wrapper/);
+});
+
+test('og00b g3 docs describe the actual current-tree selection', () => {
+  for (const path of ['WORKFLOW.md', 'docs/adr/0016-addendum-promotion-history-scope.md']) {
+    const text = read(path);
+    assert.match(text, /tracked\/indexed/, path);
+    assert.match(text, /non-ignored untracked/, path);
+    assert.match(text, /working bytes/, path);
+  }
+});
+
+test('og00b g3 docs name the effective socket-fixture temp setting', () => {
+  for (const path of ['AGENTS.md', 'CLAUDE.md', 'CONTRIBUTING.md', 'WORKFLOW.md']) {
+    const text = read(path);
+    assert.doesNotMatch(text, /ZYNK_TEST_ROOT/, path);
+    assert.match(text, /short owned TMPDIR/, path);
+    assert.match(text, /native HOME and TMPDIR/, path);
+  }
+});

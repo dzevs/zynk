@@ -75,6 +75,7 @@ function fixture(t) {
     env: cleanGitEnvironment(process.env),
   });
   git('init', '-b', 'fixture', '--template=' + hooks);
+  mkdirSync(join(root, '.git/info'), { recursive: true });
   const commit = subject => {
     git('add', '-A');
     git('-c', 'commit.gpgsign=false', 'commit', '-m', subject);
@@ -417,4 +418,103 @@ test('pane identity retires only the two approved M0 resume symbols', () => {
       assert.ok(inspectManifest(text(row.with(index, value))).length, value);
     }
   }
+});
+
+
+function withEnvironment(values, action) {
+  const before = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+  try {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    return action();
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+}
+
+function credentialTree(f) {
+  const token = ['gh', 'p_'].join('') + Array.from({ length: 36 }, (_, i) => {
+    const n = i * 17 % 36;
+    return String.fromCharCode(n < 26 ? 65 + n : 48 + n - 26);
+  }).join('');
+  return f.tree({ 'credential.txt': 'credential = "' + token + '"\n' });
+}
+
+function scanFixtureSecrets(f, head) {
+  f.git('update-ref', 'refs/heads/fixture', head);
+  const history = f.scan('HEAD');
+  assert.deepEqual(history.failures, []);
+  const empty = join(f.root, 'empty-hooks');
+  return policy.scanSecrets(f.root, empty, history.logOpts, empty);
+}
+
+test('og00b g3 policy reads canonical blobs despite replace refs', t => {
+  const f = lineageFixture(t);
+  const dirty = f.make(f.tree({ 'README.md': privateValues[0][1] }), [f.v4Root], 'docs: private fixture');
+  const original = f.git('rev-parse', dirty + ':README.md').trim();
+  const substitute = f.git('rev-parse', f.tip + ':README.md').trim();
+  assert.ok(hasRule(f.scan(dirty), 'private-content'));
+  f.git('replace', original, substitute);
+  const env = cleanGitEnvironment(process.env); delete env.GIT_NO_REPLACE_OBJECTS;
+  assert.equal(execFileSync('git', ['-C', f.root, 'cat-file', 'blob', original], {env}).toString(),
+    'clean v4 fixture\n', 'the replacement must actually be active outside the gate');
+  for (const head of [dirty, f.reconcile(dirty)]) assert.ok(hasRule(f.scan(head), 'private-content'));
+  f.git('replace', '-d', original);
+  f.git('replace', substitute, original);
+  assert.deepEqual(f.scan(f.tip).failures, [], 'a dirty replacement must not create a canonical finding either');
+});
+
+test('og00b g3 legacy grafts refuse before history certification', t => {
+  const f = lineageFixture(t);
+  writeFileSync(join(f.root, '.git/info/grafts'), f.tip + '\n');
+  assert.throws(() => f.scan(f.tip), /legacy-grafts/);
+});
+
+test('og00b g3 gitleaks detects deleted merge-resolution-only secrets', t => {
+  const f = lineageFixture(t);
+  scanFixtureSecrets(f, f.tip);
+  const side = f.make(f.clean, [f.v4Root], 'docs: same-lineage side');
+  const merged = f.make(credentialTree(f), [f.tip, side], 'chore: merge-only credential');
+  const cleaned = f.make(f.clean, [merged], 'docs: remove merge credential');
+  assert.throws(() => scanFixtureSecrets(f, cleaned), /gitleaks gate failed: 1/);
+});
+
+for (const name of ['.gitleaks.toml', '.gitleaksignore']) {
+  test('og00b g3 refuses ignored untracked scanner input ' + name, t => {
+    const f = lineageFixture(t);
+    scanFixtureSecrets(f, f.tip);
+    f.git('read-tree', f.tip);
+    writeFileSync(join(f.root, '.git/info/exclude'), name + '\n');
+    writeFileSync(join(f.root, name), name.endsWith('.toml')
+      ? '[allowlist]\ndescription = "owned all-file fixture"\nregexes = [".*"]\n' : '# owned ignored fixture\n');
+    assert.equal(f.git('check-ignore', name).trim(), name);
+    assert.equal(f.git('ls-files', '--', name).trim(), '');
+    assert.throws(() => scanFixtureSecrets(f, f.tip), /scanner-input/);
+  });
+}
+
+test('og00b g3 ambient Git selectors cannot redirect the scanner', t => {
+  const f = lineageFixture(t), other = fixture(t);
+  writeFileSync(join(other.root, 'README.md'), 'another repository\n'); other.commit('docs: unrelated fixture');
+  const dirty = f.make(credentialTree(f), [f.v4Root], 'docs: scanner target credential');
+  const cleaned = f.make(f.clean, [dirty], 'docs: remove target credential');
+  withEnvironment({ GIT_DIR: join(other.root, '.git'), GIT_WORK_TREE: other.root,
+    GIT_INDEX_FILE: join(other.root, '.git/index') }, () => {
+    assert.throws(() => scanFixtureSecrets(f, cleaned), /gitleaks gate failed: 1/);
+  });
+});
+
+test('og00b g3 gitleaks reads canonical blobs despite replace refs', t => {
+  const f = lineageFixture(t);
+  const dirty = f.make(credentialTree(f), [f.v4Root], 'docs: credential fixture');
+  const cleaned = f.make(f.clean, [dirty], 'docs: remove credential');
+  const blob = f.git('rev-parse', dirty + ':credential.txt').trim();
+  const replacement = f.git('rev-parse', f.tip + ':README.md').trim();
+  f.git('replace', blob, replacement);
+  withEnvironment({ GIT_NO_REPLACE_OBJECTS: undefined }, () => {
+    assert.throws(() => scanFixtureSecrets(f, cleaned), /gitleaks gate failed: 1/);
+  });
 });

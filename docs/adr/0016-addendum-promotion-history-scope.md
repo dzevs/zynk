@@ -20,11 +20,20 @@ scanned v4 commit second. Its tree must equal the second parent's tree.
 Subsequent old-history merges and changes hidden in the promotion tree
 refuse. These checks do not grant permission to create the promotion commit.
 
-Working-tree scanning remains complete and unscoped. Historical path, blob
+Current-tree scanning selects tracked/indexed files plus non-ignored untracked
+working bytes. It is not narrowed by the history exclusion. Historical path, blob
 and message checks cover the entire selected v4 range, including deleted
 content. Gitleaks receives that same validated range. Provenance, license,
 dependency-source and default secret checks retain their existing rules.
 There is no environment or command-line exclusion override.
+
+Policy readers and gitleaks share a sanitized Git environment with
+GIT_NO_REPLACE_OBJECTS=1; a legacy info/grafts file refuses. Source-root
+.gitleaks.toml and .gitleaksignore refuse even when ignored or untracked.
+Gitleaks uses first-parent merge diffs while traversing the full validated
+range, so merge-resolution content remains covered after later deletion.
+Its file-diff scan does not scan commit-message bodies; the policy's own
+message checks still apply.
 
 The CI workflow is unchanged. It already fetches complete history. Its
 pull_request checkout may be a synthetic merge whose generated subject is

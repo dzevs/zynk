@@ -14,7 +14,10 @@ V4 supports Linux x86_64 and Apple Silicon macOS 15 or later with the pinned
 Rex backend. It is a cooperative single-operator system: same-user agents
 are trusted to cooperate. Native identity checks prevent incorrect pane
 attribution and delivery; they do not defend against forgery by that user's
-own processes. See ADRs 0019, 0020, 0022 and 0023 for the concrete boundaries.
+own processes. Supported use requires the agent to be the pane's foreground owner when it reports:
+launch it directly from a shell, as the pane command, or via exec. A surviving
+wrapper can retain its exited child's label and receive input meant for that
+agent. See ADRs 0019, 0020, 0022 and 0023 for the concrete boundaries.
 
 Rex owns reported agent state and resume. Current process pins do not prove
 historical generation continuity. The label-less peer's origin host ID is
