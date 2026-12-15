@@ -21,7 +21,7 @@ sha2 = "=0.10.9"
 sqlite-vec = "=0.1.9"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tempfile = "=3.27.0"
-time = { version = "=0.3.47", features = ["formatting"] }
+time = { version = "=0.3.55", features = ["formatting"] }
 tokio = { version = "=1.51.6", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "signal"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 toml = "=0.8.23"
