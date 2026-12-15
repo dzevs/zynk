@@ -382,6 +382,148 @@ async fn daemon_native_backup_failure_leaves_no_partial_file_and_delivery_unaffe
 }
 
 #[tokio::test]
+async fn daemon_timed_out_backup_keeps_gate_held_and_preserves_active_staging_dir() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let service = daemon.service.clone();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            // Pause the first backup worker right after snapshotting while its
+            // private `.backup-*` staging dir is live on disk.
+            let (entered_tx, entered_rx) = mpsc::channel::<std::path::PathBuf>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (survived_tx, survived_rx) = mpsc::channel::<bool>();
+            crate::store::backup::set_test_after_snapshot_hook(options.db.clone(), move |staged| {
+                entered_tx.send(staged.to_path_buf()).unwrap();
+                let _ = release_rx.recv();
+                let survived =
+                    staged.exists() && staged.parent().is_some_and(std::path::Path::exists);
+                let _ = survived_tx.send(survived);
+                Ok(())
+            });
+
+            // Dispatch the first backup with a short deadline so `timeout_at` fires
+            // while the OS worker thread is still paused inside the staging dir.
+            let (_client, server) = UnixStream::pair().unwrap();
+            let peer = crate::authority::UnixCaller::capture(&server);
+            let first = tokio::task::spawn_local({
+                let service = service.clone();
+                async move {
+                    let short_deadline = Instant::now() + Duration::from_millis(150);
+                    service
+                        .dispatch(
+                            &Method::Backup,
+                            super::super::Ingress::Unix(&peer),
+                            short_deadline,
+                        )
+                        .await
+                }
+            });
+
+            let staged_path = tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first backup worker should enter staging hook")
+            })
+            .await
+            .unwrap();
+            assert!(
+                staged_path.exists(),
+                "staged snapshot must exist while worker is paused"
+            );
+
+            // Wait for the async dispatch deadline to expire while worker stays running.
+            let first_reply = first.await.unwrap();
+            drop(service);
+            assert_eq!(first_reply["result"], "failed", "{first_reply}");
+            assert_eq!(first_reply["code"], "deadline_exceeded", "{first_reply}");
+
+            // While the first worker thread is still running, a second backup MUST
+            // refuse with `backup_in_progress` and NEVER delete the active staging dir.
+            let second = cli(&locations, &["db", "backup", "--json"]).await;
+            assert_eq!(
+                second.code, 1,
+                "second backup must refuse while first worker thread still runs: {}",
+                second.stdout
+            );
+            assert_eq!(
+                value(&second)["code"],
+                "backup_in_progress",
+                "expected backup_in_progress, got: {}",
+                second.stdout
+            );
+            assert!(
+                staged_path.exists(),
+                "second backup must never delete the first worker's active staging dir"
+            );
+
+            // Release the first worker thread and verify its staging dir survived.
+            release_tx.send(()).unwrap();
+            let survived = tokio::task::spawn_blocking(move || {
+                survived_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first backup worker should finish after release")
+            })
+            .await
+            .unwrap();
+            assert!(
+                survived,
+                "active staging dir must survive until first worker finishes"
+            );
+
+            // Once the worker thread finishes and drops the permit, a new backup succeeds
+            // and its snapshot reads back journal_mode == "delete" with no sidecars.
+            let mut third_ok = false;
+            for _ in 0..50 {
+                let out = cli(&locations, &["db", "backup", "--json"]).await;
+                if out.code == 0 {
+                    let val = value(&out);
+                    assert_eq!(val["quick_check"], "ok");
+                    let snapshot = std::path::PathBuf::from(val["path"].as_str().unwrap());
+                    let mut reader = crate::store::db::open_query_readonly_at(&snapshot)
+                        .await
+                        .unwrap();
+                    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                        .fetch_one(&mut reader)
+                        .await
+                        .unwrap();
+                    assert_eq!(mode.to_ascii_lowercase(), "delete");
+                    reader.close().await.unwrap();
+                    assert!(!snapshot
+                        .with_file_name(format!(
+                            "{}-wal",
+                            snapshot.file_name().unwrap().to_string_lossy()
+                        ))
+                        .exists());
+                    third_ok = true;
+                    break;
+                }
+                assert_eq!(value(&out)["code"], "backup_in_progress", "{}", out.stdout);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                third_ok,
+                "backup_gate must release once the first worker thread finishes"
+            );
+
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            tokio::time::timeout(TARGET_SLOT_LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn daemon_administrative_mode_never_repairs_unsafe_db_custody() {
     for kind in ["symlink", "hardlink", "directory"] {
         let (temp, options, _locations, backend, ingress) = fixture();

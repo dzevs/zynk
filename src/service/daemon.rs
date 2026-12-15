@@ -1096,14 +1096,15 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     }
                     return Err(error.into());
                 }
-                let _permit = self.backup_gate.clone().try_acquire_owned().map_err(|_| {
+                let permit = self.backup_gate.clone().try_acquire_owned().map_err(|_| {
                     DbError::new(
                         "backup_in_progress",
                         "another zynk db backup is already running; wait for it to finish",
                     )
                 })?;
                 let outcome =
-                    crate::store::backup::backup_native_store(self.options.db.clone()).await?;
+                    crate::store::backup::backup_native_store(self.options.db.clone(), permit)
+                        .await?;
                 let mut value = serde_json::to_value(outcome).map_err(json_error)?;
                 value["result"] = "ok".into();
                 value["command"] = method.command().into();

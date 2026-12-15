@@ -4,7 +4,7 @@ use crate::store::{
     embed::vec::register_sqlite_vec,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{sqlite::SqliteConnectOptions, Connection, Executor, Row, SqliteConnection};
+use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 use std::{
     ffi::CStr,
     fs::{self, DirBuilder, File, Permissions},
@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 const MAX_SAME_SECOND_SLOTS: usize = 100;
 const MAX_BUSY_RETRIES: usize = 200;
@@ -32,12 +33,25 @@ pub struct BackupOutcome {
 ///
 /// Runs on a dedicated OS thread with its own query-only SQLite connection so neither
 /// the daemon's single-threaded Tokio event loop nor the sole writer actor is blocked.
-pub async fn backup_native_store(db_path: PathBuf) -> Result<BackupOutcome, DbError> {
+/// Takes ownership of the daemon's `backup_gate` permit and holds it inside the OS thread
+/// until staging cleanup completes, even if the async caller times out or is cancelled.
+pub async fn backup_native_store(
+    db_path: PathBuf,
+    permit: OwnedSemaphorePermit,
+) -> Result<BackupOutcome, DbError> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("zynk-db-backup".into())
         .spawn(move || {
-            let result = db::block_on(backup_native_store_with_hook(&db_path, |_| Ok(())));
+            let _permit = permit;
+            let result = db::block_on(backup_native_store_with_hook(&db_path, |staged| {
+                #[cfg(test)]
+                if let Some(hook) = take_test_after_snapshot_hook(&db_path) {
+                    return hook(staged);
+                }
+                let _ = staged;
+                Ok(())
+            }));
             let _ = tx.send(result);
         })
         .map_err(|error| {
@@ -110,8 +124,9 @@ where
     reader_close?;
 
     // Switch the snapshot's journal mode to DELETE so it is a self-contained single
-    // file without -wal/-shm sidecars.
-    dest.execute("PRAGMA journal_mode = DELETE")
+    // file without -wal/-shm sidecars, and verify the readback value.
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&mut dest)
         .await
         .map_err(|error| {
             DbError::new(
@@ -119,6 +134,13 @@ where
                 format!("finalize snapshot journal mode: {error}"),
             )
         })?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        let _ = dest.close().await;
+        return Err(DbError::new(
+            "db_backup_failed",
+            format!("expected snapshot journal_mode 'delete', got '{mode}'"),
+        ));
+    }
     dest.close().await?;
 
     after_snapshot(&staged_path)?;
@@ -487,6 +509,35 @@ fn sync_dir(dir: &Path) -> Result<(), DbError> {
 }
 
 #[cfg(test)]
+type TestSnapshotHook = Box<dyn FnOnce(&Path) -> Result<(), DbError> + Send + 'static>;
+
+#[cfg(test)]
+static TEST_AFTER_SNAPSHOT_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, TestSnapshotHook>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_test_after_snapshot_hook(
+    db_path: PathBuf,
+    hook: impl FnOnce(&Path) -> Result<(), DbError> + Send + 'static,
+) {
+    TEST_AFTER_SNAPSHOT_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(db_path, Box::new(hook));
+}
+
+#[cfg(test)]
+fn take_test_after_snapshot_hook(db_path: &Path) -> Option<TestSnapshotHook> {
+    TEST_AFTER_SNAPSHOT_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .remove(db_path)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -560,7 +611,9 @@ mod tests {
         let symlink = backups_dir.join(".backup-symlink");
         std::os::unix::fs::symlink(&external, &symlink).unwrap();
 
-        let outcome = backup_native_store(db_path).await.unwrap();
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = gate.clone().try_acquire_owned().unwrap();
+        let outcome = backup_native_store(db_path, permit).await.unwrap();
         assert_eq!(outcome.quick_check, "ok");
         assert!(
             !stale.exists(),
@@ -575,5 +628,72 @@ mod tests {
             fs::symlink_metadata(&symlink).is_ok(),
             "non-directory symlink entry must not be removed"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_backup_holds_permit_until_worker_cleanup_completes() {
+        use std::sync::{mpsc, Arc};
+        use tokio::sync::Semaphore;
+
+        let temp = TestTempDir::new();
+        let state = temp.path().join("state");
+        let db_path = state.join("messages.db");
+        let store = Store::open(
+            &db_path,
+            &StoreIdentity {
+                backend_host_id: "host".into(),
+                zynk_instance_id: "default".into(),
+            },
+        )
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<PathBuf>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        set_test_after_snapshot_hook(db_path.clone(), move |staged| {
+            entered_tx.send(staged.to_path_buf()).unwrap();
+            let _ = release_rx.recv();
+            assert!(
+                staged.exists(),
+                "active staging file must remain intact while worker holds permit"
+            );
+            Ok(())
+        });
+
+        let gate = Arc::new(Semaphore::new(1));
+        let permit = gate.clone().try_acquire_owned().unwrap();
+        let task = tokio::spawn(backup_native_store(db_path.clone(), permit));
+
+        let staged = tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must reach snapshot hook")
+        })
+        .await
+        .unwrap();
+        assert!(staged.exists());
+
+        // Abort the awaiting async task while the OS thread is still active.
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            gate.clone().try_acquire_owned().is_err(),
+            "permit must stay held by the worker thread after async cancellation"
+        );
+        assert!(
+            staged.exists(),
+            "staging snapshot must still exist while worker is paused"
+        );
+
+        release_tx.send(()).unwrap();
+
+        let permit2 = tokio::time::timeout(Duration::from_secs(5), gate.clone().acquire_owned())
+            .await
+            .expect("permit must be released once worker thread finishes")
+            .unwrap();
+        let outcome = backup_native_store(db_path, permit2).await.unwrap();
+        assert_eq!(outcome.quick_check, "ok");
     }
 }
