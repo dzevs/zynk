@@ -311,11 +311,77 @@ fn cli_pane_and_wait_parse_all_in_scope_commands() {
         Action::Wait {
             command: pane::WaitCommand::Output {
                 matcher: pane::OutputMatch::Regex(_),
+                format: pane::ReadFormat::Text,
                 timeout_ms: Some(500),
                 ..
             }
         }
     ));
+    // SF-5 & SF-6: --raw -> Ansi, --regex before <id>, leading-'-' pattern, duplicate --regex refused
+    assert!(matches!(
+        parse(&args(&[
+            "wait",
+            "output",
+            "--regex",
+            "-err-[0-9]+",
+            "301fae",
+            "--raw"
+        ]))
+        .unwrap(),
+        Action::Wait {
+            command: pane::WaitCommand::Output {
+                ref id,
+                matcher: pane::OutputMatch::Regex(ref pat),
+                format: pane::ReadFormat::Ansi,
+                ..
+            }
+        } if id == "301fae" && pat == "-err-[0-9]+"
+    ));
+    assert!(matches!(
+        parse(&args(&[
+            "wait",
+            "output",
+            "--regex",
+            "--match",
+            "-err",
+            "301fae"
+        ]))
+        .unwrap(),
+        Action::Wait {
+            command: pane::WaitCommand::Output {
+                ref id,
+                matcher: pane::OutputMatch::Regex(ref pat),
+                ..
+            }
+        } if id == "301fae" && pat == "-err"
+    ));
+    assert!(parse(&args(&[
+        "wait", "output", "301fae", "--regex", "a", "--regex", "b"
+    ]))
+    .is_err());
+    assert!(parse(&args(&[
+        "wait",
+        "output",
+        "301fae",
+        "--regex=a",
+        "--regex",
+        "b"
+    ]))
+    .is_err());
+    assert!(parse(&args(&[
+        "wait", "output", "301fae", "--match", "a", "--regex", "--regex"
+    ]))
+    .is_err());
+    assert!(parse(&args(&[
+        "wait",
+        "output",
+        "301fae",
+        "--match",
+        "a",
+        "--regex=b"
+    ]))
+    .is_err());
+    assert!(parse(&args(&["wait", "output", "301fae", "--regex"])).is_err());
     assert!(matches!(
         parse(&args(&[
             "wait",

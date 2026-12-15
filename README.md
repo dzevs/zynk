@@ -151,23 +151,27 @@ without touching the daemon, IPC protocol or message-service authority:
   (`send-keys` aliases v3 `C-c`/`c-c` to `ctrl+c`, preserves `+`, forwards all
   keys in one `rex send-key` call so Rex validates the whole list before sending,
   and maps invalid-key failures to `invalid_key`).
-- `zynk wait output ID (--match S | --regex R) [--source ...] [--lines N] [--timeout MS]`
-  polls `rex capture` until a line matches (exiting 0 with the matched line, or
-  1 with a JSON `timeout` error).
+- `zynk wait output ID (--match S | --regex R) [--source ...] [--lines N] [--timeout MS] [--raw]`
+  polls `rex capture` until a line matches (`--raw` preserves ANSI via
+  `--format vt`; exits 0 with the matched line, or 1 with a JSON `timeout`
+  error).
 - `zynk wait agent-status ID --status idle|working|blocked|done|unknown [--timeout MS]`
   polls Rex `program_status` and maps Rex states to the v3 `agent_status`
   vocabulary: `idle` -> `idle`, `working` -> `working`, `blocked` -> `blocked`,
   `done` and `error` -> `done`, and absent/unknown -> `unknown` (any `blocked`
   record takes precedence; otherwise the root record is used).
 
-Targets are resolved across all local Rex sessions by full `block:<uuid>` (or
-bare `<uuid>`), exact Rex block label, or a hex suffix of at least 6 characters
-(case-insensitive). Ambiguous selectors — whether from duplicate labels,
-duplicate suffixes, or a label colliding with another block's suffix — refuse
-before any input and list `{id, label, session_label}` candidates. Session names
-are never a selector. V3 pane IDs such as `w4:p10` fail with an explicit error
-pointing to `zynk pane list`. `tab`, `workspace`, `pane move` and `pane focus`
-are not included; use `rex` directly for tabs, sessions and layout changes.
+Targets are resolved across all local Rex terminal blocks (`com.superlogical.terminal`
+on the local host) using the same selector rule as `send`/`reply`: full
+`block:<uuid>` (or bare `<uuid>`), exact Rex block label, or a hyphen-free hex
+suffix of at least 6 characters (case-insensitive). Ambiguous selectors —
+whether from duplicate labels, duplicate suffixes, or a label colliding with
+another block's suffix — refuse before any input and list `{id, label, session}`
+candidates (truncated to fit the error budget with `truncated`, `total`, and
+`(+N more)`). Session names are never a selector. V3 pane IDs such as `w4:p10`
+fail with an explicit error pointing to `zynk pane list`. `tab`, `workspace`,
+`pane move` and `pane focus` are not included; use `rex` directly for tabs,
+sessions and layout changes.
 
 ## Cross-host and retrieval
 

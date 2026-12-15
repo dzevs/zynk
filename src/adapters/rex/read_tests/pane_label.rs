@@ -502,3 +502,118 @@ async fn pane_label_rename_after_send_keeps_history_and_reply_by_id() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn g3_sf2_ambiguous_candidates_fit_unresolved_4096_byte_budget() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dup_count = 26usize;
+            let fixture = Fixture::configured(2, "host", true).await;
+            let long_session = "long-session-label-for-budget-testing-alpha-beta-gamma-0123456789";
+            {
+                let mut model = fixture.model.lock().unwrap();
+                let root0 = fixture.roots[0];
+                let root1 = fixture.roots[1];
+                let mut dup_blocks = Vec::with_capacity(dup_count);
+                let mut processes = serde_json::Map::new();
+                let mut statuses = serde_json::Map::new();
+                processes.insert(
+                    BLOCK_0.to_owned(),
+                    json!({
+                        "child": {"pid": root0.principal.pid, "user_id": root0.uid, "cwd": "/owned/src"},
+                        "foreground": {"pid": root0.principal.pid, "user_id": root0.uid, "cwd": "/owned/src"},
+                        "last_exit": null
+                    }),
+                );
+                statuses.insert(
+                    BLOCK_0.to_owned(),
+                    json!({"records":[{"app":"pi","owner":{"pid":root0.principal.pid},"state":"working"}]}),
+                );
+                for i in 0..dup_count {
+                    let bid = format!("block:00000000-0000-0000-0000-00000001{i:04x}");
+                    dup_blocks.push(json!({
+                        "block_id": bid,
+                        "creator_name": catalog::TERMINAL,
+                        "host_id": "host",
+                        "label": "shell",
+                    }));
+                    processes.insert(
+                        bid.clone(),
+                        json!({
+                            "child": {"pid": root1.principal.pid, "user_id": root1.uid, "cwd": "/owned/dst"},
+                            "foreground": {"pid": root1.principal.pid, "user_id": root1.uid, "cwd": "/owned/dst"},
+                            "last_exit": null
+                        }),
+                    );
+                    statuses.insert(
+                        bid,
+                        json!({"records":[{"app":"pi","owner":{"pid":root1.principal.pid},"state":"working"}]}),
+                    );
+                }
+                model["status"]["session_count"] = json!(2);
+                model["sessions"] = json!({"sessions": [
+                    {"session_id": SESS_0, "label": "source-sess"},
+                    {"session_id": SESS_1, "label": long_session},
+                ]});
+                model["pages"] = json!({
+                    SESS_0: {"blocks": [{
+                        "block_id": BLOCK_0,
+                        "creator_name": catalog::TERMINAL,
+                        "host_id": "host",
+                        "label": "source-pane",
+                    }]},
+                    SESS_1: {"blocks": dup_blocks},
+                });
+                model["processes"] = Value::Object(processes);
+                model["statuses"] = Value::Object(statuses);
+            }
+            let (options, locations, _) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let out = cli_call(&locations, &["send", "shell", "--", "must not type"]).await;
+            let v3_upper = cli_call(&locations, &["send", "W4:P10", "--", "v3 upper"]).await;
+            let v3_tab = cli_call(&locations, &["send", "w1:t2:p3", "--", "v3 tab"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            let events = input_events(&fixture);
+            fixture.close().await;
+
+            assert_eq!(events, 0);
+            assert_eq!(out.code, 1, "{}", out.stdout);
+            let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(parsed["error"]["code"], "target_ambiguous");
+            let msg = parsed["error"]["message"].as_str().unwrap();
+            assert!(
+                !msg.contains("exceeds its reply budget"),
+                "SF-2 budget overflow wiped out candidates: {parsed}"
+            );
+            assert!(msg.contains("more)"), "expected (+N more) in message: {msg}");
+            let ctx = &parsed["error"]["context"];
+            let candidates = ctx["candidates"].as_array().expect("candidates preserved");
+            assert!(!candidates.is_empty() && candidates.len() < dup_count, "{parsed}");
+            assert_eq!(ctx["truncated"], true, "{parsed}");
+            assert_eq!(ctx["total"], dup_count, "{parsed}");
+
+            for (name, res) in [("v3_upper", v3_upper), ("v3_tab", v3_tab)] {
+                assert_eq!(res.code, 1, "{name}: {}", res.stdout);
+                let body: Value = serde_json::from_str(&res.stdout).unwrap();
+                assert_eq!(
+                    body["error"]["message"],
+                    "v3 pane ids no longer exist; use `zynk pane list` for Rex block ids or labels",
+                    "{name}: {body}"
+                );
+            }
+        })
+        .await;
+}

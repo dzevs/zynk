@@ -5,7 +5,13 @@
 //! IPC protocol, or message-service authority.
 
 use super::execution::Output;
-use crate::core::header::escape_metadata;
+use crate::core::{
+    header::escape_metadata,
+    selector::{
+        build_ambiguous_summary, is_v3_pane_id, matches_local_block, short_id, AmbiguousCandidate,
+        AmbiguousSummary, V3_PANE_ID_ERROR_MESSAGE,
+    },
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -15,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 const RUN_ENTER_DELAY: Duration = Duration::from_millis(50);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -193,6 +200,7 @@ pub enum WaitCommand {
         matcher: OutputMatch,
         source: ReadSource,
         lines: Option<usize>,
+        format: ReadFormat,
         timeout_ms: Option<u64>,
     },
     AgentStatus {
@@ -207,13 +215,8 @@ struct PaneError {
     code: &'static str,
     message: String,
     candidates: Vec<AmbiguousCandidate>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-struct AmbiguousCandidate {
-    id: String,
-    label: String,
-    session_label: String,
+    truncated: bool,
+    total: Option<usize>,
 }
 
 impl PaneError {
@@ -222,14 +225,18 @@ impl PaneError {
             code,
             message: message.into(),
             candidates: Vec::new(),
+            truncated: false,
+            total: None,
         }
     }
 
-    fn ambiguous(message: impl Into<String>, candidates: Vec<AmbiguousCandidate>) -> Self {
+    fn ambiguous(summary: AmbiguousSummary) -> Self {
         Self {
             code: "pane_ambiguous",
-            message: message.into(),
-            candidates,
+            message: summary.message,
+            candidates: summary.candidates,
+            truncated: summary.truncated,
+            total: summary.truncated.then_some(summary.total),
         }
     }
 
@@ -244,10 +251,18 @@ impl PaneError {
             "code": self.code,
             "message": self.message,
         });
-        if !self.candidates.is_empty() {
+        if !self.candidates.is_empty() || self.truncated {
             let list = json!(self.candidates);
             error["candidates"] = list.clone();
             body["candidates"] = list;
+        }
+        if self.truncated {
+            error["truncated"] = true.into();
+            body["truncated"] = true.into();
+            if let Some(total) = self.total {
+                error["total"] = total.into();
+                body["total"] = total.into();
+            }
         }
         body["error"] = error;
         body
@@ -302,6 +317,10 @@ struct RexBlock {
     label: String,
     #[serde(default)]
     window_id: Option<String>,
+    #[serde(default)]
+    creator_name: Option<String>,
+    #[serde(default)]
+    host_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,10 +521,11 @@ pub(super) fn run_wait(command: WaitCommand) -> Output {
             matcher,
             source,
             lines,
+            format,
             timeout_ms,
         } => {
             let cmd = "zynk wait output";
-            match wait_for_output(&id, &matcher, source, lines, timeout_ms) {
+            match wait_for_output(&id, &matcher, source, lines, format, timeout_ms) {
                 Ok((pane_id, matched_line)) => ok_json(json!({
                     "result": "ok",
                     "command": cmd,
@@ -715,7 +735,28 @@ fn rex_split(
     Ok(new_id.to_owned())
 }
 
+fn rex_local_host_id() -> Result<String, PaneError> {
+    let value = rex_json(&["whoami", "--json"])?;
+    value
+        .get("host_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            PaneError::new(
+                "rex_invalid_json",
+                "`rex whoami --json` did not report a local host_id",
+            )
+        })
+}
+
+fn is_local_terminal_block(block: &RexBlock, local_host: &str) -> bool {
+    block.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+        && block.host_id.as_deref() == Some(local_host)
+}
+
 fn list_all_blocks(workspace_filter: Option<&str>) -> Result<Vec<ResolvedBlock>, PaneError> {
+    let local_host = rex_local_host_id()?;
     let sessions = rex_sessions()?;
     let mut all = Vec::new();
     for session in sessions {
@@ -726,6 +767,9 @@ fn list_all_blocks(workspace_filter: Option<&str>) -> Result<Vec<ResolvedBlock>,
         }
         let blocks = rex_blocks_for_session(&session.session_id)?;
         for block in blocks {
+            if !is_local_terminal_block(&block, &local_host) {
+                continue;
+            }
             all.push(ResolvedBlock {
                 session: session.clone(),
                 block,
@@ -735,40 +779,6 @@ fn list_all_blocks(workspace_filter: Option<&str>) -> Result<Vec<ResolvedBlock>,
     Ok(all)
 }
 
-pub(super) fn is_v3_pane_id(raw: &str) -> bool {
-    let trimmed = raw.strip_prefix("pane:").unwrap_or(raw);
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    let prefixed_digits = |part: &str, prefix: u8| {
-        let bytes = part.as_bytes();
-        bytes.len() >= 2
-            && bytes[0].eq_ignore_ascii_case(&prefix)
-            && bytes[1..].iter().all(u8::is_ascii_digit)
-    };
-    match parts.as_slice() {
-        [w, p] => prefixed_digits(w, b'w') && prefixed_digits(p, b'p'),
-        [w, t, p] => {
-            prefixed_digits(w, b'w') && prefixed_digits(t, b't') && prefixed_digits(p, b'p')
-        }
-        _ => false,
-    }
-}
-
-fn block_matches_selector(entry: &ResolvedBlock, target: &str) -> bool {
-    let uuid = entry
-        .block
-        .block_id
-        .strip_prefix("block:")
-        .unwrap_or(&entry.block.block_id);
-    let is_full_id = entry.block.block_id == target || uuid.eq_ignore_ascii_case(target);
-    let is_label = !entry.block.label.is_empty() && entry.block.label == target;
-    let is_short_suffix = target.len() >= 6
-        && target.bytes().all(|b| b.is_ascii_hexdigit())
-        && uuid
-            .get(uuid.len().saturating_sub(target.len())..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(target));
-    is_full_id || is_label || is_short_suffix
-}
-
 fn select_block(blocks: Vec<ResolvedBlock>, target: &str) -> Result<ResolvedBlock, PaneError> {
     if target.is_empty() {
         return Err(PaneError::new("invalid_pane_id", "pane id cannot be empty"));
@@ -776,14 +786,12 @@ fn select_block(blocks: Vec<ResolvedBlock>, target: &str) -> Result<ResolvedBloc
     if is_v3_pane_id(target) {
         return Err(PaneError::new(
             "v3_pane_id_unsupported",
-            format!(
-                "v3 pane ids no longer exist; use `zynk pane list` for Rex block ids or labels (got '{target}')"
-            ),
+            format!("{V3_PANE_ID_ERROR_MESSAGE} (got '{target}')"),
         ));
     }
     let matches: Vec<ResolvedBlock> = blocks
         .into_iter()
-        .filter(|entry| block_matches_selector(entry, target))
+        .filter(|entry| matches_local_block(&entry.block.block_id, &entry.block.label, target))
         .collect();
     match matches.len() {
         0 => Err(PaneError::new(
@@ -800,29 +808,19 @@ fn select_block(blocks: Vec<ResolvedBlock>, target: &str) -> Result<ResolvedBloc
                 .map(|entry| AmbiguousCandidate {
                     id: entry.block.block_id.clone(),
                     label: entry.block.label.clone(),
-                    session_label: if entry.session.label.is_empty() {
+                    session: if entry.session.label.is_empty() {
                         entry.session.session_id.clone()
                     } else {
                         entry.session.label.clone()
                     },
                 })
                 .collect();
-            let summary = candidates
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{{id: {}, label: {}, session: {}}}",
-                        c.id,
-                        if c.label.is_empty() { "-" } else { &c.label },
-                        c.session_label
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(PaneError::ambiguous(
-                format!("pane selector '{target}' is ambiguous; candidates: {summary}"),
-                candidates,
-            ))
+            let prefix = format!(
+                "pane selector '{}' is ambiguous; candidates: ",
+                escape_metadata(target)
+            );
+            let summary = build_ambiguous_summary(&prefix, "", &candidates);
+            Err(PaneError::ambiguous(summary))
         }
     }
 }
@@ -833,15 +831,6 @@ fn resolve_block(target: &str) -> Result<ResolvedBlock, PaneError> {
     }
     let blocks = list_all_blocks(None)?;
     select_block(blocks, target)
-}
-
-fn short_id(block_id: &str) -> String {
-    let raw = block_id.strip_prefix("block:").unwrap_or(block_id);
-    if raw.len() >= 6 {
-        raw[raw.len() - 6..].to_owned()
-    } else {
-        raw.to_owned()
-    }
 }
 
 fn build_pane_info(resolved: &ResolvedBlock, windows: Option<&RexWindowsResponse>) -> PaneInfo {
@@ -1165,6 +1154,7 @@ fn wait_for_output(
     matcher: &OutputMatch,
     source: ReadSource,
     lines: Option<usize>,
+    format: ReadFormat,
     timeout_ms: Option<u64>,
 ) -> Result<(String, String), PaneError> {
     let compiled = match matcher {
@@ -1175,7 +1165,7 @@ fn wait_for_output(
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
 
     loop {
-        let text = capture_block(&block_id, source, lines, ReadFormat::Text)?;
+        let text = capture_block(&block_id, source, lines, format)?;
         let matched = match (matcher, &compiled) {
             (OutputMatch::Substring(needle), _) => text
                 .lines()
@@ -1457,6 +1447,8 @@ mod tests {
                     block_id: block_id.into(),
                     label: label.into(),
                     window_id: None,
+                    creator_name: Some(TERMINAL_CREATOR.into()),
+                    host_id: Some("host-local".into()),
                 },
             };
         let blocks = vec![
@@ -1531,13 +1523,52 @@ mod tests {
         let cross = select_block(blocks.clone(), "301fae").unwrap_err();
         assert_eq!(cross.code, "pane_ambiguous");
         assert_eq!(cross.candidates.len(), 2);
-        assert_eq!(cross.candidates[0].session_label, "alpha");
+        assert_eq!(cross.candidates[0].session, "alpha");
         assert_eq!(cross.candidates[1].label, "301fae");
-        assert_eq!(cross.candidates[1].session_label, "beta");
+        assert_eq!(cross.candidates[1].session, "beta");
 
         let dup = select_block(blocks.clone(), "shell").unwrap_err();
         assert_eq!(dup.code, "pane_ambiguous");
         assert_eq!(dup.candidates.len(), 2);
+
+        // Escapes control characters in human ambiguity text
+        let ctrl_blocks = vec![
+            mk(
+                "session:s1",
+                "sess\x1b[31m1",
+                "block:01a27a25-5f0e-7e51-8c95-1a3332dd1111",
+                "dup\tlabel",
+            ),
+            mk(
+                "session:s2",
+                "sess2",
+                "block:01a27a25-5f0e-7e51-8c95-1a3332dd2222",
+                "dup\tlabel",
+            ),
+        ];
+        let ctrl_err = select_block(ctrl_blocks, "dup\tlabel").unwrap_err();
+        assert!(!ctrl_err.message.contains('\x1b'));
+        assert!(!ctrl_err.message.contains('\t'));
+
+        // Local terminal block filter excludes non-terminal and remote blocks
+        let local_term = RexBlock {
+            block_id: "block:01a27a25-5f0e-7e51-8c95-1a3332dd1111".into(),
+            label: "shell".into(),
+            window_id: None,
+            creator_name: Some(TERMINAL_CREATOR.into()),
+            host_id: Some("host-local".into()),
+        };
+        let tunnel = RexBlock {
+            creator_name: Some("com.superlogical.tunnel".into()),
+            ..local_term.clone()
+        };
+        let remote = RexBlock {
+            host_id: Some("host-remote".into()),
+            ..local_term.clone()
+        };
+        assert!(is_local_terminal_block(&local_term, "host-local"));
+        assert!(!is_local_terminal_block(&tunnel, "host-local"));
+        assert!(!is_local_terminal_block(&remote, "host-local"));
 
         let v3 = select_block(blocks, "w4:p10").unwrap_err();
         assert_eq!(v3.code, "v3_pane_id_unsupported");

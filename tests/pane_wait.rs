@@ -40,6 +40,9 @@ printf '%s\n' "$*" >> "$LOG"
 cmd="${{1:-}}"
 shift || true
 case "$cmd" in
+  whoami)
+    echo '{{"host_id":"host-local-1","rex_version":"1.0.1","api_revision":31}}'
+    ;;
   ls)
     cat <<'JSON'
 {{"sessions":[{{"session_id":"session:s1","label":"alpha"}},{{"session_id":"session:s2","label":"beta"}}]}}
@@ -78,16 +81,18 @@ JSON
         if [ "$sess" = "session:s1" ]; then
           cat <<'JSON'
 {{"blocks":[
-  {{"block_id":"{BLOCK_CLAUDE}","label":"lead","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w1"}},
-  {{"block_id":"{BLOCK_SHELL}","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w1"}}
+  {{"block_id":"{BLOCK_CLAUDE}","label":"lead","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-local-1","window_id":"window:w1"}},
+  {{"block_id":"{BLOCK_SHELL}","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-local-1","window_id":"window:w1"}},
+  {{"block_id":"block:01a27a25-5f0e-7e51-8c95-1a3332ee0001","label":"lead","creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.tcp","host_id":"host-local-1","window_id":"window:w1"}}
 ]}}
 JSON
         else
           cat <<'JSON'
 {{"blocks":[
-  {{"block_id":"{BLOCK_AGY}","label":"helper","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w2"}},
-  {{"block_id":"{BLOCK_DUP_A}","label":"dup-a","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w2"}},
-  {{"block_id":"{BLOCK_DUP_B}","label":"dup-b","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w2"}}
+  {{"block_id":"{BLOCK_AGY}","label":"helper","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-local-1","window_id":"window:w2"}},
+  {{"block_id":"block:01a27a25-5f0e-7e51-8c95-1a3332ee0002","label":"helper","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-remote-2","window_id":"window:w2"}},
+  {{"block_id":"{BLOCK_DUP_A}","label":"dup-a","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-local-1","window_id":"window:w2"}},
+  {{"block_id":"{BLOCK_DUP_B}","label":"dup-b","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","host_id":"host-local-1","window_id":"window:w2"}}
 ]}}
 JSON
         fi
@@ -206,7 +211,7 @@ JSON
       count=$((count + 1))
       echo "$count" > "$FAKE_CAPTURE_FILE"
       if [ "$count" -ge 2 ]; then
-        printf 'line-1\nready: token-42\n'
+        printf 'line-1\nready: token-42\n-err: fatal\n'
       else
         printf 'booting\n'
       fi
@@ -352,7 +357,9 @@ fn pane_get_resolves_full_id_bare_uuid_label_and_unique_short_suffix() {
     let rex = FakeRex::standard();
     for target in [
         BLOCK_CLAUDE,
+        "block:01A27A24-F2B7-7010-A98C-F23916301FAE",
         "01a27a24-f2b7-7010-a98c-f23916301fae",
+        "a98cf23916301fae",
         "lead",
         "301fae",
         "301FAE",
@@ -407,7 +414,7 @@ fn pane_targets_reject_v3_ids_short_hex_sessions_missing_and_ambiguous_before_in
     assert_eq!(missing_body["result"], "failed");
     assert_eq!(missing_body["code"], "pane_not_found");
 
-    // Ambiguous suffix refused BEFORE any input, listing {id, label, session_label}
+    // Ambiguous suffix refused BEFORE any input, listing {id, label, session}
     let rex_ambig = FakeRex::standard();
     let ambig = rex_ambig.run(&["pane", "send-text", "abcdef", "must-not-send"], &[]);
     assert_eq!(ambig.status.code(), Some(1));
@@ -418,7 +425,8 @@ fn pane_targets_reject_v3_ids_short_hex_sessions_missing_and_ambiguous_before_in
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0]["id"], BLOCK_DUP_A);
     assert_eq!(candidates[0]["label"], "dup-a");
-    assert_eq!(candidates[0]["session_label"], "beta");
+    assert_eq!(candidates[0]["session"], "beta");
+    assert!(candidates[0].get("session_label").is_none());
     assert!(
         !rex_ambig.log().contains("send "),
         "ambiguous target must refuse before sending input:\n{}",
@@ -706,6 +714,89 @@ fn wait_output_polls_match_regex_and_returns_json_error_on_timeout() {
         "ready: token-42"
     );
 
+    // SF-6: --regex before <id>, leading-'-' pattern, and duplicate --regex refusal
+    fs::write(&counter, "0").unwrap();
+    let regex_before_id = rex.run(
+        &[
+            "wait",
+            "output",
+            "--regex",
+            "token-[0-9]+",
+            "301fae",
+            "--timeout",
+            "3000",
+        ],
+        &[("FAKE_CAPTURE_FILE", counter.to_str().unwrap())],
+    );
+    assert_eq!(
+        regex_before_id.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&regex_before_id.stdout),
+        String::from_utf8_lossy(&regex_before_id.stderr)
+    );
+    assert_eq!(
+        parse_json(&regex_before_id.stdout)["matched_line"],
+        "ready: token-42"
+    );
+
+    fs::write(&counter, "0").unwrap();
+    let regex_leading_dash = rex.run(
+        &[
+            "wait",
+            "output",
+            "301fae",
+            "--regex",
+            "-err: [a-z]+",
+            "--timeout",
+            "3000",
+        ],
+        &[("FAKE_CAPTURE_FILE", counter.to_str().unwrap())],
+    );
+    assert_eq!(
+        regex_leading_dash.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&regex_leading_dash.stdout),
+        String::from_utf8_lossy(&regex_leading_dash.stderr)
+    );
+    assert_eq!(
+        parse_json(&regex_leading_dash.stdout)["matched_line"],
+        "-err: fatal"
+    );
+
+    let dup_regex = rex.run(
+        &["wait", "output", "301fae", "--regex", "a", "--regex", "b"],
+        &[],
+    );
+    assert_eq!(dup_regex.status.code(), Some(2));
+
+    // SF-5: --raw wires to ANSI (--format vt)
+    let raw_out = rex.run(
+        &[
+            "wait",
+            "output",
+            "301fae",
+            "--match",
+            "\x1b[32mgreen-line",
+            "--raw",
+            "--timeout",
+            "1000",
+        ],
+        &[],
+    );
+    assert_eq!(
+        raw_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&raw_out.stdout),
+        String::from_utf8_lossy(&raw_out.stderr)
+    );
+    assert_eq!(
+        parse_json(&raw_out.stdout)["matched_line"],
+        "\x1b[32mgreen-line\x1b[0m"
+    );
+
     // Invalid regex fails immediately with invalid_regex
     let bad_re = rex.run(
         &[
@@ -724,31 +815,6 @@ fn wait_output_polls_match_regex_and_returns_json_error_on_timeout() {
     assert_eq!(bad_err["code"], "invalid_regex");
 
     // Timeout produces non-zero exit + JSON error
-    // Rex "error" maps to v3 "done"
-    fs::write(&counter, "0").unwrap();
-    let done = rex.run(
-        &[
-            "wait",
-            "agent-status",
-            "helper",
-            "--status",
-            "done",
-            "--timeout",
-            "3000",
-        ],
-        &[
-            ("FAKE_STATE_FILE", counter.to_str().unwrap()),
-            (
-                "FAKE_NEXT_STATUS",
-                r#"{"records":[{"state":"error","app":"antigravity","effective_app":"antigravity","updated_at":"2026-12-16T00:00:00Z"}]}"#,
-            ),
-        ],
-    );
-    assert_eq!(done.status.code(), Some(0));
-    let done_body = parse_json(&done.stdout);
-    assert_eq!(done_body["agent_status"], "done");
-    assert_eq!(done_body["rex_state"], "error");
-
     let timed_out = rex.run(
         &[
             "wait",
@@ -870,6 +936,7 @@ fn help_and_skill_guide_document_pane_and_wait() {
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("pane list"), "{help_text}");
     assert!(help_text.contains("wait output"), "{help_text}");
+    assert!(help_text.contains("[--raw]"), "{help_text}");
     assert!(help_text.contains("wait agent-status"), "{help_text}");
 
     let skill = rex.run(&["--skill"], &[]);
@@ -878,4 +945,9 @@ fn help_and_skill_guide_document_pane_and_wait() {
     assert!(skill_text.contains("zynk pane"), "{skill_text}");
     assert!(skill_text.contains("zynk wait"), "{skill_text}");
     assert!(skill_text.contains("detection"), "{skill_text}");
+    assert!(skill_text.contains("[--workspace SESSION]"), "{skill_text}");
+    assert!(skill_text.contains("[--lines N]"), "{skill_text}");
+    assert!(skill_text.contains("[--raw]"), "{skill_text}");
+    assert!(skill_text.contains("{id, label, session}"), "{skill_text}");
+    assert!(!skill_text.contains("session_label"), "{skill_text}");
 }

@@ -86,14 +86,19 @@ conversation/message/request IDs remain part of routing and the ledgers.
 Body purity, force audit, endpoint-scoped inboxes and uncertain-delivery
 reconciliation retain their existing contracts.
 
-Local `send`/`reply` target selectors — full `block:<uuid>`, bare `<uuid>`,
-exact Rex block label, and `>= 6`-character case-insensitive hex UUID suffix —
-are routing aliases resolved against the live local Rex catalog across all
-sessions to a single native block. Session names are never selectors. Any
-selector matching more than one block (same kind or cross-kind, such as a
-label matching another block's suffix) refuses before input with the candidate
-list (`{id, label, session}`). Selectors introduce no new identity source;
-storage, JSON, replies and history remain keyed by the canonical native pane.
+Local `send`/`reply` and `pane`/`wait` target selectors share one pure selector
+helper: full `block:<uuid>` or bare `<uuid>` (case-insensitive), exact Rex block
+label, and `>= 6`-character case-insensitive hyphen-free hex UUID suffix,
+resolved across all local terminal blocks (`com.superlogical.terminal` on the
+local host). Session names are never selectors, and v3 pane IDs (e.g. `w4:p10`,
+`w1:t2:p3`, `pane:w4:p10`) fail before block lookup with guidance toward
+`zynk pane list`. Any selector matching more than one block (same kind or
+cross-kind, such as a label matching another block's suffix) refuses before
+input with `{id, label, session}` candidates sized to stay within the 4096-byte
+unresolved-error budget (retaining `truncated`, `total`, and `(+N more)` when
+capped, with control characters escaped in human text). Selectors introduce no
+new identity source; storage, JSON, replies and history remain keyed by the
+canonical native pane.
 
 ## Verification
 

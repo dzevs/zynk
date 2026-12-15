@@ -552,7 +552,8 @@ fn wait_surface() -> Command {
                     "detection",
                 ]))
                 .arg(value("lines"))
-                .arg(value("timeout")),
+                .arg(value("timeout"))
+                .arg(flag("raw")),
         )
         .subcommand(
             command("agent-status")
@@ -861,6 +862,18 @@ fn parse_id_and_payload(rest: &[String], usage: &str) -> Result<(String, Vec<Str
     Ok((id.clone(), payload.to_vec()))
 }
 
+fn wait_output_has_match(expanded: &[String]) -> bool {
+    let mut i = 0;
+    while i < expanded.len() {
+        match expanded[i].as_str() {
+            "--match" => return true,
+            "--source" | "--lines" | "--timeout" => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(UsageError::Syntax(
@@ -877,22 +890,25 @@ fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
     let command = match sub {
         "output" => {
             let expanded = expand_equals(rest, &["--match", "--source", "--lines", "--timeout"]);
+            let has_match = wait_output_has_match(&expanded);
             let mut id = None;
             let mut match_value: Option<String> = None;
             let mut regex_value: Option<String> = None;
             let mut regex_flag = false;
             let mut source = pane::ReadSource::Recent;
             let mut lines = None;
+            let mut raw = false;
             let mut timeout_ms = None;
             let mut i = 0;
             while i < expanded.len() {
                 let token = expanded[i].as_str();
                 if let Some(val) = token.strip_prefix("--regex=") {
-                    if regex_value.replace(val.to_owned()).is_some() {
+                    if regex_value.is_some() || regex_flag {
                         return Err(UsageError::Syntax(
                             "--regex specified more than once".into(),
                         ));
                     }
+                    regex_value = Some(val.to_owned());
                     i += 1;
                     continue;
                 }
@@ -905,17 +921,20 @@ fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
                         i += 2;
                     }
                     "--regex" => {
-                        let takes_value = match_value.is_none()
-                            && id.is_some()
-                            && expanded
-                                .get(i + 1)
-                                .is_some_and(|next| !next.starts_with('-'));
-                        if takes_value {
-                            regex_value = Some(expanded[i + 1].clone());
-                            i += 2;
-                        } else {
+                        if regex_value.is_some() || regex_flag {
+                            return Err(UsageError::Syntax(
+                                "--regex specified more than once".into(),
+                            ));
+                        }
+                        if has_match {
                             regex_flag = true;
                             i += 1;
+                        } else {
+                            let val = expanded.get(i + 1).ok_or_else(|| {
+                                UsageError::Syntax("missing value for --regex".into())
+                            })?;
+                            regex_value = Some(val.clone());
+                            i += 2;
                         }
                     }
                     "--source" => {
@@ -944,6 +963,7 @@ fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
                         i += 2;
                     }
                     "--raw" => {
+                        raw = true;
                         i += 1;
                     }
                     other if other.starts_with('-') => {
@@ -963,7 +983,7 @@ fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
             }
             let id = id.ok_or_else(|| {
                 UsageError::Syntax(
-                    "usage: zynk wait output <id> (--match S | --regex R) [--source visible|recent|recent-unwrapped|detection] [--lines N] [--timeout MS]"
+                    "usage: zynk wait output <id> (--match S | --regex R) [--source visible|recent|recent-unwrapped|detection] [--lines N] [--timeout MS] [--raw]"
                         .into(),
                 )
             })?;
@@ -987,6 +1007,11 @@ fn parse_wait(args: &[String]) -> Result<Action, UsageError> {
                 matcher,
                 source,
                 lines,
+                format: if raw {
+                    pane::ReadFormat::Ansi
+                } else {
+                    pane::ReadFormat::Text
+                },
                 timeout_ms,
             }
         }

@@ -233,17 +233,21 @@ or widening daemon authority, the CLI adds client-side wrappers over `rex` on
 message-authority changes. `tab`, `workspace`, `pane move` and `pane focus`
 remain absent.
 
-Targets are resolved across all local sessions via `rex ls --json` and
-`rex block ls -s SESSION --json` by full `block:<uuid>` (or bare `<uuid>`),
-exact Rex block label, or a hex suffix of at least 6 characters
-(case-insensitive). Ambiguous matches across any combination of selector kinds
-refuse before any input and list `{id, label, session_label}` candidates;
-session names are never selectors. V3 pane IDs such as `w4:p10` fail explicitly
-and direct callers to `zynk pane list`.
+Targets are resolved across all local terminal blocks (`com.superlogical.terminal`
+on the local host from `rex whoami --json`) via `rex ls --json` and
+`rex block ls -s SESSION --json` using the shared local selector helper: full
+`block:<uuid>` (or bare `<uuid>`, case-insensitive), exact Rex block label, or a
+hyphen-free hex suffix of at least 6 characters (case-insensitive). Ambiguous
+matches across any combination of selector kinds refuse before any input and
+list `{id, label, session}` candidates (escaping control characters in human
+text and truncating cleanly within the error budget); session names are never
+selectors. V3 pane IDs such as `w4:p10` fail explicitly and direct callers to
+`zynk pane list`.
 `pane read` always passes `-s ID -b ID` to `rex capture`, maps `--format ansi`
 to `--format vt`, adds `--unwrap` for `recent-unwrapped`, slices `visible` to
-terminal rows, and maps `detection` to `visible`. `pane list`/`get` and
-`wait agent-status` map Rex `program_status` `state` values to v3 `agent_status`
-(`idle`->`idle`, `working`->`working`, `blocked`->`blocked`, `done`/`error`->`done`,
+terminal rows, and maps `detection` to `visible`. `wait output --raw` also
+captures via `--format vt`. `pane list`/`get` and `wait agent-status` map Rex
+`program_status` `state` values to v3 `agent_status` (`idle`->`idle`,
+`working`->`working`, `blocked`->`blocked`, `done`/`error`->`done`,
 empty/unknown->`unknown`; any `blocked` record takes precedence over the root
 record).

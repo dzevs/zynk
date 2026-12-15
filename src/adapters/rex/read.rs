@@ -205,7 +205,7 @@ impl ReadScope<'_> {
         // transport/proof failures still invalidate the scope.
         if result
             .as_ref()
-            .is_err_and(|error| !super::missing_block(operation, error))
+            .is_err_and(|error| !is_missing_block_read(operation, error))
         {
             self.failed = true;
         }
@@ -432,5 +432,51 @@ impl ReadScope<'_> {
         _deadline: Instant,
     ) -> Result<Value, SendError> {
         self.read(Read::ProgramStatus(route)).await
+    }
+}
+
+fn is_missing_block_read(outer_operation: &str, error: &SendError) -> bool {
+    let operation = error
+        .context
+        .as_ref()
+        .and_then(|context| context.get("rex_operation"))
+        .and_then(Value::as_str)
+        .unwrap_or(outer_operation);
+    super::missing_block(operation, error)
+}
+
+#[cfg(test)]
+mod missing_block_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn g3_af5_missing_block_uses_error_rex_operation_when_present() {
+        let block_not_found = SendError {
+            code: "backend_unavailable".into(),
+            message: "gone".into(),
+            context: Some(json!({
+                "rex_operation": "block.method",
+                "rex_api_code": "not_found",
+            })),
+        };
+        assert!(is_missing_block_read("block.method", &block_not_found));
+
+        let prereq_not_found = SendError {
+            code: "backend_unavailable".into(),
+            message: "gone".into(),
+            context: Some(json!({
+                "rex_operation": "control.open",
+                "rex_api_code": "not_found",
+            })),
+        };
+        assert!(!is_missing_block_read("block.method", &prereq_not_found));
+
+        let unattributed = SendError {
+            code: "backend_unavailable".into(),
+            message: "gone".into(),
+            context: Some(json!({ "rex_api_code": "not_found" })),
+        };
+        assert!(is_missing_block_read("block.method", &unattributed));
     }
 }
