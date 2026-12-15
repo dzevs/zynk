@@ -1,0 +1,17 @@
+name: Feature proposal
+description: Propose a change to the v4 message service.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the concrete workflow and its current limitation.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Proposed behavior
+      description: Include compatibility, failure behavior and how the result could be verified.
+    validations:
+      required: true

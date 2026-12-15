@@ -1,67 +1,22 @@
 name: Bug report
-description: Report a reproducible bug in zynk.
+description: Report incorrect behavior in the v4 message service.
 body:
-  - type: markdown
-    attributes:
-      value: |
-        **Before you start:** Read [CONTRIBUTING.md](https://github.com/dzevs/zynk/blob/main/CONTRIBUTING.md).
-
-        Issues are only for reproducible bugs and maintainer-created or maintainer-converted work items.
-
-        Keep this short. If it does not fit on one screen, it is too long. Write in your own voice.
-
-  - type: checkboxes
-    id: bug-confirmation
-    attributes:
-      label: Is this a reproducible bug?
-      description: Feature requests, ideas, questions, contribution proposals, and direction checks belong in Discussions and may be closed automatically if opened as issues.
-      options:
-        - label: I confirm this is a reproducible bug, not a feature request, idea, question, contribution proposal, or direction check.
-          required: true
-
   - type: textarea
-    id: current-behavior
+    id: environment
     attributes:
-      label: Current behavior
-      description: What is happening now?
+      label: Versions and platform
+      description: Include the zynk commit/version, operating system, architecture and Rex version/API.
     validations:
       required: true
-
-  - type: textarea
-    id: expected-behavior
-    attributes:
-      label: Expected behavior
-      description: What should happen instead?
-    validations:
-      required: true
-
   - type: textarea
     id: reproduction
     attributes:
       label: Reproduction
-      description: What are the shortest steps that show the problem?
+      description: Give minimal steps in an owned fixture, expected behavior and observed behavior.
     validations:
       required: true
-
   - type: textarea
-    id: impact
+    id: evidence
     attributes:
-      label: Impact
-      description: How does this affect you?
-    validations:
-      required: true
-
-  - type: textarea
-    id: environment
-    attributes:
-      label: Environment
-      description: Zynk version, update channel, operating system, and terminal are required. Shell and relevant config are optional.
-      value: |
-        - Zynk version:
-        - Update channel (stable or preview):
-        - Operating system:
-        - Terminal:
-        - Shell, if relevant:
-        - Relevant config, if any:
-    validations:
-      required: true
+      label: Relevant evidence
+      description: Include redacted refusals, request IDs and test results. Keep credentials, personal paths and real host labels private. Use SECURITY.md for sensitive reports.

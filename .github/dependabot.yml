@@ -3,19 +3,14 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: monthly
-    open-pull-requests-limit: 1
-    groups:
-      cargo-dependencies:
-        patterns:
-          - "*"
-
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
-    open-pull-requests-limit: 1
-    groups:
-      github-actions:
-        patterns:
-          - "*"
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)

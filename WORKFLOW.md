@@ -1,157 +1,89 @@
-# WORKFLOW.md — zynk development & review gates
+# V4 development and review workflow
 
-Authoritative for how zynk is developed and released. Read this before any state-changing repo operation
-(merge, push, tag, release, publish). It separates collaborative development from independent verification so
-unverified agent output never reaches `main`. Project conventions live in `CLAUDE.md`; agent operating rules in
-`AGENTS.md`.
+An operator assigns implementation and review roles and authorizes external
+or irreversible actions. The implementer authors and verifies the change;
+Gate-2 reviews the exact implementation; independent Gate-3 reviewers check
+its declared scope. Nobody approves their own work.
 
-## Roles
+## Plan and tier
 
-- **Operator** — starts tasks; gives the final explicit merge / push / release approval.
-- **Codex** — the single implementer/executor. Only Codex edits files, commits, and runs approved
-  merge/push/tag/release operations, and waits for an explicit operator gate per action.
-- **Claude** — collaborative reviewer (tier confirmation / Gate-1 + Gate-2 implementation) and context owner,
-  read-only on implementation. A co-author, not independent.
-- **Swarm** — Standard/Major Gate-3 independent verification: a bounded fan-out of specialist reviewers,
-  decorrelated from the author.
-- **Pi** — coordinator / relay; READ-ONLY verification. Doesn't write code, commit, or push.
-- **zynk** — the audited transport; the conversation is the verdict record.
+Record the goal, base SHA, paths, contracts, risks and required evidence before
+implementation. A reviewer confirms the tier or raises it. The current
+operator decision overrides generic defaults; never downgrade silently.
 
-Role changes are operator-ordered and recorded. Prior approvals stay valid only for their recorded ranges under
-the original reviewers; transferring implementation ownership never approves inherited commits.
+| Tier | Scope and gates |
+| --- | --- |
+| Light | Bounded docs or fixes without a contract change; first reviewer reply is Gate-1, followed by just check, just gate and Gate-2 diff review |
+| Standard | Bounded behavior or tooling; short Gate-1 proposal, red-first evidence, Gate-2 and one bounded read-only Gate-3 with an arbiter and at most three lanes |
+| Major | Identity, wire/schema, architectural or release-line changes; full Gate-1 and frozen acceptance specification, Gate-2 and specification-bound Gate-3 |
 
-## Binding rules
+Each tier retains the operator gate for push, merge, promotion, tags, version
+changes, installation, publication and release. A proposal or passing check
+does not grant those actions. Hosted CI runs only after the applicable push
+decision; it is evidence, not permission to merge.
 
-1. No merge / push / tag / release / publish until the operator explicitly approves — each is a separate gate.
-2. No "ready to merge" claim until every gate required by the confirmed tier approves.
-3. Pi must not edit source files or write code; Pi coordinates and verifies read-only.
-4. On any gate/check failure: STOP and follow **Stops and cost ceiling** below. Never bypass (`--no-verify` is
-   forbidden). Every check is required, including both native lanes: Linux x86_64 and macOS arm64 (ADR 0016).
-5. Local builds/tests use an isolated `CARGO_TARGET_DIR`, never the live runtime.
-   macOS-affecting candidates run `just check` and `just release-audit` natively on macOS at the exact SHA before a hosted push.
-6. The host is shared. Agents coordinate only inside their own project workspace; never pause, schedule around,
-   or request pauses from another project's agents. A Major-tier CPU measurement step enforces its own quiet-host
-   check by observing load and retrying later; it never asks other agents to stop.
-7. Precise `git add <path>` — never `git add -A`. Lowercase conventional commits; never force-push `main`.
-8. Freeze the candidate branch and worktree from Gate-2 submission until the tier's required review verdicts.
-   No candidate edits, new commits, or teammate fixes while that review is open; reviewer probes belong in
-   isolated copies. After the verdict, address the collected required findings in one bounded batch.
-9. Review the successor delta and affected invariants. Nonblocking notes do not reopen accepted,
-   unchanged areas; reopening requires concrete regression evidence. No fresh broad review fan-out
-   while corrections to its parent are in progress. Separate approved milestones require separate worktrees.
-10. Unreviewed fixes are **IMPLEMENTED / PENDING VERIFICATION**, never closed merely because a
-   commit landed or the author's tests passed. Record approval only for the exact reviewed range.
+## Implement and verify
 
-## Upstream port policy
+Use an assigned branch and worktree, an absolute isolated CARGO_TARGET_DIR,
+and a short owned TMPDIR for isolated socket fixtures. Keep installed runtimes, databases, config and
+other projects untouched. Write red controls before changed behavior and
+keep the failed log. Use precise staged paths, signed lowercase conventional
+subjects and the normal hooks; no bypass is allowed.
 
-- FORK-OWNED user-visible behavior wins by default in any upstream port. This includes UI, glyphs, animation,
-  layout, interaction, config effect, integration behavior, and CLI/agent surfaces.
-- Every user-visible removal, replacement, or behavior change, whether fork-owned or upstream-origin, requires
-  an explicit operator decision at Gate-1.
-- A ledger entry alone is never sufficient evidence or approval for a user-visible change.
+Run just check and just gate on the final candidate. Gate-1 states any extra
+native, optional-feature, release-audit, fault or performance evidence.
+Standard evidence is a plain command/exit/count record plus red/green logs;
+use a simple signed manifest when required. Release audit is needed when
+update/release behavior changes, not for every docs change.
 
-## Tiers
+Major evidence runs once on the code-approved final SHA: required Linux and
+native Mac lanes, full default/optional suites, release audit, declared native
+P10 rows and bounded faults, then authorized hosted checks and the signed
+completion record. The acceptance specification controls the exact matrix;
+fixtures never substitute for real native acceptance. Additional evidence
+machinery is opt-in rather than an implicit requirement.
 
-| tier | scope |
-|---|---|
-| **Light** | Docs, test hardening, version bump/tag/publish, and bounded bug fixes (about 200 changed production lines or fewer) with no contract change. |
-| **Standard** | Product features and fixes that affect UI, config effect, integrations, or bounded runtime behavior. |
-| **Major** | Upstream ports; wire/API/DB/snapshot schema changes; identity/security changes; or a new release line. |
+Declare CPU measurement schedules and resource counts before measuring.
+Use owned load and record host context; never ask another project to pause.
+Native Mac evidence uses the pinned SDK 15.5 and deployment floor 15.0;
+preserve native HOME and TMPDIR, record the actual environment and preserve build/executor separation where
+required. Review mutations use separate copies and targets so a shared cache
+cannot silently substitute an old artifact.
 
-Codex states the tier and reason in the kickoff/proposal, including paths touched and contracts changed. Claude
-confirms or raises the tier in the first reply; for Light, that reply is the Gate-1 equivalent. When in doubt,
-use the heavier tier. The operator may override the classification. Upgrade automatically mid-task if the change
-touches wire/API/DB/snapshot schema, identity/security, or exceeds the Light bound; never downgrade mid-task.
+## Review and stops
 
-## Gates per tier
+Submit one exact signed SHA with its diff and evidence. Freeze the branch and
+worktree through the consolidated verdict. Reviewers experiment in isolated
+copies. Changes after a verdict form one bounded successor with the required
+delta review. Unreviewed work is IMPLEMENTED / PENDING VERIFICATION.
 
-| tier | required gates |
-|---|---|
-| **Light** | Local `just check` + `just gate` in the isolated target; Claude Gate-2 diff read; operator merge/push gate; hosted CI after push. No Gate-1 document and no Gate-3. |
-| **Standard** | Short Gate-1 proposal (at most one page: goal, paths, risks, evidence to be produced); Gate-2; one read-only Gate-3 swarm with an arbiter plus at most three lanes, one pass, and one consolidated verdict; operator gate. No sealed packet. |
-| **Major** | Full proposal plus a frozen numbered acceptance specification per program; Gate-2; Gate-3 swarm against that specification; operator gate. |
+A failed gate is a stop, not a reason to bypass it. Deterministic author-tool
+or fixture hygiene can be corrected with the failed log and diagnosis retained;
+no assertion may be weakened. Product failures, flakes and uncertain evidence
+need one reviewer disposition before another attempt. Escalate repeated stops
+or an exceeded agreed budget to the operator instead of silently retrying.
 
-Gate-2 is Claude's collaborative diff review of the exact implementation. Gate-3 is independent and
-decorrelated from the author; its authoritative consolidated verdict is the audited zynk conversation
-(`zynk thread` / `zynk trace <id>`), not transport submission status.
+Use the audited messaging conversation for proposals and verdicts. Discover
+the installed surface and target before sending; a submission receipt does
+not prove comprehension. Address the same messaging world as the request.
 
-## Evidence per tier
+## Public history and promotion
 
-| tier | required evidence |
-|---|---|
-| **Light** | `just check`, `just gate`, hosted CI, and a plain-text record of commands, exits, and counts. |
-| **Standard** | Light evidence plus red-first TDD logs. Run `just release-audit` only when update/release code is touched. Produce a fault matrix or CPU evidence only when the proposal names that performance/regression risk. |
-| **Major** | Frozen acceptance specification; layer A exact records bound to the SHA (full test run, check, lint, gate, release audit, fault matrix, CPU rows); layer B strict manifest, canonical tree hash, and signed external seal. Layer C (reviewer bootstrap, rehearsal twin, STOPS/boundary/lifecycle indexes, machinery classifier) runs only when the operator opts in explicitly in the specification; it is off by default. |
+just gate scans tracked/indexed files plus non-ignored untracked working bytes and validates
+provenance manifests, public content, default secret rules, application
+license and dependency sources. Historical checks cover the complete v4
+lineage before promotion and the validated old-main-excluded range after it.
+The pinned root, parent order and tree equality prevent a different history
+from becoming an implicit exclusion. See ADR 0016's promotion addendum.
 
-Any Gate-3 blocker, in any tier where Gate-3 runs, must name a concrete product or public-contract defect with
-`file:line`. Evidence packaging is never a blocker.
+The planned promotion is a separately approved two-parent commit: pinned
+old main first, reviewed v4 tip second, and exactly the v4 tip's tree.
+Preservation of v3/maintenance belongs to that gate. No automatic bridge,
+history import or live path switch accompanies a source change.
 
-## Stops and cost ceiling
-
-- **Author-tooling or hygiene stops** (wrappers, caches, quoting, parser assumptions) never return to Gate-1.
-  Retain the failed run, fix the tool, record it, and report it in the next status.
-- **Evidentiary failures** (full run, CI, fault, CPU) get one disposition from Claude and at most one fresh run.
-  A second failure goes to the operator.
-- **Documented intermittent tests** allow one rerun and must be hardened in the next Light change.
-- **Cost ceiling:** when one review loop exceeds three stops or about four hours of implementer time on
-  non-product work, Claude stops and gives the operator a cost/benefit table with a scope-cut option instead of
-  continuing.
-
-## Merge rule
-
-Codex may report "ready to merge" only when all tier-required gates approve, Codex has checked every cited
-`file:line`, and the operator explicitly approves. Merge to `main` is a fast-forward; pushes are operator-gated;
-never force-push. Claude never executes mutating repository or system actions (merge, push, cleanup, deletes,
-installs); Codex executes them only on an operator gate, and Claude verifies.
-
-## Private content gate
-
-Two-plus fail-closed layers run in pre-commit (`just install-hooks`) AND CI (`.github/workflows/gates.yml`):
-
-- **Structural** `scripts/check_public_tree.py` — fails if a forbidden/private path is tracked.
-- **Scrub** `scripts/scrub_check.py` — fails on product-specific reference terms in copied tooling/docs.
-- **Content** `gitleaks` (`.gitleaks.toml`) — fails on private strings.
-
-Run whole-tree with `just gate`. On any failure: STOP, fix the root cause, never bypass.
-
-## Release gates (each a separate operator gate)
-
-A version bump commit, signed `vX.Y.Z` tag, crates.io publish (`cargo publish`), and GitHub release each need a
-separate explicit operator approval. Never tag / release / publish / yank / bump-version / force-push without
-one. Released tags are immutable provenance anchors. ADR 0016 requires native checks on Linux x86_64 and
-macOS arm64. Prebuilt release artifacts remain gated on M0b, R, and operator release approval.
-
-The proven 3.x source-only sequence is bump commit → hosted CI green → signed tag → crates.io publish →
-GitHub release. A future release with binaries follows its release specification after M0b and R.
-Each step is an operator gate. No reviewer machinery runs between these release gates.
-
-**Release gates** (a failure stops the release, never bypassed): `just check` — the same path as CI
-`check-required` (`just check` on Ubuntu and macOS); `just gate` (the private-content gates, `gates.yml`); conventional
-commits; tier-required review on exact SHAs; and the operator merge/push gate. Fedora validation is the
-operator's dogfood of a binary built locally from the exact reviewed SHA, recorded in the gate with that SHA,
-the binary's sha256, the version and the exercised session/send/receipt/recovery flows; the installed live
-binary isn't evidence for an uninstalled candidate.
-
-Enforcement: `dzevs/zynk` has no branch protection or rulesets, so "required" is enforced by this procedure
-reading the named jobs. If rulesets are ever introduced, the PR/push-required check names are `check-required`,
-`conventional-commits` and `gates`.
-
-## Message bodies (native zynk)
-
-```text
-Request review : zynk send <pane> --type request-review  --trace <id> -- "<spec/diff + scope + risk labels>"
-Approve        : zynk send <pane> --type approve          --trace <id> -- "APPROVE. <evidence: report/diff + file:line>"
-Request changes: zynk send <pane> --type request-changes  --trace <id> -- "REQUEST_CHANGES. <specifics>"
-```
-
-## Recorded operator-gate deviation (2026-09-13)
-
-Codex pushed `port/linux-only-v0.8.2` at the M7-reviewed `f821af47` after
-interpreting the operator's repeated approval to finish the remaining port as
-also covering push. The retained instructions do not separately name push, so
-this was inferred authorization, not the explicit action gate required above.
-The deviation was surfaced directly to the operator. A reviewer accepting this
-record does not close it on the operator's behalf. `main`, tags, the installed
-binary and release state did not change. No rewind, remote deletion or force
-push is implied as a remedy. This note records the event without relaxing any
-gate; the matching append is in `docs/zynk/fork-patch-ledger.md`.
+V4 Checks runs Linux and macOS 15 arm64 jobs plus check-required. Both native
+jobs must execute and pass for promotion; an unacquired Mac runner is not
+floor evidence. The exact frozen promotion candidate needs its native Mac
+check and a green hosted floor before it can move forward. The unchanged
+pull_request synthetic-merge edge is documented in the ADR addendum; any
+workflow remedy needs its own reviewed decision.

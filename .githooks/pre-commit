@@ -1,20 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
-
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
-
-echo "pre-commit: running just lint"
-just lint
-
-# --- single-repo private-content gates (FAIL-CLOSED; do not bypass) ---
-# Structural: no forbidden/private path may be staged (catches add/rename into e.g. website/, .codex/).
-python3 scripts/check_public_tree.py --staged || exit 1
-# Content: no private strings in staged changes. gitleaks is REQUIRED — fail closed if missing.
-if ! command -v gitleaks >/dev/null 2>&1; then
-  echo "ERROR: gitleaks not found — install gitleaks 8.30.0; the private-content gate is fail-closed." >&2
-  exit 1
-fi
-gitleaks protect --staged --config .gitleaks.toml --redact || exit 1
-# Scoped scrub: no product-specific reference terms (mastra/studio/discord/pnpm/...) in copied tooling/docs.
-python3 scripts/scrub_check.py --staged || exit 1
+#!/bin/sh
+set -eu
+: "${CARGO_TARGET_DIR:?set an absolute isolated CARGO_TARGET_DIR}"
+case "$CARGO_TARGET_DIR" in /*) ;; *) exit 2 ;; esac
+exec node scripts/hook.mjs pre-commit

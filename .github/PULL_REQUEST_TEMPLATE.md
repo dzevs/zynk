@@ -1,13 +1,11 @@
-## Summary
+Describe the concrete problem and resulting behavior.
 
-<!-- What does this change, and why? -->
+State the agreed tier, affected contracts and compatibility implications.
+Link the reviewed proposal when required.
 
-## Checklist
+List validation commands, exits and native platforms. Include red/green
+evidence for changed behavior and explain any remaining limitation.
 
-- [ ] `just check` passes (fmt + clippy + tests) — requires Rust + Zig 0.15.2 + Bun
-- [ ] Conventional, lowercase commit subject(s); no unrelated changes
-- [ ] Docs updated if user-facing behavior changed
-
-<!-- Note: the public `dzevs/zynk` repo is a curated export of a private source-of-truth repo.
-     Accepted changes are re-applied in private and re-exported, so a maintainer may guide larger
-     contributions or land them on your behalf. -->
+Identify the exact candidate SHA for review. Do not include private runtime
+data, credentials or personal contacts. Passing checks do not authorize
+promotion, installation or release.

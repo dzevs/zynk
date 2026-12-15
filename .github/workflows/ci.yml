@@ -1,245 +1,93 @@
-# Modified by the zynk project: this file differs from the upstream version it was derived from.
-# See NOTICE ("Modified files (Apache-2.0 provenance)") for the provenance and the license terms.
-name: CI
-
-# Both native targets must succeed for check-required.
+name: V4 Checks
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
   push:
-    branches: [master, main, 'candidate/**']
-    paths-ignore:
-      - "website/**"
+    branches: [main, v4/message-service, 'candidate/v4-*']
+  pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: v4-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  conventional-commits:
-    if: github.event_name != 'push' || github.ref_name == 'master' || github.ref_name == 'main'
-    runs-on: ubuntu-26.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Validate commit subjects
-        if: github.event_name == 'push'
-        run: python3 scripts/conventional_commits.py --range "${{ github.event.before }}..${{ github.event.after }}"
-
-      - name: Validate PR title
-        if: github.event_name == 'pull_request'
-        run: python3 scripts/conventional_commits.py "${{ github.event.pull_request.title }}"
-
   native:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-26.04
-            timeout: 35
-            target: x86_64-unknown-linux-gnu
-            arch: x86_64
-            zig_platform: x86_64-linux
-            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
-            gitleaks_platform: linux_x64
-          - runner: macos-15
-            timeout: 50
-            target: aarch64-apple-darwin
-            arch: arm64
-            gitleaks_platform: darwin_arm64
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
-      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_INCREMENTAL: '0'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      PR_TITLE: ${{ github.event.pull_request.title }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Assert source and native runner
-        shell: bash
-        env:
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          git log -1 --format='%H %T %P'
-          printf 'ImageOS=%s ImageVersion=%s\n' "$ImageOS" "$ImageVersion"
-          uname -a
-          scratch="$(mktemp -d /tmp/m.XXXX)"
-          scratch="$(cd "$scratch" && pwd -P)"
-          # The autodetect config-dir client socket is longer than the runtime-dir sockets.
-          # Budget for a 7-digit PID, a 19-digit timestamp, and the trailing NUL on Darwin.
-          socket_probe="$scratch/zynk-autodetect-test-9999999-9999999999999999999/config/zynk-dev/zynk-client.sock"
-          socket_bytes="$(printf '%s' "$socket_probe" | wc -c)"
-          if (( socket_bytes > 103 )); then
-            printf 'Test socket path exceeds the portable 103-byte limit (%s bytes): %s\n' "$socket_bytes" "$socket_probe" >&2
-            exit 1
-          fi
-          printf 'Physical test root: %s (probe socket: %d/103 path bytes)\n' "$scratch" "$socket_bytes"
-          printf 'TMPDIR=%s\nZYNK_TEST_ROOT=%s\n' "$scratch" "$scratch" >> "$GITHUB_ENV"
-          printf 'CARGO_TARGET_DIR=%s/zynk-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
-            test -d "$DEVELOPER_DIR"
-            sw_vers
-            xcodebuild -version
-            xcrun --sdk macosx --show-sdk-version
-            printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
-            printf 'MACOSX_DEPLOYMENT_TARGET=15.0\n' >> "$GITHUB_ENV"
-            printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          else
-            cat /etc/os-release
-          fi
-
-      # `rust-toolchain.toml` is the single source of truth for the toolchain version; rustup honors it on
-      # the first cargo call regardless. Reading the channel here only pre-installs that exact toolchain
-      # with its components instead of first downloading whatever `stable` happens to be. The value is
-      # validated because this workflow also runs on fork pull requests, where the file is
-      # contributor-controlled and an unchecked value could smuggle extra lines into $GITHUB_OUTPUT.
-      - name: Resolve the pinned Rust toolchain
-        id: rust-toolchain
-        run: |
-          channel="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
-          case "$channel" in
-            "" | *[!0-9.]*)
-              echo "rust-toolchain.toml channel is not a pinned version: '$channel'" >&2
-              exit 1
-              ;;
-          esac
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      # The SHA below is pinned off the action's `stable` branch; the explicit `toolchain` input overrides
-      # that branch's default, so the job installs the pinned channel and not `stable`.
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          components: rustfmt,clippy
-
-      - name: Install Rust tools
-        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff # v2.87.8
-        with:
-          tool: just,cargo-nextest
-
-      - name: Install Zig (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          archive="zig-${{ matrix.zig_platform }}-0.15.2.tar.xz"
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "https://ziglang.org/download/0.15.2/$archive"
-          printf '%s  %s\n' "${{ matrix.zig_sha256 }}" "$archive" | shasum -a 256 -c -
-          tar -xf "$archive"
-          printf '%s/%s\n' "$RUNNER_TEMP" "${archive%.tar.xz}" >> "$GITHUB_PATH"
-
-      # The Homebrew Zig bottle has the macOS linker fixes needed by the build runner.
-      # This installs a CI tool, not a zynk distribution channel.
-      - name: Install Zig (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          brew install zig@0.15
-          brew info --json=v2 zig@0.15
-          prefix="$(brew --prefix zig@0.15)"
-          test "$("$prefix/bin/zig" version)" = 0.15.2
-          printf '%s/bin\n' "$prefix" >> "$GITHUB_PATH"
-
-      - name: Install Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: latest
-
-      - name: Restore cargo cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          cache-bin: false
-          key: ${{ matrix.target }}
-
-      - name: Install gitleaks 8.30.0
-        run: |
-          dir="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_${{ matrix.gitleaks_platform }}.tar.gz" -o "$dir/gitleaks.tgz"
-          tar -xzf "$dir/gitleaks.tgz" -C "$dir" gitleaks
-          printf '%s\n' "$dir" >> "$GITHUB_PATH"
-
-      - name: Record toolchain and build
-        shell: bash
-        run: |
-          rustc -vV
-          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
-          cargo --version
-          cargo clippy --version
-          cargo nextest --version
-          just --version
-          bun --version
-          gitleaks version
-          zig version
-          cargo build --locked --bin zynk
-
-      - name: Verify Mach-O architecture and deployment floor
+          node-version: '24.23.0'
+      - name: Assert native Mac SDK and floor
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          binary="$CARGO_TARGET_DIR/debug/zynk"
-          file "$binary"
-          test "$(xcrun lipo -archs "$binary")" = arm64
-          xcrun vtool -show-build "$binary" | tee "$RUNNER_TEMP/zynk-mach-o.txt"
-          grep -Eq '^[[:space:]]*platform MACOS$' "$RUNNER_TEMP/zynk-mach-o.txt"
-          grep -Eq '^[[:space:]]*minos 15\.0$' "$RUNNER_TEMP/zynk-mach-o.txt"
-
-      - name: Verify standalone macOS executable
-        if: runner.os == 'macOS'
-        run: python3 scripts/release_binary_audit.py --macos-standalone-only "$CARGO_TARGET_DIR/debug/zynk"
-
-      - name: Verify Darwin pane-authority refusal
-        if: runner.os == 'macOS'
-        run: cargo nextest run --locked -E 'test(=darwin_pane_authority_refuses_without_changing_delivery)'
-
-      - name: Record native launchd absence diagnostics
-        if: runner.os == 'macOS'
-        run: python3 tests/support/darwin_launchd_absence.py
-
-      - name: Verify Darwin authority across GUI and background domains
-        if: runner.os == 'macOS'
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          test "$(xcrun --sdk "$SDKROOT" --show-sdk-version)" = 15.5
+          printf 'DEVELOPER_DIR=%s\nSDKROOT=%s\n' "$DEVELOPER_DIR" "$SDKROOT" >> "$GITHUB_ENV"
+      - name: Install pinned Rust and author tools
         shell: bash
         run: |
-          proof="$(mktemp -d /tmp/zynk-m0b-XXXXXX)"
-          proof="$(cd "$proof" && pwd -P)"
-          printf 'Cross-domain proof root: %s\n' "$proof"
-          cp "$CARGO_TARGET_DIR/debug/zynk" "$proof/zynk"
-          cp tests/support/darwin_authority_cross_domain.py "$proof/cross-domain-checkpoint.py"
-          python3 "$proof/cross-domain-checkpoint.py" "$proof"
-          cp "$proof/RESULT.json" "$RUNNER_TEMP/zynk-m0b-cross-domain.json"
-          rm -rf -- "$proof"
-
-      - name: Run the required suite
+          set -euo pipefail
+          printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/zynk-product-target" >> "$GITHUB_ENV"
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+          rustup show active-toolchain
+          node scripts/ci-tools.mjs
+          printf '%s\n' "$RUNNER_TEMP/zynk-tools" "$RUNNER_TEMP/cargo-tools/bin" >> "$GITHUB_PATH"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/audit-tool-target" cargo install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/cargo-tools"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/deny-tool-target" cargo install cargo-deny --version 0.20.2 --locked --root "$RUNNER_TEMP/cargo-tools"
+          cargo fetch --locked
+      - name: PR subject
+        if: github.event_name == 'pull_request'
+        run: node scripts/gate.mjs --subject "$PR_TITLE"
+      - name: Lint
+        run: just lint
+      - name: Check
         run: just check
-
-      - name: Audit the native macOS release executable
-        if: runner.os == 'macOS'
+      - name: Tree and complete branch-history gates
+        run: just gate
+      - name: Additional parity contracts
+        run: just parity
+      - name: Full default and optional hermetic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --all-targets --features fastembed --no-run --locked
+          just full
+      - name: Fresh advisory database
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/advisory-db"
+          git -C "$RUNNER_TEMP/advisory-db" rev-parse HEAD
+          cargo audit --db "$RUNNER_TEMP/advisory-db" --no-fetch
+      - name: Actual standalone release artifact
         run: just release-audit
 
   check-required:
-    # Preserve the existing branch-protection check context.
-    name: check-required (ubuntu, just check)
-    needs: native
     if: always()
-    runs-on: ubuntu-26.04
+    needs: [native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      NATIVE_RESULT: ${{ needs.native.result }}
     steps:
-      - name: Require both native matrix entries
-        env:
-          NATIVE_RESULT: ${{ needs.native.result }}
-        run: test "$NATIVE_RESULT" = success
+      - run: test "$NATIVE_RESULT" = success
