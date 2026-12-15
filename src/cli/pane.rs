@@ -460,10 +460,13 @@ pub(super) fn run_pane(command: PaneCommand) -> Output {
         }
         PaneCommand::SendKeys { id, keys } => {
             let cmd = "zynk pane send-keys";
-            match normalize_and_validate_keys(&keys).and_then(|normalized| {
-                let resolved = resolve_block(&id)?;
+            let aliased: Vec<String> = keys
+                .iter()
+                .map(|key| alias_send_key(key).to_owned())
+                .collect();
+            match resolve_block(&id).and_then(|resolved| {
                 let block_id = resolved.block.block_id;
-                rex_send_keys(&block_id, &normalized)?;
+                rex_send_keys(&block_id, &aliased).map_err(map_rex_send_key_error)?;
                 Ok(block_id)
             }) {
                 Ok(pane_id) => ok_json(json!({
@@ -639,107 +642,32 @@ fn rex_send_keys(block_id: &str, keys: &[String]) -> Result<(), PaneError> {
     rex_raw(&args).map(|_| ())
 }
 
-fn normalize_and_validate_keys(keys: &[String]) -> Result<Vec<String>, PaneError> {
-    let mut out = Vec::with_capacity(keys.len());
-    for raw in keys {
-        let trimmed = raw.trim();
-        let normalized = match trimmed {
-            "C-c" | "c-c" => "ctrl+c",
-            "+" => "+",
-            other => other,
-        };
-        if !is_valid_rex_key(normalized) {
-            return Err(PaneError::new(
-                "invalid_key",
-                format!("unknown key '{raw}'"),
-            ));
-        }
-        out.push(normalized.to_owned());
+fn alias_send_key(raw: &str) -> &str {
+    match raw.trim() {
+        "C-c" | "c-c" => "ctrl+c",
+        "+" => "+",
+        _ => raw,
     }
-    Ok(out)
 }
 
-fn is_valid_rex_key(key: &str) -> bool {
-    if key.is_empty() {
-        return false;
-    }
-    if key == "+" {
-        return true;
-    }
-    let (modifiers, key_part) = if let Some(prefix) = key.strip_suffix("++") {
-        (prefix.split('+').collect::<Vec<_>>(), "+")
-    } else {
-        let mut parts: Vec<&str> = key.split('+').collect();
-        let Some(last) = parts.pop() else {
-            return false;
-        };
-        (parts, last)
-    };
-    if modifiers.iter().any(|m| !is_valid_rex_modifier(m)) {
-        return false;
-    }
-    is_valid_rex_key_token(key_part)
-}
-
-fn is_valid_rex_modifier(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "ctrl"
-            | "control"
-            | "alt"
-            | "opt"
-            | "option"
-            | "shift"
-            | "super"
-            | "cmd"
-            | "command"
-            | "meta"
-            | "win"
-    )
-}
-
-fn is_valid_rex_key_token(token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    if let Some(inner) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_alphanumeric());
-    }
-    let mut chars = token.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        return !ch.is_control();
-    }
-    let lower = token.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "enter"
-            | "esc"
-            | "escape"
-            | "tab"
-            | "backspace"
-            | "delete"
-            | "space"
-            | "up"
-            | "down"
-            | "left"
-            | "right"
-            | "home"
-            | "end"
-            | "pageup"
-            | "pagedown"
-            | "page_up"
-            | "page_down"
-            | "insert"
-            | "plus"
-    ) {
-        return true;
-    }
-    if let Some(digits) = lower.strip_prefix('f') {
-        if let Ok(n) = digits.parse::<u8>() {
-            return (1..=35).contains(&n);
+fn parse_rex_invalid_key(detail: &str) -> Option<&str> {
+    for prefix in ["invalid key \"", "unknown key \""] {
+        if let Some((_, rest)) = detail.split_once(prefix) {
+            if let Some((key, _)) = rest.split_once('"') {
+                return Some(key);
+            }
         }
     }
-    false
+    None
+}
+
+fn map_rex_send_key_error(error: PaneError) -> PaneError {
+    if error.code == "rex_failed" {
+        if let Some(key) = parse_rex_invalid_key(&error.message) {
+            return PaneError::new("invalid_key", format!("invalid key '{key}'"));
+        }
+    }
+    error
 }
 
 fn rex_close(block_id: &str) -> Result<(), PaneError> {
@@ -1618,66 +1546,32 @@ mod tests {
     }
 
     #[test]
-    fn send_keys_aliases_v3_keys_and_validates_all_keys_before_sending() {
-        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(
-            normalize_and_validate_keys(&to_vec(&[
-                "C-c",
-                "c-c",
-                "+",
-                "plus",
-                "Enter",
-                "Escape",
-                "esc",
-                "Down",
-                "Tab",
-                "backspace",
-                "ctrl++",
-                "shift+tab",
-                "[Slash]",
-                "f12",
-                "a",
-            ]))
-            .unwrap(),
-            to_vec(&[
-                "ctrl+c",
-                "ctrl+c",
-                "+",
-                "plus",
-                "Enter",
-                "Escape",
-                "esc",
-                "Down",
-                "Tab",
-                "backspace",
-                "ctrl++",
-                "shift+tab",
-                "[Slash]",
-                "f12",
-                "a",
-            ])
-        );
-
-        for bad in [
-            "boguskey",
-            "ctrl+bogus",
-            "C-d",
-            "return",
-            "",
-            "   ",
-            "+a",
-            "ctrl+",
-            "[]",
-            "[bad key]",
-            "f0",
-        ] {
-            let err = normalize_and_validate_keys(&to_vec(&["enter", bad])).unwrap_err();
-            assert_eq!(err.code, "invalid_key", "bad={bad:?}");
-            assert!(
-                err.message.contains(bad),
-                "bad={bad:?}, msg={}",
-                err.message
-            );
+    fn send_keys_aliases_v3_keys_and_maps_rex_invalid_key_errors() {
+        assert_eq!(alias_send_key("C-c"), "ctrl+c");
+        assert_eq!(alias_send_key("c-c"), "ctrl+c");
+        assert_eq!(alias_send_key(" C-c "), "ctrl+c");
+        assert_eq!(alias_send_key("+"), "+");
+        // Non-aliased keys pass through unchanged so Rex owns key grammar validation.
+        for passthrough in ["Enter", "[KeyQ]", "F25", "FutureKey", "shift+tab"] {
+            assert_eq!(alias_send_key(passthrough), passthrough);
         }
+
+        let mapped = map_rex_send_key_error(PaneError::new(
+            "rex_failed",
+            "Error: invalid key \"boguskey\": unknown key \"boguskey\"\n\nUsage:\n  rex send-key KEY...",
+        ));
+        assert_eq!(mapped.code, "invalid_key");
+        assert_eq!(mapped.message, "invalid key 'boguskey'");
+
+        let mapped_combo = map_rex_send_key_error(PaneError::new(
+            "rex_failed",
+            "Error: invalid key \"ctrl+bogus\": unknown key \"bogus\"",
+        ));
+        assert_eq!(mapped_combo.code, "invalid_key");
+        assert_eq!(mapped_combo.message, "invalid key 'ctrl+bogus'");
+
+        let other = map_rex_send_key_error(PaneError::new("rex_failed", "connection refused"));
+        assert_eq!(other.code, "rex_failed");
+        assert_eq!(other.message, "connection refused");
     }
 }

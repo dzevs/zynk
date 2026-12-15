@@ -222,6 +222,15 @@ JSON
     exit 0
     ;;
   send-key)
+    for arg in "$@"; do
+      if [ "$arg" = "boguskey" ]; then
+        printf 'Error: invalid key "boguskey": unknown key "boguskey"\n\nUsage:\n  rex send-key KEY... [flags]\n' >&2
+        exit 1
+      fi
+    done
+    if [ -n "${{FAKE_DELIVERED_KEYS_LOG:-}}" ]; then
+      printf '%s\n' "$*" >> "$FAKE_DELIVERED_KEYS_LOG"
+    fi
     exit 0
     ;;
   split)
@@ -524,7 +533,16 @@ fn pane_run_send_text_send_keys_split_and_close_translate_to_rex() {
 
     let rex3 = FakeRex::standard();
     let keys_out = rex3.run(
-        &["pane", "send-keys", "301fae", "C-c", "c-c", "+", "enter"],
+        &[
+            "pane",
+            "send-keys",
+            "301fae",
+            "C-c",
+            "c-c",
+            "+",
+            "[KeyQ]",
+            "enter",
+        ],
         &[],
     );
     assert_eq!(
@@ -537,27 +555,42 @@ fn pane_run_send_text_send_keys_split_and_close_translate_to_rex() {
     let log3 = rex3.log();
     assert!(
         log3.contains(&format!("send-key -s {BLOCK_CLAUDE} -b {BLOCK_CLAUDE}"))
-            && log3.contains("ctrl+c ctrl+c + enter"),
-        "expected C-c/c-c aliased to ctrl+c and + preserved, log={log3}"
+            && log3.contains("ctrl+c ctrl+c + [KeyQ] enter"),
+        "expected C-c/c-c aliased to ctrl+c and other keys passed through in one call, log={log3}"
+    );
+    assert_eq!(
+        log3.lines()
+            .filter(|line| line.starts_with("send-key "))
+            .count(),
+        1,
+        "must send all keys in a single rex send-key call"
     );
 
     let rex_bad_key = FakeRex::standard();
-    let bad_key = rex_bad_key.run(&["pane", "send-keys", "301fae", "enter", "boguskey"], &[]);
+    let delivered_log = rex_bad_key.path().join("delivered-keys.log");
+    let bad_key = rex_bad_key.run(
+        &["pane", "send-keys", "301fae", "enter", "boguskey"],
+        &[("FAKE_DELIVERED_KEYS_LOG", delivered_log.to_str().unwrap())],
+    );
     assert_eq!(bad_key.status.code(), Some(1));
     let bad_key_body = parse_json(&bad_key.stdout);
     assert_eq!(bad_key_body["result"], "failed");
     assert_eq!(bad_key_body["code"], "invalid_key");
+    let msg = bad_key_body["message"].as_str().unwrap_or("");
+    assert_eq!(msg, "invalid key 'boguskey'");
+    assert!(!msg.contains("Usage:") && !msg.contains("rex send-key"));
     assert!(
-        bad_key_body["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("boguskey"),
-        "expected error naming bad key: {bad_key_body}"
+        !delivered_log.exists(),
+        "fake rex refused the whole call; zero keys may be delivered"
     );
-    assert!(
-        !rex_bad_key.log().contains("send-key"),
-        "bad key must fail before sending any key, log={}",
-        rex_bad_key.log()
+    assert_eq!(
+        rex_bad_key
+            .log()
+            .lines()
+            .filter(|line| line.starts_with("send-key "))
+            .count(),
+        1,
+        "all keys must be sent in one atomic rex send-key call"
     );
 
     let rex4 = FakeRex::standard();

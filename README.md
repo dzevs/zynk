@@ -148,8 +148,9 @@ without touching the daemon, IPC protocol or message-service authority:
   wraps `rex split` (`down` maps to `--split below`) and prints the new block ID.
 - `zynk pane send-text ID [--] TEXT...`, `zynk pane send-keys ID [--] KEY...`,
   and `zynk pane close ID` wrap `rex send`, `rex send-key`, and `rex block close`
-  (`send-keys` aliases v3 `C-c`/`c-c` to `ctrl+c`, preserves `+`, and validates
-  all keys before sending any).
+  (`send-keys` aliases v3 `C-c`/`c-c` to `ctrl+c`, preserves `+`, forwards all
+  keys in one `rex send-key` call so Rex validates the whole list before sending,
+  and maps invalid-key failures to `invalid_key`).
 - `zynk wait output ID (--match S | --regex R) [--source ...] [--lines N] [--timeout MS]`
   polls `rex capture` until a line matches (exiting 0 with the matched line, or
   1 with a JSON `timeout` error).
