@@ -9,6 +9,7 @@ use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
+#[cfg(test)]
 pub fn render_message_header(
     from: &Party,
     to: &Party,
@@ -16,6 +17,18 @@ pub fn render_message_header(
     message_type: Option<&str>,
     config: &HeaderConfig,
     home: Option<&str>,
+) -> String {
+    render_message_header_with_label(from, to, record, message_type, config, home, None)
+}
+
+pub(crate) fn render_message_header_with_label(
+    from: &Party,
+    to: &Party,
+    record: &PersistedSend,
+    message_type: Option<&str>,
+    config: &HeaderConfig,
+    home: Option<&str>,
+    remote_label: Option<&str>,
 ) -> String {
     let compact = config.style == HeaderStyle::Compact;
     let show = |field| config.fields.contains(&field);
@@ -26,7 +39,7 @@ pub fn render_message_header(
         .unwrap_or("non-agent");
     let mut fields = vec![Field::middle(format!(
         "from: {sender} {}{}",
-        or_dash(from.pane.as_deref()),
+        pane_display(from, to.host.as_deref(), remote_label),
         if show(HeaderField::Cwd) {
             format!("  cwd: {}", cwd_display(from.cwd.as_deref(), home))
         } else {
@@ -38,7 +51,7 @@ pub fn render_message_header(
             HeaderField::To => fields.push(Field::middle(format!(
                 "to:   {} {}{}",
                 or_dash(to.agent.as_deref()),
-                or_dash(to.pane.as_deref()),
+                pane_display(to, to.host.as_deref(), remote_label),
                 if show(HeaderField::Cwd) {
                     format!("  cwd: {}", cwd_display(to.cwd.as_deref(), home))
                 } else {
@@ -103,6 +116,24 @@ pub fn render_message_header(
     } else {
         render_box(&fields, DEFAULT_HEADER_MAX_WIDTH)
     }
+}
+
+fn pane_display<'a>(
+    party: &'a Party,
+    local_host: Option<&str>,
+    remote_label: Option<&str>,
+) -> Cow<'a, str> {
+    if party.backend.as_deref() == Some("rex") {
+        if let (Some(host), Some(endpoint)) = (party.host.as_deref(), party.endpoint.as_deref()) {
+            if Some(host) == local_host {
+                return Cow::Borrowed(endpoint);
+            }
+            if let Some(label) = remote_label {
+                return Cow::Owned(format!("{label}/rex/{endpoint}"));
+            }
+        }
+    }
+    Cow::Borrowed(or_dash(party.pane.as_deref()))
 }
 
 pub(crate) fn escape_metadata(text: &str) -> String {
@@ -1026,5 +1057,88 @@ mod tests {
         };
         assert!(!is_agent_target(&plain));
         assert!(!is_agent_target(&Party::default()));
+    }
+}
+
+#[cfg(test)]
+mod owner_display_tests {
+    use super::*;
+    const LOCAL: &str = "11111111-1111-4111-8111-111111111111";
+    const REMOTE: &str = "22222222-2222-4222-8222-222222222222";
+    const BLOCK_A: &str = "block:33333333-3333-4333-8333-333333333333";
+    const BLOCK_B: &str = "block:44444444-4444-4444-8444-444444444444";
+    fn party(host: &str, block: &str, kind: &str) -> Party {
+        Party {
+            agent: Some(kind.into()),
+            host: Some(host.into()),
+            backend: Some("rex".into()),
+            endpoint: Some(block.into()),
+            pane: Some(format!("{host}/rex/{block}")),
+            cwd: Some("/work/zynk".into()),
+            ..Party::default()
+        }
+    }
+    fn record() -> PersistedSend {
+        PersistedSend {
+            message_id: "msg_one".into(),
+            conversation_id: "conv_one".into(),
+            conversation_seq: 1,
+            body_hash: "hash".into(),
+            runtime_session_id: "owned".into(),
+            socket_namespace: "/run/owned/api.sock".into(),
+            trace_id: None,
+        }
+    }
+    #[test]
+    fn header_cwd_production_local_addresses_are_readable_and_storage_is_canonical() {
+        let from = party(LOCAL, BLOCK_A, "pi");
+        let to = party(LOCAL, BLOCK_B, "claude");
+        let before = serde_json::to_value((&from, &to)).unwrap();
+        let rendered =
+            render_message_header(&from, &to, &record(), None, &HeaderConfig::default(), None);
+        assert!(
+            rendered.contains(&format!("from: pi {BLOCK_A}  cwd: /work/zynk")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("to:   claude {BLOCK_B}  cwd: /work/zynk")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(LOCAL));
+        assert!(rendered.lines().all(|line| display_width(line) <= 100));
+        assert_eq!(before, serde_json::to_value((&from, &to)).unwrap());
+        assert_eq!(reply_pane(&from), format!("{LOCAL}/rex/{BLOCK_A}"));
+    }
+    #[test]
+    fn header_cwd_link_label_is_display_only_with_canonical_fallback() {
+        let from = party(REMOTE, BLOCK_A, "pi");
+        let to = party(LOCAL, BLOCK_B, "agy");
+        let config = HeaderConfig::default();
+        let rendered = render_message_header_with_label(
+            &from,
+            &to,
+            &record(),
+            None,
+            &config,
+            None,
+            Some("macmini"),
+        );
+        assert!(
+            rendered.contains(&format!("from: pi macmini/rex/{BLOCK_A}")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("to:   agy {BLOCK_B}")),
+            "{rendered}"
+        );
+        assert!(rendered.lines().all(|line| display_width(line) <= 100));
+        let compact = HeaderConfig {
+            style: HeaderStyle::Compact,
+            fields: vec![],
+        };
+        let fallback =
+            render_message_header_with_label(&from, &to, &record(), None, &compact, None, None);
+        assert!(fallback.contains(&format!("from: pi {REMOTE}/rex/{BLOCK_A}")));
+        assert_eq!(from.pane, Some(format!("{REMOTE}/rex/{BLOCK_A}")));
     }
 }

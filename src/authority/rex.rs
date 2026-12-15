@@ -58,6 +58,9 @@ trait Observations: Send + Sync {
         deadline: Instant,
     ) -> impl Future<Output = Result<Value, SendError>> + Send;
     fn native(&self, pid: u32) -> Option<Snapshot>;
+    fn cwd(&self, _route: &Route, _owner: Snapshot) -> Option<String> {
+        None
+    }
 }
 
 impl Observations for crate::adapters::rex::ReadScope<'_> {
@@ -84,6 +87,9 @@ impl Observations for crate::adapters::rex::ReadScope<'_> {
     }
     fn native(&self, pid: u32) -> Option<Snapshot> {
         native::snapshot(pid)
+    }
+    fn cwd(&self, route: &Route, owner: Snapshot) -> Option<String> {
+        crate::adapters::rex::ReadScope::cwd(self, route, owner)
     }
 }
 
@@ -455,6 +461,18 @@ async fn prove(
             }
             Classification::Agent(_) => {}
         }
+    }
+    let owner = pin
+        .as_ref()
+        .map(|pin| match &pin.terminal.owner {
+            Classification::Agent(owner) => owner.native,
+            Classification::Plain => root,
+        })
+        .unwrap_or(root);
+    party.cwd = backend.cwd(route, owner);
+    crate::adapters::rex::metadata::git(&mut party, deadline).await;
+    if Instant::now() >= deadline {
+        return Err(unverified());
     }
     let identity = json!({"endpoint":endpoint,"agent":party.agent,"owner_generation":owner_birth});
     let sender = VerifiedSender {

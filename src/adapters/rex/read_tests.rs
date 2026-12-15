@@ -813,3 +813,5 @@ async fn who_f2_owned_control_keeps_other_routes_usable_without_replay() {
         assert!(cli.is_empty(), "no rediscovery or CLI read fallback: {cli}");
     }
 }
+
+mod metadata;

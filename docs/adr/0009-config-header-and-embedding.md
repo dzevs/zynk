@@ -38,3 +38,24 @@ letters/digits/underscore/dot/hyphen (not . or ..), never a filesystem path.
 Review precision msg_a876ddd35b12d2db: backend.name accepts rex only in the
 current milestone. Future adapter names fail config check with config_invalid;
 their variants and capability claims enter only in their own milestones.
+
+## 2026-12-15: readable pane display and observed working directories
+
+On the receiving host, local Rex parties display their bare block ID in the
+header. A remote party displays the configured Rex link label (or peer instance
+name) followed by `/rex/` and its block ID. Without a configured name, the full
+canonical address remains the fallback. The stored and JSON pane, endpoint
+anchor and reply target remain canonical; display text never selects a route.
+
+Sender and target cwd come from the existing process observation, matched to
+the verified owner's PID and UID: foreground first, then child. A missing or
+unreadable owner cwd remains absent; another process's cwd is never inferred.
+These are presentation fields, not identity. Existing source cwd and target
+foreground_cwd columns retain the per-message values; body/hash/FTS content
+remain independent of the header.
+
+Branch and short commit ID are best effort local git reads from that cwd. The
+two reads run concurrently within at most 25 ms and are skipped with less than
+100 ms of the existing proof budget left. Git absence, detached branch, errors
+or expiry leave the affected fields absent. No extra Rex read, budget widening,
+cache, migration or protocol change is introduced.

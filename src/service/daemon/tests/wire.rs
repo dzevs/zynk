@@ -336,6 +336,7 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
                     .await;
                     assert_eq!(sent.code, 0, "{sent:?}");
                     let sent = value(&sent);
+                    assert_eq!(sent["from"]["pane"], format!("host/rex/{endpoint}"));
                     assert!(sent["from"].get("identity_tier").is_none());
                     assert!(sent["from"].get("agent").is_none());
                     assert!(sent["from"].get("agent_session").is_none());
@@ -343,9 +344,13 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
             }
             let written = backend.writes.lock().unwrap().clone();
             assert_eq!(written.len(), 4);
-            assert!(written
-                .iter()
-                .all(|text| text.contains("non-agent host/rex/")));
+            for (text, endpoint) in
+                written
+                    .iter()
+                    .zip(["shell", "shell", "human-script", "human-script"])
+            {
+                assert!(text.contains(&format!("from: non-agent {endpoint}")));
+            }
             assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
             tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)
                 .await

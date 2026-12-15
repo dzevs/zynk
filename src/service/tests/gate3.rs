@@ -105,7 +105,7 @@ async fn gate3_10_agent_headers_keep_mandatory_identity_on_local_and_fake_peer_p
     {
         let writes = adapter.writes.lock().unwrap();
         assert_eq!(writes.len(), 2);
-        assert!(writes[0].contains("from: non-agent host/rex/shell"));
+        assert!(writes[0].contains("from: non-agent shell"));
         assert!(writes[1].contains(&format!("from: non-agent {remote_label}/rex/source-shell")));
         assert!(writes[1].contains(&format!("hosts: {remote_label} -> host")));
         for (text, result) in writes.iter().zip([local, peer]) {

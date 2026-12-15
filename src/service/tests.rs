@@ -259,7 +259,8 @@ async fn engine_proven_non_agent_sender_keeps_its_sparse_party_and_visible_marke
     assert!(result["from"].get("identity_tier").is_none());
     assert!(result["from"].get("agent").is_none());
     assert!(result["from"].get("agent_session").is_none());
-    assert!(adapter.writes.lock().unwrap()[0].contains("from: non-agent host/rex/shell"));
+    assert!(adapter.writes.lock().unwrap()[0].contains("from: non-agent shell"));
+    assert_eq!(result["from"]["pane"], "host/rex/shell");
     drop(engine);
     task.join().await.unwrap();
 }
@@ -471,7 +472,7 @@ async fn engine_records_before_input_and_uses_the_receiving_header_config() {
     assert_eq!(result["delivery_status"], "submitted");
     let writes = adapter.writes.lock().unwrap().clone();
     assert_eq!(writes.len(), 1);
-    assert!(writes[0].starts_with("[Zynk message | from: pi host/rex/a"));
+    assert!(writes[0].starts_with("[Zynk message | from: pi a"));
     assert!(writes[0].ends_with(&format!("\n\n{}", input.input.body)));
     let replay = engine.submit(input).await.unwrap();
     assert_eq!(replay, result);

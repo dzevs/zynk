@@ -281,7 +281,12 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         };
         let (stop, _) = watch::channel(false);
         let service = Arc::new(Service {
-            engine: Engine::new(writer, backend.clone(), options.config.header.clone()),
+            engine: Engine::new(writer, backend.clone(), options.config.header.clone())
+                .with_peer_label(link::enabled(&options.config).map(|link| {
+                    link.label
+                        .clone()
+                        .unwrap_or_else(|| link.peer_instance.clone())
+                })),
             model: ModelExecutor::new(options.config.retrieval.clone()),
             options,
             backend,

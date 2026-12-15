@@ -12,6 +12,7 @@ pub mod link;
 pub(crate) mod wire;
 pub(super) use fence::RexSubmission;
 mod control;
+pub(crate) mod metadata;
 mod read;
 pub(crate) use read::ReadScope;
 #[cfg(test)]
@@ -280,7 +281,13 @@ impl RexAdapter {
             Classification::Plain => None,
             Classification::Agent(owner) => Some(owner.agent.label().into()),
         };
-        let party = key.party(label);
+        let mut party = key.party(label);
+        let owner = match &terminal.owner {
+            Classification::Agent(owner) => owner.native,
+            Classification::Plain => terminal.root,
+        };
+        party.cwd = scope.cwd(result, owner);
+        metadata::git(&mut party, deadline).await;
         ResolvedTarget::from_rex(RexTargetProof {
             key,
             party,

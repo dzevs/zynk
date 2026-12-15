@@ -2,7 +2,8 @@ use crate::{
     adapters::{DeliveryBackend, InputEffect, InputPolicy, InputResult, ProgramStatus},
     core::{
         header::{
-            display_home, escape_metadata, is_agent_target, prepend_header, render_message_header,
+            display_home, escape_metadata, is_agent_target, prepend_header,
+            render_message_header_with_label,
         },
         header_config::HeaderConfig,
         message::{now_rfc3339, SendError},
@@ -115,6 +116,7 @@ pub struct Engine<A> {
     pub writer: Writer,
     adapter: Arc<A>,
     header: HeaderConfig,
+    peer_label: Option<String>,
     active: Arc<Mutex<HashSet<String>>>,
     workers: Arc<Semaphore>,
     supervisor: Mutex<Supervisor>,
@@ -139,6 +141,7 @@ impl<A: DeliveryBackend> Engine<A> {
             writer,
             adapter,
             header,
+            peer_label: None,
             active: Arc::new(Mutex::new(HashSet::new())),
             workers: Arc::new(Semaphore::new(MAX_ACTIVE)),
             supervisor: Mutex::new(Supervisor {
@@ -147,6 +150,11 @@ impl<A: DeliveryBackend> Engine<A> {
             }),
             peer: None,
         }
+    }
+
+    pub(crate) fn with_peer_label(mut self, label: Option<String>) -> Self {
+        self.peer_label = label;
+        self
     }
 
     pub async fn submit(&self, send: BoundSend) -> Result<serde_json::Value, DbError> {
@@ -280,13 +288,14 @@ impl<A: DeliveryBackend> Engine<A> {
         let text = if matches!(&*send, peers::Work::Origin(..)) {
             String::new()
         } else if is_agent_target(send.target_party()) {
-            let header = render_message_header(
+            let header = render_message_header_with_label(
                 send.from(),
                 send.target_party(),
                 &record.persisted,
                 send.message_type(),
                 &self.header,
                 display_home().as_deref(),
+                self.peer_label.as_deref(),
             );
             prepend_header(&header, send.body())
         } else {

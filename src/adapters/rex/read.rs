@@ -66,6 +66,7 @@ pub(crate) struct ReadScope<'a> {
     deadline: Instant,
     failed: bool,
     foreground: Option<ForegroundRead>,
+    process_metadata: Option<(String, Value)>,
 }
 
 impl RexAdapter {
@@ -107,6 +108,7 @@ impl RexAdapter {
                 deadline,
                 failed: false,
                 foreground,
+                process_metadata: None,
             });
         }
         let cached = self
@@ -158,6 +160,7 @@ impl RexAdapter {
             deadline,
             failed: false,
             foreground,
+            process_metadata: None,
         };
         let current = scope
             .observe_server(deadline)
@@ -381,7 +384,10 @@ impl ReadScope<'_> {
         server: &LiveServer,
         _deadline: Instant,
     ) -> Result<Option<Snapshot>, SendError> {
-        pin_root(&self.read(Read::Process(route)).await?, server)
+        let read = self.read(Read::Process(route)).await?;
+        let root = pin_root(&read, server)?;
+        self.process_metadata = Some((route.block.clone(), read));
+        Ok(root)
     }
 
     pub(crate) async fn observe_root(
@@ -391,6 +397,7 @@ impl ReadScope<'_> {
         _deadline: Instant,
     ) -> Result<RootObservation, SendError> {
         let read = self.read(Read::Process(route)).await?;
+        self.process_metadata = Some((route.block.clone(), read.clone()));
         let Some(root) = reported_root(&read)? else {
             return Ok(RootObservation::NoChild);
         };
@@ -398,6 +405,29 @@ impl ReadScope<'_> {
         Ok(match pin_reported_root(root, server) {
             Ok(fact) => RootObservation::Proven(fact),
             Err(_) => RootObservation::Unproven(pid),
+        })
+    }
+
+    pub(crate) fn cwd(&self, route: &Route, owner: Snapshot) -> Option<String> {
+        let (block, process) = self.process_metadata.as_ref()?;
+        if block != &route.block {
+            return None;
+        }
+        ["foreground", "child"].into_iter().find_map(|kind| {
+            let value = &process[kind];
+            if value["pid"].as_u64() != Some(u64::from(owner.principal.pid))
+                || value["user_id"].as_u64() != Some(u64::from(owner.uid))
+            {
+                return None;
+            }
+            value["cwd"]
+                .as_str()
+                .filter(|cwd| {
+                    cwd.len() <= 4096
+                        && std::path::Path::new(cwd).is_absolute()
+                        && !cwd.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
         })
     }
 
