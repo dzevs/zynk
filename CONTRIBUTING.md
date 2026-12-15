@@ -7,7 +7,8 @@ for Light, Standard and Major review and the separate operator gates.
 Use the toolchain in rust-toolchain.toml and the author tools pinned in
 scripts/ci-tools.mjs. Set an absolute isolated CARGO_TARGET_DIR outside the
 checkout and a short owned TMPDIR for isolated Unix-socket fixtures. Preserve
-native HOME and TMPDIR for host evidence. Native Mac checks require arm64,
+native HOME and TMPDIR for host evidence; use explicit ZYNK_CONFIG, ZYNK_STATE
+and ZYNK_SOCKET paths to isolate runtime state. Native Mac checks require arm64,
 SDK 15.5 and deployment target 15.0.
 
 Write a failing control for changed behavior, then run the focused checks.

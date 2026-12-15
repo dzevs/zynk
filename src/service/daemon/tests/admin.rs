@@ -39,6 +39,7 @@ async fn daemon_foreign_store_is_administrative_unchanged_and_relocates_only_on_
             assert_eq!(status["running"], true);
             assert_eq!(status["ready"], false);
             assert_eq!(status["db"]["state"], "foreign");
+            assert!(status["db"]["next"].as_str().unwrap().contains("Archive"));
             assert_eq!(status["db"]["path"], options.db.to_str().unwrap());
             assert!(status["next"].as_str().unwrap().contains("zynk db adopt"));
             let human = cli(&locations, &["status"]).await;
@@ -66,6 +67,7 @@ async fn daemon_foreign_store_is_administrative_unchanged_and_relocates_only_on_
                 let result = value(&output);
                 assert!(result["code"] == "store_unavailable" || result["error"]["code"] == "store_unavailable", "{args:?}: {result}");
                 assert!(output.stdout.contains("zynk db adopt"));
+                assert!(output.stdout.contains("Archive"));
                 assert_eq!(std::fs::read(&options.db).unwrap(), before);
             }
             assert_eq!(backend.resolves.load(Ordering::SeqCst), 0);

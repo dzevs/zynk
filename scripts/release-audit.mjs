@@ -81,8 +81,8 @@ export async function observeArtifact(binary, expectedVersion, execute = run, pl
     const sentinel = join(root, 'legacy.db');
     writeFileSync(sentinel, 'owned legacy sentinel');
     const env = { PATH: '/usr/bin:/bin', HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root,
-      XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root, ZYNK_V4_CONFIG: config,
-      ZYNK_V4_STATE: join(root, 'state'), ZYNK_V4_SOCKET: join(root, 'api.sock'),
+      XDG_STATE_HOME: root, XDG_RUNTIME_DIR: root, ZYNK_CONFIG: config,
+      ZYNK_STATE: join(root, 'state'), ZYNK_SOCKET: join(root, 'api.sock'),
       ZYNK_SOCKET_PATH: socket, ZYNK_HOME: root, ZYNK_SQLITE_HOME: sentinel,
       ZYNK_CLIENT_SOCKET_PATH: socket, ZYNK_ENV: '1', ZYNK_PANE_ID: 'foreign-pane' };
     let noStateChange = true;

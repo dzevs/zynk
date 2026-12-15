@@ -66,7 +66,7 @@ fn namespace_location(socket: &Path) -> io::Result<(PathBuf, String)> {
     hash.update(socket.as_os_str().as_bytes());
     let namespace = format!("{:x}", hash.finalize());
     Ok((
-        parent.join(format!(".zynk-v4-authority-{namespace}")),
+        parent.join(format!(".zynk-authority-{namespace}")),
         namespace,
     ))
 }
@@ -150,7 +150,7 @@ impl NamespaceGuard {
             || record.domain != format!("gui/{}", uid())
             || record.generation.len() != 32
             || !record.generation.bytes().all(|b| b.is_ascii_hexdigit())
-            || record.label != format!("gg.zynk.v4.authority.{}.{}", uid(), record.generation)
+            || record.label != format!("gg.zynk.authority.{}.{}", uid(), record.generation)
             || record.plist != self.directory.join(format!("{}.plist", record.generation))
         {
             return Err(io::Error::other("unrecognized authority owner record"));
@@ -457,7 +457,7 @@ impl Registration {
             namespace: guard.namespace.clone(),
             socket: socket.to_owned(),
             lease_inode: guard.lease_inode,
-            label: format!("gg.zynk.v4.authority.{}.{generation}", owner.uid()),
+            label: format!("gg.zynk.authority.{}.{generation}", owner.uid()),
             domain: format!("gui/{}", owner.uid()),
             owner,
             executable,

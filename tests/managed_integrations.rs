@@ -33,9 +33,9 @@ impl Fixture {
         let mut command = Command::new(binary);
         command
             .env("HOME", self.path(""))
-            .env("ZYNK_V4_CONFIG", self.path("config.toml"))
-            .env("ZYNK_V4_STATE", self.path("v4"))
-            .env("ZYNK_V4_SOCKET", self.path("v4/api.sock"))
+            .env("ZYNK_CONFIG", self.path("config.toml"))
+            .env("ZYNK_STATE", self.path("v4"))
+            .env("ZYNK_SOCKET", self.path("v4/api.sock"))
             .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR");
@@ -211,7 +211,7 @@ fn g2_m4_stale_assets_have_a_working_fix_and_user_edits_do_not() {
     let installed = f.json(&["integration", "status", "--json"]);
     assert_eq!(installed["integrations"]["codex"]["skill"], "installed");
     assert_eq!(installed["integrations"]["codex"]["hook"], "not_required");
-    let path = ".agents/skills/zynk-v4/SKILL.md";
+    let path = ".agents/skills/zynk/SKILL.md";
     f.write(path, "user-owned adjustment");
     let changed = f.json(&["integration", "status", "--json"]);
     assert_eq!(changed["integrations"]["codex"]["skill"], "modified");
@@ -244,7 +244,7 @@ fn g2_m8_agent_profile_overrides_are_used_by_status_and_install() {
             String::from_utf8_lossy(&result.stdout)
         );
         assert!(
-            f.path(&format!("agents/{name}/skills/zynk-v4/SKILL.md"))
+            f.path(&format!("agents/{name}/skills/zynk/SKILL.md"))
                 .is_file(),
             "custom {name} profile was ignored"
         );
@@ -283,7 +283,7 @@ fn g2_m11_uninstall_has_no_empty_managed_skill_or_session_start() {
     f.ok(&["integration", "install", "codex"]);
     f.ok(&["integration", "uninstall", "codex"]);
     assert!(
-        !f.path(".agents/skills/zynk-v4").exists(),
+        !f.path(".agents/skills/zynk").exists(),
         "empty managed skill directory was left behind"
     );
     let hooks = f.path(".codex/hooks.json");
@@ -392,10 +392,10 @@ fn g2_delta_n4_invalid_state_path_refuses_before_any_integration_write() {
     let path = ".codex/hooks.json";
     let before = b"{\"hooks\":{\"SessionStart\":[]},\"unrelated\":42}";
     f.write(path, before);
-    for key in ["ZYNK_V4_STATE", "XDG_STATE_HOME"] {
+    for key in ["ZYNK_STATE", "XDG_STATE_HOME"] {
         let output = f
             .command()
-            .env_remove("ZYNK_V4_STATE")
+            .env_remove("ZYNK_STATE")
             .env(key, non_utf8_path(&f))
             .args(["integration", "install", "codex"])
             .output()
@@ -420,7 +420,7 @@ fn g2_delta_n4_invalid_state_path_refuses_before_any_integration_write() {
 #[test]
 fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     let f = Fixture::new();
-    f.write(".codex/skills/zynk-v4/SKILL.md", "legacy path sentinel");
+    f.write(".codex/skills/zynk/SKILL.md", "legacy path sentinel");
     let missing = f.ok(&["skill", "status", "--json"]);
     let missing: Value = serde_json::from_str(&missing).unwrap();
     assert_eq!(missing["integrations"]["codex"]["skill"], "missing");
@@ -432,9 +432,9 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     ] {
         f.ok(&["skill", "install", agent]);
         f.ok(&["skill", "install", agent]);
-        let path = f.path(&format!("{dir}/zynk-v4/SKILL.md"));
+        let path = f.path(&format!("{dir}/zynk/SKILL.md"));
         let stub = fs::read_to_string(&path).unwrap();
-        assert!(stub.contains("name: zynk-v4"));
+        assert!(stub.contains("name: zynk"));
         assert!(stub.contains(" --skill"));
         assert!(!stub.contains("send TARGET"));
         assert_eq!(
@@ -474,7 +474,7 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     assert!(!f.path(".codex/hooks.json").exists());
     assert!(!f.path("v4/api.sock").exists());
     assert_eq!(
-        fs::read_to_string(f.path(".codex/skills/zynk-v4/SKILL.md")).unwrap(),
+        fs::read_to_string(f.path(".codex/skills/zynk/SKILL.md")).unwrap(),
         "legacy path sentinel",
     );
 }
@@ -490,7 +490,7 @@ fn m2_managed_removal_preserves_modified_skill_assets() {
     f.ok(&["integration", "install", "codex"]);
     f.ok(&["integration", "uninstall", "codex"]);
     f.ok(&["integration", "install", "codex"]);
-    f.write(".agents/skills/zynk-v4/SKILL.md", "user-edited");
+    f.write(".agents/skills/zynk/SKILL.md", "user-edited");
     assert_eq!(
         f.json(&["integration", "status", "--json"])["integrations"]["codex"]["skill"],
         "modified",
@@ -501,7 +501,7 @@ fn m2_managed_removal_preserves_modified_skill_assets() {
         .status
         .success());
     assert_eq!(
-        fs::read(f.path(".agents/skills/zynk-v4/SKILL.md")).unwrap(),
+        fs::read(f.path(".agents/skills/zynk/SKILL.md")).unwrap(),
         b"user-edited"
     );
 

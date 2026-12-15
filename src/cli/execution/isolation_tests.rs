@@ -28,13 +28,21 @@ fn child_probe(root: &Path, explicit: bool) {
         )
     } else {
         let socket = if cfg!(target_os = "macos") {
-            root.join("tmp").join("zynk-v4/api.sock")
+            root.join("tmp").join("zynk/api.sock")
         } else {
-            root.join("run/zynk-v4/api.sock")
+            root.join("run/zynk/api.sock")
         };
         (
-            root.join("cfg/zynk-v4/config.toml"),
-            root.join("state/zynk-v4"),
+            if std::env::var_os("M1_ISOLATION_HOME").is_some() {
+                root.join("home/.config/zynk/config.toml")
+            } else {
+                root.join("cfg/zynk/config.toml")
+            },
+            if std::env::var_os("M1_ISOLATION_HOME").is_some() {
+                root.join("home/.local/state/zynk")
+            } else {
+                root.join("state/zynk")
+            },
             socket,
         )
     };
@@ -94,6 +102,20 @@ fn cli_v4_ignores_legacy_selectors_in_its_owned_child() {
         );
         return;
     }
+    owned_probe("xdg");
+}
+
+#[test]
+fn final_names_home_defaults_ignore_legacy_selectors() {
+    owned_probe("home");
+}
+
+#[test]
+fn final_names_explicit_selectors_override_xdg_and_legacy_paths() {
+    owned_probe("explicit");
+}
+
+fn owned_probe(selected_mode: &str) {
     let temp = TestTempDir::new();
     let root = temp.path();
     for name in ["home", "cfg", "run", "tmp"] {
@@ -130,45 +152,51 @@ fn cli_v4_ignores_legacy_selectors_in_its_owned_child() {
         "instance='explicit'\n[backend]\nname='rex'\n",
     )
     .unwrap();
-    for explicit in [false, true] {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+    let mode = selected_mode;
+    let explicit = mode == "explicit";
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .env_clear()
+        .env("M1_ISOLATION_CHILD", root)
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("cfg"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("ZYNK_SOCKET_PATH", root.join("v3.sock"))
+        .env("ZYNK_CONFIG_PATH", &paths[0])
+        .env("ZYNK_HOME", root)
+        .env("ZYNK_SQLITE_HOME", root)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if mode == "home" {
         command
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env_clear()
-            .env("M1_ISOLATION_CHILD", root)
-            .env("HOME", root.join("home"))
-            .env("XDG_CONFIG_HOME", root.join("cfg"))
-            .env("XDG_STATE_HOME", root.join("state"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("TMPDIR", root.join("tmp"))
-            .env("ZYNK_SOCKET_PATH", root.join("v3.sock"))
-            .env("ZYNK_CONFIG_PATH", &paths[0])
-            .env("ZYNK_HOME", root)
-            .env("ZYNK_SQLITE_HOME", root)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        if explicit {
-            command
-                .env("M1_ISOLATION_EXPLICIT", "1")
-                .env("ZYNK_V4_CONFIG", root.join("v4.toml"))
-                .env("ZYNK_V4_STATE", root.join("v4-state"))
-                .env("ZYNK_V4_SOCKET", root.join("v4.sock"));
-        }
-        let mut child = OwnedChild(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(exit) = child.0.try_wait().unwrap() {
-                assert!(exit.success(), "isolated CLI child failed: {exit}");
-                break;
-            }
-            assert!(Instant::now() < deadline, "owned CLI child exceeded 30s");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock,
-            "no v3 connection, not merely no v3 effect"
-        );
-        assert_eq!(hashes(), before, "v3 DB/config/binary sentinels changed");
+            .env("M1_ISOLATION_HOME", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME");
     }
+    if explicit {
+        command
+            .env("M1_ISOLATION_EXPLICIT", "1")
+            .env("ZYNK_CONFIG", root.join("v4.toml"))
+            .env("ZYNK_STATE", root.join("v4-state"))
+            .env("ZYNK_SOCKET", root.join("v4.sock"));
+    }
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(exit) = child.0.try_wait().unwrap() {
+            assert!(exit.success(), "isolated CLI child failed: {exit}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "owned CLI child exceeded 30s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "no v3 connection, not merely no v3 effect"
+    );
+    assert_eq!(hashes(), before, "v3 DB/config/binary sentinels changed");
 }

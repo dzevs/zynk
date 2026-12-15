@@ -386,7 +386,7 @@ pub(super) fn leftover_stash(path: &Path) -> Result<Option<PathBuf>, DbError> {
 pub(super) fn remove_managed_skill_dir(path: &Path) -> Result<(), DbError> {
     let Some(dir) = path
         .parent()
-        .filter(|dir| dir.file_name().is_some_and(|name| name == "zynk-v4"))
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "zynk"))
     else {
         return Err(conflict("not a managed skill directory"));
     };

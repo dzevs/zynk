@@ -25,10 +25,20 @@ service with `zynk server run`; `--instance NAME` asserts the configured
 instance rather than selecting a new store. `zynk status --json` and
 `zynk db status --json` report readiness and store state.
 
-ZYNK_V4_CONFIG, ZYNK_V4_STATE and ZYNK_V4_SOCKET select the v4 namespace.
+The defaults are `$XDG_CONFIG_HOME/zynk/config.toml` (or
+`~/.config/zynk/config.toml`) and `$XDG_STATE_HOME/zynk` (or
+`~/.local/state/zynk`). The socket is `$XDG_RUNTIME_DIR/zynk/api.sock` on
+Linux and the canonical OS temporary directory's `zynk/api.sock` on macOS.
+ZYNK_CONFIG, ZYNK_STATE and ZYNK_SOCKET override those locations. Legacy
+ZYNK_SOCKET_PATH, ZYNK_HOME and ZYNK_SQLITE_HOME do not select v4 locations.
+Archive a v3 config or database bundle before using its plain path; Zynk
+refuses foreign formats and never converts or overwrites them implicitly.
+Skills install under the plain `zynk` name.
+
 V3 and v4 are separate messaging worlds: there is no bridge or automatic
-history import. Move a communicating cohort together only after an approved
-cutover. The rollback rehearsal is in [docs/ROLLBACK.md](docs/ROLLBACK.md).
+history import. A separately authorized one-time importer can copy v3 history
+into a fresh v4 store; it never resends messages. Move a communicating cohort
+together only after an approved cutover. The rollback rehearsal is in [docs/ROLLBACK.md](docs/ROLLBACK.md).
 
 ## Agents and identity
 

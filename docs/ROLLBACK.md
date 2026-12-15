@@ -15,8 +15,8 @@ live CLI path, move an operator cohort or promote a branch.
 - On Linux use an owned transient systemd user unit; on Mac use an owned
   GUI launchd job with its plist outside the installed jobs directory.
   Both run the isolated absolute binary with `server run --instance NAME`.
-  Select the fixture with `ZYNK_V4_CONFIG`, `ZYNK_V4_STATE` and
-  `ZYNK_V4_SOCKET`; leave native HOME and TMPDIR alone.
+  Select the fixture with `ZYNK_CONFIG`, `ZYNK_STATE` and
+  `ZYNK_SOCKET`; leave native HOME and TMPDIR alone.
 - Start the attached service, then the holder. Use only the existing Rex
   registration and the dedicated pair described in ADR 0020. Check
   `status --json` for ready, correct instance/socket, the Rex scope and

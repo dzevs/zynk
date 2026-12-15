@@ -30,7 +30,7 @@ function fixture(change = () => {}, { platform = process.platform, dependency } 
     if (key === '--version') return { exit: 0, stdout: version + '\n' };
     if (key === '--default-config') return { exit: 0, stdout: 'instance = "default"\n[retrieval]\nembedding = "off"\n' };
     if (key === 'config check') {
-      return readFileSync(options.env.ZYNK_V4_CONFIG, 'utf8').includes('fake')
+      return readFileSync(options.env.ZYNK_CONFIG, 'utf8').includes('fake')
         ? response({ result: 'failed', code: 'config_invalid' }) : response({ result: 'ok' }, 0);
     }
     if (key === 'server run') return response({ result: 'failed', command: 'zynk server run', code: 'backend_unavailable' });

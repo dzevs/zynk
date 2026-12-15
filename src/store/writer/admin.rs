@@ -76,7 +76,7 @@ impl ActorStore {
                     serde_json::json!({"state":"unavailable","ready":false,"path":self.lease.path(),"code":error.code,"message":error.message,"next":error.message})
                 }
                 None => {
-                    serde_json::json!({"state":"foreign","ready":false,"path":self.lease.path(),"code":"store_unavailable","next":"zynk db adopt: explicitly relocate the foreign bundle; no content import"})
+                    serde_json::json!({"state":"foreign","ready":false,"path":self.lease.path(),"code":"store_unavailable","next":"Archive the v3/foreign database bundle first; zynk db adopt explicitly relocates it; no content import"})
                 }
             }),
         }
@@ -136,7 +136,7 @@ impl ActorStore {
 }
 
 fn unavailable(path: &Path) -> DbError {
-    DbError::new("store_unavailable", format!("store foreign or unavailable at {}; run zynk db adopt for explicit non-destructive relocation; no content import", db::printable_path(path)))
+    DbError::new("store_unavailable", format!("store foreign or unavailable at {}; Archive the v3/foreign database bundle first; run zynk db adopt for explicit non-destructive relocation; no content import", db::printable_path(path)))
 }
 
 async fn initialize(

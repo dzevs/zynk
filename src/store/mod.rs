@@ -308,7 +308,7 @@ mod tests {
         let result = Store::open(&path, &identity()).await;
         assert!(
             matches!(
-                result,
+                &result,
                 Err(DbError {
                     code: "db_foreign_conflict",
                     ..
@@ -316,6 +316,9 @@ mod tests {
             ),
             "v3 must be refused, not migrated"
         );
+        let error = result.err().unwrap();
+        assert!(error.message.contains("Archive"), "{}", error.message);
+        assert!(error.message.contains("v3"), "{}", error.message);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 

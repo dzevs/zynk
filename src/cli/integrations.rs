@@ -113,7 +113,7 @@ fn quoted_binary(input: &str) -> Option<(&str, &str)> {
 
 fn skill_stub(binary: &str) -> String {
     format!(
-        "---\nname: zynk-v4\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\n\
+        "---\nname: zynk\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\n\
          Run the installed binary's guide:\n\n```sh\n{binary} --skill\n```\n"
     )
 }
@@ -195,7 +195,7 @@ impl<'a> Assets<'a> {
                 || self.home.join(agent.skill_dir()),
                 |base| base.join("skills"),
             )
-            .join("zynk-v4/SKILL.md")
+            .join("zynk/SKILL.md")
     }
 
     fn skill_state(&self, file: Option<&Image>) -> &'static str {
@@ -232,7 +232,7 @@ impl<'a> Assets<'a> {
             } else if skill == "installed" {
                 row["skill_sha256"] = hash(self.stub.as_bytes()).into();
             } else if skill == "modified" {
-                row["skill_fix"] = "Review the modified zynk-v4 skill file and move it aside manually before installing; zynk will not overwrite it.".into();
+                row["skill_fix"] = "Review the modified zynk skill file and move it aside manually before installing; zynk will not overwrite it.".into();
             } else {
                 row["skill_fix"] = format!("{} skill install {}", self.binary, agent.name()).into();
             }
@@ -253,7 +253,7 @@ impl<'a> Assets<'a> {
         };
         if self.locations.state.to_str().is_none() {
             return Err(conflict(
-                "ZYNK_V4_STATE or XDG_STATE_HOME must resolve to a UTF-8 path before editing integrations",
+                "ZYNK_STATE or XDG_STATE_HOME must resolve to a UTF-8 path before editing integrations",
             ));
         }
         let path = self.skill(agent);

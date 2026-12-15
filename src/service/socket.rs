@@ -280,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn namespace_only_reclaims_a_stale_owned_socket_and_never_unlinks_a_replacement() {
-        const CHILD: &str = "ZYNK_V4_TEST_STALE_SOCKET";
+        const CHILD: &str = "ZYNK_TEST_STALE_SOCKET";
         if std::env::var_os(CHILD).is_none() {
             // A sibling test can fork while the listener is alive. CLOEXEC
             // closes its inherited copy only at exec, not at our drop below.

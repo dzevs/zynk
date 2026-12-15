@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn model_runtime_shutdown_exits_bounded_with_an_unreleased_call() {
-        const CHILD: &str = "ZYNK_V4_TEST_MODEL_SHUTDOWN";
+        const CHILD: &str = "ZYNK_TEST_MODEL_SHUTDOWN";
         if let Some(release) = std::env::var_os(CHILD) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

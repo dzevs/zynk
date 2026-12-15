@@ -32,7 +32,7 @@ Foreign or absent stores have no fabricated migration reading. There is
 no separate `doctor` subcommand.
 
 Operator follow-up msg_74242a345e318cac: M2 status reports each agent's
-v4 skill installation with the exact fix command. The short `zynk-v4` stub
+v4 skill installation with the exact fix command. The short `zynk` stub
 invokes the absolute installed binary with `--skill`. Its managed path is under
 `~/.claude/skills`, `~/.agents/skills` (the user root in the Codex
 [0.174.0](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/ext/skills/src/host_roots.rs#L151-L166)
@@ -43,7 +43,7 @@ Disposition msg_524ac023b939cb3e: Codex status separates the owned skill and
 SessionStart entry from trust, which is always `unknown`. Pinned Codex
 app-server startup writes non-log state even for `hooks/list`; status neither
 spawns it nor infers trust from `config.toml`. Open Codex `/hooks`, approve the
-zynk-v4 entry, then start a new session. The observed live hook binding is
+zynk entry, then start a new session. The observed live hook binding is
 separate from trust and only that binding can establish a Codex session for
 sends. Status itself never gates message delivery.
 
@@ -140,8 +140,8 @@ the original `peer_code`. Local inspection failures keep their local scope.
 Use canonical addresses for local labels containing `::` even with links
 disabled; a matching literal and qualified-looking selector is ambiguous.
 
-V4 uses zynk-v4 config/state/runtime names and only ZYNK_V4_* selectors. Ignore
-v3 ZYNK_SOCKET_PATH/ZYNK_HOME/ZYNK_SQLITE_HOME for discovery. Prove namespace and
+V4 uses plain zynk config/state/runtime names and the ZYNK_CONFIG, ZYNK_STATE
+and ZYNK_SOCKET selectors. Ignore v3 ZYNK_SOCKET_PATH/ZYNK_HOME/ZYNK_SQLITE_HOME for discovery. Prove namespace and
 wire before effects; reject v3/foreign DB without migration. Do not overwrite
 the installed v3 binary, hook, config, DB or CLI path. No initial history import.
 
@@ -154,8 +154,8 @@ separate gates for real cohorts, installs and promotion.
 
 M1 selector isolation is tested in owned exact-filtered child processes with
 private HOME/XDG/TMP paths and inherited-looking v3 selectors. Both default
-v4 discovery and explicit ZYNK_V4_* paths ignore those selectors, never connect
-to the owned v3 listener, and leave config/DB/binary byte sentinels unchanged.
+v4 discovery and explicit ZYNK_CONFIG/ZYNK_STATE/ZYNK_SOCKET paths ignore
+those selectors, never connect to the owned v3 listener, and leave config/DB/binary byte sentinels unchanged.
 Separate foreground fixtures cover outside-v3 callers, v3-shaped targets,
 proven shell/script send/reply and no downgrade after failed agent proof.
 The genuine v3 migration-lineage refusal remains a separate store test.
@@ -186,3 +186,28 @@ User documentation retains these explicit qualifications:
 
 This ADR supersedes only the v3 CLI/runtime assumptions relevant to a message
 service; it does not edit historical ADR0010/0013/0016 or release authorizations.
+
+## Final names and one-time history import (2026-12-15)
+
+The operator selected the final plain `zynk` namespace. Config is
+`$XDG_CONFIG_HOME/zynk/config.toml`, falling back to
+`~/.config/zynk/config.toml`. State is `$XDG_STATE_HOME/zynk`, falling back
+to `~/.local/state/zynk`. The runtime directory is `zynk`: under
+XDG_RUNTIME_DIR on Linux and the canonical OS temporary directory on macOS.
+The explicit selectors are ZYNK_CONFIG, ZYNK_STATE and ZYNK_SOCKET. Managed
+skills use `zynk`; private authority and carrier service names use the same
+plain namespace. Protocol versions and native database lineage stay versioned.
+Legacy ZYNK_SOCKET_PATH, ZYNK_HOME and ZYNK_SQLITE_HOME remain ignored.
+
+A v3 config or database at a selected path refuses with archive guidance;
+there is no implicit conversion or overwrite. Installation and live cutover
+remain separate operator gates.
+
+This decision supersedes "No initial history import" above: a one-time,
+out-of-repository importer may copy historical conversations, participants,
+messages and delivery events into a fresh store initialized by the v4 binary.
+First byte-copy the v3 DB and WAL and verify the copy. SQLite opens only the
+owned copy; its backup folds in the WAL. Preserve message bodies and hashes,
+rebuild FTS, skip embeddings, and create no attempts or pending input effects.
+The initial operation is a staging dry run; import into final state requires
+the cutover gate. V3 and v4 still have no live message bridge.

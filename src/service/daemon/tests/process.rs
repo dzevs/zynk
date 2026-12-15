@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant as Clock},
 };
 
-const CHILD_ROOT: &str = "ZYNK_V4_TEST_DAEMON_PROCESS";
-const CHILD_HOLD: &str = "ZYNK_V4_TEST_DAEMON_HOLD";
+const CHILD_ROOT: &str = "ZYNK_TEST_DAEMON_PROCESS";
+const CHILD_HOLD: &str = "ZYNK_TEST_DAEMON_HOLD";
 const TEST: &str = "service::daemon::tests::process::daemon_process_kill_reopen_keeps_unknown_requests_without_retyping";
 const READY: &str = "ZYNK_TEST_DAEMON_READY";
 

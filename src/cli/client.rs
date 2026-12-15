@@ -61,7 +61,7 @@ pub(super) fn call(
     if !path.is_absolute() || path.as_os_str().as_bytes().len() >= capacity {
         return Err(CallError::new(
             "config_invalid",
-            "ZYNK_V4_SOCKET must be an absolute Unix socket path within the platform length limit",
+            "ZYNK_SOCKET must be an absolute Unix socket path within the platform length limit",
         ));
     }
     let namespace = path
@@ -652,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn overload_recovery_never_accepts_a_misrouted_invalid_or_oversize_response() {
-        const CHILD: &str = "ZYNK_V4_TEST_OVERLOAD_RESPONSE";
+        const CHILD: &str = "ZYNK_TEST_OVERLOAD_RESPONSE";
         if std::env::var_os(CHILD).is_none() {
             // A concurrent test's fork can retain a peer after our drop. Make
             // these close-before-write fixtures in their own exec'd process.

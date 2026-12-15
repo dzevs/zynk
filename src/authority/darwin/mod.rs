@@ -27,7 +27,7 @@ pub struct MachCall {
 impl MachInbox {
     /// The owned namespace registrar supplies this generated label, never IPC.
     pub fn check_in(service: &str) -> io::Result<Self> {
-        let prefix = format!("gg.zynk.v4.authority.{}.", unsafe { libc::geteuid() });
+        let prefix = format!("gg.zynk.authority.{}.", unsafe { libc::geteuid() });
         if !service.strip_prefix(&prefix).is_some_and(|suffix| {
             suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
         }) {

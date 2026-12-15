@@ -137,7 +137,7 @@ impl RexAdapter {
             .map_err(|_| uncertain("the local outbound Rex socket path is not free and private"))?;
 
         let display = format!(
-            "zynk-v4-link-{}-{}-{}",
+            "zynk-link-{}-{}-{}",
             store.zynk_instance_id.chars().take(40).collect::<String>(),
             label.chars().take(40).collect::<String>(),
             new_prefixed_id("owned"),

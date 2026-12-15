@@ -72,7 +72,7 @@ reconciliation can query the peer's recorded result.
 
 Link configuration is disabled by default. With it enabled, the holder
 daemon owns an empty dedicated Rex session, visible as
-`zynk-v4-link-INSTANCE-LABEL`, and a pinned foreground paired
+`zynk-link-INSTANCE-LABEL`, and a pinned foreground paired
 `rex forward new -L ... -R ...` child. Match exact session/block/owner
 IDs and paths, not the display label. The other side uses the existing
 checked pair, never an inverse registration. Stop only the recorded owned

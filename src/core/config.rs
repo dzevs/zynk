@@ -142,7 +142,7 @@ impl Config {
         }
         let config: Self = toml::from_str(text).map_err(|e| ConfigError {
             code: "config_invalid",
-            message: e.to_string(),
+            message: format!("{e}\nArchive any v3 config before creating a v4 config; no automatic conversion is performed."),
         })?;
         if !valid_instance(&config.instance) {
             return Err(ConfigError { code: "config_invalid", message: "instance must be 1-64 ASCII letters, digits, underscores, dots or hyphens, not . or ..".into() });

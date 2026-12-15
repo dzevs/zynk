@@ -14,8 +14,8 @@ and MACOSX_DEPLOYMENT_TARGET=15.0; build.rs requires an explicit SDKROOT.
 
 Set an absolute isolated CARGO_TARGET_DIR before building or committing.
 Use a short owned TMPDIR for isolated socket-fixture runs. Preserve native HOME and TMPDIR
-when gathering host evidence; use explicit v4 namespace settings for runtime
-isolation and record the actual environment.
+when gathering host evidence; use explicit ZYNK_CONFIG, ZYNK_STATE and
+ZYNK_SOCKET paths for runtime isolation and record the actual environment.
 
 | Command | Purpose |
 | --- | --- |

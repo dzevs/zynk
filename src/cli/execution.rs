@@ -57,19 +57,19 @@ impl Locations {
             std::env::var_os(name).map(PathBuf::from).unwrap_or(default)
         };
         let config = selected(
-            "ZYNK_V4_CONFIG",
-            selected("XDG_CONFIG_HOME", home.join(".config")).join("zynk-v4/config.toml"),
+            "ZYNK_CONFIG",
+            selected("XDG_CONFIG_HOME", home.join(".config")).join("zynk/config.toml"),
         );
         let state = selected(
-            "ZYNK_V4_STATE",
-            selected("XDG_STATE_HOME", home.join(".local/state")).join("zynk-v4"),
+            "ZYNK_STATE",
+            selected("XDG_STATE_HOME", home.join(".local/state")).join("zynk"),
         );
-        let socket = std::env::var_os("ZYNK_V4_SOCKET")
+        let socket = std::env::var_os("ZYNK_SOCKET")
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(default_socket);
         if !config.is_absolute() || !state.is_absolute() {
-            return Err(DbError::new("config_invalid","v4 config and state paths must be absolute; set HOME/XDG or explicit ZYNK_V4_CONFIG/ZYNK_V4_STATE"));
+            return Err(DbError::new("config_invalid","v4 config and state paths must be absolute; set HOME/XDG or explicit ZYNK_CONFIG/ZYNK_STATE"));
         }
         Ok(Self {
             config,
@@ -86,16 +86,20 @@ fn default_socket() -> Result<PathBuf, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        std::env::var_os("XDG_RUNTIME_DIR").map(|root|PathBuf::from(root).join("zynk-v4/api.sock"))
-        .ok_or_else(||"XDG_RUNTIME_DIR is absent; set ZYNK_V4_SOCKET to an absolute private v4 socket path".into())
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|root| PathBuf::from(root).join("zynk/api.sock"))
+            .ok_or_else(|| {
+                "XDG_RUNTIME_DIR is absent; set ZYNK_SOCKET to an absolute private v4 socket path"
+                    .into()
+            })
     }
 }
 
 #[cfg(any(test, target_os = "macos"))]
 fn temporary_socket(root: &std::path::Path) -> Result<PathBuf, String> {
     root.canonicalize()
-        .map(|root|root.join("zynk-v4/api.sock"))
-        .map_err(|error|format!("cannot resolve the private OS temporary directory: {error}; set ZYNK_V4_SOCKET to a private canonical path"))
+        .map(|root|root.join("zynk/api.sock"))
+        .map_err(|error|format!("cannot resolve the private OS temporary directory: {error}; set ZYNK_SOCKET to a private canonical path"))
 }
 
 pub(super) fn load_config(locations: &Locations) -> Result<Config, DbError> {

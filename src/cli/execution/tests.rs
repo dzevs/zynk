@@ -192,10 +192,10 @@ fn cli_temporary_socket_canonicalizes_the_os_temp_prefix_before_private_namespac
     std::os::unix::fs::symlink(&actual, &alias).unwrap();
     assert_eq!(
         temporary_socket(&alias).unwrap(),
-        actual.canonicalize().unwrap().join("zynk-v4/api.sock")
+        actual.canonicalize().unwrap().join("zynk/api.sock")
     );
     assert!(
-        !actual.join("zynk-v4").exists(),
+        !actual.join("zynk").exists(),
         "path discovery must not create a namespace"
     );
 }
@@ -397,4 +397,33 @@ fn cli_execution_legacy_query_errors_keep_the_read_f4_instead_of_stderr_only_usa
         assert!(value.get("results").is_none());
         assert_no_runtime(&locations);
     }
+}
+
+#[test]
+fn final_names_v3_config_refuses_with_archive_guidance_without_creating_state() {
+    let temp = TestTempDir::new();
+    let config = temp.path().join("zynk/config.toml");
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    let original = b"[zynk]\nsqlite_home='legacy'\n[header]\nverbose=false\nmax_width=100\n";
+    std::fs::write(&config, original).unwrap();
+    let locations = Locations {
+        config: config.clone(),
+        state: temp.path().join("state/zynk"),
+        socket: Ok(temp.path().join("run/zynk/api.sock")),
+    };
+    let result = run_with(&["config".into(), "check".into()], &locations);
+    assert_eq!(result.code, 1, "{result:?}");
+    let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(value["code"], "config_invalid");
+    assert!(
+        value["message"].as_str().unwrap().contains("Archive"),
+        "{value}"
+    );
+    assert!(
+        value["message"].as_str().unwrap().contains("v3 config"),
+        "{value}"
+    );
+    assert_eq!(std::fs::read(config).unwrap(), original);
+    assert!(!locations.state.exists());
+    assert!(!locations.socket.unwrap().exists());
 }

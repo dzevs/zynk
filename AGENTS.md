@@ -8,7 +8,8 @@ Work in an assigned branch and worktree. Read the relevant code and tests,
 keep the change scoped, and reproduce changed behavior with a failing test
 before implementing it. Use an absolute isolated CARGO_TARGET_DIR and a
 short owned TMPDIR for isolated socket fixtures; keep test runtimes separate
-from installed state. Preserve native HOME and TMPDIR for host evidence.
+from installed state with explicit ZYNK_CONFIG, ZYNK_STATE and ZYNK_SOCKET.
+Preserve native HOME and TMPDIR for host evidence.
 Run just check and just gate before requesting review.
 
 The implementer does not approve their own work. Gate-2 reviews the exact

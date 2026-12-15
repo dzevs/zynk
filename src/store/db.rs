@@ -1157,7 +1157,7 @@ pub fn foreign_db_error(path: &Path, tables: &[String]) -> DbError {
         format!(
             "zynk: refusing to open a non-native database at {} ({found}). \
              zynk will NEVER migrate or overwrite a foreign database. \
-             Back up or relocate it first, then let zynk create a native DB — \
+             Archive the v3/foreign database bundle (including WAL) first, then let zynk create a native DB — \
              run `zynk db status` to inspect, or `zynk db adopt`/`zynk db backup` \
              to move the existing file aside non-destructively (e.g. \
              {}.wrapper-backup-N).",
