@@ -130,7 +130,7 @@ pub(super) fn guide() -> Result<String, DbError> {
         "# Zynk v4 message guide ({})\n\n\
          Use {binary} wherever `zynk` appears below, not a v3 binary on PATH.\n\
          For a non-default installation use the v4 service's configured namespace.\n\n\
-         - `zynk who` lists current Rex message targets; `zynk whoami` proves your sender.\n\
+         - `zynk who` lists proven live Rex message targets; `unavailable` lists omitted endpoints with fixed reason codes. A backend read failure still refuses the command. `zynk whoami` proves your sender.\n\
          - `zynk send TARGET [--type TYPE] [--trace ID] -- TEXT` starts or continues a conversation.\n\
          - `zynk reply TARGET [--type TYPE] -- TEXT` replies in that conversation.\n\
          - `zynk inbox`, `zynk thread ID` and `zynk trace ID` read history.\n\

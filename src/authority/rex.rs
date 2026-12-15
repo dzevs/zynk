@@ -6,15 +6,14 @@ use super::{
     LocalIngress, VerifiedSender,
 };
 use crate::{
-    adapters::rex::{
-        catalog::{Catalog, Route},
-        endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RootObservation,
+    adapters::{
+        rex::{
+            catalog::{Catalog, Route},
+            endpoint_key, LiveServer, PinnedTerminal, RexAdapter, RootObservation,
+        },
+        Topology, UnavailableReason, UnavailableTerminal,
     },
-    core::{
-        endpoint::EndpointKey,
-        message::{Party, SendError},
-        protocol::Method,
-    },
+    core::{endpoint::EndpointKey, message::SendError, protocol::Method},
     store::{db::DbError, owner_pins::Retirement, writer::Writer},
 };
 use serde_json::{json, Value};
@@ -161,7 +160,7 @@ pub(crate) async fn observe_rex_topology(
     routes: &[Route],
     server: &LiveServer,
     deadline: Instant,
-) -> Result<Vec<Party>, SendError> {
+) -> Result<Topology, SendError> {
     let pins = backend.pins().clone();
     observe_topology(backend, &pins, routes, server, deadline).await
 }
@@ -172,20 +171,52 @@ async fn observe_topology(
     routes: &[Route],
     server: &LiveServer,
     deadline: Instant,
-) -> Result<Vec<Party>, SendError> {
+) -> Result<Topology, SendError> {
     let mut observed = Vec::with_capacity(routes.len());
+    let mut unavailable = Vec::new();
     for route in routes {
-        let (terminal, pin) = read_terminal(backend, pins, route, server, deadline).await?;
+        let omitted = |reason| UnavailableTerminal {
+            endpoint: format!("{}/rex/{}", server.record.epoch.host_id, route.block),
+            reason,
+        };
+        let root = match backend.root(route, server, deadline).await? {
+            RootObservation::Proven(root) => root,
+            RootObservation::NoChild => {
+                unavailable.push(omitted(UnavailableReason::NoLiveProcess));
+                continue;
+            }
+            RootObservation::Unproven(_) => {
+                unavailable.push(omitted(UnavailableReason::RootUnproven));
+                continue;
+            }
+        };
+        let status = backend.program_status(route, deadline).await?;
+        let key = endpoint_key(&server.record.epoch, route, root);
+        let (owner, pin) = match pins.observe(&key, root, None, &status, |pid| backend.native(pid))
+        {
+            Ok(observation) => observation,
+            Err(_) => {
+                unavailable.push(omitted(UnavailableReason::OwnerUnverified));
+                continue;
+            }
+        };
+        let terminal = PinnedTerminal {
+            route: route.clone(),
+            root,
+            owner,
+        };
         if !same_root(backend, route, server, terminal.root, deadline).await? {
-            return Err(target_unavailable());
+            unavailable.push(omitted(UnavailableReason::RootChanged));
+            continue;
         }
         observed.push((terminal, pin));
     }
     if backend.observe_server(deadline).await? != *server {
         return Err(target_unavailable());
     }
-    // Any abort drops the staged sightings and queues the verified owners.
-    // Only labels for a complete roster wait for durable storage.
+    // A global abort drops staged pins and queues verified negative evidence.
+    // Omitted routes do not prevent surviving owners from reaching storage;
+    // their agent labels still wait for durable acknowledgment.
     let mut rows = Vec::with_capacity(routes.len());
     for (terminal, pin) in observed {
         let key = endpoint_key(&server.record.epoch, &terminal.route, terminal.root);
@@ -201,7 +232,13 @@ async fn observe_topology(
         }
         rows.push(party);
     }
-    Ok(rows)
+    if Instant::now() >= deadline {
+        return Err(target_unavailable());
+    }
+    Ok(Topology {
+        participants: rows,
+        unavailable,
+    })
 }
 
 fn target_unavailable() -> SendError {

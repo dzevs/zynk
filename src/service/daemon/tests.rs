@@ -5,7 +5,7 @@ use crate::{
     cli::execution::{run_with, Locations, Output},
     core::{
         endpoint::{fixture_target, ResolvedTarget},
-        message::{Party, SendError},
+        message::SendError,
         protocol::Method,
     },
     test_support::TestTempDir,
@@ -98,14 +98,17 @@ impl LocalBackend for Backend {
         }
         Ok(fixture_target("b"))
     }
-    async fn topology(&self) -> Result<Vec<Party>, SendError> {
+    async fn topology(&self) -> Result<crate::adapters::Topology, SendError> {
         let mut party = fixture_target("b").party().clone();
         let bytes = self.topology_bytes.load(Ordering::SeqCst);
         if bytes > 0 {
             party.cwd = Some("x".repeat(bytes));
             self.topology_calls.add_permits(1);
         }
-        Ok(vec![party])
+        Ok(crate::adapters::Topology {
+            participants: vec![party],
+            unavailable: Vec::new(),
+        })
     }
     async fn health(&self) -> Result<serde_json::Value, SendError> {
         if !self.online.load(Ordering::SeqCst) {

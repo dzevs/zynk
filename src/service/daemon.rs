@@ -967,9 +967,12 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             Method::Backfill => Ok(
                 serde_json::json!({"result":"ok","command":method.command(),"counts":self.engine.writer.backfill_embeddings().await?,"next":"one bounded batch queued; run explicitly again for additional history"}),
             ),
-            Method::Who => Ok(
-                serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":self.backend.topology().await?,"next":"qualified endpoints belong only to this runtime"}),
-            ),
+            Method::Who => {
+                let topology = self.backend.topology().await?;
+                Ok(
+                    serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":topology.participants,"unavailable":topology.unavailable,"next":"qualified endpoints belong only to this runtime"}),
+                )
+            }
             Method::Whoami => {
                 let source = self.authenticated(origin, method).await?;
                 source.validate_policy()?;

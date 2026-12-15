@@ -357,3 +357,25 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
         })
         .await;
 }
+
+#[tokio::test]
+async fn who_wire_keeps_participant_bytes_and_reports_an_empty_unavailable_list() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let expected = serde_json::to_value(vec![fixture_target("b").party().clone()]).unwrap();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let output = cli(&locations, &["who", "--json"]).await;
+            let response = value(&output);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(output.code, 0);
+            assert_eq!(response["participants"], expected);
+            assert_eq!(response["unavailable"], json!([]));
+            assert!(backend.writes.lock().unwrap().is_empty());
+        })
+        .await;
+}

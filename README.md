@@ -40,6 +40,13 @@ history import. A separately authorized one-time importer can copy v3 history
 into a fresh v4 store; it never resends messages. Move a communicating cohort
 together only after an approved cutover. The rollback rehearsal is in [docs/ROLLBACK.md](docs/ROLLBACK.md).
 
+`zynk who --json` returns proven live targets in `participants`. Terminals
+without a proven live process are omitted there and listed in `unavailable`
+as `{endpoint, reason}`. Reasons are `no_live_process`, `root_unproven`,
+`owner_unverified` or `root_changed`. Backend read errors, a changed server
+or an expired deadline still fail the command; send/reply/whoami keep their
+existing admission checks.
+
 ## Agents and identity
 
 The supported labels are claude, codex, pi and agy. Identity is native pane

@@ -248,6 +248,28 @@ pub trait DeliveryBackend: Send + Sync + 'static {
     }
 }
 
+/// Proven live participants and fixed route-level omissions for `who`.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Topology {
+    pub participants: Vec<crate::core::message::Party>,
+    pub unavailable: Vec<UnavailableTerminal>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct UnavailableTerminal {
+    pub endpoint: String,
+    pub reason: UnavailableReason,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    NoLiveProcess,
+    RootUnproven,
+    OwnerUnverified,
+    RootChanged,
+}
+
 /// Provided inventory/identity/health operations, not a second transport.
 /// Only compiled adapters resolve typed targets; IPC cannot provide a proof.
 pub trait LocalBackend: DeliveryBackend {
@@ -255,9 +277,7 @@ pub trait LocalBackend: DeliveryBackend {
         &self,
         target: &str,
     ) -> impl Future<Output = Result<ResolvedTarget, SendError>> + Send;
-    fn topology(
-        &self,
-    ) -> impl Future<Output = Result<Vec<crate::core::message::Party>, SendError>> + Send;
+    fn topology(&self) -> impl Future<Output = Result<Topology, SendError>> + Send;
     fn literal_addresses(
         &self,
         _label: &str,

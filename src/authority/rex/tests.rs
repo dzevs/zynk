@@ -6,7 +6,7 @@ use crate::{
     store::owner_pins::{OwnerPin, OwnerPins},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -38,6 +38,13 @@ fn rex_read_cost_future_sizes_of_source_read_phases_are_bounded() {
 
 #[derive(Clone)]
 struct Fake(Arc<Mutex<Facts>>);
+#[derive(Clone, Copy)]
+enum RootFixture {
+    Proven(Snapshot),
+    NoChild,
+    Unproven(u32),
+}
+
 struct Facts {
     server: LiveServer,
     root: Snapshot,
@@ -46,6 +53,7 @@ struct Facts {
     routes: Vec<Route>,
     snapshots: Vec<Snapshot>,
     unproven_root: Option<u32>,
+    roots: HashMap<String, VecDeque<RootFixture>>,
     fail_root_after: Option<usize>,
     pause_root: Option<(String, usize, Arc<Notify>, Arc<Notify>)>,
     inventory_reads: usize,
@@ -128,9 +136,22 @@ impl Observations for Fake {
                 }
                 _ => None,
             };
-            let root = match (route.block.as_str(), f.unproven_root) {
-                ("block:other", Some(pid)) => RootObservation::Unproven(pid),
-                _ => RootObservation::Proven(f.root),
+            let root = if let Some(queue) = f.roots.get_mut(&route.block) {
+                let response = if queue.len() > 1 {
+                    queue.pop_front().unwrap()
+                } else {
+                    *queue.front().unwrap()
+                };
+                match response {
+                    RootFixture::Proven(root) => RootObservation::Proven(root),
+                    RootFixture::NoChild => RootObservation::NoChild,
+                    RootFixture::Unproven(pid) => RootObservation::Unproven(pid),
+                }
+            } else {
+                match (route.block.as_str(), f.unproven_root) {
+                    ("block:other", Some(pid)) => RootObservation::Unproven(pid),
+                    _ => RootObservation::Proven(f.root),
+                }
             };
             (root, pause)
         };
@@ -194,6 +215,7 @@ impl IngressState<Fake> {
                 }],
                 snapshots: vec![server, root, owner, caller],
                 unproven_root: None,
+                roots: HashMap::new(),
                 fail_root_after: None,
                 pause_root: None,
                 inventory_reads: 0,
@@ -592,6 +614,7 @@ async fn g3f_f1_sql_failure_then_status_clear_refuses_without_a_durable_row() {
     )
     .await
     .unwrap();
+    let rows = rows.participants;
     assert_eq!(rows[0].identity_verification.as_deref(), Some("unverified"));
     assert_eq!(rows[0].agent, None);
     let target = observe_target(
@@ -741,7 +764,7 @@ async fn g3f_f1_topology_abort_keeps_a_prior_routes_verified_owner() {
         other.block = "block:other".into();
         (facts.server.clone(), [facts.routes[0].clone(), other])
     };
-    service.edit(|facts| facts.unproven_root = Some(1));
+    service.edit(|facts| facts.fail_root_after = Some(2));
     assert!(observe_topology(
         &mut service.backend.clone(),
         &service.pins,
@@ -953,6 +976,7 @@ async fn g3e_e3_topology_degrades_only_the_route_with_a_failed_pin() {
     )
     .await
     .unwrap();
+    let rows = rows.participants;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].pane.as_deref(), Some("host/rex/block:a"));
     assert_eq!(rows[0].identity_verification.as_deref(), Some("unverified"));
@@ -1365,3 +1389,5 @@ async fn g2_m1_unreadable_unrelated_block_does_not_refuse_a_proven_caller() {
         "sender_identity_unverified"
     );
 }
+
+mod topology;

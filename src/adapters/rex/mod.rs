@@ -28,7 +28,7 @@ use self::{
     cli::{Cli, Read},
     wire::{pin_server_version, server, unavailable, Server},
 };
-use super::{DeliveryBackend, InputPolicy, InputResult, LocalBackend};
+use super::{DeliveryBackend, InputPolicy, InputResult, LocalBackend, Topology};
 use crate::{
     authority::{
         native::{self, Snapshot},
@@ -433,7 +433,7 @@ impl LocalBackend for RexAdapter {
         self.resolve_local(selector).await
     }
 
-    async fn topology(&self) -> Result<Vec<Party>, SendError> {
+    async fn topology(&self) -> Result<Topology, SendError> {
         let deadline = Self::deadline();
         let mut scope = self.read_scope(deadline).await?;
         let result = async {
