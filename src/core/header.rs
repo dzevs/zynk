@@ -9,6 +9,13 @@ use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HeaderLabels<'a> {
+    pub remote: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+}
+
 #[cfg(test)]
 pub fn render_message_header(
     from: &Party,
@@ -18,17 +25,25 @@ pub fn render_message_header(
     config: &HeaderConfig,
     home: Option<&str>,
 ) -> String {
-    render_message_header_with_label(from, to, record, message_type, config, home, None)
+    render_message_header_with_labels(
+        from,
+        to,
+        record,
+        message_type,
+        config,
+        home,
+        HeaderLabels::default(),
+    )
 }
 
-pub(crate) fn render_message_header_with_label(
+pub(crate) fn render_message_header_with_labels(
     from: &Party,
     to: &Party,
     record: &PersistedSend,
     message_type: Option<&str>,
     config: &HeaderConfig,
     home: Option<&str>,
-    remote_label: Option<&str>,
+    labels: HeaderLabels<'_>,
 ) -> String {
     let compact = config.style == HeaderStyle::Compact;
     let show = |field| config.fields.contains(&field);
@@ -39,7 +54,7 @@ pub(crate) fn render_message_header_with_label(
         .unwrap_or("non-agent");
     let mut fields = vec![Field::middle(format!(
         "from: {sender} {}{}",
-        pane_display(from, to.host.as_deref(), remote_label),
+        pane_display(from, to.host.as_deref(), labels.remote, labels.from),
         if show(HeaderField::Cwd) {
             format!("  cwd: {}", cwd_display(from.cwd.as_deref(), home))
         } else {
@@ -51,7 +66,7 @@ pub(crate) fn render_message_header_with_label(
             HeaderField::To => fields.push(Field::middle(format!(
                 "to:   {} {}{}",
                 or_dash(to.agent.as_deref()),
-                pane_display(to, to.host.as_deref(), remote_label),
+                pane_display(to, to.host.as_deref(), labels.remote, labels.to),
                 if show(HeaderField::Cwd) {
                     format!("  cwd: {}", cwd_display(to.cwd.as_deref(), home))
                 } else {
@@ -118,15 +133,46 @@ pub(crate) fn render_message_header_with_label(
     }
 }
 
+fn short_block_id(endpoint: &str) -> Option<String> {
+    let rest = endpoint.strip_prefix("block:")?;
+    if !rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let hex: Vec<u8> = rest
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    if hex.len() < 6 {
+        return None;
+    }
+    String::from_utf8(hex[hex.len() - 6..].to_vec()).ok()
+}
+
+fn display_label(label: Option<&str>) -> Option<&str> {
+    label
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "shell")
+}
+
 fn pane_display<'a>(
     party: &'a Party,
     local_host: Option<&str>,
     remote_label: Option<&str>,
+    pane_label: Option<&str>,
 ) -> Cow<'a, str> {
     if party.backend.as_deref() == Some("rex") {
         if let (Some(host), Some(endpoint)) = (party.host.as_deref(), party.endpoint.as_deref()) {
             if Some(host) == local_host {
-                return Cow::Borrowed(endpoint);
+                let short = short_block_id(endpoint);
+                let id = short.as_deref().unwrap_or(endpoint);
+                return match display_label(pane_label) {
+                    Some(label) => Cow::Owned(format!("{label} ({id})")),
+                    None => match short {
+                        Some(short) => Cow::Owned(short),
+                        None => Cow::Borrowed(endpoint),
+                    },
+                };
             }
             if let Some(label) = remote_label {
                 return Cow::Owned(format!("{label}/rex/{endpoint}"));
@@ -1094,14 +1140,25 @@ mod owner_display_tests {
         let from = party(LOCAL, BLOCK_A, "pi");
         let to = party(LOCAL, BLOCK_B, "claude");
         let before = serde_json::to_value((&from, &to)).unwrap();
-        let rendered =
-            render_message_header(&from, &to, &record(), None, &HeaderConfig::default(), None);
+        let rendered = render_message_header_with_labels(
+            &from,
+            &to,
+            &record(),
+            None,
+            &HeaderConfig::default(),
+            None,
+            HeaderLabels {
+                remote: None,
+                from: Some("sysadmin"),
+                to: Some("shell"),
+            },
+        );
         assert!(
-            rendered.contains(&format!("from: pi {BLOCK_A}  cwd: /work/zynk")),
+            rendered.contains("from: pi sysadmin (333333)  cwd: /work/zynk"),
             "{rendered}"
         );
         assert!(
-            rendered.contains(&format!("to:   claude {BLOCK_B}  cwd: /work/zynk")),
+            rendered.contains("to:   claude 444444  cwd: /work/zynk"),
             "{rendered}"
         );
         assert!(!rendered.contains(LOCAL));
@@ -1114,30 +1171,38 @@ mod owner_display_tests {
         let from = party(REMOTE, BLOCK_A, "pi");
         let to = party(LOCAL, BLOCK_B, "agy");
         let config = HeaderConfig::default();
-        let rendered = render_message_header_with_label(
+        let rendered = render_message_header_with_labels(
             &from,
             &to,
             &record(),
             None,
             &config,
             None,
-            Some("macmini"),
+            HeaderLabels {
+                remote: Some("macmini"),
+                from: None,
+                to: Some("helper"),
+            },
         );
         assert!(
             rendered.contains(&format!("from: pi macmini/rex/{BLOCK_A}")),
             "{rendered}"
         );
-        assert!(
-            rendered.contains(&format!("to:   agy {BLOCK_B}")),
-            "{rendered}"
-        );
+        assert!(rendered.contains("to:   agy helper (444444)"), "{rendered}");
         assert!(rendered.lines().all(|line| display_width(line) <= 100));
         let compact = HeaderConfig {
             style: HeaderStyle::Compact,
             fields: vec![],
         };
-        let fallback =
-            render_message_header_with_label(&from, &to, &record(), None, &compact, None, None);
+        let fallback = render_message_header_with_labels(
+            &from,
+            &to,
+            &record(),
+            None,
+            &compact,
+            None,
+            HeaderLabels::default(),
+        );
         assert!(fallback.contains(&format!("from: pi {REMOTE}/rex/{BLOCK_A}")));
         assert_eq!(from.pane, Some(format!("{REMOTE}/rex/{BLOCK_A}")));
     }

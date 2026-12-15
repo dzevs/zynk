@@ -86,6 +86,15 @@ conversation/message/request IDs remain part of routing and the ledgers.
 Body purity, force audit, endpoint-scoped inboxes and uncertain-delivery
 reconciliation retain their existing contracts.
 
+Local `send`/`reply` target selectors — full `block:<uuid>`, bare `<uuid>`,
+exact Rex block label, and `>= 6`-character case-insensitive hex UUID suffix —
+are routing aliases resolved against the live local Rex catalog across all
+sessions to a single native block. Session names are never selectors. Any
+selector matching more than one block (same kind or cross-kind, such as a
+label matching another block's suffix) refuses before input with the candidate
+list (`{id, label, session}`). Selectors introduce no new identity source;
+storage, JSON, replies and history remain keyed by the canonical native pane.
+
 ## Verification
 
 Red-first checks cover status-only admission, plain endpoints, skill-only

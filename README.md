@@ -94,7 +94,13 @@ Restart agy to restore the mode.
 
 `zynk who --json` lists targets; `zynk whoami --json` reports the caller's
 pane and kind. Send with `zynk send TARGET -- TEXT` and continue with
-`zynk reply TARGET -- TEXT`. Optional type and trace fields remain metadata;
+`zynk reply TARGET -- TEXT`. Local targets accept `block:<uuid>`, bare
+`<uuid>`, an exact Rex pane label, or a case-insensitive hex UUID suffix of at
+least 6 characters across all local sessions; ambiguous matches refuse before
+input with candidates, and session names are never selectors. Wire headers
+display local parties as `<agent> <label> (<short>)` (or `<agent> <short>` when
+empty or `shell`) from the live Rex catalog while storage, JSON and replies
+keep the canonical pane. Optional type and trace fields remain metadata;
 headers never enter the stored body or body hash.
 
 A positive result means submitted, not read or understood. A live blocked

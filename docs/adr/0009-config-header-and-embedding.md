@@ -61,3 +61,16 @@ two reads run concurrently within at most 25 ms and are skipped with less than
 100 ms of the existing proof budget left. Git absence, detached branch, errors
 or expiry leave the affected fields absent. No extra Rex read, budget widening,
 cache, migration or protocol change is introduced.
+
+## 2026-12-16: local pane label and short ID display
+
+On the receiving host, local Rex parties replace the bare `block:<uuid>` header
+display with `<label> (<short>)` when the Rex block has a non-default label
+(for example `claude sysadmin (301fae)  cwd: ~`), or `<short>` when the label
+is empty or the Rex default `shell` (for example `claude 301fae`). `<short>` is
+the last 6 lowercase hex characters of the block UUID. Neither session names
+nor the local host ID appear in local party lines. Remote/linked parties keep
+the configured Rex link label rule (`<label>/rex/<block_id>`, falling back to
+the canonical address). Both sender and target labels come from the live Rex
+catalog read at send time (`route.label`) without extra Rex calls; labels are
+display-only and never enter canonical panes, JSON fields, replies or history.

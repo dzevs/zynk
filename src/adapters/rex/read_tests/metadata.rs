@@ -174,11 +174,15 @@ async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
             assert_eq!(parties, vec![("host/rex/block:b0".into(), "host/rex/block:b1".into(), Some("/owned/source".into()), Some("/owned/target".into()))]);
             assert_eq!(paste.len(), 1);
             assert!(
-                paste[0].contains("from: pi block:b0  cwd: /owned/source"),
+                paste[0].contains("from: pi b0 (block:b0)  cwd: /owned/source"),
                 "{}",
                 paste[0]
             );
-            assert!(paste[0].contains("to:   pi block:b1  cwd: /owned/target"));
+            assert!(
+                paste[0].contains("to:   pi b1 (block:b1)  cwd: /owned/target"),
+                "{}",
+                paste[0]
+            );
             assert!(paste[0].ends_with("\n\nheader-cwd exact body"));
         })
         .await;

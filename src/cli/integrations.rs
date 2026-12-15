@@ -131,8 +131,8 @@ pub(super) fn guide() -> Result<String, DbError> {
          Use {binary} wherever `zynk` appears below, not a v3 binary on PATH.\n\
          For a non-default installation use the v4 service's configured namespace.\n\n\
          - `zynk who` lists proven live Rex message targets; `unavailable` lists omitted endpoints with fixed reason codes. A backend read failure still refuses the command. `zynk whoami` proves your sender.\n\
-         - `zynk send TARGET [--type TYPE] [--trace ID] -- TEXT` starts or continues a conversation.\n\
-         - `zynk reply TARGET [--type TYPE] -- TEXT` replies in that conversation.\n\
+         - `zynk send TARGET [--type TYPE] [--trace ID] -- TEXT` starts or continues a conversation. Local TARGET accepts `block:<uuid>`, bare `<uuid>`, exact Rex pane label, or a >=6-char hex UUID suffix (ambiguous matches refuse with candidates; session names are never selectors; linked targets keep qualified syntax).\n\
+         - `zynk reply TARGET [--type TYPE] -- TEXT` replies in that conversation. Local headers show `<agent> <label> (<short>)` (or `<agent> <short>` for empty/`shell`); storage, JSON and replies keep the canonical pane.\n\
          - `zynk inbox`, `zynk thread ID` and `zynk trace ID` read history.\n\
          - A blocked target needs its operator to answer the dialog. Ordinary sends refuse without typing.\n\
          - For `delivery_unknown`, keep the request ID and reconcile with `--retry-request ID`.\n\

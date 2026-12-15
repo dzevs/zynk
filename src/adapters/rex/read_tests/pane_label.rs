@@ -1,0 +1,504 @@
+use super::*;
+use crate::{
+    cli::execution::{run_with, Locations},
+    core::config::Config,
+    service::daemon::{Daemon, ServiceOptions},
+    store::StoreIdentity,
+};
+use sqlx::Connection;
+
+const BLOCK_0: &str = "block:00000000-0000-0000-0000-000000301fae";
+const BLOCK_1: &str = "block:00000000-0000-0000-0000-000000abcdef";
+const BLOCK_2: &str = "block:00000000-0000-0000-0000-000000fedcba";
+const SESS_0: &str = "session:00000000-0000-0000-0000-000000000010";
+const SESS_1: &str = "session:00000000-0000-0000-0000-000000000011";
+const SESS_2: &str = "session:00000000-0000-0000-0000-000000000012";
+
+struct LiveIngress {
+    adapter: RexAdapter,
+    root: Snapshot,
+}
+
+impl crate::authority::LocalIngress for LiveIngress {
+    async fn caller(
+        &self,
+        _: &crate::authority::UnixCaller,
+        _: &crate::core::protocol::Method,
+    ) -> Result<crate::authority::VerifiedSender, crate::core::message::SendError> {
+        fixture_read_sender(self.adapter.clone(), self.root).await
+    }
+}
+
+fn configure_blocks(fixture: &Fixture, specs: &[(&str, &str, &str, &str, &str)]) {
+    let mut model = fixture.model.lock().unwrap();
+    let mut sessions = Vec::new();
+    let mut pages = serde_json::Map::new();
+    let mut processes = serde_json::Map::new();
+    let mut statuses = serde_json::Map::new();
+    for (i, (session_id, session_label, block_id, block_label, cwd)) in specs.iter().enumerate() {
+        let root = fixture.roots[i];
+        sessions.push(json!({"session_id": session_id, "label": session_label}));
+        pages.insert(
+            (*session_id).to_owned(),
+            json!({"blocks":[{"block_id": block_id, "creator_name": catalog::TERMINAL, "host_id": "host", "label": block_label}]}),
+        );
+        processes.insert(
+            (*block_id).to_owned(),
+            json!({
+                "child": {"pid": root.principal.pid, "user_id": root.uid, "cwd": cwd},
+                "foreground": {"pid": root.principal.pid, "user_id": root.uid, "cwd": cwd},
+                "last_exit": null
+            }),
+        );
+        statuses.insert(
+            (*block_id).to_owned(),
+            json!({"records":[{"app":"pi","owner":{"pid":root.principal.pid},"state":"working"}]}),
+        );
+    }
+    model["status"]["session_count"] = json!(specs.len());
+    model["sessions"] = json!({"sessions": sessions});
+    model["pages"] = Value::Object(pages);
+    model["processes"] = Value::Object(processes);
+    model["statuses"] = Value::Object(statuses);
+}
+
+fn pasted_texts(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| {
+            frame["method"] == "block.event" && frame["payload"]["event"]["type"] == "paste"
+        })
+        .map(|frame| {
+            frame["payload"]["event"]["payload"]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn input_events(fixture: &Fixture) -> usize {
+    fixture
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == "block.event")
+        .count()
+}
+
+async fn cli_call(locations: &Locations, args: &[&str]) -> crate::cli::execution::Output {
+    let locations = locations.clone();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || run_with(&args, &locations))
+        .await
+        .unwrap()
+}
+
+fn setup_locations(fixture: &Fixture) -> (ServiceOptions, Locations, std::path::PathBuf) {
+    let db = fixture.temp.path().join("store/messages.db");
+    let socket = fixture.temp.path().join("run/z.sock");
+    let options = ServiceOptions {
+        socket: socket.clone(),
+        db: db.clone(),
+        config: Config::default(),
+        identity: StoreIdentity {
+            backend_host_id: "host".into(),
+            zynk_instance_id: "default".into(),
+        },
+    };
+    let locations = Locations {
+        config: fixture.temp.path().join("config.toml"),
+        state: fixture.temp.path().join("store"),
+        socket: Ok(socket),
+    };
+    (options, locations, db)
+}
+
+#[tokio::test]
+async fn pane_label_header_formats_label_short_id_and_shell_fallback() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(3, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "ops-session", BLOCK_0, "sysadmin", "/owned/source"),
+                    (SESS_1, "work-session", BLOCK_1, "shell", "/owned/target1"),
+                    (SESS_2, "empty-session", BLOCK_2, "", "/owned/target2"),
+                ],
+            );
+            let (options, locations, db) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let sent_shell = cli_call(&locations, &["send", BLOCK_1, "--", "to shell target"]).await;
+            let sent_empty = cli_call(&locations, &["send", BLOCK_2, "--", "to empty target"]).await;
+
+            // Rename block 2 to a real label and send again; header must show label + short id.
+            fixture.model.lock().unwrap()["pages"][SESS_2]["blocks"][0]["label"] = json!("worker");
+            let sent_labeled =
+                cli_call(&locations, &["send", BLOCK_2, "--", "to labeled target"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+
+            let pastes = pasted_texts(&fixture);
+            let mut reader = crate::store::db::open_query_readonly_at(&db).await.unwrap();
+            let stored: Vec<(String, String)> = sqlx::query_as(
+                "SELECT p.pane_id, q.pane_id FROM messages m JOIN conversation_participants p ON p.id=m.from_participant_id JOIN conversation_participants q ON q.id=m.to_participant_id ORDER BY m.rowid",
+            )
+            .fetch_all(&mut reader)
+            .await
+            .unwrap();
+            reader.close().await.unwrap();
+            fixture.close().await;
+
+            assert_eq!(sent_shell.code, 0, "{}", sent_shell.stdout);
+            assert_eq!(sent_empty.code, 0, "{}", sent_empty.stdout);
+            assert_eq!(sent_labeled.code, 0, "{}", sent_labeled.stdout);
+            let sent_json: Value = serde_json::from_str(&sent_labeled.stdout).unwrap();
+            assert_eq!(sent_json["from"]["pane"], format!("host/rex/{BLOCK_0}"));
+            assert_eq!(sent_json["to"]["pane"], format!("host/rex/{BLOCK_2}"));
+
+            assert_eq!(pastes.len(), 3);
+            assert!(
+                pastes[0].contains("from: pi sysadmin (301fae)  cwd: /owned/source"),
+                "{}",
+                pastes[0]
+            );
+            assert!(
+                pastes[0].contains("to:   pi abcdef  cwd: /owned/target1"),
+                "{}",
+                pastes[0]
+            );
+            assert!(!pastes[0].contains("ops-session"), "{}", pastes[0]);
+            assert!(!pastes[0].contains("work-session"), "{}", pastes[0]);
+            assert!(!pastes[0].contains("host/rex/"), "{}", pastes[0]);
+
+            assert!(
+                pastes[1].contains("to:   pi fedcba  cwd: /owned/target2"),
+                "{}",
+                pastes[1]
+            );
+            assert!(
+                pastes[2].contains("to:   pi worker (fedcba)  cwd: /owned/target2"),
+                "{}",
+                pastes[2]
+            );
+            assert_eq!(
+                stored[0],
+                (format!("host/rex/{BLOCK_0}"), format!("host/rex/{BLOCK_1}"))
+            );
+            assert_eq!(
+                stored[2],
+                (format!("host/rex/{BLOCK_0}"), format!("host/rex/{BLOCK_2}"))
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pane_label_targets_by_label_short_id_and_bare_uuid() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(2, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "alpha-sess", BLOCK_0, "sysadmin", "/owned/source"),
+                    (SESS_1, "beta-sess", BLOCK_1, "worker", "/owned/target"),
+                ],
+            );
+            let (options, locations, _) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let by_label = cli_call(&locations, &["send", "worker", "--", "by label"]).await;
+            let by_short_lower = cli_call(&locations, &["send", "abcdef", "--", "by short"]).await;
+            let by_short_upper = cli_call(&locations, &["send", "ABCDEF", "--", "by upper"]).await;
+            let by_bare_uuid = cli_call(
+                &locations,
+                &[
+                    "send",
+                    "00000000-0000-0000-0000-000000abcdef",
+                    "--",
+                    "by uuid",
+                ],
+            )
+            .await;
+            let by_session = cli_call(&locations, &["send", "beta-sess", "--", "no session"]).await;
+            let too_short = cli_call(&locations, &["send", "bcdef", "--", "too short"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            let pastes = pasted_texts(&fixture);
+            fixture.close().await;
+
+            for (name, out) in [
+                ("label", &by_label),
+                ("short_lower", &by_short_lower),
+                ("short_upper", &by_short_upper),
+                ("bare_uuid", &by_bare_uuid),
+            ] {
+                assert_eq!(out.code, 0, "{name}: {}", out.stdout);
+                let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_eq!(
+                    parsed["to"]["pane"],
+                    format!("host/rex/{BLOCK_1}"),
+                    "{name}"
+                );
+            }
+            assert_eq!(pastes.len(), 4);
+
+            assert_eq!(by_session.code, 1, "{}", by_session.stdout);
+            let sess_json: Value = serde_json::from_str(&by_session.stdout).unwrap();
+            assert_eq!(sess_json["error"]["code"], "target_not_found");
+
+            assert_eq!(too_short.code, 1, "{}", too_short.stdout);
+            let short_json: Value = serde_json::from_str(&too_short.stdout).unwrap();
+            assert_eq!(short_json["error"]["code"], "target_not_found");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pane_label_duplicate_label_and_label_vs_suffix_collision_refuse_without_typing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(3, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "sess-zero", BLOCK_0, "abcdef", "/owned/source"),
+                    (SESS_1, "sess-one", BLOCK_1, "dup", "/owned/one"),
+                    (SESS_2, "sess-two", BLOCK_2, "dup", "/owned/two"),
+                ],
+            );
+            let (options, locations, _) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let dup_out = cli_call(&locations, &["send", "dup", "--", "must not type"]).await;
+            let cross_out = cli_call(&locations, &["send", "abcdef", "--", "must not type"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            let events = input_events(&fixture);
+            fixture.close().await;
+
+            assert_eq!(events, 0, "ambiguous selectors must never type input");
+
+            assert_eq!(dup_out.code, 1, "{}", dup_out.stdout);
+            let dup: Value = serde_json::from_str(&dup_out.stdout).unwrap();
+            assert_eq!(dup["target_resolution"], "ambiguous");
+            assert_eq!(dup["error"]["code"], "target_ambiguous");
+            let dup_msg = dup["error"]["message"].as_str().unwrap();
+            for expected in [BLOCK_1, BLOCK_2, "dup", "sess-one", "sess-two"] {
+                assert!(
+                    dup_msg.contains(expected)
+                        || dup["error"]["context"].to_string().contains(expected),
+                    "duplicate-label refusal missing candidate field {expected}: {dup}"
+                );
+            }
+            let dup_candidates = dup["error"]["context"]["candidates"]
+                .as_array()
+                .expect("candidates array in context");
+            assert_eq!(dup_candidates.len(), 2, "{dup}");
+
+            assert_eq!(cross_out.code, 1, "{}", cross_out.stdout);
+            let cross: Value = serde_json::from_str(&cross_out.stdout).unwrap();
+            assert_eq!(cross["target_resolution"], "ambiguous");
+            assert_eq!(cross["error"]["code"], "target_ambiguous");
+            let cross_msg = cross["error"]["message"].as_str().unwrap();
+            for expected in [BLOCK_0, BLOCK_1, "abcdef", "dup", "sess-zero", "sess-one"] {
+                assert!(
+                    cross_msg.contains(expected)
+                        || cross["error"]["context"].to_string().contains(expected),
+                    "label-vs-suffix refusal missing candidate field {expected}: {cross}"
+                );
+            }
+            let cross_candidates = cross["error"]["context"]["candidates"]
+                .as_array()
+                .expect("candidates array in context");
+            assert_eq!(cross_candidates.len(), 2, "{cross}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pane_label_v3_id_returns_specific_error_without_typing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(2, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "sess-zero", BLOCK_0, "sysadmin", "/owned/source"),
+                    (SESS_1, "sess-one", BLOCK_1, "worker", "/owned/target"),
+                ],
+            );
+            let (options, locations, _) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let out = cli_call(&locations, &["send", "w4:p10", "--", "v3 id"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            let events = input_events(&fixture);
+            fixture.close().await;
+
+            assert_eq!(events, 0);
+            assert_eq!(out.code, 1, "{}", out.stdout);
+            let parsed: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(parsed["error"]["code"], "target_not_found");
+            assert_eq!(
+                parsed["error"]["message"],
+                "v3 pane ids no longer exist; use `zynk pane list` for Rex block ids or labels"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn pane_label_rename_after_send_keeps_history_and_reply_by_id() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(2, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "sess-zero", BLOCK_0, "alpha", "/owned/source"),
+                    (SESS_1, "sess-one", BLOCK_1, "beta", "/owned/target"),
+                ],
+            );
+            let (options, locations, db) = setup_locations(&fixture);
+            let daemon = Daemon::open(
+                options,
+                Arc::new(fixture.adapter.clone()),
+                Arc::new(LiveIngress {
+                    adapter: fixture.adapter.clone(),
+                    root: fixture.roots[0],
+                }),
+            )
+            .await
+            .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let first = cli_call(&locations, &["send", "beta", "--", "before rename"]).await;
+            assert_eq!(first.code, 0, "{}", first.stdout);
+            let first_json: Value = serde_json::from_str(&first.stdout).unwrap();
+            let conv_id = first_json["conversation_id"].as_str().unwrap().to_owned();
+            let msg_id = first_json["message_id"].as_str().unwrap().to_owned();
+
+            // Rename target block from "beta" to "gamma" in Rex catalog.
+            fixture.model.lock().unwrap()["pages"][SESS_1]["blocks"][0]["label"] = json!("gamma");
+
+            let old_label = cli_call(&locations, &["send", "beta", "--", "stale label"]).await;
+            let reply_by_canonical = cli_call(
+                &locations,
+                &[
+                    "reply",
+                    &format!("host/rex/{BLOCK_1}"),
+                    "--",
+                    "after rename by id",
+                ],
+            )
+            .await;
+            let reply_by_short =
+                cli_call(&locations, &["reply", "abcdef", "--", "after rename by short"]).await;
+            let thread = cli_call(&locations, &["thread", &msg_id, "--json"]).await;
+
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            let pastes = pasted_texts(&fixture);
+            let mut reader = crate::store::db::open_query_readonly_at(&db).await.unwrap();
+            let stored_panes: Vec<(String, String)> = sqlx::query_as(
+                "SELECT p.pane_id, q.pane_id FROM messages m JOIN conversation_participants p ON p.id=m.from_participant_id JOIN conversation_participants q ON q.id=m.to_participant_id ORDER BY m.rowid",
+            )
+            .fetch_all(&mut reader)
+            .await
+            .unwrap();
+            reader.close().await.unwrap();
+            fixture.close().await;
+
+            assert_eq!(old_label.code, 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&old_label.stdout).unwrap()["error"]["code"],
+                "target_not_found"
+            );
+
+            assert_eq!(reply_by_canonical.code, 0, "{}", reply_by_canonical.stdout);
+            let reply_json: Value = serde_json::from_str(&reply_by_canonical.stdout).unwrap();
+            assert_eq!(reply_json["conversation_id"], conv_id);
+            assert_eq!(reply_json["conversation_seq"], 2);
+            assert_eq!(reply_json["to"]["pane"], format!("host/rex/{BLOCK_1}"));
+
+            assert_eq!(reply_by_short.code, 0, "{}", reply_by_short.stdout);
+            let short_json: Value = serde_json::from_str(&reply_by_short.stdout).unwrap();
+            assert_eq!(short_json["conversation_id"], conv_id);
+            assert_eq!(short_json["conversation_seq"], 3);
+
+            assert_eq!(thread.code, 0, "{}", thread.stderr);
+            let thread_json: Value = serde_json::from_str(&thread.stdout).unwrap();
+            assert_eq!(thread_json["conversation_id"], conv_id);
+            let messages = thread_json["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0]["message_id"], msg_id);
+            assert_eq!(messages[1]["conversation_seq"], 2);
+            assert_eq!(messages[2]["conversation_seq"], 3);
+            assert_eq!(
+                stored_panes,
+                vec![
+                    (format!("host/rex/{BLOCK_0}"), format!("host/rex/{BLOCK_1}"));
+                    3
+                ]
+            );
+
+            assert_eq!(pastes.len(), 3);
+            assert!(pastes[0].contains("to:   pi beta (abcdef)"), "{}", pastes[0]);
+            assert!(pastes[1].contains("to:   pi gamma (abcdef)"), "{}", pastes[1]);
+            assert!(pastes[2].contains("to:   pi gamma (abcdef)"), "{}", pastes[2]);
+        })
+        .await;
+}

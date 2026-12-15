@@ -139,4 +139,11 @@ impl Catalog {
     pub(crate) fn routes(&self) -> &[Route] {
         &self.routes
     }
+
+    pub(crate) fn session_label(&self, session_id: &str) -> &str {
+        self.sessions
+            .get(session_id)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
 }

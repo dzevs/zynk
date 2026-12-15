@@ -72,13 +72,15 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
     let index = if endpoints == 1 { 10 } else { 11 };
     let target_block = format!("block:00000000-0000-0000-0000-{index:012}");
     let target_session = format!("session:00000000-0000-0000-0000-{index:012}");
-    let expected_target = destination
+    let expected_resolved = destination
         .adapter
         .resolve_local(&target_block)
         .await
-        .unwrap()
-        .party()
-        .clone();
+        .unwrap();
+    let expected_target = expected_resolved.party().clone();
+    let expected_target_label = expected_resolved
+        .rex_pin()
+        .map(|pin| pin.route.label.clone());
     let facts = origin
         .adapter
         .inspect_link(
@@ -209,13 +211,18 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
         socket_namespace: row.get("socket_namespace"),
         trace_id: row.get("trace_id"),
     };
-    let header = crate::core::header::render_message_header(
+    let header = crate::core::header::render_message_header_with_labels(
         &expected_source,
         &expected_target,
         &record,
         None,
         &crate::core::header_config::HeaderConfig::default(),
         crate::core::header::display_home().as_deref(),
+        crate::core::header::HeaderLabels {
+            remote: None,
+            from: None,
+            to: expected_target_label.as_deref(),
+        },
     );
     assert_eq!(
         pasted,

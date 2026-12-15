@@ -483,30 +483,141 @@ impl LocalBackend for RexAdapter {
     }
 }
 
+fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+fn is_short_hex_id(selector: &str) -> bool {
+    selector.len() >= 6 && selector.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_v3_pane_id(selector: &str) -> bool {
+    let Some(rest) = selector.strip_prefix('w') else {
+        return false;
+    };
+    let Some((workspace, pane)) = rest.split_once(":p") else {
+        return false;
+    };
+    !workspace.is_empty()
+        && workspace.bytes().all(|b| b.is_ascii_digit())
+        && !pane.is_empty()
+        && pane.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn block_uuid_hex(block: &str) -> Option<String> {
+    let rest = block.strip_prefix("block:")?;
+    if !rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return None;
+    }
+    let hex: String = rest
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (hex.len() >= 6).then_some(hex)
+}
+
+fn matches_local_selector(route: &Route, selector: &str) -> bool {
+    if selector.is_empty() {
+        return false;
+    }
+    let block_id = route.block.strip_prefix("block:");
+    let full_id_match = selector == route.block
+        || selector.strip_prefix("block:").is_some_and(|rest| {
+            is_uuid(rest) && block_id.is_some_and(|u| rest.eq_ignore_ascii_case(u))
+        })
+        || (is_uuid(selector) && block_id.is_some_and(|u| selector.eq_ignore_ascii_case(u)));
+    let label_match = !route.label.is_empty() && selector == route.label;
+    let suffix_match = is_short_hex_id(selector)
+        && block_uuid_hex(&route.block).is_some_and(|hex| {
+            hex.len() >= selector.len()
+                && hex[hex.len() - selector.len()..].eq_ignore_ascii_case(selector)
+        });
+    full_id_match || label_match || suffix_match
+}
+
 fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, SendError> {
     let local_prefix = format!("{}/rex/", inventory.server.epoch.host_id);
-    let matches = |route: &&Route| {
-        if selector.contains('/') {
-            selector.strip_prefix(&local_prefix) == Some(route.block.as_str())
-        } else if selector.starts_with("block:") {
-            selector == route.block
-        } else {
-            selector == route.label
-        }
-    };
-    let mut entries = inventory.routes().iter().filter(matches);
-    let first = entries.next().ok_or_else(|| SendError {
-        code: "target_not_found".into(),
-        message: "there is no matching local Rex terminal".into(),
-        context: None,
-    })?;
-    if entries.next().is_some() {
-        return Err(SendError {
-            code: "target_ambiguous".into(),
-            message: "more than one local Rex terminal has this label; use its qualified address"
-                .into(),
-            context: None,
-        });
+    if let Some(block) = selector.strip_prefix(&local_prefix) {
+        return inventory
+            .routes()
+            .iter()
+            .find(|route| route.block == block)
+            .ok_or_else(|| SendError {
+                code: "target_not_found".into(),
+                message: "there is no matching local Rex terminal".into(),
+                context: None,
+            });
     }
-    Ok(first)
+    let matches: Vec<&Route> = inventory
+        .routes()
+        .iter()
+        .filter(|route| matches_local_selector(route, selector))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(SendError {
+            code: "target_not_found".into(),
+            message: if is_v3_pane_id(selector) {
+                "v3 pane ids no longer exist; use `zynk pane list` for Rex block ids or labels"
+                    .into()
+            } else {
+                "there is no matching local Rex terminal".into()
+            },
+            context: None,
+        }),
+        [only] => Ok(only),
+        many => {
+            let shown = many.len().min(32);
+            let candidates: Vec<Value> = many[..shown]
+                .iter()
+                .map(|route| {
+                    serde_json::json!({
+                        "id": route.block,
+                        "label": route.label,
+                        "session": inventory.session_label(&route.session),
+                    })
+                })
+                .collect();
+            let summary = many[..shown]
+                .iter()
+                .map(|route| {
+                    format!(
+                        "{{id: {}, label: {}, session: {}}}",
+                        crate::core::header::escape_metadata(&route.block),
+                        crate::core::header::escape_metadata(&route.label),
+                        crate::core::header::escape_metadata(
+                            inventory.session_label(&route.session)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if many.len() > shown {
+                format!(" (+{} more)", many.len() - shown)
+            } else {
+                String::new()
+            };
+            let mut context = serde_json::json!({"candidates": candidates});
+            if many.len() > shown {
+                context["truncated"] = true.into();
+                context["total"] = many.len().into();
+            }
+            Err(SendError {
+                code: "target_ambiguous".into(),
+                message: format!(
+                    "selector matched multiple local Rex terminals: {summary}{suffix}; use a full block id"
+                ),
+                context: Some(context),
+            })
+        }
+    }
 }

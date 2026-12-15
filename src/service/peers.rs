@@ -110,6 +110,16 @@ impl Work {
             Self::Destination(copy) => &copy.message.from,
         }
     }
+    pub(super) fn sender_label(&self) -> Option<&str> {
+        self.source()
+            .and_then(crate::authority::VerifiedSender::rex_pin)
+            .map(|pin| pin.terminal.route.label.as_str())
+    }
+    pub(super) fn target_label(&self) -> Option<&str> {
+        self.local_target()
+            .and_then(ResolvedTarget::rex_pin)
+            .map(|pin| pin.route.label.as_str())
+    }
     pub(super) fn body(&self) -> &str {
         match self {
             Self::Local(send) => &send.input.body,

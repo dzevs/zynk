@@ -3,7 +3,7 @@ use crate::{
     core::{
         header::{
             display_home, escape_metadata, is_agent_target, prepend_header,
-            render_message_header_with_label,
+            render_message_header_with_labels, HeaderLabels,
         },
         header_config::HeaderConfig,
         message::{now_rfc3339, SendError},
@@ -357,14 +357,18 @@ impl<A: DeliveryBackend> Engine<A> {
         let text = if matches!(&*send, peers::Work::Origin(..)) {
             String::new()
         } else if is_agent_target(send.target_party()) {
-            let header = render_message_header_with_label(
+            let header = render_message_header_with_labels(
                 send.from(),
                 send.target_party(),
                 &record.persisted,
                 send.message_type(),
                 &self.header,
                 display_home().as_deref(),
-                self.peer_label.as_deref(),
+                HeaderLabels {
+                    remote: self.peer_label.as_deref(),
+                    from: send.sender_label(),
+                    to: send.target_label(),
+                },
             );
             prepend_header(&header, send.body())
         } else {
