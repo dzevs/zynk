@@ -32,6 +32,14 @@ vector_unavailable. Hybrid retains the lexical leg when its vector leg degrades.
 JSON reports the actual ranking, model and index freshness. --exact quotes the
 lexical expression for auto/fts/hybrid; vector plus --exact is a usage error.
 
+Unfiltered vector and hybrid queries use the vec0 KNN index directly. Filtered
+queries (--workspace, --conversation, --agent, --since, --type, --branch, --cwd,
+--trace) filter rows first and compute exact cosine distances over the matching
+subset in one SQL statement, bounded at 20,000 filtered rows. Complete filtered
+results report complete=true (and ready=true when no embedding jobs are pending);
+if the filtered subset exceeds the cap, results honestly report complete=false,
+ready=false and candidate_limit.
+
 One in-process model call serves query and indexing at a time, with at most 32
 texts/1 MiB aggregate and a 30 s deadline including model load. Deadline expiry
 releases the waiter and records the index batch failed/retryable through the

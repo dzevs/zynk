@@ -37,6 +37,27 @@ async fn query_with_model(
     model: EmbeddingModel,
     query_vector: Option<&[f32]>,
 ) -> QueryResponse {
+    query_with_model_and_cap(
+        conn,
+        text,
+        filters,
+        mode,
+        model,
+        query_vector,
+        vector::FILTERED_CANDIDATE_CAP,
+    )
+    .await
+}
+
+async fn query_with_model_and_cap(
+    conn: &mut sqlx::SqliteConnection,
+    text: &str,
+    filters: QueryFilters,
+    mode: QueryMode,
+    model: EmbeddingModel,
+    query_vector: Option<&[f32]>,
+    filtered_cap: i64,
+) -> QueryResponse {
     let text = text.trim();
     if text.is_empty() {
         return QueryResponse::failed(
@@ -70,9 +91,9 @@ async fn query_with_model(
             serde_json::json!({"provider":"off","mode":mode}), "use auto/fts, or explicitly configure fastembed and provision its model; no automatic backfill occurs");
     }
     let vector = match (model.id(), mode) {
-        (Some(model_id), mode) if !matches!(mode, QueryMode::Fts) => {
-            Some(vector::knn_search(conn, model_id, query_vector, &filters).await)
-        }
+        (Some(model_id), mode) if !matches!(mode, QueryMode::Fts) => Some(
+            vector::knn_search_with_cap(conn, model_id, query_vector, &filters, filtered_cap).await,
+        ),
         _ => None,
     };
     if matches!(mode, QueryMode::Vector) {
@@ -94,16 +115,21 @@ async fn query_with_model(
         let limit = filters.effective_limit() as usize;
         let candidate_limit = vector
             .reached_candidate_limit
-            .filter(|_| vector.hits.len() < limit);
+            .filter(|_| filters.has_row_filters() || vector.hits.len() < limit);
         vector.hits.truncate(limit);
         let index_status = vector.index_status(candidate_limit);
         let mut response = QueryResponse::ok(text, &filters, vector.hits, "vector", index_status);
         response.provider = Some(model.provider_name().into());
         response.next = if candidate_limit.is_some() {
-            "vector results are incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+            if filters.has_row_filters() {
+                "vector results are incomplete: filtered candidate limit reached; use narrower filters or --mode fts for exhaustive lexical filtering"
+            } else {
+                "vector results are incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+            }
         } else {
             "vector-only results; scores are cosine distances (lower is closer)"
-        }.into();
+        }
+        .into();
         return response;
     }
     let lexical_query = match fts::lexical_expression(text, &filters) {
@@ -159,7 +185,11 @@ async fn query_with_model(
     response.lexical_query = Some(lexical_query);
     response.provider = Some(model.provider_name().into());
     response.next = if response.vector_index.as_ref().is_some_and(|index| index["complete"] == false) {
-        "the vector leg may be incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+        if filters.has_row_filters() {
+            "the vector leg may be incomplete: filtered candidate limit reached; use narrower filters or --mode fts for exhaustive lexical filtering"
+        } else {
+            "the vector leg may be incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
+        }
     } else if ranking == "rrf" {
         "hybrid results fused from lexical and vector ranks"
     } else {

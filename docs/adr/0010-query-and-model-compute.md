@@ -52,3 +52,17 @@ cancelled. The subprocess test exercises exactly that process-exit boundary.
 The proposed child executor was rejected: hidden CLI, framed pipes and child
 custody add maintenance cost to an opt-in/default-off feature. No model child
 or helper protocol is built. A real measured hang can justify a later review.
+
+## Filtered vector completeness (2026-12-16)
+
+Unfiltered vector and hybrid queries retain the vec0 KNN index path unchanged.
+When any row filter (--workspace, --conversation, --agent, --since, --type,
+--branch, --cwd, --trace) is present, vector retrieval evaluates exact cosine
+distances over the filtered subset in one SQL statement (row filters first, then
+`vec_distance_cosine` over the stored `vec0` embeddings, ordered by distance and
+bounded to the candidate window). To bound query latency on broad filters, the
+filtered subset is capped at 20,000 rows (`FILTERED_CANDIDATE_CAP`) with no
+schema change: filtered queries within the cap report `complete=true` (and
+`ready=true` when no embedding jobs are pending), while filtered subsets
+exceeding the cap preserve the honest `complete=false`, `ready=false` and
+`candidate_limit` disclosure across vector, hybrid and auto modes.

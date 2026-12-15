@@ -55,30 +55,32 @@ async fn seed(writer: &Writer, body: &str, trace: Option<&str>) -> String {
 async fn gate3_11_cutoff_does_not_claim_filtered_vector_or_hybrid_completeness() {
     let (temp, writer, task) = fixture().await;
     for _ in 0..8 {
-        seed(&writer, "foreign needle", Some("trace-A")).await;
+        seed(&writer, "earlier needle", Some("trace-B")).await;
     }
     let wanted = seed(&writer, "wanted needle", Some("trace-B")).await;
     writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
     writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
-    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN json_extract(meta_json,'$.trace_id')='trace-B' THEN '[0,1,0,0]' ELSE '[1,0,0,0]' END FROM messages").await.unwrap();
+    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN body='wanted needle' THEN '[1,0,0,0]' ELSE '[0,1,0,0]' END FROM messages").await.unwrap();
     let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
         .await
         .unwrap();
+    let filters = QueryFilters {
+        trace_id: Some("trace-B".into()),
+        limit: 1,
+        ..QueryFilters::default()
+    };
     let mut responses = Vec::new();
     for mode in [QueryMode::Vector, QueryMode::Hybrid] {
         responses.push(
             serde_json::to_value(
-                query(
+                query_with_model_and_cap(
                     &mut reader,
-                    "needle",
-                    QueryFilters {
-                        trace_id: Some("trace-B".into()),
-                        limit: 1,
-                        ..QueryFilters::default()
-                    },
+                    "wanted",
+                    filters.clone(),
                     mode,
                     EmbeddingModel::Fake,
                     Some(&[1., 0., 0., 0.]),
+                    8,
                 )
                 .await,
             )
@@ -86,17 +88,14 @@ async fn gate3_11_cutoff_does_not_claim_filtered_vector_or_hybrid_completeness()
         );
     }
     let uncapped = serde_json::to_value(
-        query(
+        query_with_model_and_cap(
             &mut reader,
-            "needle",
-            QueryFilters {
-                trace_id: Some("trace-B".into()),
-                limit: 2,
-                ..QueryFilters::default()
-            },
+            "wanted",
+            filters,
             QueryMode::Vector,
             EmbeddingModel::Fake,
             Some(&[1., 0., 0., 0.]),
+            9,
         )
         .await,
     )
@@ -109,32 +108,29 @@ async fn gate3_11_cutoff_does_not_claim_filtered_vector_or_hybrid_completeness()
         assert_eq!(result["vector_index"]["candidate_limit"], 8);
         assert_eq!(result["vector_index"]["ready"], false);
     }
-    assert_eq!(responses[0]["count"], 0);
-    assert_eq!(responses[1]["results"][0]["message_id"], wanted);
+    assert_ne!(responses[0]["results"][0]["message_id"], wanted);
     assert_eq!(uncapped["results"][0]["message_id"], wanted);
-    assert_ne!(uncapped["vector_index"]["complete"], false);
+    assert_eq!(uncapped["vector_index"]["complete"], true);
+    assert_eq!(uncapped["vector_index"]["ready"], true);
+    assert!(uncapped["vector_index"].get("candidate_limit").is_none());
 }
 
 #[tokio::test]
 async fn g3d_d_01_filled_hybrid_window_discloses_a_ranking_material_filtered_cutoff() {
     let (temp, writer, task) = fixture().await;
-    for _ in 0..7 {
-        seed(&writer, "foreign", Some("trace-A")).await;
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        ids.push(seed(&writer, "earlier", Some("trace-B")).await);
     }
-    let north = seed(&writer, "north", Some("trace-B")).await;
-    let south = seed(&writer, "south", Some("trace-B")).await;
-    // RRF breaks an equal score by ID. Put the smaller ID in the KNN
-    // prefix and make the larger ID the sole lexical match at global rank 9.
-    let (prefix, ninth, needle, vector) = if north < south {
-        (north, south, "south", [1., 0., 0., 0.])
-    } else {
-        (south, north, "north", [0., 1., 0., 0.])
-    };
+    let ninth = seed(&writer, "ninth_sole_lexical", Some("trace-B")).await;
     writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
     writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
-    writer.fixture_sql(
-        "INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE body WHEN 'north' THEN '[1,0,0,0]' WHEN 'south' THEN '[0,1,0,0]' ELSE '[0.7,0.7,0,0]' END FROM messages"
-    ).await.unwrap();
+    writer
+        .fixture_sql(
+            "INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE body WHEN 'ninth_sole_lexical' THEN '[1,0,0,0]' ELSE '[0.7,0.7,0,0]' END FROM messages",
+        )
+        .await
+        .unwrap();
     let filters = QueryFilters {
         trace_id: Some("trace-B".into()),
         limit: 1,
@@ -146,27 +142,26 @@ async fn g3d_d_01_filled_hybrid_window_discloses_a_ranking_material_filtered_cut
     let mut outcomes = Vec::new();
     for mode in [QueryMode::Auto, QueryMode::Hybrid, QueryMode::Vector] {
         outcomes.push(
-            query(
+            query_with_model_and_cap(
                 &mut reader,
-                needle,
+                "ninth_sole_lexical",
                 filters.clone(),
                 mode,
                 EmbeddingModel::Fake,
-                Some(&vector),
+                Some(&[1., 0., 0., 0.]),
+                8,
             )
             .await,
         );
     }
-    let uncapped = query(
+    let uncapped = query_with_model_and_cap(
         &mut reader,
-        needle,
-        QueryFilters {
-            limit: 2,
-            ..filters
-        },
+        "ninth_sole_lexical",
+        filters,
         QueryMode::Hybrid,
         EmbeddingModel::Fake,
-        Some(&vector),
+        Some(&[1., 0., 0., 0.]),
+        9,
     )
     .await;
     reader.close().await.unwrap();
@@ -180,26 +175,30 @@ async fn g3d_d_01_filled_hybrid_window_discloses_a_ranking_material_filtered_cut
         serde_json::json!(["bm25", "vector"])
     );
     assert_eq!(uncapped["vector_index"]["ready"], true);
-    for response in &outcomes[..2] {
+    assert_eq!(uncapped["vector_index"]["complete"], true);
+    for response in &outcomes {
         let result = serde_json::to_value(response).unwrap();
         assert_eq!(result["count"], 1);
-        assert_eq!(result["ranking"], "rrf");
-        assert_eq!(result["results"][0]["message_id"], prefix);
         assert_eq!(result["vector_index"]["complete"], false, "{result}");
         assert_eq!(result["vector_index"]["candidate_limit"], 8);
         assert_eq!(result["vector_index"]["ready"], false);
         let human = response.to_human();
-        assert!(human.contains("ranking: rrf"), "{human}");
         assert!(
             human.contains("vector index: incomplete (candidate limit: 8)"),
             "{human}"
         );
-        assert!(human.contains("global candidate limit reached"), "{human}");
+        assert!(
+            human.contains("filtered candidate limit reached"),
+            "{human}"
+        );
     }
     let vector = serde_json::to_value(&outcomes[2]).unwrap();
-    assert_eq!(vector["results"][0]["message_id"], prefix);
-    assert_eq!(vector["vector_index"]["ready"], true);
-    assert!(vector["vector_index"].get("candidate_limit").is_none());
+    assert!(ids.contains(
+        &vector["results"][0]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    ));
 }
 
 #[tokio::test]
@@ -678,6 +677,230 @@ async fn query_fts_syntax_supports_boolean_operators_and_rejects_bad_expressions
     )
     .await;
     assert_eq!(conflict_vector.code.as_deref(), Some("invalid_filter"));
+
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn filtered_vector_and_hybrid_find_match_outside_global_top_80() {
+    let (temp, writer, task) = fixture().await;
+    for _ in 0..90 {
+        seed(&writer, "foreign message", Some("trace-A")).await;
+    }
+    let wanted = seed(&writer, "wanted needle", Some("trace-B")).await;
+    writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
+    writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
+    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN json_extract(meta_json,'$.trace_id')='trace-B' THEN '[0,1,0,0]' ELSE '[1,0,0,0]' END FROM messages").await.unwrap();
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+    let filters = QueryFilters {
+        trace_id: Some("trace-B".into()),
+        limit: 10,
+        ..QueryFilters::default()
+    };
+    let mut responses = Vec::new();
+    for mode in [QueryMode::Vector, QueryMode::Hybrid, QueryMode::Auto] {
+        responses.push((
+            mode,
+            serde_json::to_value(
+                query(
+                    &mut reader,
+                    "needle",
+                    filters.clone(),
+                    mode,
+                    EmbeddingModel::Fake,
+                    Some(&[1., 0., 0., 0.]),
+                )
+                .await,
+            )
+            .unwrap(),
+        ));
+    }
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+    for (mode, result) in &responses {
+        assert_eq!(result["result"], "ok", "{mode:?}: {result}");
+        assert_eq!(result["count"], 1, "{mode:?}: {result}");
+        assert_eq!(
+            result["results"][0]["message_id"], wanted,
+            "{mode:?}: {result}"
+        );
+        assert_eq!(result["results"][0]["vector_rank"], 1, "{mode:?}: {result}");
+        assert_eq!(result["vector_index"]["ready"], true, "{mode:?}: {result}");
+        assert_eq!(
+            result["vector_index"]["complete"], true,
+            "{mode:?}: {result}"
+        );
+        assert!(
+            result["vector_index"].get("candidate_limit").is_none(),
+            "{mode:?}: {result}"
+        );
+        if matches!(mode, QueryMode::Vector) {
+            assert_eq!(result["ranking"], "vector", "{mode:?}: {result}");
+        } else {
+            assert_eq!(result["ranking"], "rrf", "{mode:?}: {result}");
+            assert_eq!(
+                result["results"][0]["matched_modes"],
+                serde_json::json!(["bm25", "vector"]),
+                "{mode:?}: {result}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unfiltered_vector_keeps_knn_path_and_reports_complete() {
+    let (temp, writer, task) = fixture().await;
+    for _ in 0..90 {
+        seed(&writer, "background item", None).await;
+    }
+    let best = seed(&writer, "exact target needle", None).await;
+    writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
+    writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
+    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN body='exact target needle' THEN '[1,0,0,0]' ELSE '[0,1,0,0]' END FROM messages").await.unwrap();
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+    for mode in [QueryMode::Vector, QueryMode::Hybrid] {
+        let result = serde_json::to_value(
+            query(
+                &mut reader,
+                "target",
+                QueryFilters {
+                    limit: 5,
+                    ..QueryFilters::default()
+                },
+                mode,
+                EmbeddingModel::Fake,
+                Some(&[1., 0., 0., 0.]),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(result["result"], "ok", "{mode:?}: {result}");
+        assert_eq!(result["count"], 5, "{mode:?}: {result}");
+        assert_eq!(
+            result["results"][0]["message_id"], best,
+            "{mode:?}: {result}"
+        );
+        assert_eq!(result["vector_index"]["ready"], true, "{mode:?}: {result}");
+        assert_eq!(
+            result["vector_index"]["complete"], true,
+            "{mode:?}: {result}"
+        );
+        assert!(
+            result["vector_index"].get("candidate_limit").is_none(),
+            "{mode:?}: {result}"
+        );
+    }
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn filtered_vector_cap_boundary_and_agent_cwd_filters() {
+    let (temp, writer, task) = fixture().await;
+    for _ in 0..5 {
+        seed(&writer, "scoped body", Some("trace-cap")).await;
+    }
+    writer
+        .fixture_sql(
+            "UPDATE messages SET cwd='/repo/a', branch='main', type='status' WHERE rowid <= 5",
+        )
+        .await
+        .unwrap();
+    let extra = seed(&writer, "extra scoped body", Some("trace-cap")).await;
+    writer
+        .fixture_sql(
+            "UPDATE messages SET cwd='/repo/b', branch='dev', type='review' WHERE rowid = 6",
+        )
+        .await
+        .unwrap();
+    writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
+    writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
+    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN rowid=6 THEN '[1,0,0,0]' ELSE '[0,1,0,0]' END FROM messages").await.unwrap();
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+
+    // Exactly at cap (5 matching rows for cwd='/repo/a', cap=5) -> complete=true, ready=true.
+    let at_cap = serde_json::to_value(
+        query_with_model_and_cap(
+            &mut reader,
+            "scoped",
+            QueryFilters {
+                cwd: Some("/repo/a".into()),
+                branch: Some("main".into()),
+                message_type: Some("status".into()),
+                agent: Some("pi".into()),
+                limit: 2,
+                ..QueryFilters::default()
+            },
+            QueryMode::Vector,
+            EmbeddingModel::Fake,
+            Some(&[1., 0., 0., 0.]),
+            5,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(at_cap["count"], 2, "{at_cap}");
+    assert_eq!(at_cap["vector_index"]["complete"], true, "{at_cap}");
+    assert_eq!(at_cap["vector_index"]["ready"], true, "{at_cap}");
+    assert!(at_cap["vector_index"].get("candidate_limit").is_none());
+
+    // Over cap (6 matching rows for trace-cap, cap=5) -> complete=false, ready=false, candidate_limit=5.
+    let over_cap = serde_json::to_value(
+        query_with_model_and_cap(
+            &mut reader,
+            "scoped",
+            QueryFilters {
+                trace_id: Some("trace-cap".into()),
+                limit: 1,
+                ..QueryFilters::default()
+            },
+            QueryMode::Vector,
+            EmbeddingModel::Fake,
+            Some(&[1., 0., 0., 0.]),
+            5,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(over_cap["count"], 1, "{over_cap}");
+    assert_eq!(over_cap["vector_index"]["complete"], false, "{over_cap}");
+    assert_eq!(over_cap["vector_index"]["ready"], false, "{over_cap}");
+    assert_eq!(over_cap["vector_index"]["candidate_limit"], 5, "{over_cap}");
+
+    // Narrow filter matching only row 6 via cwd='/repo/b' -> finds extra, complete=true.
+    let narrow = serde_json::to_value(
+        query_with_model_and_cap(
+            &mut reader,
+            "extra",
+            QueryFilters {
+                cwd: Some("/repo/b".into()),
+                branch: Some("dev".into()),
+                message_type: Some("review".into()),
+                limit: 5,
+                ..QueryFilters::default()
+            },
+            QueryMode::Hybrid,
+            EmbeddingModel::Fake,
+            Some(&[1., 0., 0., 0.]),
+            5,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(narrow["count"], 1, "{narrow}");
+    assert_eq!(narrow["results"][0]["message_id"], extra, "{narrow}");
+    assert_eq!(narrow["vector_index"]["complete"], true, "{narrow}");
+    assert_eq!(narrow["vector_index"]["ready"], true, "{narrow}");
 
     reader.close().await.unwrap();
     drop(writer);
