@@ -1,5 +1,5 @@
 use super::{
-    diagnostics::{drain_stderr, StderrClass},
+    diagnostics::{StderrCapture, StderrClass, STDERR_EXIT_GRACE},
     wire::{pin_cli_version, unavailable},
 };
 use crate::core::message::SendError;
@@ -10,7 +10,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::{watch, Notify, Semaphore},
+    sync::{watch, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -770,55 +770,70 @@ impl Cli {
         let stderr = child.stderr.take().ok_or_else(|| {
             CaptureFailure::after_spawn(unavailable("Rex diagnostic pipe unavailable"))
         })?;
-        let completed = Notify::new();
-        let (result, stderr) = tokio::join!(
-            async {
-                let result = timeout_at(deadline, async {
-                    let request = async {
-                        match (body, stdin) {
-                            (Some(body), Some(mut pipe)) => pipe.write_all(&body).await,
-                            (None, None) => Ok(()),
-                            _ => Err(io::Error::other("missing Rex request pipe")),
-                        }
-                    };
-                    // Keep a failed request write through waitpid. The original
-                    // deadline and kill_on_drop still bound a hung child.
-                    tokio::try_join!(
-                        async { Ok::<_, io::Error>(request.await) },
-                        read_bounded(stdout),
-                        child.wait()
-                    )
-                })
-                .await;
-                completed.notify_one();
-                result
-            },
-            drain_stderr(stderr, completed.notified(), deadline)
-        );
-        let (error, diagnostic) = match result {
+        let mut diagnostics = StderrCapture::new();
+        let result = {
+            let operation = timeout_at(deadline, async {
+                let request = async {
+                    match (body, stdin) {
+                        (Some(body), Some(mut pipe)) => pipe.write_all(&body).await,
+                        (None, None) => Ok(()),
+                        _ => Err(io::Error::other("missing Rex request pipe")),
+                    }
+                };
+                // Keep a failed request write through waitpid. The original
+                // deadline and kill_on_drop still bound a hung child.
+                tokio::try_join!(
+                    async { Ok::<_, io::Error>(request.await) },
+                    read_bounded(stdout),
+                    child.wait()
+                )
+            });
+            let draining = diagnostics.drain(stderr);
+            tokio::pin!(operation, draining);
+            tokio::select! {
+                result = &mut operation => {
+                    let success = matches!(&result, Ok(Ok((delivered, _, status)))
+                        if delivered.is_ok() && status.success());
+                    if !success {
+                        // Only refusals use the sample. A completed success
+                        // drops the diagnostic pipe without any grace wait.
+                        let until = deadline.min(Instant::now() + STDERR_EXIT_GRACE);
+                        let _ = timeout_at(until, &mut draining).await;
+                    }
+                    result
+                }
+                _ = &mut draining => operation.await,
+            }
+        };
+        let error = match result {
             Ok(Ok((delivered, output, status))) => {
                 if delivered.is_ok() && status.success() {
                     return Ok(output);
                 }
-                (
-                    unavailable(if status.success() {
-                        "Rex read was interrupted"
-                    } else {
-                        "Rex refused the operation"
-                    }),
-                    Some(SubprocessDiagnostic {
-                        exit_code: status.code(),
-                        signal: status.signal(),
-                        stderr,
-                    }),
-                )
+                unavailable(if status.success() {
+                    "Rex read was interrupted"
+                } else {
+                    "Rex refused the operation"
+                })
             }
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                (unavailable("Rex read exceeded the response budget"), None)
+                unavailable("Rex read exceeded the response budget")
             }
-            Ok(Err(_)) => (unavailable("Rex read was interrupted"), None),
-            Err(_) => (unavailable("Rex read deadline elapsed"), None),
+            Ok(Err(_)) => unavailable("Rex read was interrupted"),
+            Err(_) => unavailable("Rex read deadline elapsed"),
         };
+        // stdout can fail after waitpid already succeeded. try_wait preserves
+        // that cached status, or observes an exit without waiting past the
+        // deadline. A running child stays unobserved and is killed on drop.
+        let diagnostic = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|status| SubprocessDiagnostic {
+                exit_code: status.code(),
+                signal: status.signal(),
+                stderr: diagnostics.classify(),
+            });
         Err(CaptureFailure {
             error,
             started: true,

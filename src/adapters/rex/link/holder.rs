@@ -284,9 +284,22 @@ async fn check_registered_scope(
 fn unconfirmed_session(mut cause: SendError, session: &str, cleanup: &str) -> SendError {
     cause.message = format!("{}; owned Rex session {session}: {cleanup}", cause.message);
     let child = possible_child(&cause);
-    cause.context = Some(serde_json::json!({
-        "possible_owned_session":session, "possible_owned_child":child, "cleanup":cleanup
-    }));
+    with_custody_context(
+        cause,
+        serde_json::json!({
+            "possible_owned_session":session, "possible_owned_child":child, "cleanup":cleanup
+        }),
+    )
+}
+
+fn with_custody_context(mut cause: SendError, fields: serde_json::Value) -> SendError {
+    if let (Some(serde_json::Value::Object(context)), serde_json::Value::Object(fields)) =
+        (&mut cause.context, &fields)
+    {
+        context.extend(fields.clone());
+    } else {
+        cause.context = Some(fields);
+    }
     cause
 }
 
@@ -671,6 +684,16 @@ impl HeldForward {
         }
         let child_stopped = stopped.is_ok();
         let session_removed = cleanup.is_ok();
+        let context = cleanup
+            .as_ref()
+            .err()
+            .and_then(|error| error.context.clone())
+            .or_else(|| {
+                stopped
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.context.clone())
+            });
         let mut reasons = [stopped.err(), cleanup.err()]
             .into_iter()
             .flatten()
@@ -680,6 +703,7 @@ impl HeldForward {
             reasons.push("local outbound endpoint not confirmed absent; path preserved".into());
         }
         let mut error = uncertain("owned Rex session cleanup was not fully confirmed");
+        error.context = context;
         let removal = if session_removed { " removed" } else { "" };
         error.message = format!(
             "owned Rex session {}{removal}, path {}: {}",
@@ -687,11 +711,13 @@ impl HeldForward {
             self.paths.dial_listen.display(),
             reasons.join("; ")
         );
-        error.context = Some(serde_json::json!({
-            "session_id":self.session, "outbound_path":self.paths.dial_listen,
-            "child_stopped":child_stopped,"session_removed":session_removed,"path_preserved":path_left
-        }));
-        Err(error)
+        Err(with_custody_context(
+            error,
+            serde_json::json!({
+                "session_id":self.session, "outbound_path":self.paths.dial_listen,
+                "child_stopped":child_stopped,"session_removed":session_removed,"path_preserved":path_left
+            }),
+        ))
     }
 
     async fn stop_child(&mut self, deadline: Instant) -> Result<(), SendError> {

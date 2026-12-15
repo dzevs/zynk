@@ -337,6 +337,80 @@ async fn h4_g2_01_lingering_stderr_keeps_exit_and_trailer_classification() {
 }
 
 #[tokio::test]
+async fn h4_g3_01_stdout_deadline_keeps_an_observed_exit() {
+    let (result, logs) = capture(&format!(
+        "/bin/sleep 6 </dev/null 2>/dev/null &\nprintf '%s\\n' '{CANARY} (status=404 code=not_found)' >&2\nexit 3"
+    ))
+    .await;
+    let error = result.unwrap_err();
+    assert_private(&error, &logs);
+    assert!(error.message.ends_with("Rex read deadline elapsed"));
+    assert_eq!(error.context.as_ref().unwrap()["rex_exit_code"], 3);
+    assert!(logs.contains("exit_code=3"), "{logs}");
+    assert!(logs.contains("api_code=\"not_found\""), "{logs}");
+}
+
+#[tokio::test]
+async fn h4_g3_01_stdout_deadline_keeps_an_observed_signal() {
+    let (result, logs) = capture(&format!(
+        "/bin/sleep 6 </dev/null 2>/dev/null &\nprintf '%s\\n' '{CANARY}' >&2\nkill -TERM \"$$\""
+    ))
+    .await;
+    let error = result.unwrap_err();
+    assert_private(&error, &logs);
+    assert!(error.message.ends_with("Rex read deadline elapsed"));
+    assert_eq!(error.context.as_ref().unwrap()["rex_signal"], 15);
+    assert!(error
+        .context
+        .as_ref()
+        .unwrap()
+        .get("rex_exit_code")
+        .is_none());
+    assert!(logs.contains("signal=15"), "{logs}");
+}
+
+#[tokio::test]
+async fn h4_g3_01_stdout_budget_keeps_an_observed_exit() {
+    // The descendant cannot write until the leader has been reaped. This
+    // proves waitpid completed before the stdout budget fails, without sleeps.
+    let (result, logs) = capture(&format!(
+        "leader=$$\n(while kill -0 \"$leader\" 2>/dev/null; do :; done\nexec /bin/dd if=/dev/zero bs=8192 count=129 2>/dev/null) </dev/null &\nprintf '%s\\n' '{CANARY} (status=404 code=not_found)' >&2\nexit 3"
+    ))
+    .await;
+    let error = result.unwrap_err();
+    assert_private(&error, &logs);
+    assert!(error
+        .message
+        .ends_with("Rex read exceeded the response budget"));
+    assert_eq!(error.context.as_ref().unwrap()["rex_exit_code"], 3);
+    assert!(logs.contains("exit_code=3"), "{logs}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn h4_g3_02_saved_success_needs_no_stderr_grace_clock() {
+    let start = tokio::time::Instant::now();
+    let wall = std::time::Instant::now();
+    let operation = capture("/bin/sleep 6 >/dev/null </dev/null &\nprintf '{}\\n'\nexit 0");
+    tokio::pin!(operation);
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut operation => break Some(result),
+            // Keep the runtime runnable while real child IO completes. Virtual
+            // time cannot advance, so even a 100 ms grace cannot finish here.
+            _ = tokio::task::yield_now() => {
+                if wall.elapsed() >= Duration::from_secs(2) {
+                    break None;
+                }
+            }
+        }
+    };
+    assert_eq!(tokio::time::Instant::now(), start);
+    let (result, _) = result.expect("saved success waited for the stderr grace clock");
+    assert_eq!(result.unwrap(), json!({}));
+}
+
+#[tokio::test]
 async fn h4_a1_long_lived_forward_keeps_null_stderr() {
     let temp = TestTempDir::new();
     let cli = fixture(

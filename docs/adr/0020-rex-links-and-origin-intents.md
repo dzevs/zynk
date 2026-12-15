@@ -264,15 +264,20 @@ readiness probe at the existing three-second cadence refreshes the checked
 baseline with a Hello. This normally heals the instance/owner change before
 a later loss; the cadence is not a wall-clock availability guarantee. A peer
 zynk outage combined with a Rex restart and child loss can leave the holder
-permanently unavailable until manual recovery. `zynk status --json` retains
+permanently unavailable until manual recovery. In the settled unavailable
+view, `zynk status --json` retains
 the owned session ID and outbound path, reports `available=false`, and shows
-`state=orphaned` for the exited child. The takeover refusal is
+`state=orphaned` for the exited child. While an automatic retry is refreshing,
+status can instead show `state=takeover_pending` and a pending message. Both
+views report `available=false`. The settled takeover refusal is
 `Rex tunnel.info readback disagrees with the paired forwards`. Sends refuse;
 none are held or replayed.
 
-Manual recovery is an operator action. Stop the owned v4 holder and its exact
-recorded forward child, then inspect the full retained session ID and verify
-that it contains only the owned pair. Rex 1.0.1 documents
+Manual recovery is an operator action. Record the exact owned session ID and
+outbound path before stopping the owned v4 holder and its exact recorded
+forward child. Graceful shutdown may already remove the session. Inspect only
+that exact session if it remains, and verify that it contains only the owned
+pair before deciding whether it still needs removal. Rex 1.0.1 documents
 `rex --autostart=false -S REGISTERED_LABEL session kill FULL_SESSION_ID` for
 ending that exact session and its programs. If the recorded private outbound
 socket remains, keep the holder stopped and have the operator verify and

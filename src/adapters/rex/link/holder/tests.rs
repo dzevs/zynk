@@ -8,12 +8,17 @@ use tokio::{
     time::timeout,
 };
 
-async fn stop_with_endpoint(leave_endpoint: bool, ignores_term: bool) {
+async fn stop_with_endpoint(leave_endpoint: bool, ignores_term: bool, fails_cleanup: bool) {
     let temp = TestTempDir::new();
     let path = temp.path().join("peer-out.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let helper = temp.path().join("read-peer");
     let cleaned = temp.path().join("cleaned");
+    let destroy = if fails_cleanup {
+        "printf '%s\\n' '(status=409 code=conflict)' >&2; exit 3"
+    } else {
+        "printf '%s\\n' '{}'"
+    };
     fs::write(&helper, format!(r#"#!/bin/sh
 shift 5
 case "$*" in
@@ -22,7 +27,7 @@ case "$*" in
   '-S peer api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{{"host_id":"peer-host","instance_id":"peer-instance","pid":62,"api_revision":31}}' ;;
   '-S peer api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}}' ;;
   '-S peer api call session.list_blocks -') /bin/cat >/dev/null; printf '%s\n' '{{"blocks":[]}}' ;;
-  '-S peer api call session.destroy -') /bin/cat >/dev/null; : > '{}'; printf '%s\n' '{{}}' ;;
+  '-S peer api call session.destroy -') /bin/cat >/dev/null; : > '{}'; {destroy} ;;
   *) exit 2 ;;
 esac
 "#, cleaned.display())).unwrap();
@@ -93,7 +98,22 @@ read -r stop
         cleaned.exists(),
         "session cleanup must run even after the TERM wait expires"
     );
-    if leave_endpoint {
+    if fails_cleanup {
+        let error = result.unwrap_err();
+        let context = error.context.unwrap();
+        assert_eq!(context["rex_exit_code"], 3);
+        assert_eq!(context["rex_operation"], "session.destroy");
+        assert_eq!(context["rex_scope"], "linked");
+        assert_eq!(context["rex_label"], "peer");
+        assert_eq!(
+            context["session_id"],
+            "session:00000000-0000-0000-0000-000000000001"
+        );
+        assert_eq!(context["outbound_path"], path.to_str().unwrap());
+        assert_eq!(context["child_stopped"], true);
+        assert_eq!(context["session_removed"], false);
+        assert_eq!(context["path_preserved"], false);
+    } else if leave_endpoint {
         let error = result.unwrap_err();
         assert!(error.message.contains("preserved"), "{}", error.message);
         assert!(path.exists(), "unproved endpoint must be preserved");
@@ -109,17 +129,65 @@ read -r stop
 
 #[tokio::test]
 async fn m3_smoke_s4_forward_stops_orderly_and_removes_its_path() {
-    stop_with_endpoint(false, false).await;
+    stop_with_endpoint(false, false, false).await;
 }
 
 #[tokio::test]
 async fn m3_smoke_s4_unremoved_endpoint_is_an_explicit_preserved_conflict() {
-    stop_with_endpoint(true, false).await;
+    stop_with_endpoint(true, false, false).await;
 }
 
 #[tokio::test]
 async fn m3_g2_l2_term_timeout_still_reaps_and_cleans_the_owned_session() {
-    stop_with_endpoint(true, true).await;
+    stop_with_endpoint(true, true, false).await;
+}
+
+#[tokio::test]
+async fn h4_g3_01_holder_cleanup_keeps_capture_and_custody_context() {
+    stop_with_endpoint(false, false, true).await;
+}
+
+#[tokio::test]
+async fn h4_g3_01_holder_create_failure_keeps_capture_context_in_f4() {
+    use crate::core::message::{SendCommand, SendOutcome, TargetResolution};
+    let temp = TestTempDir::new();
+    let path = temp.path().join("rex-fixture");
+    fs::write(
+        &path,
+        "#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s\\n' '(status=409 code=conflict)' >&2\nexit 3\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let cli = Cli::fixture_at(path);
+    let registry: super::super::Registry = serde_json::from_value(serde_json::json!({
+        "hosts":[{"host":{"label":"owned"},"held":false}],"warnings":[]
+    }))
+    .unwrap();
+    let label = registry.exact("owned").unwrap();
+    let error = create_owned_session(&cli, &label, "owned", RexAdapter::deadline())
+        .await
+        .unwrap_err();
+    let f4 = serde_json::to_value(SendOutcome::failed(
+        SendCommand::ZynkSend,
+        None,
+        Default::default(),
+        Default::default(),
+        TargetResolution::Unknown,
+        None,
+        error,
+    ))
+    .unwrap();
+    assert_eq!(f4["error"]["code"], "backend_host_unreachable");
+    let context = &f4["error"]["context"];
+    assert_eq!(context["rex_exit_code"], 3);
+    assert_eq!(context["rex_operation"], "session.create");
+    assert_eq!(context["rex_scope"], "linked");
+    assert_eq!(context["rex_label"], "owned");
+    assert_eq!(context["possible_owned_session"], "owned");
+    assert_eq!(context["possible_owned_child"], false);
+    assert_eq!(context["cleanup"], "creation was not confirmed");
+    assert!(f4.get("proof").is_none());
+    assert!(f4.get("delivery_status").is_none());
 }
 
 #[tokio::test]
