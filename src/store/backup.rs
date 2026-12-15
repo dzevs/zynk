@@ -69,6 +69,7 @@ where
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| DbError::new("db_custody_error", "DB path has no parent state directory"))?;
     let backups_dir = ensure_backups_dir(state_dir)?;
+    clean_stale_staging_dirs(&backups_dir)?;
 
     // Stage inside a private 0700 directory so no partial snapshot is ever visible
     // in `<state>/backups/`, and any error/drop automatically cleans it up.
@@ -308,6 +309,94 @@ fn ensure_backups_dir(state_dir: &Path) -> Result<PathBuf, DbError> {
     Ok(backups_dir)
 }
 
+fn clean_stale_staging_dirs(backups_dir: &Path) -> Result<(), DbError> {
+    // SAFETY: geteuid has no pointer arguments or failure mode.
+    let uid = unsafe { libc::geteuid() };
+    let entries = fs::read_dir(backups_dir).map_err(|error| {
+        DbError::new(
+            "db_backup_failed",
+            format!("read {}: {error}", db::printable_path(backups_dir)),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DbError::new(
+                "db_backup_failed",
+                format!("scan {}: {error}", db::printable_path(backups_dir)),
+            )
+        })?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|s| s.starts_with(".backup-")) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DbError::new(
+                    "db_backup_failed",
+                    format!("inspect {}: {error}", db::printable_path(&path)),
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            continue;
+        }
+        remove_owned_staging_dir(&path, uid)?;
+    }
+    Ok(())
+}
+
+fn remove_owned_staging_dir(dir: &Path, uid: u32) -> Result<(), DbError> {
+    let children = fs::read_dir(dir).map_err(|error| {
+        DbError::new(
+            "db_backup_failed",
+            format!("read stale staging {}: {error}", db::printable_path(dir)),
+        )
+    })?;
+    for child in children {
+        let child = child.map_err(|error| {
+            DbError::new(
+                "db_backup_failed",
+                format!("scan stale staging {}: {error}", db::printable_path(dir)),
+            )
+        })?;
+        let child_path = child.path();
+        let meta = match fs::symlink_metadata(&child_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(DbError::new(
+                    "db_backup_failed",
+                    format!("inspect {}: {error}", db::printable_path(&child_path)),
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != uid {
+            return Err(DbError::new(
+                "db_custody_error",
+                format!(
+                    "unexpected non-file or unowned entry inside stale staging dir {}",
+                    db::printable_path(dir)
+                ),
+            ));
+        }
+        fs::remove_file(&child_path).map_err(|error| {
+            DbError::new(
+                "db_backup_failed",
+                format!("remove {}: {error}", db::printable_path(&child_path)),
+            )
+        })?;
+    }
+    fs::remove_dir(dir).map_err(|error| {
+        DbError::new(
+            "db_backup_failed",
+            format!("remove stale staging {}: {error}", db::printable_path(dir)),
+        )
+    })
+}
+
 fn sync_and_hash(path: &Path) -> Result<(u64, String), DbError> {
     let mut file = File::open(path).map_err(|error| {
         DbError::new(
@@ -435,6 +524,56 @@ mod tests {
             fs::read_dir(&backups_dir).unwrap().count(),
             0,
             "injected failure must leave zero files or staging directories behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_staging_dir_from_prior_crash_is_cleaned_without_following_symlinks() {
+        let temp = TestTempDir::new();
+        let state = temp.path().join("state");
+        let db_path = state.join("messages.db");
+        let store = Store::open(
+            &db_path,
+            &StoreIdentity {
+                backend_host_id: "host".into(),
+                zynk_instance_id: "default".into(),
+            },
+        )
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+
+        let backups_dir = state.join("backups");
+        DirBuilder::new().mode(0o700).create(&backups_dir).unwrap();
+
+        // Simulate a stale staging directory left behind by a killed/crashed backup.
+        let stale = backups_dir.join(".backup-crashed01");
+        DirBuilder::new().mode(0o700).create(&stale).unwrap();
+        fs::write(stale.join("snapshot.db"), b"partial bytes").unwrap();
+        fs::write(stale.join("snapshot.db-journal"), b"partial journal").unwrap();
+
+        // Plant a symlink named .backup-* pointing outside backups_dir; must never be followed.
+        let external = temp.path().join("external-keep");
+        fs::create_dir(&external).unwrap();
+        let keep_file = external.join("keep.txt");
+        fs::write(&keep_file, b"untouched").unwrap();
+        let symlink = backups_dir.join(".backup-symlink");
+        std::os::unix::fs::symlink(&external, &symlink).unwrap();
+
+        let outcome = backup_native_store(db_path).await.unwrap();
+        assert_eq!(outcome.quick_check, "ok");
+        assert!(
+            !stale.exists(),
+            "stale .backup-* staging directory must be removed at the start of backup"
+        );
+        assert_eq!(
+            fs::read(&keep_file).unwrap(),
+            b"untouched",
+            "symlink target must never be followed or modified"
+        );
+        assert!(
+            fs::symlink_metadata(&symlink).is_ok(),
+            "non-directory symlink entry must not be removed"
         );
     }
 }
