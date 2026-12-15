@@ -303,6 +303,40 @@ async fn h4_a1_noisy_stderr_is_drained_past_the_retained_sample() {
 }
 
 #[tokio::test]
+async fn h4_g2_01_lingering_stderr_preserves_a_completed_success() {
+    let started = std::time::Instant::now();
+    let (result, _) = capture("/bin/sleep 6 >/dev/null </dev/null &\nprintf '{}\\n'\nexit 0").await;
+    let elapsed = started.elapsed();
+    eprintln!("lingering success elapsed_ms={}", elapsed.as_millis());
+    assert_eq!(result.unwrap(), json!({}));
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn h4_g2_01_lingering_stderr_keeps_exit_and_trailer_classification() {
+    let started = std::time::Instant::now();
+    let (result, logs) = capture(&format!(
+        "/bin/sleep 6 >/dev/null </dev/null &\nprintf '%s\\n' '{CANARY} (status=404 code=session_not_found)' >&2\nexit 3"
+    ))
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!("lingering refusal elapsed_ms={}", elapsed.as_millis());
+    let error = result.unwrap_err();
+    assert_private(&error, &logs);
+    assert!(error.message.ends_with("Rex refused the operation"));
+    assert_eq!(error.context.as_ref().unwrap()["rex_exit_code"], 3);
+    for field in [
+        "exit_code=3",
+        "stderr_cause=\"api_error\"",
+        "api_status=404",
+        "api_code=\"session_not_found\"",
+    ] {
+        assert!(logs.contains(field), "missing {field}: {logs}");
+    }
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[tokio::test]
 async fn h4_a1_long_lived_forward_keeps_null_stderr() {
     let temp = TestTempDir::new();
     let cli = fixture(

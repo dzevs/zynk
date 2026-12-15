@@ -10,7 +10,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::{watch, Semaphore},
+    sync::{watch, Notify, Semaphore},
     time::{timeout_at, Instant},
 };
 
@@ -770,27 +770,33 @@ impl Cli {
         let stderr = child.stderr.take().ok_or_else(|| {
             CaptureFailure::after_spawn(unavailable("Rex diagnostic pipe unavailable"))
         })?;
-        let result = timeout_at(deadline, async {
-            let request = async {
-                match (body, stdin) {
-                    (Some(body), Some(mut pipe)) => pipe.write_all(&body).await,
-                    (None, None) => Ok(()),
-                    _ => Err(io::Error::other("missing Rex request pipe")),
-                }
-            };
-            // A startup exit can close stdin before the request is written.
-            // Keep that result while awaiting waitpid and draining stderr;
-            // the same deadline and kill_on_drop still bound a hung child.
-            tokio::try_join!(
-                async { Ok::<_, io::Error>(request.await) },
-                read_bounded(stdout),
-                child.wait(),
-                async { Ok::<_, io::Error>(drain_stderr(stderr).await) }
-            )
-        })
-        .await;
+        let completed = Notify::new();
+        let (result, stderr) = tokio::join!(
+            async {
+                let result = timeout_at(deadline, async {
+                    let request = async {
+                        match (body, stdin) {
+                            (Some(body), Some(mut pipe)) => pipe.write_all(&body).await,
+                            (None, None) => Ok(()),
+                            _ => Err(io::Error::other("missing Rex request pipe")),
+                        }
+                    };
+                    // Keep a failed request write through waitpid. The original
+                    // deadline and kill_on_drop still bound a hung child.
+                    tokio::try_join!(
+                        async { Ok::<_, io::Error>(request.await) },
+                        read_bounded(stdout),
+                        child.wait()
+                    )
+                })
+                .await;
+                completed.notify_one();
+                result
+            },
+            drain_stderr(stderr, completed.notified(), deadline)
+        );
         let (error, diagnostic) = match result {
-            Ok(Ok((delivered, output, status, stderr))) => {
+            Ok(Ok((delivered, output, status))) => {
                 if delivered.is_ok() && status.success() {
                     return Ok(output);
                 }
