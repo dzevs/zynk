@@ -47,12 +47,14 @@ name) followed by `/rex/` and its block ID. Without a configured name, the full
 canonical address remains the fallback. The stored and JSON pane, endpoint
 anchor and reply target remain canonical; display text never selects a route.
 
-Sender and target cwd come from the existing process observation, matched to
-the verified owner's PID and UID: foreground first, then child. A missing or
-unreadable owner cwd remains absent; another process's cwd is never inferred.
-These are presentation fields, not identity. Existing source cwd and target
-foreground_cwd columns retain the per-message values; body/hash/FTS content
-remain independent of the header.
+Operator clarification, 2026-12-16: sender and target cwd are best-effort
+pane metadata from the existing process observation: foreground.cwd first,
+then child.cwd (the pane shell) if the foreground cwd is absent or unreadable.
+Only basic path sanity applies: absolute, bounded, without control characters.
+There is no PID/UID owner matching for cwd and no additional native or Rex read.
+Cwd never establishes authority or changes the native caller/owner/kind proof.
+Existing source cwd and target foreground_cwd columns retain these per-message
+anchors; body/hash/FTS content remain independent of the header.
 
 Branch and short commit ID are best effort local git reads from that cwd. The
 two reads run concurrently within at most 25 ms and are skipped with less than

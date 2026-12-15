@@ -32,16 +32,20 @@ async fn header_cwd_proven_parties_use_owner_process_metadata_without_extra_read
 }
 
 #[tokio::test]
-async fn header_cwd_uses_child_only_when_it_is_the_owner_and_never_another_foreground() {
+async fn header_cwd_foreground_metadata_does_not_change_the_native_owner() {
     let fixture = Fixture::new(1).await;
     {
         let mut model = fixture.model.lock().unwrap();
         model["processes"]["block:b0"]["child"]["cwd"] = json!("/owned/child");
-        model["processes"]["block:b0"]["foreground"] = json!({"pid":std::process::id(),"user_id":unsafe{libc::geteuid()},"cwd":"/wrong/foreground"});
+        model["processes"]["block:b0"]["foreground"] = json!({"pid":std::process::id(),"user_id":unsafe{libc::geteuid()},"cwd":"/owned/other-foreground"});
     }
     let target = fixture.adapter.resolve_local("block:b0").await.unwrap();
     fixture.close().await;
-    assert_eq!(target.party().cwd.as_deref(), Some("/owned/child"));
+    assert_eq!(
+        target.party().cwd.as_deref(),
+        Some("/owned/other-foreground")
+    );
+    assert_eq!(target.party().agent.as_deref(), Some("pi"));
 }
 
 struct ProvenIngress(crate::authority::VerifiedSender);

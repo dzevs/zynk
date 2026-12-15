@@ -408,18 +408,13 @@ impl ReadScope<'_> {
         })
     }
 
-    pub(crate) fn cwd(&self, route: &Route, owner: Snapshot) -> Option<String> {
+    pub(crate) fn cwd(&self, route: &Route) -> Option<String> {
         let (block, process) = self.process_metadata.as_ref()?;
         if block != &route.block {
             return None;
         }
         ["foreground", "child"].into_iter().find_map(|kind| {
             let value = &process[kind];
-            if value["pid"].as_u64() != Some(u64::from(owner.principal.pid))
-                || value["user_id"].as_u64() != Some(u64::from(owner.uid))
-            {
-                return None;
-            }
             value["cwd"]
                 .as_str()
                 .filter(|cwd| {
