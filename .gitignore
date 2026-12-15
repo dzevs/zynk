@@ -6,4 +6,8 @@
 /backlog/
 /website/
 /docs/next/
+/docs/superpowers/
+/docs/zynk/
+__pycache__/
+/.claude/settings.local.json
 /CLAUDE.local.md

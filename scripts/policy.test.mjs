@@ -555,18 +555,25 @@ function missingCredential(t, boundary) {
   return {f, history};
 }
 
-test('og00b d1 complete empty and merge history has the pinned fragment count', t => {
+test('og00b d1 complete empty binary mode-only and merge history has the pinned fragment count', t => {
   const f = lineageFixture(t);
   const left = f.make(f.tree({'README.md':'left\n'}), [f.tip], 'docs: left text');
   const right = f.make(f.tree({'README.md':'right\n'}), [f.tip], 'docs: right text');
   const mergedTree = f.tree({'README.md':'resolved text\n'});
   const merged = f.make(mergedTree, [left, right], 'chore: ordinary merge result');
-  const head = f.make(mergedTree, [merged], 'docs: empty after merge');
+  const empty = f.make(mergedTree, [merged], 'docs: empty after merge');
+  const binaryTree = f.tree({'README.md':'resolved text\n', 'fixture.bin':Buffer.from([0, 1, 2, 3])});
+  const binary = f.make(binaryTree, [empty], 'test: binary-only content');
+  f.git('read-tree', binaryTree);
+  f.git('update-index', '--cacheinfo', '100755', f.git('rev-parse', binaryTree + ':README.md').trim(), 'README.md');
+  const head = f.make(f.git('write-tree').trim(), [binary], 'test: executable mode only');
+  assert.equal(f.git('diff', '--numstat', empty, binary), '-\t-\tfixture.bin\n');
+  assert.equal(f.git('diff', '--numstat', binary, head), '0\t0\tREADME.md\n');
   f.git('update-ref', 'refs/heads/fixture', head);
   const history = f.scan('HEAD');
   assert.deepEqual(history.failures, []);
-  assert.equal(history.commits, 6); // Root, empty tip, both branches, merge, empty tail.
-  assert.equal(history.scannerCommits, 4); // Text hunks only; empty commits yield no fragments.
+  assert.equal(history.commits, 8); // Root, empty tip, branches, merge, empty tail, binary, mode.
+  assert.equal(history.scannerCommits, 4); // Only the root, branches and merge have text hunks.
   const result = scannerProcess(f, history);
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /4 commits scanned\./);
@@ -595,13 +602,13 @@ for (const [name, boundary] of [['missing secret blob', false], ['missing exclud
   });
 }
 
-function fakeScanner(f, dirError, count) {
+function fakeScanner(f, dirError, count, summaries = 1) {
   const bin = join(f.root, 'scanner-bin'); mkdirSync(bin);
   const journal = join(bin, 'calls');
   const source = '#!' + process.execPath + '\n'
     + 'const fs=require("node:fs"); const mode=process.argv[2]; fs.appendFileSync(' + JSON.stringify(journal) + ',mode+"\\n");'
     + 'process.stderr.write(mode==="dir" ? ' + JSON.stringify(dirError ? '5:00PM ERR owned directory source error\n' : '5:00PM INF no leaks found\n')
-    + ' : ' + JSON.stringify(count === null ? '5:00PM INF no leaks found\n' : '5:00PM INF ' + count + ' commits scanned.\n5:00PM INF no leaks found\n') + ');';
+    + ' : ' + JSON.stringify((count === null ? '' : ('5:00PM INF ' + count + ' commits scanned.\n').repeat(summaries)) + '5:00PM INF no leaks found\n') + ');';
   writeFileSync(join(bin, 'gitleaks'), source, {mode:0o700});
   return {bin, journal};
 }
@@ -632,3 +639,18 @@ for (const [name, count] of [['missing', null], ['under', 0], ['over', 2]]) {
     });
   });
 }
+
+test('og00b p4 duplicate scanner summaries refuse even when both counts match', t => {
+  const f = lineageFixture(t);
+  f.git('update-ref', 'refs/heads/fixture', f.tip);
+  const history = f.scan('HEAD');
+  const {bin, journal} = fakeScanner(f, false, history.scannerCommits, 2);
+  withEnvironment({PATH:bin + ':' + process.env.PATH}, () => {
+    const result = scannerProcess(f, history);
+    assert.doesNotMatch(result.output, /\bERR\b/);
+    assert.equal([...result.output.matchAll(/1 commits scanned\./g)].length, 2);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /commit count does not match 1/);
+    assert.equal(readFileSync(journal, 'utf8'), 'dir\ngit\n');
+  });
+});

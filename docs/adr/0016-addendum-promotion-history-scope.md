@@ -42,3 +42,10 @@ that merge ref. This known edge is not waived or silently bypassed. Before
 using that PR path, maintainers must separately review a checkout/validation
 decision. Push checks on an explicitly reviewed candidate remain the
 promotion evidence path.
+
+## Known scanner limits
+
+Pinned gitleaks 8.30.1 logs a Git producer Wait failure only at DBG and can
+silently drop a directory read. Commit-count equality, the pinned immutable
+root and CI coverage of the Git pass bound this residual; they do not prove
+complete scanner input. The operator accepted it on 2026-12-15 (OG-D2-01).
