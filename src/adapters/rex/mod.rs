@@ -1,6 +1,7 @@
 //! Local, read-only Rex API31 contract. No hidden fallback or generic RPC entrypoint.
 pub(crate) mod catalog;
 mod cli;
+mod diagnostics;
 
 // The daemon has one lifetime writer and one serialized model worker. Every
 // native scan holds an admitted request slot, so those workers cannot consume
@@ -13,6 +14,8 @@ pub(super) use fence::RexSubmission;
 mod control;
 mod read;
 pub(crate) use read::ReadScope;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod fence_tests;
 #[cfg(test)]

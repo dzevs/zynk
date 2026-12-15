@@ -414,6 +414,47 @@ async fn lose_child_after_reading_restored_owner() -> (Fixture, u32) {
 }
 
 #[tokio::test]
+async fn h4_c1_single_restore_with_observed_last_owner_stays_held_without_spawn() {
+    let f = Fixture::new().await;
+    Box::pin(f.boot()).await;
+    Box::pin(f.pin_then_remove_fixture_outbound()).await;
+    f.mark("restarted-rex");
+    let (seen, _) = Box::pin(
+        f.runtime
+            .context(RexAdapter::deadline(), Inspection::Outbound),
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.independently_observed_rex.unwrap().1, "peer-new-run");
+    assert_eq!(seen.carrier.owner, NEW_OWNER);
+    let original = f.kill_and_reap().await;
+    // Unlike the older double-restore fixture, a single restore retains Y
+    // in both last_owner fields after the observed child is lost.
+    assert!(!f.temp.path().join("orphan-no-last-owner").exists());
+    let ready = Box::pin(f.refresh()).await;
+    let launched = f.temp.path().join("replaced").exists();
+    let (held, state, refusal) = {
+        let mut holder = f.runtime.holder.lock().await;
+        (
+            matches!(&*holder, Holder::Held(_, Some(_))),
+            holder.state(),
+            holder.unavailable(),
+        )
+    };
+    let unchanged_pid = f.pid() == original;
+    Box::pin(f.close()).await;
+    assert_eq!(
+        (ready, launched, held, unchanged_pid),
+        (false, false, true, true)
+    );
+    assert_eq!(state, "orphaned");
+    assert_eq!(
+        refusal.message,
+        "Rex tunnel.info readback disagrees with the paired forwards"
+    );
+}
+
+#[tokio::test]
 async fn m3_fix_f1_connected_observed_owner_refuses_before_spawn() {
     let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
     f.mark("connected-observed-owner");

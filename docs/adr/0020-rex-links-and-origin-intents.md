@@ -166,7 +166,7 @@ an in-flight read. No probe result is reused as custody. The
 four-second read deadline and five-second input slot are unchanged.
 Read failures identify the local or registered-host operation without
 including backend output. Foreground daemon logging can opt in to timing
-with `RUST_LOG=zynk::rex_link=debug,zynk::rex_cli=debug` (numbered
+with `RUST_LOG=zynk::rex_link=debug,zynk::rex_cli=debug,zynk::rex_control=debug` (numbered
 inspections, lock wait and per-operation timings). Dependencies cannot
 log below WARN even when a broader directive is supplied.
 
@@ -246,3 +246,42 @@ host-scoped errors at origin, with `peer_code` retained; oversized
 details are omitted without turning a known refusal into unknown. Missing
 prerequisites use the section 56 codes, not fabricated submitted proof.
 Real cohort movement, promotion and installs remain separately gated.
+
+## Known limitation (2026-12-15): restored owner before a checked Hello
+
+The fail-closed C1 option remains in force. Consider a checked Hello on Rex
+instance A with owner X, followed by a Rex restart to B with owner Y. In
+case C-1, the still-live owned child has a verified readback of B/Y, but no
+successful Hello updates the checked baseline before the child exits.
+Rex retains `last_owner=Y` on both orphaned tunnels. In case C-2, the child
+exits before any readback observes B/Y. Both cases refuse takeover before
+spawning a replacement: a present `last_owner` must still match the last
+checked owner X. A readback cannot replace the positive checked-Hello
+baseline, even when it observed the owned pair before the loss.
+
+While the peer zynk is reachable and the child is still alive, one successful
+readiness probe at the existing three-second cadence refreshes the checked
+baseline with a Hello. This normally heals the instance/owner change before
+a later loss; the cadence is not a wall-clock availability guarantee. A peer
+zynk outage combined with a Rex restart and child loss can leave the holder
+permanently unavailable until manual recovery. `zynk status --json` retains
+the owned session ID and outbound path, reports `available=false`, and shows
+`state=orphaned` for the exited child. The takeover refusal is
+`Rex tunnel.info readback disagrees with the paired forwards`. Sends refuse;
+none are held or replayed.
+
+Manual recovery is an operator action. Stop the owned v4 holder and its exact
+recorded forward child, then inspect the full retained session ID and verify
+that it contains only the owned pair. Rex 1.0.1 documents
+`rex --autostart=false -S REGISTERED_LABEL session kill FULL_SESSION_ID` for
+ending that exact session and its programs. If the recorded private outbound
+socket remains, keep the holder stopped and have the operator verify and
+remove only that stale owned socket before restarting v4. Do not remove an
+active or replaced endpoint. Recovery needs no Rex restart or host-entry edit;
+fresh startup and a checked Hello must succeed before the link becomes live.
+
+The new single-restore characterization retains both `last_owner=Y` values.
+The older `orphan-no-last-owner` fixture represents the different omitted-owner
+shape after another restore. Allowing an observed Y to satisfy the precheck
+(option C2) remains deferred: it is a Major custody change requiring a separate
+operator decision.

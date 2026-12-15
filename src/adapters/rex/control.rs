@@ -545,6 +545,16 @@ impl Control {
                     .map(Value::take)
                     .ok_or_else(|| wire::unavailable("Rex control response omitted its payload"));
             }
+            let reply_kind = if reply["type"] != "response" {
+                "unexpected_type"
+            } else if reply["id"] != id {
+                "id_mismatch"
+            } else {
+                "error_response"
+            };
+            let api = super::diagnostics::ApiError::from_value(&reply["error"]);
+            tracing::debug!(target: "zynk::rex_control", reply_kind,
+                api_status = api.status, api_code = api.code, "Rex control reply refused");
             return Err(wire::unavailable(
                 "Rex refused or did not acknowledge the current control request",
             ));

@@ -1,7 +1,10 @@
-use super::wire::{pin_cli_version, unavailable};
+use super::{
+    diagnostics::{drain_stderr, StderrClass},
+    wire::{pin_cli_version, unavailable},
+};
 use crate::core::message::SendError;
 use serde_json::{json, Value};
-use std::{io, path::PathBuf, process::Stdio, sync::Arc};
+use std::{io, os::unix::process::ExitStatusExt, path::PathBuf, process::Stdio, sync::Arc};
 #[cfg(test)]
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
@@ -125,6 +128,15 @@ pub(super) struct Cli {
 pub(super) struct CaptureFailure {
     pub(super) error: SendError,
     pub(super) started: bool,
+    // Keep optional observability data off the Result's error payload.
+    diagnostic: Option<Box<SubprocessDiagnostic>>,
+}
+
+#[derive(Clone, Copy)]
+struct SubprocessDiagnostic {
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stderr: StderrClass,
 }
 
 // Release the shared slot BEFORE the link slot. The link cap must cover
@@ -139,6 +151,7 @@ impl From<SendError> for CaptureFailure {
         Self {
             error,
             started: false,
+            diagnostic: None,
         }
     }
 }
@@ -148,6 +161,7 @@ impl CaptureFailure {
         Self {
             error,
             started: true,
+            diagnostic: None,
         }
     }
 }
@@ -422,7 +436,8 @@ impl Cli {
             .env_remove("REX_BLOCK")
             .env_remove("REX_CLIENT")
             .stdout(Stdio::piped())
-            // Error text can echo backend documents. Never pass it into F4 or logs.
+            // Long-lived children must not acquire an unread stderr pipe.
+            // Only capture_once drains and classifies bounded diagnostics.
             .stderr(Stdio::null())
             .kill_on_drop(true);
         command
@@ -670,10 +685,29 @@ impl Cli {
         let outcome = self
             .capture_once(args, body, deadline, self.link_scope || label.is_some())
             .await;
+        let diagnostic = outcome
+            .as_ref()
+            .err()
+            .and_then(|failure| failure.diagnostic.as_deref());
+        let stderr = diagnostic.map(|diagnostic| diagnostic.stderr);
         tracing::debug!(target: "zynk::rex_cli", operation, scope = if label.is_some() {"linked"} else {"local"},
-            elapsed_ms = started.elapsed().as_millis() as u64, ok = outcome.is_ok(), "Rex subprocess");
+            elapsed_ms = started.elapsed().as_millis() as u64, ok = outcome.is_ok(),
+            exit_code = diagnostic.and_then(|d| d.exit_code), signal = diagnostic.and_then(|d| d.signal),
+            stderr_cause = stderr.map(|s| s.cause), api_status = stderr.and_then(|s| s.api.status),
+            api_code = stderr.and_then(|s| s.api.code), stderr_bytes = stderr.map(|s| s.bytes),
+            stderr_truncated = stderr.map(|s| s.truncated), "Rex subprocess");
         outcome.map_err(|mut failure| {
             failure.error = read_context(operation, label, failure.error);
+            if let (Some(diagnostic), Some(Value::Object(context))) =
+                (failure.diagnostic.as_deref(), &mut failure.error.context)
+            {
+                if let Some(code) = diagnostic.exit_code {
+                    context.insert("rex_exit_code".into(), json!(code));
+                }
+                if let Some(signal) = diagnostic.signal {
+                    context.insert("rex_signal".into(), json!(signal));
+                }
+            }
             failure
         })
     }
@@ -718,6 +752,7 @@ impl Cli {
         let mut child = self
             .command(args)
             .stdin(stdin_mode)
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
                 tracing::debug!(target: "zynk::rex_cli", kind = ?error.kind(), raw_os_error = ?error.raw_os_error(),
@@ -732,6 +767,9 @@ impl Cli {
         let stdout = child.stdout.take().ok_or_else(|| {
             CaptureFailure::after_spawn(unavailable("Rex response pipe unavailable"))
         })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            CaptureFailure::after_spawn(unavailable("Rex diagnostic pipe unavailable"))
+        })?;
         let result = timeout_at(deadline, async {
             let request = async {
                 match (body, stdin) {
@@ -740,19 +778,46 @@ impl Cli {
                     _ => Err(io::Error::other("missing Rex request pipe")),
                 }
             };
-            tokio::try_join!(request, read_bounded(stdout), child.wait())
+            // A startup exit can close stdin before the request is written.
+            // Keep that result while awaiting waitpid and draining stderr;
+            // the same deadline and kill_on_drop still bound a hung child.
+            tokio::try_join!(
+                async { Ok::<_, io::Error>(request.await) },
+                read_bounded(stdout),
+                child.wait(),
+                async { Ok::<_, io::Error>(drain_stderr(stderr).await) }
+            )
         })
         .await;
-        match result {
-            Ok(Ok(((), output, status))) if status.success() => Ok(output),
-            Ok(Ok(_)) => Err(unavailable("Rex refused the operation")),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                Err(unavailable("Rex read exceeded the response budget"))
+        let (error, diagnostic) = match result {
+            Ok(Ok((delivered, output, status, stderr))) => {
+                if delivered.is_ok() && status.success() {
+                    return Ok(output);
+                }
+                (
+                    unavailable(if status.success() {
+                        "Rex read was interrupted"
+                    } else {
+                        "Rex refused the operation"
+                    }),
+                    Some(SubprocessDiagnostic {
+                        exit_code: status.code(),
+                        signal: status.signal(),
+                        stderr,
+                    }),
+                )
             }
-            Ok(Err(_)) => Err(unavailable("Rex read was interrupted")),
-            Err(_) => Err(unavailable("Rex read deadline elapsed")),
-        }
-        .map_err(CaptureFailure::after_spawn)
+            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                (unavailable("Rex read exceeded the response budget"), None)
+            }
+            Ok(Err(_)) => (unavailable("Rex read was interrupted"), None),
+            Err(_) => (unavailable("Rex read deadline elapsed"), None),
+        };
+        Err(CaptureFailure {
+            error,
+            started: true,
+            diagnostic: diagnostic.map(Box::new),
+        })
     }
 }
 
