@@ -174,7 +174,7 @@ pub(super) fn guide() -> Result<String, DbError> {
          - `zynk who` lists proven live Rex message targets; `unavailable` lists omitted endpoints with fixed reason codes. A backend read failure still refuses the command. `zynk whoami` proves your sender.\n\
          - `zynk send TARGET [--type TYPE] [--trace ID] -- TEXT` starts or continues a conversation. Local TARGET accepts `block:<uuid>`, bare `<uuid>`, exact Rex pane label, or a >=6-char hex UUID suffix (ambiguous matches refuse with candidates; session names are never selectors; linked targets keep qualified syntax).\n\
          - `zynk reply TARGET [--type TYPE] -- TEXT` replies in that conversation. Local headers show `<agent> <label> (<short>)` (or `<agent> <short>` for empty/`shell`); storage, JSON and replies keep the canonical pane.\n\
-         - `zynk inbox`, `zynk thread ID` and `zynk trace ID` read history.\n\
+         - `zynk inbox`, `zynk thread ID`, `zynk trace ID` and `zynk query TEXT` read history. `zynk query` treats text as plain text by default (`--exact` for a phrase, `--fts-syntax` for raw FTS5).\n\
          - A blocked target needs its operator to answer the dialog. Ordinary sends refuse without typing. `--force` types into a blocked target and its Enter can answer the dialog shown there; use it only deliberately.\n\
          - For `delivery_unknown`, keep the request ID and reconcile with `--retry-request ID`.\n\
          - Claude, Codex, Pi and agy use native pane attribution and live Rex program_status. Agent session IDs are absent from whoami, who, status and headers; resume belongs to Rex.\n\

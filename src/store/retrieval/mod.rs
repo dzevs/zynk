@@ -52,6 +52,18 @@ async fn query_with_model(
             serde_json::json!({"mode":"vector","exact":true}),
         );
     }
+    if filters.fts_syntax && filters.exact {
+        return QueryResponse::invalid_filter(
+            "--fts-syntax cannot be combined with --exact",
+            serde_json::json!({"exact":true,"fts_syntax":true}),
+        );
+    }
+    if matches!(mode, QueryMode::Vector) && filters.fts_syntax {
+        return QueryResponse::invalid_filter(
+            "--fts-syntax cannot be combined with --mode vector",
+            serde_json::json!({"mode":"vector","fts_syntax":true}),
+        );
+    }
     if matches!(model, EmbeddingModel::Off) && matches!(mode, QueryMode::Vector | QueryMode::Hybrid)
     {
         return QueryResponse::failed("embeddings_off", "embeddings are off; explicit vector or hybrid retrieval is unavailable",
@@ -94,6 +106,17 @@ async fn query_with_model(
         }.into();
         return response;
     }
+    let lexical_query = match fts::lexical_expression(text, &filters) {
+        Ok(expr) => expr,
+        Err(error) => {
+            return QueryResponse::failed(
+                "invalid_query",
+                error.message,
+                serde_json::json!({"query":text}),
+                "supply a non-empty query",
+            );
+        }
+    };
     let hits = match fts::bm25_search(conn, text, &filters).await {
         Ok(hits) => hits,
         Err(error) if error.code == "reply_too_large" => {
@@ -105,16 +128,22 @@ async fn query_with_model(
             );
         }
         Err(error) => {
-            let code = if error.code == "fts_query_error" {
-                "invalid_query"
+            let (code, next) = if error.code == "fts_query_error" {
+                (
+                    "invalid_query",
+                    "check --fts-syntax FTS5 expression or omit --fts-syntax for plain-text search",
+                )
             } else {
-                "db_unavailable"
+                (
+                    "db_unavailable",
+                    "check FTS syntax and the configured v4 instance; no v3 path is used",
+                )
             };
             return QueryResponse::failed(
                 code,
                 error.message,
                 serde_json::json!({"query":text}),
-                "check FTS syntax and the configured v4 instance; no v3 path is used",
+                next,
             );
         }
     };
@@ -127,6 +156,7 @@ async fn query_with_model(
         ),
     };
     let mut response = QueryResponse::ok(text, &filters, hits, ranking, vector_index);
+    response.lexical_query = Some(lexical_query);
     response.provider = Some(model.provider_name().into());
     response.next = if response.vector_index.as_ref().is_some_and(|index| index["complete"] == false) {
         "the vector leg may be incomplete: global candidate limit reached; use --mode fts for exhaustive lexical filtering"
@@ -155,7 +185,8 @@ pub struct QueryFilters {
     /// `validate_trace_id`. Old rows (no trace_id) are excluded by the equality.
     pub trace_id: Option<String>,
     pub limit: usize,
-    pub exact: bool, // --exact => quote the query as an FTS5 phrase
+    pub exact: bool,      // --exact => quote the query as an FTS5 phrase
+    pub fts_syntax: bool, // --fts-syntax => pass raw FTS5 MATCH syntax
 }
 
 const MAX_LIMIT: usize = 200;
@@ -217,6 +248,8 @@ pub struct QueryResponse {
     // success payload (omitted on failure):
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexical_query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filters: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,6 +379,7 @@ impl Default for QueryFilters {
             trace_id: None,
             limit: 20,
             exact: false,
+            fts_syntax: false,
         }
     }
 }
@@ -378,6 +412,7 @@ impl QueryFilters {
             "trace": self.trace_id,
             "limit": self.limit.clamp(1, MAX_LIMIT),
             "exact": self.exact,
+            "fts_syntax": self.fts_syntax,
         })
     }
 }
@@ -434,6 +469,7 @@ impl QueryResponse {
             command: COMMAND.into(),
             response_type: Some(RESPONSE_TYPE.into()),
             query: Some(query.to_string()),
+            lexical_query: None,
             filters: Some(filters.as_json()),
             ranking: Some(ranking.into()),
             vector_index: Some(vector_index),
@@ -458,6 +494,7 @@ impl QueryResponse {
             command: COMMAND.into(),
             response_type: None,
             query: None,
+            lexical_query: None,
             filters: None,
             ranking: None,
             vector_index: None,

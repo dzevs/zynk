@@ -358,13 +358,16 @@ fn cli_execution_instance_mismatch_and_malformed_usage_refuse_before_binding() {
     assert_eq!(output.code, 1);
     let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
     assert_eq!(json["code"], "instance_mismatch");
-    let output = run_with(
-        &args(&["query", "alpha", "--exact", "--mode", "vector"]),
-        &locations,
-    );
-    assert_eq!(output.code, 2);
-    assert!(output.stderr.contains("Usage:"));
-    assert_no_runtime(&locations);
+    for bad in [
+        vec!["query", "alpha", "--exact", "--mode", "vector"],
+        vec!["query", "alpha", "--fts-syntax", "--mode", "vector"],
+        vec!["query", "alpha", "--fts-syntax", "--exact"],
+    ] {
+        let output = run_with(&args(&bad), &locations);
+        assert_eq!(output.code, 2, "{bad:?}");
+        assert!(output.stderr.contains("Usage:"), "{bad:?}");
+        assert_no_runtime(&locations);
+    }
 }
 
 #[test]

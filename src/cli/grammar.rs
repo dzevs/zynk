@@ -32,7 +32,8 @@ fn query_command() -> Command {
                 .value_parser(["auto", "fts", "vector", "hybrid"])
                 .default_value("auto"),
         )
-        .arg(flag("exact"));
+        .arg(flag("exact"))
+        .arg(flag("fts-syntax"));
     for name in [
         "workspace",
         "conversation",
@@ -338,6 +339,7 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
             .transpose()?,
         limit: limit(params).map_err(query_filter)?,
         exact: params.get_flag("exact"),
+        fts_syntax: params.get_flag("fts-syntax"),
     };
     if filters
         .since
@@ -351,6 +353,16 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
     if filters.exact && matches!(mode, QueryMode::Vector) {
         return Err(UsageError::Syntax(
             "--exact cannot be combined with --mode vector".into(),
+        ));
+    }
+    if filters.fts_syntax && filters.exact {
+        return Err(UsageError::Syntax(
+            "--fts-syntax cannot be combined with --exact".into(),
+        ));
+    }
+    if filters.fts_syntax && matches!(mode, QueryMode::Vector) {
+        return Err(UsageError::Syntax(
+            "--fts-syntax cannot be combined with --mode vector".into(),
         ));
     }
     let text = params

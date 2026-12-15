@@ -50,12 +50,25 @@ fn cli_query_modes_keep_legacy_filters_and_exact_is_not_ignored_by_vector() {
         assert_eq!(filters.limit, 7);
         assert_eq!(serde_json::to_value(actual).unwrap(), mode);
         let exact = parse(&args(&["query", "alpha", "--mode", mode, "--exact"]));
+        let fts_syntax = parse(&args(&["query", "alpha", "--mode", mode, "--fts-syntax"]));
         if mode == "vector" {
             assert!(exact.is_err());
+            assert!(fts_syntax.is_err());
         } else {
             assert!(exact.is_ok());
+            assert!(fts_syntax.is_ok());
         }
+        assert!(parse(&args(&[
+            "query",
+            "alpha",
+            "--mode",
+            mode,
+            "--exact",
+            "--fts-syntax",
+        ]))
+        .is_err());
     }
+    assert!(parse(&args(&["query", "   "])).is_err());
     for prefix in [vec!["query", "alpha"], vec!["zynk", "query", "alpha"]] {
         assert!(matches!(
             parse(&args(&prefix)).unwrap(),

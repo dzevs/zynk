@@ -55,19 +55,37 @@ WHERE messages_fts MATCH ? \
 ORDER BY bm25(messages_fts) ASC \
 LIMIT ?";
 
+/// Build the effective FTS5 `MATCH` expression for the lexical leg.
+///
+/// - Default (plain text): split on whitespace and quote each token as an FTS5
+///   string (doubling internal `"`), joined by spaces (implicit AND). FTS5's
+///   unicode61 tokenizer handles punctuation inside each quoted string safely.
+/// - `--exact`: quote the entire query as a single FTS5 phrase.
+/// - `--fts-syntax`: pass the raw FTS5 `MATCH` expression through unchanged.
+pub fn lexical_expression(query: &str, filters: &QueryFilters) -> Result<String, DbError> {
+    if query.trim().is_empty() {
+        return Err(DbError::new("fts_query_error", "query text is empty"));
+    }
+    if filters.exact {
+        Ok(format!("\"{}\"", query.replace('"', "\"\"")))
+    } else if filters.fts_syntax {
+        Ok(query.to_string())
+    } else {
+        Ok(query
+            .split_whitespace()
+            .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+}
+
 /// Run the BM25 query against `messages_fts` and map rows to `QueryHit`s, ranked.
 pub async fn bm25_search(
     conn: &mut SqliteConnection,
     query: &str,
     filters: &QueryFilters,
 ) -> Result<Vec<QueryHit>, DbError> {
-    // --exact => an FTS5 phrase (double-quote, doubling internal quotes); default
-    // passes the user query through FTS5 syntax (advanced operators allowed).
-    let match_query = if filters.exact {
-        format!("\"{}\"", query.replace('"', "\"\""))
-    } else {
-        query.to_string()
-    };
+    let match_query = lexical_expression(query, filters)?;
     let limit = filters.effective_limit();
 
     let mut rows = sqlx::query(BM25_SQL)

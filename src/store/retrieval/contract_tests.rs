@@ -406,3 +406,280 @@ async fn retrieval_enabled_uses_controlled_vectors_rrf_prefilters_and_honest_deg
     drop(writer);
     task.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn query_plaintext_default_handles_punctuation_and_operators_across_modes() {
+    let (temp, writer, task) = fixture().await;
+    let examples = [
+        ("re-audit", "please run a re-audit before merge"),
+        ("apa masalahnya?", "tolong cek apa masalahnya? sekarang"),
+        ("#565 duplicate", "closing #565 duplicate of earlier ticket"),
+        ("status: done", "current status: done on this branch"),
+        ("tracker, page", "open the tracker, page two"),
+        ("it's late", "stop now because it's late"),
+        ("C++ (test)", "compile C++ (test) harness"),
+    ];
+    let mut seeded = Vec::new();
+    for (needle, body) in examples {
+        let id = seed(&writer, body, None).await;
+        seeded.push((needle, id));
+    }
+    let with_not = seed(&writer, "please do NOT push that branch", None).await;
+    let without_not = seed(&writer, "do push that branch", None).await;
+    let exact_hit = seed(&writer, "alpha beta gamma", None).await;
+    let exact_miss = seed(&writer, "beta alpha gamma", None).await;
+
+    writer
+        .fixture_sql(
+            "INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) \
+             VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','2026-12-16T00:00:00Z')",
+        )
+        .await
+        .unwrap();
+    writer
+        .fixture_sql(
+            "CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(\
+             message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)",
+        )
+        .await
+        .unwrap();
+    writer
+        .fixture_sql(
+            "INSERT INTO message_vec_fake_1(message_rowid,embedding) \
+             SELECT rowid,'[1,0,0,0]' FROM messages",
+        )
+        .await
+        .unwrap();
+
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+
+    for (needle, expected_id) in &seeded {
+        for (mode, model, vec) in [
+            (QueryMode::Auto, EmbeddingModel::Off, None),
+            (QueryMode::Fts, EmbeddingModel::Off, None),
+            (
+                QueryMode::Hybrid,
+                EmbeddingModel::Fake,
+                Some(&[1.0_f32, 0.0, 0.0, 0.0][..]),
+            ),
+        ] {
+            let response = query(
+                &mut reader,
+                needle,
+                QueryFilters::default(),
+                mode,
+                model,
+                vec,
+            )
+            .await;
+            let value = serde_json::to_value(&response).unwrap();
+            assert_eq!(
+                value["result"], "ok",
+                "plain-text query {needle:?} in mode {mode:?} failed: {value}"
+            );
+            let ids: Vec<&str> = value["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["message_id"].as_str())
+                .collect();
+            assert!(
+                ids.contains(&expected_id.as_str()),
+                "plain-text query {needle:?} in mode {mode:?} missed {expected_id}: {value}"
+            );
+        }
+    }
+
+    for mode in [QueryMode::Auto, QueryMode::Fts] {
+        let response = query(
+            &mut reader,
+            "do NOT push",
+            QueryFilters::default(),
+            mode,
+            EmbeddingModel::Off,
+            None,
+        )
+        .await;
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["result"], "ok", "{value}");
+        let ids: Vec<&str> = value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["message_id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&with_not.as_str()),
+            "do NOT push should match text with all three words: {value}"
+        );
+        assert!(
+            !ids.contains(&without_not.as_str()),
+            "do NOT push must not treat NOT as boolean negation: {value}"
+        );
+    }
+
+    let exact_resp = query(
+        &mut reader,
+        "alpha beta",
+        QueryFilters {
+            exact: true,
+            ..QueryFilters::default()
+        },
+        QueryMode::Fts,
+        EmbeddingModel::Off,
+        None,
+    )
+    .await;
+    let exact_val = serde_json::to_value(&exact_resp).unwrap();
+    assert_eq!(exact_val["result"], "ok");
+    let exact_ids: Vec<&str> = exact_val["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["message_id"].as_str())
+        .collect();
+    assert_eq!(exact_ids, vec![exact_hit.as_str()]);
+    assert!(!exact_ids.contains(&exact_miss.as_str()));
+    assert_eq!(exact_val["lexical_query"], "\"alpha beta\"");
+    assert_eq!(exact_val["filters"]["exact"], true);
+    assert_eq!(exact_val["filters"]["fts_syntax"], false);
+
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn query_fts_syntax_supports_boolean_operators_and_rejects_bad_expressions_and_conflicts() {
+    let (temp, writer, task) = fixture().await;
+    let first = seed(&writer, "alpha only message", None).await;
+    let second = seed(&writer, "beta only message", None).await;
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+
+    // --fts-syntax allows raw FTS5 operators such as OR and echoes lexical_query.
+    let or_resp = query(
+        &mut reader,
+        "alpha OR beta",
+        QueryFilters {
+            fts_syntax: true,
+            ..QueryFilters::default()
+        },
+        QueryMode::Fts,
+        EmbeddingModel::Off,
+        None,
+    )
+    .await;
+    let or_val = serde_json::to_value(&or_resp).unwrap();
+    assert_eq!(or_val["result"], "ok", "{or_val}");
+    assert_eq!(or_val["lexical_query"], "alpha OR beta");
+    assert_eq!(or_val["filters"]["fts_syntax"], true);
+    let or_ids: Vec<&str> = or_val["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["message_id"].as_str())
+        .collect();
+    assert!(or_ids.contains(&first.as_str()), "{or_val}");
+    assert!(or_ids.contains(&second.as_str()), "{or_val}");
+
+    // Plain-text default echoes quoted tokens and quotes internal double-quotes safely.
+    let plain_resp = query(
+        &mut reader,
+        "alpha \"only\"",
+        QueryFilters::default(),
+        QueryMode::Fts,
+        EmbeddingModel::Off,
+        None,
+    )
+    .await;
+    let plain_val = serde_json::to_value(&plain_resp).unwrap();
+    assert_eq!(plain_val["result"], "ok", "{plain_val}");
+    assert_eq!(plain_val["lexical_query"], "\"alpha\" \"\"\"only\"\"\"");
+    assert_eq!(plain_val["filters"]["fts_syntax"], false);
+    assert_eq!(plain_val["count"], 1);
+
+    // Malformed FTS5 expressions under --fts-syntax still fail with invalid_query.
+    for bad in ["re-audit", "\"unterminated", "OR"] {
+        let err_resp = query(
+            &mut reader,
+            bad,
+            QueryFilters {
+                fts_syntax: true,
+                ..QueryFilters::default()
+            },
+            QueryMode::Fts,
+            EmbeddingModel::Off,
+            None,
+        )
+        .await;
+        let err_val = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(err_val["result"], "failed", "{bad}: {err_val}");
+        assert_eq!(err_val["code"], "invalid_query", "{bad}: {err_val}");
+    }
+
+    // Empty / whitespace-only input is invalid_query; punctuation-only plain text does not crash.
+    for empty in ["", "   \t\n  "] {
+        let err_resp = query(
+            &mut reader,
+            empty,
+            QueryFilters::default(),
+            QueryMode::Auto,
+            EmbeddingModel::Off,
+            None,
+        )
+        .await;
+        let err_val = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(err_val["result"], "failed", "{empty:?}: {err_val}");
+        assert_eq!(err_val["code"], "invalid_query", "{empty:?}: {err_val}");
+    }
+    let punct_resp = query(
+        &mut reader,
+        "---",
+        QueryFilters::default(),
+        QueryMode::Fts,
+        EmbeddingModel::Off,
+        None,
+    )
+    .await;
+    let punct_val = serde_json::to_value(&punct_resp).unwrap();
+    assert_eq!(punct_val["result"], "ok", "{punct_val}");
+    assert_eq!(punct_val["lexical_query"], "\"---\"");
+
+    // Mutual exclusions enforced on the retrieval boundary as well.
+    let conflict_exact = query(
+        &mut reader,
+        "alpha",
+        QueryFilters {
+            exact: true,
+            fts_syntax: true,
+            ..QueryFilters::default()
+        },
+        QueryMode::Fts,
+        EmbeddingModel::Off,
+        None,
+    )
+    .await;
+    assert_eq!(conflict_exact.code.as_deref(), Some("invalid_filter"));
+
+    let conflict_vector = query(
+        &mut reader,
+        "alpha",
+        QueryFilters {
+            fts_syntax: true,
+            ..QueryFilters::default()
+        },
+        QueryMode::Vector,
+        EmbeddingModel::Fake,
+        None,
+    )
+    .await;
+    assert_eq!(conflict_vector.code.as_deref(), Some("invalid_filter"));
+
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+}

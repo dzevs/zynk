@@ -147,7 +147,11 @@ An unavailable or orphaned carrier refuses; it never queues a send for replay.
 Embedding is off by default: no model download, jobs or lazy vector table.
 Explicit fastembed provisioning and backfill are described in
 [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md). Query modes are auto, fts, vector
-and hybrid; vector-only never silently becomes lexical search.
+and hybrid; vector-only never silently becomes lexical search. Lexical queries
+treat text as plain text by default (splitting on whitespace and quoting each
+token for FTS5); `--exact` matches the full input as one phrase, `--fts-syntax`
+opts into raw FTS5 syntax (mutually exclusive with `--exact` and `--mode vector`),
+and JSON results echo the effective expression in `lexical_query`.
 
 ## Development
 
