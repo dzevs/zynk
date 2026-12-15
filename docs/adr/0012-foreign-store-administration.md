@@ -41,3 +41,32 @@ alias success with no import, unsafe-custody negatives, no-replace/custody/
 rollback races and bounded writer join. M1's release still has no real backend
 adapter and refuses server run until M2; these are the generic service tests,
 not a live runtime switch.
+
+## Addendum (2026-12-15): Online Native Backup and Removal of `db import`
+
+Status: Gate-1 approved (Standard).
+
+The original ADR routed `db adopt`, `db backup` and `db import` to the same
+foreign-bundle relocation handler, leaving live native v4 stores without an
+online backup command and exposing a misleading `db import` name that started
+an empty store.
+
+This addendum amends the DB administration verbs as follows:
+
+- `zynk db backup [--json]` is an online consistent snapshot of a **native** v4
+  store. It writes `<state>/backups/messages-<UTC yyyymmddThhmmssZ>.db` (dir
+  `0700`, file `0600`, never overwriting; same-second collisions use a numeric
+  suffix via atomic no-replace rename). The copy runs off the daemon event loop
+  on a separate `read_only` + `PRAGMA query_only = 1` connection using SQLite's
+  online backup API with `sqlite-vec` loaded so WAL delivery and the sole
+  writer are never stalled and vector tables survive intact. The staged copy is
+  verified with native classification and `PRAGMA quick_check` (`ok`), reports
+  path, size, SHA-256, message/conversation counts and duration, and leaves no
+  partial file on failure. On a foreign store, `db backup` refuses
+  (`store_unavailable`) with guidance to use `zynk db adopt`.
+- Foreign-bundle relocation keeps exactly one explicit verb: `zynk db adopt
+  [--json]`, with unchanged non-destructive relocation and fresh empty v4 store
+  initialization.
+- `zynk db import` is removed from the CLI and IPC surface. Invoking it refuses
+  as an unknown command (exit 2) with guidance: "v4 has no history import
+  command; adopt moves a foreign file aside and starts an empty store".

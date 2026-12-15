@@ -124,7 +124,7 @@ pub(super) fn surface() -> Command {
             ),
         );
     let mut db = command("db").subcommand_required(true);
-    for name in ["status", "backup", "adopt", "import", "backfill-embeddings"] {
+    for name in ["status", "backup", "adopt", "backfill-embeddings"] {
         db = db.subcommand(read(name));
     }
     root = root.subcommand(db);
@@ -183,6 +183,13 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
         || args == ["help"]
     {
         return Ok(Action::Help);
+    }
+    if args.first().map(String::as_str) == Some("db")
+        && args.get(1).map(String::as_str) == Some("import")
+    {
+        return Err(UsageError::Syntax(
+            "unknown command `db import`: v4 has no history import command; adopt moves a foreign file aside and starts an empty store".into(),
+        ));
     }
     let matches = surface()
         .try_get_matches_from(std::iter::once("zynk".to_owned()).chain(args.iter().cloned()))
@@ -274,7 +281,6 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
                 Some("status") => Method::DbStatus,
                 Some("backup") => Method::Backup,
                 Some("adopt") => Method::Adopt,
-                Some("import") => Method::Import,
                 Some("backfill-embeddings") => Method::Backfill,
                 _ => return Err(UsageError::Syntax("unknown DB command".into())),
             },

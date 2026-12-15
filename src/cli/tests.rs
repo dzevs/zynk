@@ -176,6 +176,30 @@ fn legacy_pane_send_text_is_explicitly_unsupported() {
 }
 
 #[test]
+fn db_import_is_removed_with_adopt_guidance_and_help_explains_adopt() {
+    let locations = execution::Locations {
+        config: std::path::PathBuf::from("/tmp/zynk-test-config.toml"),
+        state: std::path::PathBuf::from("/tmp/zynk-test-state"),
+        socket: Err("unused".into()),
+    };
+    for input in [vec!["db", "import"], vec!["db", "import", "--json"]] {
+        let output = execution::run_with(&args(&input), &locations);
+        assert_eq!(output.code, 2, "{input:?}: {:?}", output);
+        assert!(
+            output.stderr.contains(
+                "v4 has no history import command; adopt moves a foreign file aside and starts an empty store"
+            ),
+            "{input:?}: stderr={}",
+            output.stderr
+        );
+    }
+    assert!(!execution::HELP.contains("adopt|import"));
+    assert!(execution::HELP.contains("db backup"));
+    assert!(execution::HELP.contains("db adopt"));
+    assert!(execution::HELP.contains("empty"));
+}
+
+#[test]
 fn cli_read_grammar_and_malformed_filters_never_turn_into_other_commands() {
     for input in [
         vec!["thread", "msg_A", "--json"],

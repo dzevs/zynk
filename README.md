@@ -119,9 +119,14 @@ CLI and daemon upgrade together to local IPC major 5. Mixed versions refuse
 before input. Historical rows stay readable; new session fields are NULL.
 
 The SQLite ledger uses WAL and synchronous=NORMAL. Process-crash consistency
-does not promise every acknowledged write survives power loss. Foreign stores
-fail closed; explicit administration may relocate them but never imports
-v3 history. `thread`, `trace`, `inbox` and `query` read local history.
+does not promise every acknowledged write survives power loss. `zynk db backup [--json]`
+writes a consistent online snapshot of a native v4 store to
+`<state>/backups/messages-<UTC>.db` (verified with `PRAGMA quick_check`) on a
+separate query-only connection without stalling live delivery. Foreign stores
+fail closed: `zynk db adopt [--json]` moves a foreign database bundle aside
+non-destructively and initializes a fresh empty v4 store; v4 has no `db import`
+command and never imports v3 history automatically. `thread`, `trace`, `inbox`
+and `query` read local history.
 
 ## Cross-host and retrieval
 

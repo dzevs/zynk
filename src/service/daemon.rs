@@ -28,6 +28,7 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
+const BACKUP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[doc(hidden)]
 pub fn init_foreground_diagnostics() {
@@ -87,6 +88,7 @@ struct Service<A, I> {
     model: ModelExecutor,
     stop: watch::Sender<bool>,
     connections: Arc<Semaphore>,
+    backup_gate: Arc<Semaphore>,
     link: Option<Arc<link::Runtime>>,
 }
 
@@ -292,6 +294,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             ingress,
             stop,
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            backup_gate: Arc::new(Semaphore::new(1)),
             link: None,
         });
         Ok(Self {
@@ -863,8 +866,15 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             if matches!(method, Method::Hello) {
                 handshake = true;
             }
-            let data = self.dispatch(method, Ingress::Unix(&peer), deadline).await;
-            self.respond_admitted(&mut stream, data, &mut stop, deadline)
+            let call_deadline = if matches!(method, Method::Backup) {
+                Instant::now() + BACKUP_CALL_LIMIT
+            } else {
+                deadline
+            };
+            let data = self
+                .dispatch(method, Ingress::Unix(&peer), call_deadline)
+                .await;
+            self.respond_admitted(&mut stream, data, &mut stop, call_deadline)
                 .await?;
             if matches!(method, Method::Stop) {
                 self.stop.send_replace(true);
@@ -924,7 +934,6 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 | Method::Stop
                 | Method::Adopt
                 | Method::Backup
-                | Method::Import
                 | Method::Submit(_)
         ) {
             self.engine.writer.ready().await?;
@@ -1070,7 +1079,38 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 reader.close().await?;
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Backup | Method::Adopt | Method::Import => {
+            Method::Backup => {
+                if let Err(error) = self.engine.writer.ready().await {
+                    if error.code == "store_unavailable" {
+                        let status = self.engine.writer.status().await.ok();
+                        if status.as_ref().is_some_and(|s| s["state"] == "foreign") {
+                            return Err(DbError::new(
+                                "store_unavailable",
+                                format!(
+                                    "cannot back up foreign store at {}; zynk db backup snapshots only a native v4 store; archive the foreign bundle first or run zynk db adopt to move it aside and start an empty store",
+                                    crate::store::db::printable_path(&self.options.db)
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                    return Err(error.into());
+                }
+                let _permit = self.backup_gate.clone().try_acquire_owned().map_err(|_| {
+                    DbError::new(
+                        "backup_in_progress",
+                        "another zynk db backup is already running; wait for it to finish",
+                    )
+                })?;
+                let outcome =
+                    crate::store::backup::backup_native_store(self.options.db.clone()).await?;
+                let mut value = serde_json::to_value(outcome).map_err(json_error)?;
+                value["result"] = "ok".into();
+                value["command"] = method.command().into();
+                value["next"] = "online v4 snapshot verified with PRAGMA quick_check".into();
+                Ok(value)
+            }
+            Method::Adopt => {
                 let mut outcome = self.engine.writer.relocate().await?;
                 outcome["command"] = method.command().into();
                 Ok(outcome)

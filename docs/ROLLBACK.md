@@ -54,8 +54,10 @@ live CLI path, move an operator cohort or promote a branch.
   configured instance through an explicit owned v4 service (link can
   stay off). Check its local `trace` and `db status` against the recorded
   rows; no import, queue or replay is required. A different request epoch
-  after restart is expected. Neither `db adopt` nor merging the databases
-  is a rollback step.
+  after restart is expected. Neither `db adopt` (which moves a foreign bundle
+  aside and starts an empty v4 store without importing history) nor merging the
+  databases is a rollback step. Use `zynk db backup` when you want an online
+  verified snapshot of a native v4 store.
 
 Actual user cohorts move only after approved cutover. A real hook or CLI
 change, service installation, preservation/promotion ref, push, tag or

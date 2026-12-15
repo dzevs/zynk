@@ -1,3 +1,4 @@
+pub mod backup;
 pub(crate) mod cutover;
 pub mod db;
 pub mod embed;

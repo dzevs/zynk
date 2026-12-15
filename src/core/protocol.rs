@@ -95,8 +95,6 @@ pub enum Method {
     Backup,
     #[serde(rename = "db.adopt")]
     Adopt,
-    #[serde(rename = "db.import")]
-    Import,
 }
 
 impl Method {
@@ -129,7 +127,6 @@ impl Method {
             Self::Backfill => "zynk db backfill-embeddings",
             Self::Backup => "zynk db backup",
             Self::Adopt => "zynk db adopt",
-            Self::Import => "zynk db import",
         }
     }
 }

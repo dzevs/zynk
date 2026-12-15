@@ -12,6 +12,7 @@ use crate::{
 };
 use std::borrow::Cow;
 
+const BACKUP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 mod custody;
 
 #[derive(Debug)]
@@ -88,7 +89,12 @@ pub(super) fn call(
     let mut reached = false;
     let mut issued_request_id = false;
     let result = runtime.block_on(async {
-        let deadline = tokio::time::Instant::now() + CALL_LIMIT;
+        let limit = if matches!(method, Method::Backup) {
+            BACKUP_CALL_LIMIT
+        } else {
+            CALL_LIMIT
+        };
+        let deadline = tokio::time::Instant::now() + limit;
         tokio::time::timeout_at(deadline, async {
             #[cfg(target_os = "macos")]
             let native = (!cfg!(test) && method.caller_bound())
