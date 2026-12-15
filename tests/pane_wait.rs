@@ -523,13 +523,41 @@ fn pane_run_send_text_send_keys_split_and_close_translate_to_rex() {
     );
 
     let rex3 = FakeRex::standard();
-    let keys_out = rex3.run(&["pane", "send-keys", "301fae", "ctrl+c", "enter"], &[]);
-    assert_eq!(keys_out.status.code(), Some(0));
+    let keys_out = rex3.run(
+        &["pane", "send-keys", "301fae", "C-c", "c-c", "+", "enter"],
+        &[],
+    );
+    assert_eq!(
+        keys_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&keys_out.stdout),
+        String::from_utf8_lossy(&keys_out.stderr)
+    );
     let log3 = rex3.log();
     assert!(
         log3.contains(&format!("send-key -s {BLOCK_CLAUDE} -b {BLOCK_CLAUDE}"))
-            && log3.contains("ctrl+c enter"),
-        "log={log3}"
+            && log3.contains("ctrl+c ctrl+c + enter"),
+        "expected C-c/c-c aliased to ctrl+c and + preserved, log={log3}"
+    );
+
+    let rex_bad_key = FakeRex::standard();
+    let bad_key = rex_bad_key.run(&["pane", "send-keys", "301fae", "enter", "boguskey"], &[]);
+    assert_eq!(bad_key.status.code(), Some(1));
+    let bad_key_body = parse_json(&bad_key.stdout);
+    assert_eq!(bad_key_body["result"], "failed");
+    assert_eq!(bad_key_body["code"], "invalid_key");
+    assert!(
+        bad_key_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("boguskey"),
+        "expected error naming bad key: {bad_key_body}"
+    );
+    assert!(
+        !rex_bad_key.log().contains("send-key"),
+        "bad key must fail before sending any key, log={}",
+        rex_bad_key.log()
     );
 
     let rex4 = FakeRex::standard();

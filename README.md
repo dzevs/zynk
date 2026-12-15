@@ -147,7 +147,9 @@ without touching the daemon, IPC protocol or message-service authority:
 - `zynk pane split ID [--direction right|down] [--cwd DIR] [--json] [-- COMMAND...]`
   wraps `rex split` (`down` maps to `--split below`) and prints the new block ID.
 - `zynk pane send-text ID [--] TEXT...`, `zynk pane send-keys ID [--] KEY...`,
-  and `zynk pane close ID` wrap `rex send`, `rex send-key`, and `rex block close`.
+  and `zynk pane close ID` wrap `rex send`, `rex send-key`, and `rex block close`
+  (`send-keys` aliases v3 `C-c`/`c-c` to `ctrl+c`, preserves `+`, and validates
+  all keys before sending any).
 - `zynk wait output ID (--match S | --regex R) [--source ...] [--lines N] [--timeout MS]`
   polls `rex capture` until a line matches (exiting 0 with the matched line, or
   1 with a JSON `timeout` error).
