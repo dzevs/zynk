@@ -252,7 +252,9 @@ esac
             self.dir.path().display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zynk"));
+        let binary = std::env::var_os("NEXTEST_BIN_EXE_zynk")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_zynk").into());
+        let mut cmd = Command::new(binary);
         cmd.args(args)
             .env("PATH", path_env)
             .env("FAKE_REX_LOG", &self.log_path);
