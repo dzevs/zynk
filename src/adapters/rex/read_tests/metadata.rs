@@ -104,6 +104,38 @@ async fn reaudit_f2_sender_and_target_cwd_reach_header_and_store() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn reaudit_f2_invalid_rex_cwd_falls_through_to_procfs() {
+    let mut fixture = Fixture::new(1).await;
+    let cwd = fixture.temp.path().join("native-cwd");
+    fs::create_dir(&cwd).unwrap();
+    let caller = native_cwd_tree(&mut fixture, 0, &cwd).await;
+
+    for (case, invalid) in [
+        ("relative", "relative/path".to_owned()),
+        ("control character", "/owned/line\nbreak".to_owned()),
+        ("4097 bytes", format!("/{}", "x".repeat(4096))),
+        ("empty", String::new()),
+    ] {
+        {
+            let mut model = fixture.model.lock().unwrap();
+            for kind in ["foreground", "child"] {
+                model["processes"]["block:b0"][kind]["cwd"] = json!(invalid);
+            }
+        }
+        let source = fixture_read_sender(fixture.adapter.clone(), caller.0)
+            .await
+            .unwrap();
+        let target = fixture.adapter.resolve_local("block:b0").await.unwrap();
+        assert_eq!(source.party().cwd.as_deref(), cwd.to_str(), "sender {case}");
+        assert_eq!(target.party().cwd.as_deref(), cwd.to_str(), "target {case}");
+    }
+
+    drop(caller);
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn reaudit_f2_no_target_cwd_stays_absent_without_refusing() {
     let fixture = Fixture::new(2).await;
     fixture.model.lock().unwrap()["processes"]["block:b0"]["foreground"]["cwd"] =

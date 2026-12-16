@@ -290,35 +290,76 @@ fn parse_json(bytes: &[u8]) -> Value {
 #[cfg(target_os = "linux")]
 #[test]
 fn reaudit_f2_pane_list_and_get_use_first_foreground_child_cwd() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Stdio},
+    };
+
+    struct SleeperParent(Child);
+    impl Drop for SleeperParent {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
+    }
+
     let rex = FakeRex::standard();
     let first_cwd = rex.path().join("first");
     let later_cwd = rex.path().join("later");
     fs::create_dir(&first_cwd).unwrap();
     fs::create_dir(&later_cwd).unwrap();
-    let spawn = |cwd: &Path| {
-        Command::new("/bin/sleep")
-            .arg("60")
-            .current_dir(cwd)
+    // The shell owns both sleepers, separate from libtest's other children.
+    // Its stdin keeps the fixture alive until the two pane reads finish.
+    let mut parent = SleeperParent(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"set -eu
+first_cwd=$1
+later_cwd=$2
+set --
+trap 'for pid in "$@"; do kill "$pid" 2>/dev/null || :; done
+      for pid in "$@"; do wait "$pid" 2>/dev/null || :; done' EXIT
+cd "$first_cwd"
+/bin/sleep 60 &
+set -- "$!"
+cd "$later_cwd"
+/bin/sleep 60 &
+set -- "$@" "$!"
+printf '%s %s\n' "$1" "$2"
+read -r _ || :"#,
+                "owned-sleeper-parent",
+            ])
+            .args([&first_cwd, &later_cwd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap(),
+    );
+    let mut child_ids = String::new();
+    BufReader::new(parent.0.stdout.take().unwrap())
+        .read_line(&mut child_ids)
+        .unwrap();
+    let pids: Vec<u32> = child_ids
+        .split_ascii_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    let [first, later] = pids.as_slice() else {
+        panic!("expected the two sleeper PIDs: {child_ids:?}");
     };
-    let mut first = spawn(&first_cwd);
-    let mut later = spawn(&later_cwd);
-    let ordered = first.id() < later.id();
+    let parent_pid = parent.0.id();
     let process = serde_json::json!({
         "last_exit": null,
-        "child": {"pid": std::process::id(), "cwd": null},
-        "foreground": {"pid": std::process::id(), "cwd": null},
+        "child": {"pid": parent_pid, "cwd": null},
+        "foreground": {"pid": parent_pid, "cwd": null},
     })
     .to_string();
     let env = [("FAKE_CLAUDE_PROCESS", process.as_str())];
     let list = rex.run(&["pane", "list", "--json"], &env);
     let get = rex.run(&["pane", "get", BLOCK_CLAUDE, "--json"], &env);
-    first.kill().unwrap();
-    later.kill().unwrap();
-    first.wait().unwrap();
-    later.wait().unwrap();
-    let expected = if ordered { first_cwd } else { later_cwd };
+    drop(parent.0.stdin.take());
+    assert!(parent.0.wait().unwrap().success());
+    let expected = if first < later { first_cwd } else { later_cwd };
     assert_eq!((list.status.code(), get.status.code()), (Some(0), Some(0)));
     let list = parse_json(&list.stdout);
     let get = parse_json(&get.stdout);
