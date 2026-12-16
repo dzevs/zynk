@@ -56,6 +56,15 @@ impl RexLinkConfig {
     pub const INBOUND: &str = "peer-in.sock";
     pub const OUTBOUND: &str = "peer-out.sock";
 
+    pub(crate) fn peer_name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.peer_instance)
+    }
+
+    pub(crate) fn matches_peer_name(&self, name: &str) -> bool {
+        !name.eq_ignore_ascii_case("peer")
+            && (self.label.as_deref() == Some(name) || self.peer_instance == name)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         match (self.role, self.label.as_deref()) {
             (RexLinkRole::Holder, Some(label)) if super::endpoint::valid_route_name(label) => {}

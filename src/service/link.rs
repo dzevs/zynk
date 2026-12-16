@@ -79,6 +79,7 @@ pub(super) struct Runtime {
     holder: tokio::sync::Mutex<Holder>,
     foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
+    display_peer_host: Mutex<Option<String>>,
     inspections: AtomicU64,
 }
 
@@ -209,6 +210,7 @@ impl Runtime {
             holder: tokio::sync::Mutex::new(Holder::Away(None)),
             foreground,
             announced: Mutex::new(None),
+            display_peer_host: Mutex::new(None),
             inspections: AtomicU64::new(1),
         })
     }
@@ -464,7 +466,7 @@ impl Runtime {
         if qualifier.is_some_and(|name| match name {
             Qualifier::Peer => holder,
             Qualifier::Name(name) => {
-                self.config.label.as_deref() != Some(name) && !crate::bridge::wire::rex_id(name, "")
+                !self.config.matches_peer_name(name) && !crate::bridge::wire::rex_id(name, "")
             }
             Qualifier::CanonicalHost(_) => false,
         }) {
@@ -486,12 +488,13 @@ impl Runtime {
                 .map(|host| Candidate {
                     host_id: host.to_owned(),
                     registered_label: self.config.label.clone(),
+                    peer_instance: self.config.peer_instance.clone(),
                     value: (),
                 })
                 .collect();
             let known = candidates.is_empty()
                 || matches!(qualifier, Qualifier::Peer)
-                || matches!(qualifier, Qualifier::Name(name) if self.config.label.as_deref() == Some(name));
+                || matches!(qualifier, Qualifier::Name(name) if self.config.matches_peer_name(name));
             select_channel(qualifier, holder, known, &candidates)?;
         }
         Ok(CheckedRoute {
@@ -520,6 +523,7 @@ impl Runtime {
         if self.config.role == RexLinkRole::Holder {
             self.remember_hello(&custody, path_pin, deadline).await?;
         }
+        self.remember_display_peer(&exchange.peer().host_id);
         Ok(exchange)
     }
 
@@ -557,9 +561,23 @@ impl Runtime {
     }
 
     pub(super) fn remember(&self, observation: Announcement) {
+        self.remember_display_peer(&observation.scope().host_id);
         if let Ok(mut value) = self.announced.lock() {
             *value = Some(observation);
         }
+    }
+
+    fn remember_display_peer(&self, host: &str) {
+        if let Ok(mut stored) = self.display_peer_host.lock() {
+            if stored.as_deref() != Some(host) {
+                *stored = Some(host.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn display_peer(&self) -> Option<(String, &str)> {
+        let host = self.display_peer_host.lock().ok()?.clone()?;
+        Some((host, self.config.peer_name()))
     }
 
     pub(super) async fn status(&self) -> serde_json::Value {

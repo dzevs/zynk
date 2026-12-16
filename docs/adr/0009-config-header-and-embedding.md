@@ -96,3 +96,12 @@ block ID, short ID and live local label or null. One bounded Rex catalog
 listing supplies the labels. Remote and unavailable labels are null, and
 non-v4 panes have null targets. Stored addresses and endpoint anchors retain
 their existing values.
+
+## Reply addresses (2026-12-16)
+
+An inbox or thread target also includes `address`, a local block ID or the
+remote address used in headers. Remote addresses use the checked peer's
+display name when it fits and is usable as a qualifier. Otherwise they use
+the canonical host ID. A full header preserves the remote sender address
+when shortening cwd text. The stored pane and other target fields are
+unchanged.

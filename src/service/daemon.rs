@@ -285,11 +285,9 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         let (stop, _) = watch::channel(false);
         let service = Arc::new(Service {
             engine: Engine::new(writer, backend.clone(), options.config.header.clone())
-                .with_peer_label(link::enabled(&options.config).map(|link| {
-                    link.label
-                        .clone()
-                        .unwrap_or_else(|| link.peer_instance.clone())
-                })),
+                .with_peer_label(
+                    link::enabled(&options.config).map(|link| link.peer_name().to_owned()),
+                ),
             model: ModelExecutor::new(options.config.retrieval.clone()),
             options,
             backend,
@@ -932,12 +930,29 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         messages: &mut [crate::store::history::ThreadMessage],
         deadline: Instant,
     ) {
+        let host = &self.options.identity.backend_host_id;
+        let peer = self.link.as_ref().and_then(|link| link.display_peer());
+        for target in messages
+            .iter_mut()
+            .flat_map(crate::store::history::ThreadMessage::targets_mut)
+        {
+            if &target.host == host {
+                target.address.clone_from(&target.block);
+            } else if let Some((peer_host, name)) = &peer {
+                if &target.host == peer_host {
+                    target.address = crate::core::header::remote_reply_address(
+                        &target.host,
+                        &target.block,
+                        Some(name),
+                    );
+                }
+            }
+        }
         let now = Instant::now();
         if deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
             return;
         }
         let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
-        let host = &self.options.identity.backend_host_id;
         let mut targets = messages
             .iter_mut()
             .flat_map(crate::store::history::ThreadMessage::targets_mut)

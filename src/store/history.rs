@@ -201,6 +201,8 @@ pub(crate) struct ReplyTarget {
     pub(crate) block: String,
     short_id: String,
     pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) address: String,
     #[serde(skip)]
     pub(crate) host: String,
 }
@@ -217,6 +219,7 @@ impl ReplyTarget {
             short_id: short_id(block),
             label: None,
             host: host.into(),
+            address: pane,
         })
     }
 

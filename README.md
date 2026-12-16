@@ -128,8 +128,8 @@ non-destructively and initializes a fresh empty v4 store; v4 has no `db import`
 command and never imports v3 history automatically. `thread`, `trace`, `inbox`
 and `query` read local history. `inbox` and `thread` show live local pane labels
 and short IDs. Their JSON rows include `from_target` and `to_target` with the
-stored Rex block, short ID, and any live local label. An imported v3 party
-has a null target.
+stored Rex block, short ID, any live local label, and a usable `address`.
+Use that address for `zynk reply`. An imported v3 party has a null target.
 
 ## Pane and wait wrappers
 
@@ -184,9 +184,13 @@ and peer instance under `[backend.rex.link]`, as described in
 [ADR 0020](docs/adr/0020-rex-links-and-origin-intents.md).
 Zynk adds no Rex registration or alternate transport.
 
-Use LABEL::SELECTOR from the holder and peer::SELECTOR from the attached
-side. HOST/rex/ENDPOINT is canonical, including literal local labels with
-`::`. Bare selectors and history queries are local. The label-less origin
+Use `NAME::SELECTOR` with the configured peer instance on either side or
+the registered label on the holder. The attached side also accepts
+`peer::SELECTOR`. Copy the remote sender address from a message header or
+the history JSON `address` field to reply. A named address of the form
+`NAME/rex/ENDPOINT` uses the same link as `NAME::ENDPOINT`.
+`HOST/rex/ENDPOINT` remains canonical, including for literal local labels
+with `::`. Bare selectors and history queries are local. The label-less origin
 host ID is announced within the cooperative same-user model, not independently
 authenticated. Each host retains its own ledger and order. Remote bodies
 must fit the encoded 1 MiB peer frame, with space reserved for metadata.

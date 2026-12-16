@@ -1,5 +1,5 @@
 //! Peer addressing is a selector, never a connect address.
-use crate::core::{endpoint::valid_route_name, message::SendError};
+use crate::core::{endpoint::valid_route_name, message::SendError, selector::is_uuid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qualifier<'a> {
@@ -21,19 +21,34 @@ pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendErro
     let mut parts = raw.splitn(3, '/');
     if let (Some(host), Some("rex"), Some(endpoint)) = (parts.next(), parts.next(), parts.next()) {
         if valid_route_name(host) && !endpoint.is_empty() && !endpoint.contains('/') {
-            return Ok(if host == local_host {
-                Address::Local(raw)
-            } else {
-                Address::Remote {
+            if host == local_host {
+                return Ok(Address::Local(raw));
+            }
+            if is_uuid(host) {
+                return Ok(Address::Remote {
                     qualifier: Qualifier::CanonicalHost(host),
                     selector: raw,
-                }
-            });
+                });
+            }
+            return qualified(host, Qualifier::Name(host), endpoint);
         }
     }
     let Some((name, selector)) = raw.split_once("::") else {
         return Ok(Address::Local(raw));
     };
+    let qualifier = if name.eq_ignore_ascii_case("peer") {
+        Qualifier::Peer
+    } else {
+        Qualifier::Name(name)
+    };
+    qualified(name, qualifier, selector)
+}
+
+fn qualified<'a>(
+    name: &str,
+    qualifier: Qualifier<'a>,
+    selector: &'a str,
+) -> Result<Address<'a>, SendError> {
     if !valid_route_name(name)
         || selector.is_empty()
         || selector.len() > 4096
@@ -41,11 +56,6 @@ pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendErro
     {
         return Err(error("invalid_params", "invalid qualified Rex selector"));
     }
-    let qualifier = if name.eq_ignore_ascii_case("peer") {
-        Qualifier::Peer
-    } else {
-        Qualifier::Name(name)
-    };
     Ok(Address::Remote {
         qualifier,
         selector,
@@ -90,6 +100,7 @@ pub(crate) fn reject_literal_collision(local_addresses: &[String]) -> Result<(),
 pub struct Candidate<T> {
     pub host_id: String,
     pub registered_label: Option<String>,
+    pub peer_instance: String,
     pub value: T,
 }
 
@@ -108,6 +119,7 @@ pub fn select_channel<'a, T>(
                 Qualifier::CanonicalHost(id) => candidate.host_id == id,
                 Qualifier::Name(name) => {
                     candidate.host_id == name
+                        || candidate.peer_instance == name
                         || (holder && candidate.registered_label.as_deref() == Some(name))
                 }
             }

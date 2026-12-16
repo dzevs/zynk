@@ -653,6 +653,34 @@ async fn m3_last_slice_attached_empty_inventory_is_unregistered() {
 }
 
 #[tokio::test]
+async fn crosshost_peer_instance_enters_inspection_on_both_roles() {
+    for role in [RexLinkRole::Holder, RexLinkRole::Attached] {
+        let fixture = Fixture::new_role(role).await;
+        let runtime = &fixture.runtime;
+        let before = runtime.inspections.load(Ordering::Relaxed);
+        let error = runtime
+            .outbound_to(Qualifier::Name("unknown"), RexAdapter::deadline())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "backend_host_unregistered");
+        assert_eq!(runtime.inspections.load(Ordering::Relaxed), before);
+
+        // There is no carrier. The configured name must still reach the
+        // ordinary carrier check, unlike an unregistered name.
+        assert!(runtime
+            .outbound_to(Qualifier::Name("peer-store"), RexAdapter::deadline())
+            .await
+            .is_err());
+        assert_eq!(
+            runtime.inspections.load(Ordering::Relaxed),
+            before + 1,
+            "{role:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn m3_fixture_forward_pid_is_published_atomically() {
     let fixture = Fixture::new().await;
     let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();

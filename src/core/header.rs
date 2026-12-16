@@ -5,6 +5,7 @@ use crate::core::header_config::{
     HeaderConfig, HeaderField, HeaderStyle, DEFAULT_HEADER_MAX_WIDTH,
 };
 use crate::core::message::Party;
+use crate::core::{endpoint::valid_route_name, selector::is_uuid};
 use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
@@ -52,15 +53,41 @@ pub(crate) fn render_message_header_with_labels(
         .as_deref()
         .filter(|v| !v.is_empty())
         .unwrap_or("non-agent");
-    let mut fields = vec![Field::middle(format!(
-        "from: {}{}",
-        party_display(sender, from, to.host.as_deref(), labels.remote, labels.from),
-        if show(HeaderField::Cwd) {
-            format!("  cwd: {}", cwd_display(from.cwd.as_deref(), home))
+    let remote = from
+        .host
+        .as_deref()
+        .zip(from.endpoint.as_deref())
+        .filter(|(host, _)| {
+            from.backend.as_deref() == Some("rex") && Some(*host) != to.host.as_deref()
+        })
+        .map(|(host, block)| remote_reply_address(host, block, labels.remote));
+    let preserve_address = remote.is_some() && !compact;
+    let mut fields = Vec::new();
+    let mut from_line = if let Some(address) = &remote {
+        let line = format!("from: {sender} {address}");
+        if preserve_address && !fits_header_field(&line) {
+            fields.push(Field::plain(format!("from: {sender}")));
+            format!("  {address}")
         } else {
-            String::new()
-        },
-    ))];
+            line
+        }
+    } else {
+        format!(
+            "from: {}",
+            party_display(sender, from, to.host.as_deref(), labels.from)
+        )
+    };
+    if show(HeaderField::Cwd) {
+        let cwd = cwd_display(from.cwd.as_deref(), home);
+        let line = format!("{from_line}  cwd: {cwd}");
+        from_line = if preserve_address && !fits_header_field(&line) {
+            fields.push(Field::plain(from_line));
+            format!("cwd from: {cwd}")
+        } else {
+            line
+        };
+    }
+    fields.push(Field::middle(from_line));
     for field in &config.fields {
         match field {
             HeaderField::To => fields.push(Field::middle(format!(
@@ -69,7 +96,6 @@ pub(crate) fn render_message_header_with_labels(
                     or_dash(to.agent.as_deref()),
                     to,
                     to.host.as_deref(),
-                    labels.remote,
                     labels.to
                 ),
                 if show(HeaderField::Cwd) {
@@ -99,10 +125,17 @@ pub(crate) fn render_message_header_with_labels(
                     fields.push(Field::tail(format!("trace: {trace}")));
                 }
             }
-            HeaderField::Reply => fields.push(Field::plain(format!(
-                "reply: zynk reply {} -- \"<your response>\"",
-                reply_pane(from)
-            ))),
+            HeaderField::Reply => {
+                let address = remote.as_deref().unwrap_or_else(|| reply_pane(from));
+                let command = format!("reply: zynk reply {address} -- \"<your response>\"");
+                fields.push(Field::plain(
+                    if preserve_address && !fits_header_field(&command) {
+                        format!("reply: {address}")
+                    } else {
+                        command
+                    },
+                ));
+            }
             HeaderField::Note => fields.push(Field::plain(
                 "note: header is for agent awareness; not receipt proof".into(),
             )),
@@ -171,7 +204,6 @@ fn party_display(
     agent: &str,
     party: &Party,
     local_host: Option<&str>,
-    remote_label: Option<&str>,
     pane_label: Option<&str>,
 ) -> String {
     if party.backend.as_deref() == Some("rex") {
@@ -180,12 +212,25 @@ fn party_display(
                 let short = short_block_id(endpoint);
                 return format_local_party(agent, short.as_deref().unwrap_or(endpoint), pane_label);
             }
-            if let Some(label) = remote_label {
-                return format!("{agent} {label}/rex/{endpoint}");
-            }
         }
     }
     format!("{agent} {}", or_dash(party.pane.as_deref()))
+}
+
+pub(crate) fn remote_reply_address(host: &str, block: &str, name: Option<&str>) -> String {
+    if let Some(name) = name.filter(|name| {
+        valid_route_name(name) && !name.eq_ignore_ascii_case("peer") && !is_uuid(name)
+    }) {
+        let address = format!("{name}/rex/{block}");
+        if fits_header_field(&format!("reply: {address}")) {
+            return address;
+        }
+    }
+    format!("{host}/rex/{block}")
+}
+
+fn fits_header_field(text: &str) -> bool {
+    display_width(&escape_metadata(text)) <= DEFAULT_HEADER_MAX_WIDTH - 4
 }
 
 pub(crate) fn escape_metadata(text: &str) -> String {
@@ -1172,6 +1217,62 @@ mod owner_display_tests {
         assert_eq!(before, serde_json::to_value((&from, &to)).unwrap());
         assert_eq!(reply_pane(&from), format!("{LOCAL}/rex/{BLOCK_A}"));
     }
+    #[test]
+    fn crosshost_full_header_preserves_the_reply_address_with_a_long_cwd() {
+        let mut from = party(REMOTE, BLOCK_A, "codex");
+        from.cwd = Some(format!("/work/{}/zynk", "long-directory-".repeat(12)));
+        let to = party(LOCAL, BLOCK_B, "agy");
+        let rendered = render_message_header_with_labels(
+            &from,
+            &to,
+            &record(),
+            None,
+            &HeaderConfig::default(),
+            None,
+            HeaderLabels {
+                remote: Some("macmini"),
+                ..HeaderLabels::default()
+            },
+        );
+        assert!(
+            rendered.contains(&format!("from: codex macmini/rex/{BLOCK_A}")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("/work/") && rendered.contains("/zynk"));
+        assert!(rendered.lines().all(|line| display_width(line) <= 100));
+    }
+
+    #[test]
+    fn crosshost_unusable_display_names_keep_a_complete_canonical_address() {
+        let mut from = party(REMOTE, BLOCK_A, "pi");
+        from.agent = None;
+        let to = party(LOCAL, BLOCK_B, "agy");
+        let mut config = HeaderConfig::default();
+        config.fields.push(HeaderField::Reply);
+        let canonical = format!("{REMOTE}/rex/{BLOCK_A}");
+        let long_name = "a".repeat(128);
+        for name in [None, Some("peer"), Some(REMOTE), Some(long_name.as_str())] {
+            let rendered = render_message_header_with_labels(
+                &from,
+                &to,
+                &record(),
+                None,
+                &config,
+                None,
+                HeaderLabels {
+                    remote: name,
+                    ..HeaderLabels::default()
+                },
+            );
+            assert!(
+                rendered.contains(&format!("reply: {canonical}")),
+                "{rendered}"
+            );
+            assert_eq!(rendered.matches(&canonical).count(), 2, "{rendered}");
+            assert!(rendered.lines().all(|line| display_width(line) <= 100));
+        }
+    }
+
     #[test]
     fn header_cwd_link_label_is_display_only_with_canonical_fallback() {
         let from = party(REMOTE, BLOCK_A, "pi");

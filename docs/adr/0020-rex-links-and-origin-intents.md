@@ -290,3 +290,12 @@ The older `orphan-no-last-owner` fixture represents the different omitted-owner
 shape after another restore. Allowing an observed Y to satisfy the precheck
 (option C2) remains deferred: it is a Major custody change requiring a separate
 operator decision.
+
+## Named peer address aliases (2026-12-16)
+
+The addressing rule also accepts the configured `peer_instance` as a
+`NAME::SELECTOR` qualifier on either role. The holder still accepts its
+registered label and the attached side still accepts literal `peer::`.
+`NAME/rex/ENDPOINT` resolves like `NAME::ENDPOINT` for a link name.
+Canonical host IDs and exact local host addresses retain precedence. A
+qualified alias still checks for a literal local label collision.

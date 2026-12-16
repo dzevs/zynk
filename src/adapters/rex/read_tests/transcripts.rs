@@ -86,8 +86,8 @@ fn json_response(output: Output) -> Value {
     serde_json::from_str(&output.stdout).unwrap()
 }
 
-fn target(block: &str, short_id: &str, label: Option<&str>) -> Value {
-    json!({"block":block,"short_id":short_id,"label":label})
+fn target(block: &str, short_id: &str, label: Option<&str>, address: &str) -> Value {
+    json!({"block":block,"short_id":short_id,"label":label,"address":address})
 }
 
 fn assert_compatible(observed: &Value, original: &Value, from: &Value, to: &Value) {
@@ -193,11 +193,11 @@ async fn reaudit_f3_transcripts_keep_original_fields_and_add_live_reply_targets(
         daemon.await.unwrap().unwrap();
         fixture.close().await;
 
-        let to = target(SHELL, "000011", Some("shell"));
+        let to = target(SHELL, "000011", Some("shell"), SHELL);
         let cases = [
-            (&labelled, target(LABELLED, "000010", Some("triage")), "codex triage (000010)→pi 000011"),
-            (&gone, target(GONE, "000012", None), "codex 000012→pi 000011"),
-            (&linked, target(LABELLED, "000010", None), "codex 000010→pi 000011"),
+            (&labelled, target(LABELLED, "000010", Some("triage"), LABELLED), "codex triage (000010)→pi 000011"),
+            (&gone, target(GONE, "000012", None, GONE), "codex 000012→pi 000011"),
+            (&linked, target(LABELLED, "000010", None, &format!("origin-host/rex/{LABELLED}")), "codex 000010→pi 000011"),
             (&imported, Value::Null, "codex→pi 000011"),
         ];
         assert_eq!(inbox["count"], 4);
@@ -213,7 +213,7 @@ async fn reaudit_f3_transcripts_keep_original_fields_and_add_live_reply_targets(
             let mut fallback_from = from;
             if fallback_from.is_object() { fallback_from["label"] = Value::Null; }
             for response in [&without_rex, &timed_out] {
-                assert_compatible(message(response, id), original, &fallback_from, &target(SHELL, "000011", None));
+                assert_compatible(message(response, id), original, &fallback_from, &target(SHELL, "000011", None, SHELL));
             }
         }
         assert_single_listing(&inbox_reads);
