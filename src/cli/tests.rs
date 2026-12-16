@@ -109,7 +109,7 @@ fn next_hint_cli_reports_lexical_refusal_before_dial() {
             &["--exact", "--fts-syntax"][..],
             "--fts-syntax cannot be combined with --exact",
             json!({"exact":true,"fts_syntax":true}),
-            "use either --exact or --fts-syntax, not both",
+            "use --mode auto or --mode fts with either --exact or --fts-syntax, or drop both flags for hybrid ranking",
         ),
     ];
     let mut observed = Vec::new();
@@ -173,6 +173,13 @@ fn h2_cli_vector_and_dual_flag_refusals_use_query_output() {
             "--fts-syntax cannot be combined with --mode vector",
             json!({"mode":"vector","fts_syntax":true}),
             "use --mode auto or --mode fts with --fts-syntax, or drop --fts-syntax for vector ranking",
+        ),
+        (
+            "vector",
+            &["--exact", "--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --exact",
+            json!({"exact":true,"fts_syntax":true}),
+            "use --mode auto or --mode fts with either --exact or --fts-syntax, or drop both flags for vector ranking",
         ),
         (
             "auto",
@@ -241,6 +248,7 @@ fn cli_send_keeps_leading_options_and_literal_body_barrier_with_issued_ids() {
             "literal",
             "--help",
             "--force",
+            "--request_id",
         ]))
         .unwrap();
         let Action::Rpc {
@@ -253,7 +261,7 @@ fn cli_send_keeps_leading_options_and_literal_body_barrier_with_issued_ids() {
         assert!(json);
         assert_eq!(params.command, command);
         assert!(params.force);
-        assert_eq!(params.body, "literal --help --force");
+        assert_eq!(params.body, "literal --help --force --request_id");
         assert_eq!(params.message_type.as_deref(), Some("request-review"));
         assert_eq!(params.request_id.as_deref(), Some(id.as_str()));
         assert!(matches!(
@@ -284,7 +292,7 @@ fn h3_send_reply_refuse_unknown_options_and_missing_or_attached_values() {
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for verb in ["send", "reply"] {
-        for token in ["--json", "--spelling-12=value", "-n"] {
+        for token in ["--json", "--spelling-12=value", "--dry_run=value", "-n"] {
             let run = execution::run_with(
                 &args(&[verb, "host/rex/b", token, "--", "body"]),
                 &locations,

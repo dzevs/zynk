@@ -432,18 +432,25 @@ impl QueryFilters {
     }
 
     pub(crate) fn validation_error(&self, mode: QueryMode) -> Option<LexicalFilterError> {
-        if self.exact && self.fts_syntax && !matches!(mode, QueryMode::Vector) {
+        let vector_mode = match mode {
+            QueryMode::Vector => Some("vector"),
+            QueryMode::Hybrid => Some("hybrid"),
+            QueryMode::Auto | QueryMode::Fts => None,
+        };
+        if self.exact && self.fts_syntax {
+            let next = match vector_mode {
+                Some(mode_name) => format!(
+                    "use --mode auto or --mode fts with either --exact or --fts-syntax, or drop both flags for {mode_name} ranking"
+                ),
+                None => "use either --exact or --fts-syntax, not both".into(),
+            };
             return Some(LexicalFilterError {
                 message: "--fts-syntax cannot be combined with --exact".into(),
                 context: serde_json::json!({"exact":true,"fts_syntax":true}),
-                next: "use either --exact or --fts-syntax, not both".into(),
+                next,
             });
         }
-        let mode_name = match mode {
-            QueryMode::Vector => "vector",
-            QueryMode::Hybrid => "hybrid",
-            QueryMode::Auto | QueryMode::Fts => return None,
-        };
+        let mode_name = vector_mode?;
         let (flag, field) = self.lexical_constraint()?;
         Some(LexicalFilterError {
             message: format!("{flag} cannot be combined with --mode {mode_name}"),

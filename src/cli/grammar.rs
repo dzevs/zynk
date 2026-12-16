@@ -491,7 +491,7 @@ fn is_send_option(token: &str) -> bool {
         return name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             && name
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
     }
     matches!(token.as_bytes(), [b'-', first, ..] if first.is_ascii_alphabetic())
 }

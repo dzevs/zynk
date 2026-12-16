@@ -109,6 +109,22 @@ async fn next_hint_daemon_rpc_returns_lexical_filter_guidance() {
                     "use --mode auto or --mode fts with --exact, or drop --exact for vector ranking",
                 ),
                 (
+                    QueryMode::Vector,
+                    true,
+                    true,
+                    "--fts-syntax cannot be combined with --exact",
+                    json!({"exact":true,"fts_syntax":true}),
+                    "use --mode auto or --mode fts with either --exact or --fts-syntax, or drop both flags for vector ranking",
+                ),
+                (
+                    QueryMode::Hybrid,
+                    true,
+                    true,
+                    "--fts-syntax cannot be combined with --exact",
+                    json!({"exact":true,"fts_syntax":true}),
+                    "use --mode auto or --mode fts with either --exact or --fts-syntax, or drop both flags for hybrid ranking",
+                ),
+                (
                     QueryMode::Auto,
                     true,
                     true,
@@ -166,13 +182,17 @@ async fn h3_unknown_send_options_leave_messages_and_attempts_empty() {
             let second = ids[1]["request_id"].as_str().unwrap();
             assert_ne!(first, second);
             let cases = [
-                &["--request-id", first, "--json", "--", "A"][..],
-                &["--json", "--request-id", second, "--", "B"][..],
-                &["--trace", "T", "--json", "--", "x"][..],
-                &["--type", "note", "--json", "--", "x"][..],
+                ("--json", &["--request-id", first, "--json", "--", "A"][..]),
+                ("--json", &["--json", "--request-id", second, "--", "B"][..]),
+                ("--json", &["--trace", "T", "--json", "--", "x"][..]),
+                ("--json", &["--type", "note", "--json", "--", "x"][..]),
+                ("--request_id", &["--request_id", "R", "--", "A"][..]),
+                ("--trace_id", &["--trace_id", "T", "--", "A"][..]),
+                ("--dry_run", &["--dry_run", "A"][..]),
             ];
             let mut observed = Vec::new();
-            for leading in cases {
+            let mut expected = Vec::new();
+            for (token, leading) in cases {
                 let mut args = vec!["send", "host/rex/b"];
                 args.extend(leading);
                 let output = cli(&locations, &args).await;
@@ -180,6 +200,11 @@ async fn h3_unknown_send_options_leave_messages_and_attempts_empty() {
                     output.code,
                     output.stdout.is_empty(),
                     output.stderr.lines().next().unwrap_or_default().to_owned(),
+                ));
+                expected.push((
+                    2,
+                    true,
+                    format!("unknown send option {token}. Put -- before text that starts with -."),
                 ));
             }
             let mut reader = crate::store::db::open_query_readonly_at(&options.db)
@@ -200,14 +225,9 @@ async fn h3_unknown_send_options_leave_messages_and_attempts_empty() {
             assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
             task.await.unwrap().unwrap();
 
-            let refusal = (
-                2,
-                true,
-                "unknown send option --json. Put -- before text that starts with -.".to_owned(),
-            );
             assert_eq!(
                 (observed, bodies, attempts, resolves, writes),
-                (vec![refusal; 4], Vec::<String>::new(), 0, 0, 0)
+                (expected, Vec::<String>::new(), 0, 0, 0)
             );
         })
         .await;
