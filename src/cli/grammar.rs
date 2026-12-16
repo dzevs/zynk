@@ -170,12 +170,6 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
         return Ok(Action::SkillGuide);
     }
     if matches!(args[0].as_str(), "send" | "reply") {
-        if args
-            .get(1)
-            .is_some_and(|v| matches!(v.as_str(), "--help" | "-h"))
-        {
-            return Ok(Action::Help);
-        }
         return parse_send(args);
     }
     if args[0] == "pane" {
@@ -387,6 +381,9 @@ fn query_filter(error: UsageError) -> UsageError {
 }
 
 fn parse_send(args: &[String]) -> Result<Action, UsageError> {
+    if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
+        return Ok(Action::SendHelp);
+    }
     let command = if args[0] == "send" {
         SendCommand::ZynkSend
     } else {
@@ -418,6 +415,7 @@ fn parse_send(args: &[String]) -> Result<Action, UsageError> {
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
+            "--help" | "-h" => return Ok(Action::SendHelp),
             "--retry-request" => return Err(UsageError::Syntax(
                 "--retry-request takes no target or body; put it after -- only for literal text"
                     .into(),
@@ -427,16 +425,29 @@ fn parse_send(args: &[String]) -> Result<Action, UsageError> {
                 index += 1;
             }
             "--request-id" => {
-                let id = args.get(index + 1).ok_or_else(|| {
-                    UsageError::Syntax("--request-id needs a zynk-issued ID".into())
-                })?;
+                let id = send_option_value(args, index)?;
                 RequestId::parse(id).map_err(|e| UsageError::Syntax(e.into()))?;
                 request_id = Some(id.clone());
                 index += 2;
             }
-            "--type" | "--trace" if index + 1 < args.len() => {
-                legacy.extend_from_slice(&args[index..index + 2]);
+            "--type" | "--trace" => {
+                let value = send_option_value(args, index)?;
+                legacy.extend([args[index].clone(), value.clone()]);
                 index += 2;
+            }
+            token if is_send_option(token) => {
+                if let Some((option @ ("--type" | "--trace" | "--request-id"), _)) =
+                    token.split_once('=')
+                {
+                    return Err(UsageError::Syntax(format!(
+                        "{option} requires a separate value. Use {option} VALUE."
+                    )));
+                }
+                return Err(UsageError::Syntax(format!(
+                    "unknown {} option {}. Put -- before text that starts with -.",
+                    args[0],
+                    crate::core::header::escape_metadata(token)
+                )));
             }
             _ => {
                 legacy.extend_from_slice(&args[index..]);
@@ -463,6 +474,26 @@ fn parse_send(args: &[String]) -> Result<Action, UsageError> {
         }),
         json: true,
     })
+}
+
+fn send_option_value(args: &[String], index: usize) -> Result<&String, UsageError> {
+    args.get(index + 1)
+        .filter(|value| value.as_str() != "--" && !is_send_option(value))
+        .ok_or_else(|| UsageError::Syntax(format!("{} needs a value", args[index])))
+}
+
+fn is_send_option(token: &str) -> bool {
+    if token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(long) = token.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    }
+    matches!(token.as_bytes(), [b'-', first, ..] if first.is_ascii_alphabetic())
 }
 
 /// Lightweight RFC3339-prefix check for `--since` (avoids a date dependency); mirrors

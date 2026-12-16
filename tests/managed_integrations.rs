@@ -452,6 +452,9 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     assert!(guide.contains(env!("CARGO_PKG_VERSION")));
     assert!(guide.contains("zynk send"));
     for instruction in [
+        "Put send and reply options before the body.",
+        "Unknown leading options are refused.",
+        "Put `--` before text that starts with `-`.",
         "current PID, birth and UID",
         "no historical generation continuity",
         "codex --no-daemon",

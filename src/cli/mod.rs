@@ -11,6 +11,7 @@ pub mod pane;
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
     Help,
+    SendHelp,
     Version,
     SkillGuide,
     Integration { command: integrations::Action },

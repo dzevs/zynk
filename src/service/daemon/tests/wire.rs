@@ -150,6 +150,70 @@ async fn next_hint_daemon_rpc_returns_lexical_filter_guidance() {
 }
 
 #[tokio::test]
+async fn h3_unknown_send_options_leave_messages_and_attempts_empty() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let ids = [
+                value(&cli(&locations, &["request-id", "--json"]).await),
+                value(&cli(&locations, &["request-id", "--json"]).await),
+            ];
+            let first = ids[0]["request_id"].as_str().unwrap();
+            let second = ids[1]["request_id"].as_str().unwrap();
+            assert_ne!(first, second);
+            let cases = [
+                &["--request-id", first, "--json", "--", "A"][..],
+                &["--json", "--request-id", second, "--", "B"][..],
+                &["--trace", "T", "--json", "--", "x"][..],
+                &["--type", "note", "--json", "--", "x"][..],
+            ];
+            let mut observed = Vec::new();
+            for leading in cases {
+                let mut args = vec!["send", "host/rex/b"];
+                args.extend(leading);
+                let output = cli(&locations, &args).await;
+                observed.push((
+                    output.code,
+                    output.stdout.is_empty(),
+                    output.stderr.lines().next().unwrap_or_default().to_owned(),
+                ));
+            }
+            let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+                .await
+                .unwrap();
+            let bodies: Vec<String> =
+                sqlx::query_scalar("SELECT body FROM messages ORDER BY rowid")
+                    .fetch_all(&mut reader)
+                    .await
+                    .unwrap();
+            let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_attempts")
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+            reader.close().await.unwrap();
+            let resolves = backend.resolves.load(Ordering::SeqCst);
+            let writes = backend.writes.lock().unwrap().len();
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+
+            let refusal = (
+                2,
+                true,
+                "unknown send option --json. Put -- before text that starts with -.".to_owned(),
+            );
+            assert_eq!(
+                (observed, bodies, attempts, resolves, writes),
+                (vec![refusal; 4], Vec::<String>::new(), 0, 0, 0)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn pane_identity_pi03_major_four_cli_is_refused_by_major_five_daemon() {
     tokio::task::LocalSet::new()
         .run_until(async {

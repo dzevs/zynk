@@ -275,6 +275,126 @@ fn cli_send_keeps_leading_options_and_literal_body_barrier_with_issued_ids() {
 }
 
 #[test]
+fn h3_send_reply_refuse_unknown_options_and_missing_or_attached_values() {
+    let locations = execution::Locations {
+        config: "/unused/config.toml".into(),
+        state: "/unused/state".into(),
+        socket: Err("unused socket".into()),
+    };
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for verb in ["send", "reply"] {
+        for token in ["--json", "--spelling-12=value", "-n"] {
+            let run = execution::run_with(
+                &args(&[verb, "host/rex/b", token, "--", "body"]),
+                &locations,
+            );
+            observed.push((
+                run.code,
+                run.stdout.is_empty(),
+                run.stderr.lines().next().unwrap_or_default().to_owned(),
+            ));
+            expected.push((
+                2,
+                true,
+                format!("unknown {verb} option {token}. Put -- before text that starts with -."),
+            ));
+        }
+        for option in ["--type", "--trace", "--request-id"] {
+            let attached = format!("{option}=note");
+            let run = execution::run_with(
+                &args(&[verb, "host/rex/b", &attached, "--", "body"]),
+                &locations,
+            );
+            observed.push((
+                run.code,
+                run.stdout.is_empty(),
+                run.stderr.lines().next().unwrap_or_default().to_owned(),
+            ));
+            expected.push((
+                2,
+                true,
+                format!("{option} requires a separate value. Use {option} VALUE."),
+            ));
+
+            let run = execution::run_with(&args(&[verb, "host/rex/b", option]), &locations);
+            observed.push((
+                run.code,
+                run.stdout.is_empty(),
+                run.stderr.lines().next().unwrap_or_default().to_owned(),
+            ));
+            expected.push((2, true, format!("{option} needs a value")));
+        }
+    }
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn h3_send_reply_help_before_body_prints_usage() {
+    let locations = execution::Locations {
+        config: "/unused/config.toml".into(),
+        state: "/unused/state".into(),
+        socket: Err("unused socket".into()),
+    };
+    let mut observed = Vec::new();
+    for verb in ["send", "reply"] {
+        for flag in ["--help", "-h"] {
+            for input in [
+                vec![verb, flag],
+                vec![verb, "host/rex/b", "--type", "note", flag],
+            ] {
+                let run = execution::run_with(&args(&input), &locations);
+                observed.push((
+                    run.code,
+                    run.stderr.is_empty(),
+                    run.stdout.contains("Usage:"),
+                    run.stdout.contains("send TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] [--] TEXT"),
+                    run.stdout.contains("reply TARGET [--type T] [--trace ID|inherit] [--request-id ID] [--force] [--] TEXT"),
+                    run.stdout.contains("Unknown leading options are refused."),
+                ));
+            }
+        }
+    }
+    assert_eq!(observed, vec![(0, true, true, true, true, true); 8]);
+}
+
+#[test]
+fn h3_send_reply_keep_literal_body_boundaries() {
+    let cases = [
+        (&["--", "--json", "x"][..], "--json x"),
+        (&["--help me please"][..], "--help me please"),
+        (&["- item one"][..], "- item one"),
+        (&["--- separator"][..], "--- separator"),
+        (&["-5", "degrees"][..], "-5 degrees"),
+        (&["-"][..], "-"),
+        (&["---x"][..], "---x"),
+        (
+            &["hello", "world", "--json", "-h"][..],
+            "hello world --json -h",
+        ),
+        (&["--", "--help"][..], "--help"),
+        (&["hello", "world"][..], "hello world"),
+    ];
+    for verb in ["send", "reply"] {
+        for (body, expected) in cases {
+            let mut input = vec![verb, "host/rex/b"];
+            input.extend(body);
+            let Action::Rpc {
+                method: Method::Submit(params),
+                json: true,
+            } = parse(&args(&input)).unwrap()
+            else {
+                panic!("expected literal submit {input:?}");
+            };
+            assert_eq!(params.body, expected, "{input:?}");
+            assert!(params.message_type.is_none());
+            assert!(params.trace.is_none());
+            assert!(params.request_id.is_none());
+        }
+    }
+}
+
+#[test]
 fn cli_status_and_server_lifecycle_are_distinct_and_backfill_is_explicit() {
     for json in [false, true] {
         let input = if json {
