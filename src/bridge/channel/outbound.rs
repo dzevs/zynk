@@ -60,6 +60,10 @@ impl OriginExchange {
         &self.context.carrier.session
     }
 
+    pub(crate) fn carrier(&self) -> &CarrierIds {
+        &self.context.carrier
+    }
+
     pub async fn open(
         mut socket: CarrierSocket,
         context: Context,

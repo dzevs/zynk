@@ -469,9 +469,10 @@ impl LocalBackend for RexAdapter {
         &self,
         blocks: Option<&[String]>,
         peer_local: Option<&crate::bridge::wire::Scope>,
+        include_unavailable: bool,
         deadline: Instant,
     ) -> Result<crate::core::presentation::LocalRoster, SendError> {
-        use crate::core::presentation::{LocalRoster, Roster};
+        use crate::core::presentation::{LocalRoster, Roster, UnavailablePane};
         let cli = self.cli(deadline).await?;
         let cli = if peer_local.is_some() {
             cli.for_link(None)
@@ -501,7 +502,8 @@ impl LocalBackend for RexAdapter {
             } else {
                 catalog.routes()
             };
-            let topology = observe_rex_topology(&mut scope, routes, &server, deadline).await?;
+            let mut topology = observe_rex_topology(&mut scope, routes, &server, deadline).await?;
+            let kinds = std::mem::take(&mut topology.unavailable_kinds);
             let mut roster = Roster::from_topology(topology);
             for row in &mut roster.panes {
                 if Instant::now() >= deadline {
@@ -521,7 +523,26 @@ impl LocalBackend for RexAdapter {
                     .map(|route| route.label.clone())
                     .collect()
             });
-            Ok(LocalRoster { roster, labels })
+            let mut unavailable_panes = std::collections::HashMap::new();
+            if include_unavailable {
+                for row in &roster.unavailable {
+                    if Instant::now() >= deadline {
+                        return Err(unavailable("Rex roster deadline elapsed"));
+                    }
+                    unavailable_panes.insert(
+                        row.endpoint.clone(),
+                        UnavailablePane {
+                            suffix: catalog.suffix(&row.endpoint),
+                            kind: kinds.get(&row.endpoint).copied(),
+                        },
+                    );
+                }
+            }
+            Ok(LocalRoster {
+                roster,
+                labels,
+                unavailable: unavailable_panes,
+            })
         }
         .await;
         scope.close().await;

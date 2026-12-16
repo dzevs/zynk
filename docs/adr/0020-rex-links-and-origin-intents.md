@@ -345,3 +345,21 @@ catalog and is scoped to the exact endpoint. It stays outside PeerMessage,
 the durable identity and the request fingerprint. No store migration is
 needed. Mixed peer revisions refuse before input. Roll out and roll back
 the two hosts together.
+
+## 2026-12-16 human history presentation cache
+
+This supersedes the 1250 ms history roster lookup above. Human inbox and
+thread read remote presentation from memory. Validated Submit hints and
+checked full rosters feed up to 1024 exact blocks for the current carrier
+and peer identity. Entries expire after five minutes. A change of carrier
+or peer identity discards them, and exchanges from the retired scope
+cannot refill the cache. The data conveys no routing or delivery authority.
+
+A live link can refresh the roster at most every 45 seconds on the
+readiness cadence, with demand in the last 90 seconds and no foreground
+read. History never waits for a refresh. With no safe cached suffix, a live
+peer uses `NAME::block:<uuid>` when the local catalog leaves that name and
+token free. A shadowed token or known-down link uses the canonical address.
+Send and reply resolve against the current catalog and report ambiguity if
+a displayed suffix has acquired more than one match. Stored and JSON
+addresses keep their existing forms.

@@ -1,3 +1,4 @@
+use super::presentation_cache::{Checked, Observation, PresentationCache, View};
 use super::socket::BoundSocket;
 use crate::{
     adapters::{
@@ -31,7 +32,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -85,7 +86,7 @@ pub(super) struct Runtime {
     foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
     display_peer_host: Mutex<Option<String>>,
-    display_live: AtomicBool,
+    display: PresentationCache,
     inspections: AtomicU64,
 }
 
@@ -161,12 +162,13 @@ struct ForegroundRead<'a>(&'a watch::Sender<usize>);
 // Hello and Resolve include a Rex tunnel round trip as well as the peer's
 // own read budget. This margin never applies to Submit or to the receiver.
 pub(super) const PEER_TRANSPORT_MARGIN: Duration = Duration::from_millis(500);
-const HISTORY_PEER_LIMIT: Duration = Duration::from_millis(1250);
+const READINESS_INTERVAL: Duration = Duration::from_secs(3);
 
-struct CheckedRoute {
+struct CheckedRoute<'a> {
     context: Context,
     custody: CarrierIdentity,
     announcement: Option<Announcement>,
+    observation: Observation<'a>,
 }
 
 async fn preflight<R>(
@@ -219,7 +221,7 @@ impl Runtime {
             foreground,
             announced: Mutex::new(None),
             display_peer_host: Mutex::new(None),
-            display_live: AtomicBool::new(false),
+            display: PresentationCache::default(),
             inspections: AtomicU64::new(1),
         })
     }
@@ -231,25 +233,25 @@ impl Runtime {
     }
 
     pub(super) async fn maintain(&self, writer: Writer, mut stop: watch::Receiver<bool>) {
-        if self.config.role != RexLinkRole::Holder || *stop.borrow() {
+        if *stop.borrow() || writer.ready().await.is_err() {
             return;
         }
-        if writer.ready().await.is_err() || *stop.borrow() {
-            return;
-        }
+        let holder = self.config.role == RexLinkRole::Holder;
         let mut failures = 0u32;
         while !*stop.borrow() {
             // The bounded lifecycle action owns any created session until it
             // can publish the new child or a refusal. Do not cancel midway.
-            let ready = self.refresh_holder(&stop).await;
-            if ready && !*stop.borrow() && *self.foreground.borrow() == 0 {
-                let _ = self
-                    .open(None, RexAdapter::deadline(), Inspection::Probe)
-                    .await;
+            let ready = !holder || self.refresh_holder(&stop).await;
+            if ready && !*stop.borrow() {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = Box::pin(self.probe_presentation(holder)) => {}
+                }
             }
             let delay = if ready {
                 failures = 0;
-                Duration::from_secs(3)
+                READINESS_INTERVAL
             } else {
                 let delay = holder_retry_delay(failures);
                 failures = failures.saturating_add(1);
@@ -259,6 +261,31 @@ impl Runtime {
                 biased;
                 _=stop.changed()=>break,
                 _=tokio::time::sleep(delay)=>{}
+            }
+        }
+    }
+
+    async fn probe_presentation(&self, holder: bool) {
+        if *self.foreground.borrow() != 0
+            || (!holder && (!self.display.refresh_due() || self.history_peer().is_none()))
+        {
+            return;
+        }
+        let deadline = RexAdapter::deadline();
+        let Ok((exchange, Some(checked))) =
+            self.open_observed(None, deadline, Inspection::Probe).await
+        else {
+            return;
+        };
+        if *self.foreground.borrow() != 0
+            || Instant::now() >= deadline
+            || !checked.reserve_refresh()
+        {
+            return;
+        }
+        if let Ok((_, roster)) = exchange.roster(None, deadline).await {
+            if Instant::now() < deadline {
+                checked.roster(&roster);
             }
         }
     }
@@ -283,7 +310,7 @@ impl Runtime {
                 Holder::Held(held, _) => Some(held.session().into()),
                 _ => None,
             };
-            self.display_live.store(false, Ordering::Relaxed);
+            self.display.retire();
             std::mem::replace(&mut *guard, Holder::Refreshing(session))
         };
         let next = match previous {
@@ -471,7 +498,7 @@ impl Runtime {
                 self.inspect_route(Some(qualifier), deadline, Inspection::Outbound)
                     .await
             },
-            async |route, deadline| self.hello_on_route(route, deadline).await,
+            async |route, deadline| Ok(self.hello_on_route(route, deadline).await?.0),
         )
         .await
     }
@@ -482,6 +509,15 @@ impl Runtime {
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
+        Ok(self.open_observed(qualifier, deadline, purpose).await?.0)
+    }
+
+    async fn open_observed(
+        &self,
+        qualifier: Option<Qualifier<'_>>,
+        deadline: Instant,
+        purpose: Inspection,
+    ) -> Result<(OriginExchange, Option<Checked<'_>>), SendError> {
         let route = self.inspect_route(qualifier, deadline, purpose).await?;
         self.hello_on_route(route, deadline).await
     }
@@ -491,14 +527,24 @@ impl Runtime {
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
         purpose: Inspection,
-    ) -> Result<CheckedRoute, SendError> {
+    ) -> Result<CheckedRoute<'_>, SendError> {
+        let observation = self.display.observe();
         let inspected = self.checked_route(qualifier, deadline, purpose).await;
-        // A background probe can yield to a foreground read on a live link.
-        let yielded = purpose == Inspection::Probe && *self.foreground.borrow() != 0;
-        if inspected.is_err() && !yielded {
-            self.display_live.store(false, Ordering::Relaxed);
+        match inspected {
+            Ok((context, custody, announcement)) => Ok(CheckedRoute {
+                context,
+                custody,
+                announcement,
+                observation,
+            }),
+            Err(error) => {
+                // A background probe can yield to a foreground read on a live link.
+                if purpose != Inspection::Probe || *self.foreground.borrow() == 0 {
+                    observation.failed();
+                }
+                Err(error)
+            }
         }
-        inspected
     }
 
     async fn checked_route(
@@ -506,7 +552,7 @@ impl Runtime {
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
         purpose: Inspection,
-    ) -> Result<CheckedRoute, SendError> {
+    ) -> Result<(Context, CarrierIdentity, Option<Announcement>), SendError> {
         let holder = self.config.role == RexLinkRole::Holder;
         if qualifier.is_some_and(|name| match name {
             Qualifier::Peer => holder,
@@ -542,36 +588,43 @@ impl Runtime {
                 || matches!(qualifier, Qualifier::Name(name) if self.config.matches_peer_name(name));
             select_channel(qualifier, holder, known, &candidates)?;
         }
-        Ok(CheckedRoute {
-            context,
-            custody,
-            announcement,
-        })
+        Ok((context, custody, announcement))
     }
 
-    async fn hello_on_route(
+    async fn hello_on_route<'a>(
         &self,
-        route: CheckedRoute,
+        route: CheckedRoute<'a>,
         deadline: Instant,
-    ) -> Result<OriginExchange, SendError> {
-        let opened = self.checked_hello(route, deadline).await;
-        match &opened {
-            Ok(exchange) => self.remember_display_peer(&exchange.peer().host_id),
-            Err(_) => self.display_live.store(false, Ordering::Relaxed),
-        }
-        opened
-    }
-
-    async fn checked_hello(
-        &self,
-        route: CheckedRoute,
-        deadline: Instant,
-    ) -> Result<OriginExchange, SendError> {
+    ) -> Result<(OriginExchange, Option<Checked<'a>>), SendError> {
         let CheckedRoute {
             context,
             custody,
             announcement,
+            observation,
         } = route;
+        match self
+            .checked_hello(context, custody, announcement, deadline)
+            .await
+        {
+            Ok(exchange) => {
+                let checked = observation.checked(exchange.peer(), exchange.carrier());
+                self.remember_display_peer(&exchange.peer().host_id);
+                Ok((exchange, checked))
+            }
+            Err(error) => {
+                observation.failed();
+                Err(error)
+            }
+        }
+    }
+
+    async fn checked_hello(
+        &self,
+        context: Context,
+        custody: CarrierIdentity,
+        announcement: Option<Announcement>,
+        deadline: Instant,
+    ) -> Result<OriginExchange, SendError> {
         let (socket, path_pin) = custody
             .dial_pinned(deadline)
             .await
@@ -629,13 +682,29 @@ impl Runtime {
             if stored.as_deref() != Some(host) {
                 *stored = Some(host.to_owned());
             }
-            self.display_live.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn observe_presentation(&self) -> Observation<'_> {
+        self.display.observe()
+    }
+
+    pub(super) fn demand_presentation(&self) {
+        self.display.demand();
+    }
+
+    pub(super) fn presentation<T>(
+        &self,
+        host: &str,
+        view: impl FnOnce(View<'_>) -> T,
+    ) -> Option<T> {
+        self.display.view(host, view)
     }
 
     #[cfg(test)]
     pub(super) fn fixture_display_peer(&self, host: &str) {
         self.remember_display_peer(host);
+        self.display.fixture_host(host);
     }
 
     pub(super) fn display_peer(&self) -> Option<(String, &str)> {
@@ -648,11 +717,9 @@ impl Runtime {
     }
 
     pub(super) fn history_peer(&self) -> Option<(String, &str)> {
-        // This is a cheap scheduling check. The roster exchange still does
-        // its own inspected carrier and Hello before reading any pane data.
-        if !self.display_live.load(Ordering::Relaxed) {
-            return None;
-        }
+        // A missing local socket or unavailable holder makes display fall
+        // back immediately. A background roster must still check Hello.
+        let host = self.display.live_host()?;
         let paths = PairPaths::from(&self.config);
         let outbound = if self.config.role == RexLinkRole::Holder {
             let mut guard = self.holder.try_lock().ok()?;
@@ -670,29 +737,22 @@ impl Runtime {
         if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
             return None;
         }
-        self.display_peer()
+        Some((host, self.config.peer_name()))
     }
 
-    pub(super) async fn roster(
-        &self,
-        blocks: Option<Vec<String>>,
-        deadline: Instant,
-    ) -> Result<(String, Roster), SendError> {
-        let deadline = if blocks.is_some() {
-            if self.history_peer().is_none() {
-                return Err(unreachable_link(
-                    "the Rex peer is unavailable for history display",
-                ));
-            }
-            deadline.min(Instant::now() + HISTORY_PEER_LIMIT)
-        } else {
-            deadline
-        };
+    pub(super) async fn roster(&self, deadline: Instant) -> Result<(String, Roster), SendError> {
+        self.display.demand();
         let result = timeout_at(
             deadline,
             Box::pin(async {
-                let exchange = self.open(None, deadline, Inspection::Roster).await?;
-                exchange.roster(blocks, deadline).await
+                let (exchange, checked) = self
+                    .open_observed(None, deadline, Inspection::Roster)
+                    .await?;
+                let answer = exchange.roster(None, deadline).await?;
+                if let Some(checked) = checked.filter(|_| Instant::now() < deadline) {
+                    checked.roster(&answer.1);
+                }
+                Ok(answer)
             }),
         )
         .await;
@@ -736,7 +796,7 @@ impl Runtime {
     }
 
     pub(super) async fn close(&self, deadline: Instant) -> Result<(), SendError> {
-        self.display_live.store(false, Ordering::Relaxed);
+        self.display.retire();
         let owned = {
             let mut holder = self.holder.lock().await;
             if matches!(*holder, Holder::Refreshing(_)) {

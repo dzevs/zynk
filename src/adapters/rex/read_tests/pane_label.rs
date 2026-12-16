@@ -14,6 +14,53 @@ const SESS_0: &str = "session:00000000-0000-0000-0000-000000000010";
 const SESS_1: &str = "session:00000000-0000-0000-0000-000000000011";
 const SESS_2: &str = "session:00000000-0000-0000-0000-000000000012";
 
+#[tokio::test]
+async fn history_named_w2_local_unavailable_uses_catalog_suffix_and_keeps_json_bytes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::new(2).await;
+            configure_blocks(&fixture, &[
+                (SESS_0, "live", BLOCK_0, "abcdef", "/fixture"),
+                (SESS_1, "unavailable", BLOCK_1, "former agy", "/fixture"),
+            ]);
+            fixture.model.lock().unwrap()["statuses"][BLOCK_1] = json!({
+                "records": [{"app":"antigravity", "owner":{"pid":u32::MAX}, "state":"idle"}]
+            });
+            fixture.publish_model();
+            let (options, locations, _) = setup_locations(&fixture);
+            let namespace = options.socket.to_string_lossy().into_owned();
+            let instance = options.config.instance.clone();
+            let daemon = Daemon::open(options, Arc::new(fixture.adapter.clone()), Arc::new(LiveIngress {
+                adapter: fixture.adapter.clone(), root: fixture.roots[0],
+            })).await.unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let text = cli_call(&locations, &["who"]).await;
+            let linked = cli_call(&locations, &["who", "--linked", "--json"]).await;
+            let local = cli_call(&locations, &["who", "--json"]).await;
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            fixture.close().await;
+
+            assert_eq!(text.code, 0, "{}", text.stdout);
+            assert!(text.stdout.contains("agy  0abcdef  owner unverified\n"), "{}", text.stdout);
+            let canonical = format!("host/rex/{BLOCK_1}");
+            let omitted = json!({"pane":canonical,"endpoint":BLOCK_1,"reason":"owner_unverified"});
+            assert_eq!(linked.code, 0, "{}", linked.stdout);
+            assert_eq!(linked.stdout, format!("{}\n", json!({
+                "command":"zynk who", "result":"ok", "type":"zynk_who_roster_result",
+                "socket_namespace":namespace,
+                "local": {"name":instance, "panes":[{"address":format!("host/rex/{BLOCK_0}"),
+                    "host":"host", "pane":"301fae", "kind":"pi", "label":"abcdef"}],
+                    "unavailable":[{"host":"host", "address":canonical, "pane":canonical,
+                      "endpoint":BLOCK_1,"reason":"owner_unverified"}]},
+                "remote":{"available":false,"code":"backend_host_unregistered","message":"no Rex peer link is configured"}
+            })));
+            assert_eq!(local.code, 0, "{}", local.stdout);
+            let plain: Value = serde_json::from_str(&local.stdout).unwrap();
+            assert_eq!(plain["unavailable"], json!([omitted]));
+        }).await;
+}
+
 struct LiveIngress {
     adapter: RexAdapter,
     root: Snapshot,

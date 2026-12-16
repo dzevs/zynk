@@ -256,6 +256,7 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
             "who" if json && !params.get_flag("linked") => Method::Who,
             "who" => Method::WhoView {
                 linked: params.get_flag("linked"),
+                human: !json,
             },
             "status" => Method::Status,
             "request-id" => Method::IssueId,

@@ -1,3 +1,4 @@
+use super::presentation_cache::{Checked, Observation};
 use super::Engine;
 use crate::{
     adapters::{rex::link::CarrierSocket, LocalBackend},
@@ -11,24 +12,40 @@ use crate::{
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
-struct ExchangeAction {
+struct ExchangeAction<'a> {
     origin: CheckedHello,
     anchor: Instant,
     retained: Option<ResolvedTarget>,
     request: Request,
+    presentation: Option<Checked<'a>>,
 }
 
 impl<A: LocalBackend> Engine<A> {
+    #[cfg(test)]
     pub async fn serve_peer(
+        &self,
+        socket: CarrierSocket,
+        context: Context,
+        deadline: Instant,
+    ) -> Result<Announcement, SendError> {
+        self.serve_peer_observed(socket, context, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn serve_peer_observed(
         &self,
         mut socket: CarrierSocket,
         context: Context,
         deadline: Instant,
+        observation: Option<Observation<'_>>,
     ) -> Result<Announcement, SendError> {
         if socket.carrier() != &context.carrier {
             return Err(mismatch());
         }
-        match self.serve_checked(&mut socket, &context, deadline).await {
+        match self
+            .serve_checked(&mut socket, &context, deadline, observation)
+            .await
+        {
             Ok(announcement) => Ok(announcement),
             Err(error) => {
                 // No check or write can grant authority to a declined socket.
@@ -56,6 +73,7 @@ impl<A: LocalBackend> Engine<A> {
         socket: &mut CarrierSocket,
         context: &Context,
         deadline: Instant,
+        observation: Option<Observation<'_>>,
     ) -> Result<Announcement, SendError> {
         let request = socket.read_request(deadline).await?;
         let phase = Phase::First.advance(&request)?;
@@ -71,6 +89,8 @@ impl<A: LocalBackend> Engine<A> {
                 deadline,
             )
             .await?;
+        let presentation =
+            observation.and_then(|seen| seen.checked(origin.peer(), &context.carrier));
         let request = match socket
             .read_request(deadline.min(initial + crate::core::TARGET_SLOT_LIMIT))
             .await
@@ -110,6 +130,7 @@ impl<A: LocalBackend> Engine<A> {
                 anchor,
                 retained,
                 request: action,
+                presentation,
             },
             deadline,
         )
@@ -143,7 +164,7 @@ impl<A: LocalBackend> Engine<A> {
         &self,
         socket: &mut CarrierSocket,
         context: &Context,
-        action: ExchangeAction,
+        action: ExchangeAction<'_>,
         deadline: Instant,
     ) -> Result<(), SendError> {
         let ExchangeAction {
@@ -151,6 +172,7 @@ impl<A: LocalBackend> Engine<A> {
             anchor,
             retained,
             request,
+            presentation: display,
         } = action;
         match request {
             Request::Submit {
@@ -196,6 +218,9 @@ impl<A: LocalBackend> Engine<A> {
                     }
                     let presentation =
                         presentation.filter(|hint| hint.valid_for(&copy.source.endpoint_id));
+                    if let (Some(display), Some(hint)) = (display, &presentation) {
+                        display.submit(hint, copy.from.agent.as_deref());
+                    }
                     let mut admitted = context.admit_copy(socket, &origin, target, *copy);
                     admitted.presentation = presentation;
                     self.receive_peer_until(admitted, effect_end)
@@ -239,6 +264,7 @@ impl<A: LocalBackend> Engine<A> {
                 let local = Box::pin(self.adapter.presentation_roster(
                     blocks.as_deref(),
                     Some(&context.local),
+                    false,
                     cutoff,
                 ))
                 .await?;

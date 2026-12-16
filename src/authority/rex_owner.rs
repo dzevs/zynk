@@ -51,6 +51,18 @@ pub(crate) fn records(value: &Value) -> Result<&[Value], SendError> {
     }
 }
 
+pub(super) fn reported_kind(status: &Value) -> Option<&'static str> {
+    let mut kinds = records(status).ok()?.iter().map(|record| {
+        record
+            .get("effective_app")
+            .or_else(|| record.get("app"))
+            .and_then(Value::as_str)
+            .and_then(AgentKind::reported)
+    });
+    let kind = kinds.next()??;
+    kinds.all(|other| other == Some(kind)).then(|| kind.label())
+}
+
 pub(super) fn owner_pid(record: &Value) -> Option<u32> {
     u32::try_from(record.pointer("/owner/pid")?.as_u64()?)
         .ok()

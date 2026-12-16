@@ -2,7 +2,8 @@
 use crate::{
     core::{
         endpoint::valid_peer_host_id,
-        header::{escape_metadata, format_local_party},
+        header::{escape_metadata, format_local_party, remote_reply_address},
+        presentation::PanePresentation,
         selector::{is_uuid, short_id},
     },
     store::db::DbError,
@@ -266,26 +267,28 @@ impl ThreadMessage {
     }
 }
 
-pub(crate) fn present_peer_targets(
+pub(crate) fn present_peer_targets<'a>(
     messages: &mut [ThreadMessage],
     host: &str,
     name: &str,
     literal_labels: &std::collections::HashSet<&str>,
-    roster: &crate::core::presentation::Roster,
+    hint: impl Fn(&str) -> Option<&'a PanePresentation>,
 ) {
-    let hints: std::collections::HashMap<_, _> = roster
-        .panes
-        .iter()
-        .map(|row| (&row.pane.block, &row.pane))
-        .collect();
-    for target in messages.iter_mut().flat_map(ThreadMessage::targets_mut) {
-        if target.host == host {
-            if let Some(hint) = hints.get(&target.block) {
-                target.address =
-                    hint.remote_token(host, name, |token| !literal_labels.contains(token));
-                target.label.clone_from(&hint.label);
-            }
-        }
+    for target in messages
+        .iter_mut()
+        .flat_map(ThreadMessage::targets_mut)
+        .filter(|target| target.host == host)
+    {
+        let pane = hint(&target.block);
+        target.label = pane.and_then(|pane| pane.label.clone());
+        target.address = if let Some(pane) = pane.filter(|pane| pane.suffix.is_some()) {
+            pane.remote_token(host, name, |token| !literal_labels.contains(token))
+        } else {
+            let name = crate::core::header::uncontested_reply_name(name, &target.block, |token| {
+                !literal_labels.contains(name) && !literal_labels.contains(token)
+            });
+            remote_reply_address(host, &target.block, name)
+        };
     }
 }
 

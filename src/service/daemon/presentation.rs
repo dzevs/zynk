@@ -1,25 +1,27 @@
-use super::{link, LocalBackend, LocalIngress, Service, HISTORY_RESPONSE_RESERVE};
+use super::{link, LocalBackend, LocalIngress, Service};
 use crate::{
     adapters::rex::RexAdapter,
     core::{
+        header::checked_named_reply_address,
         message::SendError,
-        presentation::{canonical, roster_section, MAX_FILTER},
+        presentation::{canonical, roster_section},
     },
     store::history::{present_peer_targets, ThreadMessage},
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
-use tokio::time::{timeout_at, Instant};
+use std::collections::HashSet;
+use tokio::time::Instant;
 
 impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     pub(super) async fn present_roster(
         &self,
         namespace: &str,
         linked: bool,
+        human: bool,
         deadline: Instant,
     ) -> Result<Value, SendError> {
         let cutoff = RexAdapter::deadline().min(deadline);
-        let local = Box::pin(self.backend.presentation_roster(None, None, cutoff)).await?;
+        let local = Box::pin(self.backend.presentation_roster(None, None, human, cutoff)).await?;
         if Instant::now() >= cutoff {
             return Err(SendError {
                 code: "backend_unavailable".into(),
@@ -29,12 +31,24 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         }
         let host = &self.options.identity.backend_host_id;
         let name = &self.options.config.instance;
+        let mut local_section = roster_section(name, host, &local.roster, |pane| {
+            pane.suffix
+                .clone()
+                .unwrap_or_else(|| canonical(host, &pane.block))
+        });
+        if human {
+            unavailable_text(&mut local_section, |block| {
+                let row = local.unavailable.get(block);
+                (
+                    row.and_then(|row| row.suffix.clone()),
+                    row.and_then(|row| row.kind).map(str::to_owned),
+                )
+            });
+        }
         let mut result = json!({
             "result": "ok", "command": "zynk who", "type": "zynk_who_roster_result",
             "socket_namespace": namespace,
-            "local": roster_section(name, host, local.roster, |pane| {
-                pane.suffix.clone().unwrap_or_else(|| canonical(host, &pane.block))
-            })
+            "local": local_section,
         });
         if linked {
             result["remote"] = match &self.link {
@@ -42,16 +56,31 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     let name = link.peer_name();
                     let cutoff =
                         (RexAdapter::deadline() + link::PEER_TRANSPORT_MARGIN).min(deadline);
-                    match Box::pin(link.roster(None, cutoff)).await {
+                    match Box::pin(link.roster(cutoff)).await {
                         Ok((host, roster)) => {
-                            let mut result = roster_section(name, &host, roster, |pane| {
-                                pane.remote_token(&host, name, |token| {
-                                    local
-                                        .labels
-                                        .as_ref()
-                                        .is_some_and(|labels| !labels.contains(token))
-                                })
+                            let free = |token: &str| {
+                                local
+                                    .labels
+                                    .as_ref()
+                                    .is_some_and(|labels| !labels.contains(token))
+                            };
+                            let mut result = roster_section(name, &host, &roster, |pane| {
+                                pane.remote_token(&host, name, free)
                             });
+                            if human {
+                                let token = roster
+                                    .sole_unavailable_suffix()
+                                    .and_then(|suffix| checked_named_reply_address(name, &suffix))
+                                    .filter(|token| free(token));
+                                unavailable_text(&mut result, |block| {
+                                    let kind = link
+                                        .presentation(&host, |view| {
+                                            view.kind(block).map(str::to_owned)
+                                        })
+                                        .flatten();
+                                    (token.clone(), kind)
+                                });
+                            }
                             result["available"] = true.into();
                             result
                         }
@@ -69,44 +98,38 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         Ok(result)
     }
 
-    pub(super) async fn present_history_peer(
+    pub(super) fn present_history_peer(
         &self,
         messages: &mut [ThreadMessage],
         literal_labels: &HashSet<&str>,
-        deadline: Instant,
     ) {
         let Some(link) = &self.link else { return };
         let Some((host, name)) = link.history_peer() else {
             return;
         };
-        let now = Instant::now();
-        if deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
-            return;
-        }
-        let cutoff = deadline - HISTORY_RESPONSE_RESERVE;
-        let mut blocks = BTreeSet::new();
-        for target in messages.iter_mut().flat_map(ThreadMessage::targets_mut) {
-            if target.host == host {
-                blocks.insert(target.block.clone());
-                if blocks.len() == MAX_FILTER {
-                    break;
+        link.presentation(&host, |view| {
+            present_peer_targets(messages, &host, name, literal_labels, |block| {
+                view.hint(block)
+            });
+        });
+    }
+}
+
+fn unavailable_text(
+    section: &mut Value,
+    presentation: impl Fn(&str) -> (Option<String>, Option<String>),
+) {
+    if let Some(rows) = section["unavailable"].as_array_mut() {
+        for row in rows {
+            if let Some(block) = row["endpoint"].as_str() {
+                let (token, kind) = presentation(block);
+                if let Some(token) = token {
+                    row["display_pane"] = token.into();
+                }
+                if let Some(kind) = kind {
+                    row["kind"] = kind.into();
                 }
             }
         }
-        if blocks.is_empty() {
-            return;
-        }
-        let result = timeout_at(
-            cutoff,
-            Box::pin(link.roster(Some(blocks.into_iter().collect()), cutoff)),
-        )
-        .await;
-        let Ok(Ok((observed_host, roster))) = result else {
-            return;
-        };
-        if Instant::now() >= cutoff || observed_host != host {
-            return;
-        }
-        present_peer_targets(messages, &host, name, literal_labels, &roster);
     }
 }

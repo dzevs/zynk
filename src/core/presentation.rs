@@ -2,12 +2,12 @@
 use super::{
     header::checked_named_reply_address,
     message::Party,
-    selector::{block_uuid_hex, is_short_hex_id},
+    selector::{block_uuid_hex, is_short_hex_id, matches_local_block, unique_suffix},
 };
 use crate::adapters::UnavailableTerminal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const MAX_PANES: usize = 1024;
 pub(crate) const MAX_FILTER: usize = 256;
@@ -137,22 +137,45 @@ impl Roster {
                 && accepted(&row.endpoint)
         })
     }
+
+    /// For a full peer roster, labels of all competing routes are known only
+    /// when the target is the sole unavailable pane.
+    pub(crate) fn sole_unavailable_suffix(&self) -> Option<String> {
+        let [row] = self.unavailable.as_slice() else {
+            return None;
+        };
+        unique_suffix(&row.endpoint, |token| {
+            self.panes.iter().any(|other| {
+                matches_local_block(
+                    &other.pane.block,
+                    other.pane.label.as_deref().unwrap_or(""),
+                    token,
+                )
+            })
+        })
+    }
 }
 
 pub struct LocalRoster {
     pub(crate) roster: Roster,
     pub(crate) labels: Option<HashSet<String>>,
+    pub(crate) unavailable: HashMap<String, UnavailablePane>,
+}
+
+pub(crate) struct UnavailablePane {
+    pub(crate) suffix: Option<String>,
+    pub(crate) kind: Option<&'static str>,
 }
 
 pub(crate) fn roster_section(
     name: &str,
     host: &str,
-    roster: Roster,
+    roster: &Roster,
     token: impl Fn(&PanePresentation) -> String,
 ) -> Value {
     let panes: Vec<_> = roster
         .panes
-        .into_iter()
+        .iter()
         .map(|row| {
             json!({
                 "host": host,
@@ -163,8 +186,36 @@ pub(crate) fn roster_section(
             })
         })
         .collect();
-    let unavailable: Vec<_> = roster.unavailable.into_iter().map(|row| json!({
+    let unavailable: Vec<_> = roster.unavailable.iter().map(|row| json!({
         "host": host, "address": row.pane, "pane": row.pane, "endpoint": row.endpoint, "reason": row.reason,
     })).collect();
     json!({"name": name, "panes": panes, "unavailable": unavailable})
+}
+
+#[cfg(test)]
+#[test]
+fn history_named_w2_peer_suffix_needs_the_competing_labels() {
+    use crate::adapters::UnavailableReason;
+
+    let block = "block:00000000-0000-0000-0000-000000afe7cc";
+    let missing = |id: &str| UnavailableTerminal {
+        endpoint: id.into(),
+        pane: canonical("peer", id),
+        reason: UnavailableReason::OwnerUnverified,
+    };
+    let mut roster = Roster {
+        panes: vec![RosterPane {
+            kind: "pi".into(),
+            pane: PanePresentation {
+                block: "block:00000000-0000-0000-0000-000000301fae".into(),
+                label: Some("afe7cc".into()),
+                suffix: Some("301fae".into()),
+            },
+        }],
+        unavailable: vec![missing(block)],
+    };
+    assert_eq!(roster.sole_unavailable_suffix().as_deref(), Some("0afe7cc"));
+    assert!(roster.valid_for("peer", None));
+    roster.unavailable.push(missing("block:other"));
+    assert!(roster.sole_unavailable_suffix().is_none());
 }

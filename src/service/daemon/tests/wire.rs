@@ -559,7 +559,12 @@ async fn presentation_e2_who_linked_preserves_the_local_roster_with_an_explicit_
             task.await.unwrap().unwrap();
             assert_eq!(text.code, 0, "{text:?}");
             assert_eq!(json.code, 0, "{json:?}");
-            assert!(text.stdout.contains("Kind  Pane  Label"), "{text:?}");
+            assert!(
+                text.stdout
+                    .lines()
+                    .any(|row| row.split_whitespace().eq(["Kind", "Pane", "Label"])),
+                "{text:?}"
+            );
             assert!(text.stdout.contains("Remote panes unavailable"), "{text:?}");
             let roster = value(&json);
             assert_eq!(roster["local"]["panes"][0]["host"], "host");

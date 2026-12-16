@@ -11,7 +11,7 @@ use crate::{
         presentation::{canonical, roster_section, Roster},
         request_id::RequestId,
     },
-    service::Engine,
+    service::{presentation_cache::PresentationCache, Engine},
     store::{
         history::{inbox, present_peer_targets, thread},
         writer::{OriginAdmission, OriginDraft, Writer, WriterTask},
@@ -32,6 +32,7 @@ struct Pair {
     writers: [WriterTask; 2],
     contexts: [Context; 2],
     announcement: Announcement,
+    display: [PresentationCache; 2],
 }
 
 impl Pair {
@@ -83,6 +84,7 @@ impl Pair {
             writers: [holder_writer, attached_writer],
             contexts,
             announcement: announcement.unwrap(),
+            display: Default::default(),
         }
     }
 
@@ -124,10 +126,11 @@ impl Pair {
                 .await?;
                 action(exchange, deadline).await
             },
-            Box::pin(self.engines[1 - from].serve_peer(
+            Box::pin(self.engines[1 - from].serve_peer_observed(
                 receive,
                 self.contexts[1 - from].clone(),
-                deadline
+                deadline,
+                Some(self.display[1 - from].observe()),
             )),
         );
         if outcome.is_ok() {
@@ -155,7 +158,7 @@ impl Pair {
             .history_pane_labels(RexAdapter::deadline())
             .await
             .unwrap();
-        let remote = roster_section(name, &host, roster, |pane| {
+        let remote = roster_section(name, &host, &roster, |pane| {
             pane.remote_token(&host, name, |token| {
                 !labels.values().any(|label| label == token)
             })
@@ -172,6 +175,19 @@ impl Pair {
     }
 
     async fn send(&self, from: usize, raw: &str, command: SendCommand, body: &str) -> Value {
+        let result = self.attempt(from, raw, command, body).await.unwrap();
+        assert_eq!(result["delivery_status"], "submitted", "{result}");
+        assert_eq!(result["to"]["pane"], canonical(HOSTS[1 - from], BLOCK));
+        result
+    }
+
+    async fn attempt(
+        &self,
+        from: usize,
+        raw: &str,
+        command: SendCommand,
+        body: &str,
+    ) -> Result<Value, SendError> {
         let selector = self.named_selector(from, raw).await;
         let source = fixture_read_sender(
             self.fixtures[from].adapter.clone(),
@@ -204,12 +220,9 @@ impl Pair {
                     .await
                     .unwrap())
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(result["request_id"], request.as_str());
-        assert_eq!(result["delivery_status"], "submitted", "{result}");
-        assert_eq!(result["to"]["pane"], canonical(HOSTS[1 - from], BLOCK));
-        result
+        Ok(result)
     }
 
     async fn named_selector<'a>(&self, from: usize, raw: &'a str) -> &'a str {
@@ -251,9 +264,7 @@ impl Pair {
     }
 
     async fn check_history(&self, here: usize, conv: &str, expected_party: &str) {
-        let (host, roster) = self.roster(here, Some(vec![BLOCK.into()])).await.unwrap();
-        assert_eq!(host, HOSTS[1 - here]);
-        assert_eq!(roster.panes.len(), 1);
+        let host = HOSTS[1 - here];
         let db = self.fixtures[here].temp.path().join("messages.db");
         let mut reader = crate::store::db::open_query_readonly_at(&db).await.unwrap();
         let mut thread = thread(&mut reader, "rrc", conv).await.unwrap();
@@ -266,9 +277,23 @@ impl Pair {
             assert!(prior.as_array().unwrap().iter().any(|row| {
                 ["from_target", "to_target"]
                     .iter()
-                    .any(|party| row[*party]["address"] == canonical(&host, BLOCK))
+                    .any(|party| row[*party]["address"] == canonical(host, BLOCK))
             }));
-            present_peer_targets(messages, &host, NAMES[1 - here], &HashSet::new(), &roster);
+            self.display[here]
+                .view(host, |view| {
+                    assert!(
+                        view.hint(BLOCK).is_some(),
+                        "history requires an authenticated Submit hint"
+                    );
+                    present_peer_targets(
+                        messages,
+                        host,
+                        NAMES[1 - here],
+                        &HashSet::new(),
+                        |block| view.hint(block),
+                    );
+                })
+                .unwrap();
         }
         assert!(
             thread.to_human().contains(expected_party),
@@ -408,15 +433,30 @@ async fn presentation_r5_rename_reconciles_and_new_ambiguity_refuses_with_candid
     pair.send(0, &token, SendCommand::ZynkSend, "after rename")
         .await;
 
+    let reverse = pair
+        .send(
+            1,
+            "void::000010",
+            SendCommand::ZynkSend,
+            "seed reverse hint",
+        )
+        .await;
     set_label(&pair.fixtures[1], 1, "000010");
-    let selector = pair.named_selector(0, &token).await;
+    pair.check_history(
+        0,
+        reverse["message_id"].as_str().unwrap(),
+        &format!("pi renamed target ({token})"),
+    )
+    .await;
     let error = pair
-        .exchange(0, async |exchange, deadline| {
-            exchange.resolve(selector.into(), deadline).await
-        })
+        .attempt(
+            0,
+            &token,
+            SendCommand::ZynkReply,
+            "stale token must not type",
+        )
         .await
-        .err()
-        .expect("a fresh literal match must make the suffix ambiguous");
+        .expect_err("a fresh literal match must make the suffix ambiguous");
     assert_eq!(error.code, "target_ambiguous", "{error:?}");
     assert_eq!(
         error.context.unwrap()["candidates"]
@@ -434,7 +474,7 @@ async fn presentation_r5_rename_reconciles_and_new_ambiguity_refuses_with_candid
         canonical(HOSTS[1], BLOCK)
     );
     assert_eq!(pair.pastes(1).len(), 2);
-    assert!(pair.pastes(0).is_empty());
+    assert_eq!(pair.pastes(0).len(), 1);
 
     pair.fixtures[1].model.lock().unwrap()["sessions"] = json!({"sessions":[]});
     pair.fixtures[1].publish_model();

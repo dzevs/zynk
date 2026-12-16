@@ -599,32 +599,61 @@ fn render_roster_section(value: &serde_json::Value, output: &mut String) {
     if participants.is_empty() {
         output.push_str("No live participants.\n");
     } else {
-        output.push_str("Kind  Pane  Label\n");
-    }
-    for party in participants {
-        output.push_str(&format!(
-            "{}  {}  {}\n",
-            escape_metadata(party["kind"].as_str().unwrap_or("?")),
-            escape_metadata(party["pane"].as_str().unwrap_or("?")),
-            escape_metadata(display_label(party["label"].as_str()).unwrap_or("-"))
-        ));
+        let mut rows = vec![["Kind".into(), "Pane".into(), "Label".into()]];
+        rows.extend(participants.iter().map(|party| {
+            [
+                escape_metadata(party["kind"].as_str().unwrap_or("?")),
+                escape_metadata(party["pane"].as_str().unwrap_or("?")),
+                escape_metadata(display_label(party["label"].as_str()).unwrap_or("-")),
+            ]
+        }));
+        append_roster_rows(output, &rows);
     }
     if let Some(unavailable) = value["unavailable"]
         .as_array()
         .filter(|rows| !rows.is_empty())
     {
         output.push_str("\nUnavailable panes\n");
-        for pane in unavailable {
-            let reason = pane["reason"]
-                .as_str()
-                .unwrap_or("unknown")
-                .replace('_', " ");
-            output.push_str(&format!(
-                "{}  {}\n",
-                escape_metadata(pane["pane"].as_str().unwrap_or("?")),
-                escape_metadata(&reason)
-            ));
+        let rows = unavailable
+            .iter()
+            .map(|pane| {
+                [
+                    escape_metadata(pane["kind"].as_str().unwrap_or("-")),
+                    escape_metadata(
+                        pane["display_pane"]
+                            .as_str()
+                            .or_else(|| pane["pane"].as_str())
+                            .unwrap_or("?"),
+                    ),
+                    escape_metadata(
+                        &pane["reason"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .replace('_', " "),
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        append_roster_rows(output, &rows);
+    }
+}
+
+fn append_roster_rows(output: &mut String, rows: &[[String; 3]]) {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut widths = [0, 0];
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.width());
         }
+    }
+    for row in rows {
+        for (width, cell) in widths.iter().zip(row) {
+            output.push_str(cell);
+            output.extend(std::iter::repeat_n(' ', width - cell.width() + 2));
+        }
+        output.push_str(&row[2]);
+        output.push('\n');
     }
 }
 

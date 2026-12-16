@@ -267,7 +267,10 @@ fn presentation_e1_who_uses_roster_rows_and_whoami_uses_the_header_form() {
     });
     let output = identity_output(&["who"], roster);
     assert_eq!(output.code, 0);
-    assert!(output.stdout.contains("Kind  Pane  Label"), "{output:?}");
+    assert!(
+        output.stdout.contains("Kind    Pane    Label"),
+        "{output:?}"
+    );
     assert!(
         output.stdout.contains("claude  301fae  sysadmin"),
         "{output:?}"
@@ -328,13 +331,77 @@ fn e1_who_shows_participants_and_unavailable_panes_in_text() {
         human.stdout,
         concat!(
             "alpha\n",
-            "Kind  Pane  Label\n",
-            "claude  301fae  sysadmin\n",
-            "plain  aabb11  -\n",
+            "Kind        Pane    Label\n",
+            "claude      301fae  sysadmin\n",
+            "plain       aabb11  -\n",
             "unverified  aabb12  -\n",
             "\nUnavailable panes\n",
-            "alpha/rex/block:d  no live process\n",
+            "-  alpha/rex/block:d  no live process\n",
         )
+    );
+}
+
+#[test]
+fn history_named_w1_linked_roster_aligns_escaped_columns_per_host() {
+    let data = serde_json::json!({
+        "result": "ok",
+        "local": {"name": "void", "panes": [
+            {"kind": "claude", "pane": "301fae", "label": "管理者"},
+            {"kind": "pi", "pane": "aa11bbcc", "label": "line\nbreak"}
+        ]},
+        "remote": {"name": "macmini", "available": true, "panes": [
+            {"kind": "pi", "pane": "macmini::afe7cc", "label": "研究"},
+            {"kind": "agy", "pane": "macmini::0ffcf7", "label": null}
+        ]}
+    });
+    let output = identity_output(&["who", "--linked"], data.clone());
+    assert_eq!(
+        output.stdout,
+        concat!(
+            "void\n",
+            "Kind    Pane      Label\n",
+            "claude  301fae    管理者\n",
+            "pi      aa11bbcc  line\\nbreak\n",
+            "\nmacmini\n",
+            "Kind  Pane             Label\n",
+            "pi    macmini::afe7cc  研究\n",
+            "agy   macmini::0ffcf7  -\n",
+        )
+    );
+    let json = identity_output(&["who", "--linked", "--json"], data.clone());
+    assert_eq!(json.stdout, format!("{data}\n"));
+}
+
+#[test]
+fn history_named_w2_unavailable_text_uses_the_proved_token_and_known_kind() {
+    let data = serde_json::json!({
+        "result": "ok",
+        "local": {"name": "void", "panes": [], "unavailable": [{
+            "pane": "local/rex/block:00000000-0000-0000-0000-0000000ffcf7",
+            "kind": "agy", "display_pane": "0ffcf7", "reason": "owner_unverified"
+        }]},
+        "remote": {"name": "macmini", "available": true, "panes": [], "unavailable": [
+            {"pane": "peer/rex/block:00000000-0000-0000-0000-000000afe7cc",
+             "display_pane": "macmini::afe7cc", "reason": "no_live_process"},
+            {"pane": "peer/rex/block:ambiguous", "reason": "root_unproven"}
+        ]}
+    });
+    let output = identity_output(&["who", "--linked"], data);
+    assert!(
+        output.stdout.contains("agy  0ffcf7  owner unverified\n"),
+        "{output:?}"
+    );
+    assert!(
+        output
+            .stdout
+            .contains("-  macmini::afe7cc           no live process\n"),
+        "{output:?}"
+    );
+    assert!(
+        output
+            .stdout
+            .contains("-  peer/rex/block:ambiguous  root unproven\n"),
+        "{output:?}"
     );
 }
 

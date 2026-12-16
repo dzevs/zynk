@@ -432,9 +432,10 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                                 if !matches!(timeout_at(deadline,service.engine.writer.ready()).await,Ok(Ok(()))) {
                                     return;
                                 }
+                                let observation = link.observe_presentation();
                                 let Ok((context,socket)) = link.ingress(stream,deadline).await else { return };
-                                if let Ok(announcement) = service.engine.serve_peer(
-                                    socket,context,Instant::now()+CALL_LIMIT,
+                                if let Ok(announcement) = service.engine.serve_peer_observed(
+                                    socket,context,Instant::now()+CALL_LIMIT,Some(observation),
                                 ).await {
                                     link.remember(announcement);
                                 }
@@ -944,6 +945,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     ) {
         let host = &self.options.identity.backend_host_id;
         let mut has_local = false;
+        let mut has_remote = false;
         for target in messages
             .iter_mut()
             .flat_map(crate::store::history::ThreadMessage::targets_mut)
@@ -951,6 +953,8 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             if &target.host == host {
                 target.address.clone_from(&target.block);
                 has_local = true;
+            } else {
+                has_remote = true;
             }
         }
         let now = Instant::now();
@@ -993,9 +997,11 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 }
             }
         }
-        if human {
-            self.present_history_peer(messages, &literal_labels, deadline)
-                .await;
+        if human && has_remote {
+            self.present_history_peer(messages, &literal_labels);
+            if let Some(link) = &self.link {
+                link.demand_presentation();
+            }
         }
     }
 
@@ -1089,9 +1095,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":topology.participants,"unavailable":topology.unavailable,"next":"qualified endpoints belong only to this runtime"}),
                 )
             }
-            Method::WhoView { linked } => {
-                Ok(self.present_roster(&namespace, *linked, deadline).await?)
-            }
+            Method::WhoView { linked, human } => Ok(self
+                .present_roster(&namespace, *linked, *human, deadline)
+                .await?),
             Method::Whoami | Method::WhoamiView => {
                 let source = self.authenticated(origin, method).await?;
                 source.validate_policy()?;

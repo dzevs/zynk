@@ -114,7 +114,7 @@ impl LocalBackend for Backend {
         }
         Ok(crate::adapters::Topology {
             participants: vec![party],
-            unavailable: Vec::new(),
+            ..Default::default()
         })
     }
     async fn health(&self) -> Result<serde_json::Value, SendError> {

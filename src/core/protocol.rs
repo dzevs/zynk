@@ -88,7 +88,11 @@ pub enum Method {
     #[serde(rename = "identity.who")]
     Who,
     #[serde(rename = "identity.roster")]
-    WhoView { linked: bool },
+    WhoView {
+        linked: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        human: bool,
+    },
     #[serde(rename = "server.status")]
     Status,
     #[serde(rename = "server.stop")]

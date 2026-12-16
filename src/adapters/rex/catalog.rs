@@ -2,7 +2,7 @@ use super::wire::{id, text, unavailable, Server};
 use crate::core::{
     message::SendError,
     presentation::{PanePresentation, MAX_PANES},
-    selector::{block_uuid_hex, matches_local_block},
+    selector::{matches_local_block, unique_suffix},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -145,22 +145,20 @@ impl Catalog {
     }
 
     pub(crate) fn presentation(&self, route: &Route) -> PanePresentation {
-        let suffix = block_uuid_hex(&route.block).and_then(|hex| {
-            (6..=hex.len())
-                .map(|len| &hex[hex.len() - len..])
-                .find(|token| {
-                    !self.routes.iter().any(|other| {
-                        other.block != route.block
-                            && matches_local_block(&other.block, &other.label, token)
-                    })
-                })
-                .map(str::to_owned)
-        });
+        let suffix = self.suffix(&route.block);
         PanePresentation {
             block: route.block.clone(),
             label: (!route.label.is_empty()).then(|| route.label.clone()),
             suffix,
         }
+    }
+
+    pub(crate) fn suffix(&self, block: &str) -> Option<String> {
+        unique_suffix(block, |token| {
+            self.routes.iter().any(|other| {
+                other.block != block && matches_local_block(&other.block, &other.label, token)
+            })
+        })
     }
 
     pub(crate) fn session_label(&self, session_id: &str) -> &str {

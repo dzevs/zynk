@@ -73,6 +73,11 @@ impl Runtime {
             },
         )
         .unwrap();
+        runtime
+            .display
+            .observe()
+            .checked(seen.peer(), &context.carrier)
+            .unwrap();
         runtime.remember(context.announcement(&seen));
         let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
             .await
@@ -82,7 +87,7 @@ impl Runtime {
 }
 
 #[tokio::test(start_paused = true)]
-async fn presentation_r2_live_history_roster_expires_within_its_fixed_budget() {
+async fn history_named_h1_attached_refresh_has_demand_foreground_and_deadline_bounds() {
     use crate::{
         bridge::wire,
         core::frame::{read_frame_async, write_frame_async},
@@ -90,47 +95,50 @@ async fn presentation_r2_live_history_roster_expires_within_its_fixed_budget() {
     use tokio::io::AsyncReadExt;
     let (runtime, outbound, _owned) = Runtime::fixture_history_attached().await;
     assert!(runtime.history_peer().is_some());
-    let caller = Instant::now() + Duration::from_secs(15);
-    let (result, ()) = tokio::join!(
-        runtime.roster(Some(vec![OTHER_DIAL.into()]), caller),
-        async {
-            let (mut stream, _) = outbound.listener.accept().await.unwrap();
-            let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
-                .await
-                .unwrap();
-            let Request::Hello(hello) = wire::decode(&hello, wire::REQUEST_LIMIT).unwrap() else {
-                panic!("authenticated Hello must precede the roster")
-            };
-            assert_eq!(hello.role, Role::Attached);
-            let response = Response::Hello(Hello {
-                from: hello.to,
-                to: hello.from,
-                role: Role::Holder,
-                carrier: hello.carrier,
-            });
-            write_frame_async(
-                &mut stream,
-                &wire::encode(&response, wire::REPLY_LIMIT).unwrap(),
-                wire::REPLY_LIMIT,
-            )
+    let inspections = runtime.inspections.load(Ordering::Relaxed);
+    runtime.probe_presentation(false).await;
+    assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);
+    runtime.demand_presentation();
+    runtime.foreground.send_replace(1);
+    runtime.probe_presentation(false).await;
+    assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);
+    runtime.foreground.send_replace(0);
+    let start = Instant::now();
+    tokio::join!(runtime.probe_presentation(false), async {
+        let (mut stream, _) = outbound.listener.accept().await.unwrap();
+        let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
             .await
             .unwrap();
-            let roster = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
-                .await
-                .unwrap();
-            assert!(
-                matches!(wire::decode(&roster, wire::REQUEST_LIMIT).unwrap(),
-                Request::Roster { blocks: Some(blocks) } if blocks == [OTHER_DIAL])
-            );
-            tokio::time::advance(HISTORY_PEER_LIMIT + Duration::from_millis(1)).await;
-            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
-        }
-    );
-    assert_eq!(result.unwrap_err().code, "backend_host_unreachable");
-    assert!(
-        Instant::now() < caller,
-        "history consumed the caller's full deadline"
-    );
+        let Request::Hello(hello) = wire::decode(&hello, wire::REQUEST_LIMIT).unwrap() else {
+            panic!("authenticated Hello must precede the roster")
+        };
+        assert_eq!(hello.role, Role::Attached);
+        let response = Response::Hello(Hello {
+            from: hello.to,
+            to: hello.from,
+            role: Role::Holder,
+            carrier: hello.carrier,
+        });
+        write_frame_async(
+            &mut stream,
+            &wire::encode(&response, wire::REPLY_LIMIT).unwrap(),
+            wire::REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+        let roster = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wire::decode(&roster, wire::REQUEST_LIMIT).unwrap(),
+            Request::Roster { blocks: None }
+        ));
+        tokio::time::advance(RexAdapter::deadline().saturating_duration_since(start)).await;
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    });
+    assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections + 1);
+    runtime.probe_presentation(false).await;
+    assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections + 1);
 }
 
 impl Topology {

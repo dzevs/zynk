@@ -35,6 +35,7 @@ pub(crate) use test_polling::PollControl;
 mod admission;
 mod link;
 mod peer_wire;
+pub(crate) mod presentation_cache;
 mod socket;
 
 const MAX_ACTIVE: usize = 32;

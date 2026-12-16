@@ -115,6 +115,14 @@ pub fn matches_local_block(block_id: &str, block_label: &str, selector: &str) ->
     full_id_match || label_match || suffix_match
 }
 
+pub(crate) fn unique_suffix(block: &str, matches_other: impl Fn(&str) -> bool) -> Option<String> {
+    let hex = block_uuid_hex(block)?;
+    (6..=hex.len())
+        .map(|len| &hex[hex.len() - len..])
+        .find(|token| !matches_other(token))
+        .map(str::to_owned)
+}
+
 pub fn format_candidate_human(candidate: &AmbiguousCandidate) -> String {
     format!(
         "{{id: {}, label: {}, session: {}}}",

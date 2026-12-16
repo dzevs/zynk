@@ -253,6 +253,8 @@ pub trait DeliveryBackend: Send + Sync + 'static {
 pub struct Topology {
     pub participants: Vec<crate::core::message::Party>,
     pub unavailable: Vec<UnavailableTerminal>,
+    #[serde(skip)]
+    pub(crate) unavailable_kinds: std::collections::HashMap<String, &'static str>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -285,6 +287,7 @@ pub trait LocalBackend: DeliveryBackend {
         &self,
         blocks: Option<&[String]>,
         _peer_local: Option<&crate::bridge::wire::Scope>,
+        _include_unavailable: bool,
         _deadline: tokio::time::Instant,
     ) -> impl Future<Output = Result<crate::core::presentation::LocalRoster, SendError>> + Send
     {
@@ -300,6 +303,7 @@ pub trait LocalBackend: DeliveryBackend {
             Ok(LocalRoster {
                 roster,
                 labels: None,
+                unavailable: Default::default(),
             })
         }
     }
