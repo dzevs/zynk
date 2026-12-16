@@ -166,6 +166,52 @@ struct LiveIngress {
     root: Snapshot,
 }
 
+#[tokio::test]
+async fn v8_only_live_literal_roots_shadow_named_remote_display() {
+    let fixture = Fixture::new(2).await;
+    const TOKEN: &str = "macmini::8829b3";
+    configure_blocks(
+        &fixture,
+        &[
+            (SESS_0, "destination", BLOCK_0, "reviewer", "/fixture"),
+            (SESS_1, "literal", BLOCK_1, TOKEN, "/fixture"),
+        ],
+    );
+
+    let adapter = &fixture.adapter;
+    let live = fixture.model.lock().unwrap()["processes"][BLOCK_1].clone();
+    for (process, shadowed) in [
+        (json!({"child": null, "last_exit": {"exit_code": 0}}), false),
+        (live, true),
+    ] {
+        fixture.model.lock().unwrap()["processes"][BLOCK_1] = process;
+        fixture.publish_model();
+        let candidates = adapter.literal_addresses(TOKEN).await.unwrap();
+        assert_eq!(!candidates.is_empty(), shadowed);
+        let target = adapter.resolve_local(BLOCK_0).await.unwrap();
+        assert_eq!(
+            target.catalog_address_is_free(TOKEN),
+            !shadowed,
+            "header collision permits exactly the live-candidate set"
+        );
+        let local = adapter
+            .presentation_roster(None, None, true, RexAdapter::deadline())
+            .await
+            .unwrap();
+        assert_eq!(local.labels.unwrap().contains(TOKEN), shadowed);
+        let result = crate::bridge::addressing::check_literal_collision(
+            crate::bridge::addressing::parse(TOKEN, "host").unwrap(),
+            &candidates,
+        );
+        if shadowed {
+            assert_eq!(result.unwrap_err().code, "target_ambiguous");
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+    fixture.close().await;
+}
+
 impl crate::authority::LocalIngress for LiveIngress {
     async fn caller(
         &self,

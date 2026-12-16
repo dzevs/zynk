@@ -4,7 +4,7 @@ use crate::{
     core::presentation::{PanePresentation, Roster, MAX_PANES},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
@@ -30,23 +30,24 @@ pub(crate) struct PresentationCache {
 struct State {
     latest: u64,
     active: Option<Binding>,
-    host: Option<String>,
+    peer: Option<Scope>,
     live: bool,
     entries: HashMap<String, Entry>,
+    roster_order: u64,
     demand_until: Option<Instant>,
     refresh_at: Option<Instant>,
 }
 
 struct Binding {
-    peer: Scope,
     carrier: CarrierIds,
     generation: u64,
 }
 
 struct Entry {
     pane: PanePresentation,
-    available: bool,
     kind: Option<String>,
+    confirmed: u64,
+    generation: u64,
     expires: Instant,
 }
 
@@ -58,11 +59,13 @@ pub(crate) struct Observation<'a> {
 pub(super) struct Checked<'a> {
     cache: &'a PresentationCache,
     generation: u64,
+    order: u64,
 }
 
 pub(crate) struct View<'a> {
     entries: &'a HashMap<String, Entry>,
     now: Instant,
+    live_generation: Option<u64>,
 }
 
 impl PresentationCache {
@@ -74,32 +77,37 @@ impl PresentationCache {
     }
 
     pub(super) fn retire(&self) {
-        let observation = self.observe();
-        if let Ok(mut state) = self.state.lock() {
-            if observation.order >= state.latest {
-                state.latest = observation.order;
-                state.active = None;
-                state.live = false;
-                state.entries.clear();
-            }
-        }
+        self.observe().failed();
     }
 
     pub(super) fn live_host(&self) -> Option<String> {
         let state = self.state.lock().ok()?;
-        state.live.then(|| state.host.clone()).flatten()
+        state
+            .live
+            .then(|| state.peer.as_ref().map(|peer| peer.host_id.clone()))
+            .flatten()
     }
 
     pub(super) fn last_host(&self) -> Option<String> {
-        self.state.lock().ok()?.host.clone()
+        self.state
+            .lock()
+            .ok()?
+            .peer
+            .as_ref()
+            .map(|peer| peer.host_id.clone())
     }
 
     pub(crate) fn view<T>(&self, host: &str, use_view: impl FnOnce(View<'_>) -> T) -> Option<T> {
         let state = self.state.lock().ok()?;
-        if state.live && state.host.as_deref() == Some(host) {
+        if state.peer.as_ref().is_some_and(|peer| peer.host_id == host) {
             Some(use_view(View {
                 entries: &state.entries,
                 now: Instant::now(),
+                live_generation: state
+                    .active
+                    .as_ref()
+                    .filter(|_| state.live)
+                    .map(|binding| binding.generation),
             }))
         } else {
             None
@@ -121,7 +129,11 @@ impl PresentationCache {
     #[cfg(test)]
     pub(super) fn fixture_host(&self, host: &str) {
         let mut state = self.state.lock().unwrap();
-        state.host = Some(host.into());
+        state.peer = Some(Scope {
+            host_id: host.into(),
+            rex_instance_id: "fixture-rex".into(),
+            zynk_instance_id: "fixture-peer".into(),
+        });
         state.live = true;
     }
 }
@@ -132,26 +144,45 @@ impl State {
             && self.demand_until.is_some_and(|until| now < until)
             && self.refresh_at.is_none_or(|at| now >= at)
     }
+
+    fn trim_entries(&mut self) {
+        let excess = self.entries.len().saturating_sub(MAX_PANES);
+        if excess > 0 {
+            let mut by_confirmation: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(block, entry)| (entry.confirmed, block.clone()))
+                .collect();
+            by_confirmation.select_nth_unstable(excess);
+            for (_, block) in by_confirmation.into_iter().take(excess) {
+                self.entries.remove(&block);
+            }
+        }
+    }
 }
 
 impl<'a> Observation<'a> {
     pub(super) fn checked(self, peer: &Scope, carrier: &CarrierIds) -> Option<Checked<'a>> {
         let mut state = self.cache.state.lock().ok()?;
-        let same = state
-            .active
-            .as_ref()
-            .is_some_and(|binding| &binding.peer == peer && &binding.carrier == carrier);
+        let same_peer = state.peer.as_ref() == Some(peer);
+        let same = same_peer
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|binding| &binding.carrier == carrier);
         if self.order < state.latest && !(same && state.live) {
             return None;
         }
-        if !same {
+        if !same_peer {
             state.entries.clear();
+            state.roster_order = 0;
+            state.peer = Some(peer.clone());
+        }
+        if !same {
             state.active = Some(Binding {
-                peer: peer.clone(),
                 carrier: carrier.clone(),
                 generation: self.order,
             });
-            state.host = Some(peer.host_id.clone());
         }
         let generation = state.active.as_ref()?.generation;
         if self.order < generation {
@@ -162,6 +193,7 @@ impl<'a> Observation<'a> {
         Some(Checked {
             cache: self.cache,
             generation,
+            order: self.order,
         })
     }
 
@@ -170,6 +202,7 @@ impl<'a> Observation<'a> {
             if self.order >= state.latest {
                 state.latest = self.order;
                 state.live = false;
+                state.active = None;
             }
         }
     }
@@ -187,49 +220,56 @@ impl Checked<'_> {
 
     pub(super) fn submit(&self, pane: &PanePresentation, kind: Option<&str>) {
         self.update(|state, now| {
-            if state.entries.len() == MAX_PANES && !state.entries.contains_key(&pane.block) {
-                if let Some((block, _)) =
-                    state.entries.iter().min_by_key(|(_, entry)| entry.expires)
-                {
-                    let block = block.clone();
-                    state.entries.remove(&block);
-                }
+            if self.order > state.roster_order {
+                self.confirm(state, pane, kind, now);
+                state.trim_entries();
             }
+        });
+    }
+
+    fn confirm(
+        &self,
+        state: &mut State,
+        pane: &PanePresentation,
+        kind: Option<&str>,
+        now: Instant,
+    ) {
+        if state
+            .entries
+            .get(&pane.block)
+            .is_none_or(|entry| entry.confirmed <= self.order)
+        {
             state.entries.insert(
                 pane.block.clone(),
                 Entry {
                     pane: pane.clone(),
-                    available: true,
                     kind: kind.map(str::to_owned),
+                    confirmed: self.order,
+                    generation: self.generation,
                     expires: now + TTL,
                 },
             );
-        });
+        }
     }
 
     pub(super) fn roster(&self, roster: &Roster) {
         self.update(|state, now| {
-            let mut old = std::mem::take(&mut state.entries);
-            for row in &roster.panes {
-                state.entries.insert(
-                    row.pane.block.clone(),
-                    Entry {
-                        pane: row.pane.clone(),
-                        available: true,
-                        kind: Some(row.kind.clone()),
-                        expires: now + TTL,
-                    },
-                );
-            }
-            for row in &roster.unavailable {
-                if let Some(mut entry) = old
-                    .remove(&row.endpoint)
-                    .filter(|entry| now < entry.expires)
-                {
-                    entry.available = false;
-                    entry.pane.label = None;
-                    state.entries.insert(row.endpoint.clone(), entry);
+            if self.order > state.roster_order {
+                let unavailable: HashSet<_> = roster
+                    .unavailable
+                    .iter()
+                    .map(|row| row.endpoint.as_str())
+                    .collect();
+                // An unavailable row confirms presence without supplying a label or kind.
+                // An older listing cannot remove a hint confirmed by a newer exchange.
+                state.entries.retain(|block, entry| {
+                    entry.confirmed > self.order || unavailable.contains(block.as_str())
+                });
+                for row in &roster.panes {
+                    self.confirm(state, &row.pane, Some(&row.kind), now);
                 }
+                state.roster_order = self.order;
+                state.trim_entries();
             }
             state.refresh_at = Some(now + REFRESH_INTERVAL);
         });
@@ -250,18 +290,20 @@ impl Checked<'_> {
 
 impl View<'_> {
     fn entry(&self, block: &str) -> Option<&Entry> {
-        self.entries
-            .get(block)
-            .filter(|entry| self.now < entry.expires)
+        self.entries.get(block)
     }
 
     pub(crate) fn hint(&self, block: &str) -> Option<&PanePresentation> {
-        let entry = self.entry(block)?;
-        entry.available.then_some(&entry.pane)
+        self.entry(block).map(|entry| &entry.pane)
     }
 
-    pub(super) fn known_suffix(&self, block: &str) -> Option<&str> {
-        self.entry(block)?.pane.suffix.as_deref()
+    pub(crate) fn known_suffix(&self, block: &str) -> Option<&str> {
+        let entry = self.entry(block)?;
+        if self.live_generation == Some(entry.generation) && self.now < entry.expires {
+            entry.pane.suffix.as_deref()
+        } else {
+            None
+        }
     }
 
     pub(super) fn kind(&self, block: &str) -> Option<&str> {

@@ -29,7 +29,10 @@ use self::{
     cli::{Cli, Read},
     wire::{pin_server_version, server, unavailable, Server},
 };
-use super::{DeliveryBackend, InputPolicy, InputResult, LocalBackend, Topology};
+use super::{
+    DeliveryBackend, HistoryPaneLabels, InputPolicy, InputResult, LocalBackend, Topology,
+    UnavailableReason,
+};
 use crate::{
     authority::{
         native::{self, Snapshot},
@@ -46,6 +49,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -55,6 +59,7 @@ use tokio::{
 };
 
 const READ_LIMIT: Duration = Duration::from_secs(4);
+const SHADOW_LIMIT: Duration = Duration::from_millis(150);
 
 pub(crate) fn missing_block(operation: &str, error: &SendError) -> bool {
     operation == "block.method"
@@ -261,15 +266,9 @@ impl RexAdapter {
             if scope.observe_server(deadline).await? != live {
                 return Err(unavailable("the selected Rex terminal generation changed"));
             }
-            // Keep only labels that could shadow a carried remote address.
-            // The same complete inventory resolved and pinned the target.
-            let labels = inventory
-                .routes()
-                .iter()
-                .filter(|route| route.label.contains("::"))
-                .map(|route| route.label.clone())
-                .collect();
-            Ok(target.with_catalog_address_labels(labels))
+            let cutoff = deadline.min(Instant::now() + SHADOW_LIMIT);
+            let labels = Box::pin(live_literal_labels(&mut scope, &live, &inventory, cutoff)).await;
+            Ok(target.with_catalog_address_labels(labels.into_iter().collect()))
         }
         .await;
         scope.close().await;
@@ -516,10 +515,23 @@ impl LocalBackend for RexAdapter {
                 row.pane = catalog.presentation(route);
             }
             let labels = peer_local.is_none().then(|| {
+                let absent: HashSet<_> = roster
+                    .unavailable
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.reason,
+                            UnavailableReason::Closed | UnavailableReason::NoLiveProcess
+                        )
+                    })
+                    .map(|row| row.endpoint.as_str())
+                    .collect();
                 catalog
                     .routes()
                     .iter()
-                    .filter(|route| route.label.contains("::"))
+                    .filter(|route| {
+                        route.label.contains("::") && !absent.contains(route.block.as_str())
+                    })
                     .map(|route| route.label.clone())
                     .collect()
             });
@@ -570,27 +582,27 @@ impl LocalBackend for RexAdapter {
         result
     }
 
-    async fn history_pane_labels(
-        &self,
-        deadline: Instant,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
+    async fn history_pane_labels(&self, deadline: Instant) -> Option<HistoryPaneLabels> {
         let mut scope = self.read_scope(deadline).await.ok()?;
         let result = async {
             let live = scope.observe_server(deadline).await?;
             // Display metadata needs a single listing, without the repeat used for proof.
-            scope.read_catalog(&live.record).await
+            let catalog = scope.read_catalog(&live.record).await?;
+            let shadows =
+                Box::pin(live_literal_labels(&mut scope, &live, &catalog, deadline)).await;
+            Ok::<_, SendError>(HistoryPaneLabels {
+                by_block: catalog
+                    .routes()
+                    .iter()
+                    .filter(|route| !route.label.is_empty())
+                    .map(|route| (route.block.clone(), route.label.clone()))
+                    .collect(),
+                shadows,
+            })
         }
         .await;
         scope.close().await;
-        Some(
-            result
-                .ok()?
-                .routes()
-                .iter()
-                .filter(|route| !route.label.is_empty())
-                .map(|route| (route.block.clone(), route.label.clone()))
-                .collect(),
-        )
+        result.ok()
     }
 
     async fn health(&self) -> Result<Value, SendError> {
@@ -598,10 +610,36 @@ impl LocalBackend for RexAdapter {
     }
 }
 
+async fn live_literal_labels(
+    scope: &mut ReadScope<'_>,
+    server: &LiveServer,
+    inventory: &Catalog,
+    deadline: Instant,
+) -> HashSet<String> {
+    let mut labels = HashSet::new();
+    for route in inventory
+        .routes()
+        .iter()
+        .filter(|route| route.label.contains("::"))
+    {
+        let absent = Instant::now() < deadline
+            && matches!(
+                timeout_at(deadline, scope.root(route, server, deadline)).await,
+                Ok(Ok(None))
+            )
+            && Instant::now() < deadline;
+        // An incomplete observation keeps the literal collision fallback.
+        if !absent {
+            labels.insert(route.label.clone());
+        }
+    }
+    labels
+}
+
 fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, SendError> {
     use crate::core::selector::{
         build_ambiguous_send_error, is_v3_pane_id, matches_local_block, AmbiguousCandidate,
-        UNRESOLVED_ERROR_BUDGET_BYTES, V3_PANE_ID_ERROR_MESSAGE,
+        LOCAL_REX_TERMINAL_NOT_FOUND, UNRESOLVED_ERROR_BUDGET_BYTES, V3_PANE_ID_ERROR_MESSAGE,
     };
 
     let local_prefix = format!("{}/rex/", inventory.server.epoch.host_id);
@@ -612,7 +650,7 @@ fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, Send
             .find(|route| route.block == block)
             .ok_or_else(|| SendError {
                 code: "target_not_found".into(),
-                message: "there is no matching local Rex terminal".into(),
+                message: LOCAL_REX_TERMINAL_NOT_FOUND.into(),
                 context: None,
             });
     }
@@ -631,7 +669,7 @@ fn resolve<'a>(inventory: &'a Catalog, selector: &str) -> Result<&'a Route, Send
     match matches.as_slice() {
         [] => Err(SendError {
             code: "target_not_found".into(),
-            message: "there is no matching local Rex terminal".into(),
+            message: LOCAL_REX_TERMINAL_NOT_FOUND.into(),
             context: None,
         }),
         [only] => Ok(only),

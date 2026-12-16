@@ -73,11 +73,17 @@ impl LocalIngress for Ingress {
     }
 }
 impl LocalBackend for Backend {
-    async fn history_pane_labels(
-        &self,
-        _: Instant,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
-        self.history_labels.lock().unwrap().clone()
+    async fn history_pane_labels(&self, _: Instant) -> Option<crate::adapters::HistoryPaneLabels> {
+        let by_block = self.history_labels.lock().unwrap().clone()?;
+        let shadows = self
+            .literal
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, addresses)| !addresses.is_empty())
+            .map(|(label, _)| label.clone())
+            .collect();
+        Some(crate::adapters::HistoryPaneLabels { by_block, shadows })
     }
     async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
         if self.fail_literal.load(Ordering::SeqCst) {

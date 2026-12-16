@@ -523,6 +523,14 @@ impl Runtime {
             async |route, deadline| Ok(self.hello_on_route(route, deadline).await?.0),
         )
         .await
+        .map_err(|mut error| {
+            if error.code == "target_not_found"
+                && error.message == crate::core::selector::LOCAL_REX_TERMINAL_NOT_FOUND
+            {
+                error.message = format!("no matching Rex terminal on {}", self.peer_name());
+            }
+            error
+        })
     }
 
     async fn open(
@@ -743,8 +751,8 @@ impl Runtime {
     }
 
     pub(super) fn history_peer(&self) -> Option<(String, &str)> {
-        // Use the last name for fallback, and live state for cached hints.
-        // A background roster must still check Hello.
+        // Use the checked live path for fresh selectors and background refresh.
+        // A background roster still checks Hello.
         let host = self.display.live_host()?;
         let paths = PairPaths::from(&self.config);
         let outbound = if self.config.role == RexLinkRole::Holder {

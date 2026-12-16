@@ -121,21 +121,19 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         literal_labels: &HashSet<&str>,
     ) {
         let Some(link) = &self.link else { return };
-        if let Some((host, name)) = link.history_peer() {
-            if link
-                .presentation(&host, |view| {
-                    present_peer_targets(messages, &host, name, literal_labels, |block| {
-                        view.hint(block)
-                    });
-                })
-                .is_some()
-            {
-                return;
-            }
-        }
-        if let Some((host, name)) = link.last_presentation_peer() {
-            present_peer_targets(messages, &host, name, literal_labels, |_| None);
-        }
+        let Some((host, name)) = link.last_presentation_peer() else {
+            return;
+        };
+        let live = link
+            .history_peer()
+            .is_some_and(|(current, _)| current == host);
+        link.presentation(&host, |view| {
+            present_peer_targets(messages, &host, name, literal_labels, |block| {
+                let label = view.hint(block).and_then(|pane| pane.label.as_deref());
+                let suffix = live.then(|| view.known_suffix(block)).flatten();
+                (label, suffix)
+            });
+        });
     }
 }
 

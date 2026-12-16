@@ -275,6 +275,11 @@ pub enum UnavailableReason {
     RootChanged,
 }
 
+pub struct HistoryPaneLabels {
+    pub(crate) by_block: std::collections::BTreeMap<String, String>,
+    pub(crate) shadows: std::collections::HashSet<String>,
+}
+
 /// Provided inventory/identity/health operations, not a second transport.
 /// Only compiled adapters resolve typed targets; IPC cannot provide a proof.
 pub trait LocalBackend: DeliveryBackend {
@@ -316,7 +321,7 @@ pub trait LocalBackend: DeliveryBackend {
     fn history_pane_labels(
         &self,
         _deadline: tokio::time::Instant,
-    ) -> impl Future<Output = Option<std::collections::BTreeMap<String, String>>> + Send {
+    ) -> impl Future<Output = Option<HistoryPaneLabels>> + Send {
         async { None }
     }
     fn health(&self) -> impl Future<Output = Result<serde_json::Value, SendError>> + Send;

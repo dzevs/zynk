@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 pub const MAX_AMBIGUOUS_CANDIDATES: usize = 32;
 pub const UNRESOLVED_ERROR_BUDGET_BYTES: usize = 4096;
+pub(crate) const LOCAL_REX_TERMINAL_NOT_FOUND: &str = "there is no matching local Rex terminal";
 pub const V3_PANE_ID_ERROR_MESSAGE: &str =
     "v3 pane ids no longer exist; use `zynk pane list` for Rex block ids or labels";
 

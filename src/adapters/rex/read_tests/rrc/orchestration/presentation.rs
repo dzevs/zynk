@@ -159,9 +159,7 @@ impl Pair {
             .await
             .unwrap();
         let remote = roster_section(name, &host, &roster, |pane| {
-            pane.remote_token(&host, name, |token| {
-                !labels.values().any(|label| label == token)
-            })
+            pane.remote_token(&host, name, |token| !labels.shadows.contains(token))
         });
         let address = canonical(HOSTS[1 - from], BLOCK);
         let rows = remote["panes"].as_array().unwrap();
@@ -290,7 +288,10 @@ impl Pair {
                         host,
                         NAMES[1 - here],
                         &HashSet::new(),
-                        |block| view.hint(block),
+                        |block| {
+                            let label = view.hint(block).and_then(|pane| pane.label.as_deref());
+                            (label, view.known_suffix(block))
+                        },
                     );
                 })
                 .unwrap();
@@ -429,7 +430,9 @@ async fn presentation_r5_rename_reconciles_and_new_ambiguity_refuses_with_candid
         .unwrap();
     reader.close().await.unwrap();
     let messages = cold.messages.as_mut().unwrap();
-    present_peer_targets(messages, HOSTS[1], NAMES[1], &HashSet::new(), |_| None);
+    present_peer_targets(messages, HOSTS[1], NAMES[1], &HashSet::new(), |_| {
+        (None, None)
+    });
     let copied = messages
         .iter_mut()
         .flat_map(crate::store::history::ThreadMessage::targets_mut)

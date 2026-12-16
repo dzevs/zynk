@@ -3,7 +3,7 @@ use crate::{
     core::{
         endpoint::valid_peer_host_id,
         header::{escape_metadata, format_local_party},
-        presentation::{canonical, human_peer_token, PanePresentation},
+        presentation::{canonical, human_peer_token},
         selector::{is_uuid, short_id},
     },
     store::db::DbError,
@@ -277,16 +277,15 @@ pub(crate) fn present_peer_targets<'a>(
     host: &str,
     name: &str,
     literal_labels: &std::collections::HashSet<&str>,
-    hint: impl Fn(&str) -> Option<&'a PanePresentation>,
+    hint: impl Fn(&str) -> (Option<&'a str>, Option<&'a str>),
 ) {
     for target in messages
         .iter_mut()
         .flat_map(ThreadMessage::targets_mut)
         .filter(|target| target.host == host)
     {
-        let pane = hint(&target.block).filter(|pane| pane.suffix.is_some());
-        target.label = pane.and_then(|pane| pane.label.clone());
-        let cached = pane.and_then(|pane| pane.suffix.as_deref());
+        let (label, cached) = hint(&target.block);
+        target.label = label.map(str::to_owned);
         target.address = human_peer_token(name, &target.block, None, cached, |token| {
             !literal_labels.contains(token)
         })
@@ -820,17 +819,12 @@ mod tests {
             from_target: ReplyTarget::from_pane(Some(format!("peer-host/rex/{endpoint}"))),
             to_target: None,
         });
-        let pane = PanePresentation {
-            block: endpoint.into(),
-            label: Some("reviewer".into()),
-            suffix: Some("0afe7cc".into()),
-        };
         present_peer_targets(
             std::slice::from_mut(&mut row),
             "peer-host",
             name,
             &shadow.into_iter().collect(),
-            |_| Some(&pane),
+            |_| (Some("reviewer"), Some("0afe7cc")),
         );
         let thread = ThreadResponse::ok("conv_fixture".into(), "owned".into(), vec![row.clone()]);
         let inbox = InboxResponse::ok("pi".into(), "owned".into(), vec![row]);

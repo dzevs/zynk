@@ -972,7 +972,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         };
         let literal_labels: std::collections::HashSet<&str> = labels
             .iter()
-            .flat_map(|labels| labels.values())
+            .flat_map(|labels| labels.shadows.iter())
             .map(String::as_str)
             .collect();
         if let Some(labels) = &labels {
@@ -984,7 +984,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 .flat_map(crate::store::history::ThreadMessage::targets_mut)
             {
                 if &target.host == host {
-                    target.label = labels.get(&target.block).cloned();
+                    target.label = labels.by_block.get(&target.block).cloned();
                 } else if let Some((peer_host, name)) = &peer {
                     if &target.host == peer_host {
                         let name = crate::core::header::uncontested_reply_name(

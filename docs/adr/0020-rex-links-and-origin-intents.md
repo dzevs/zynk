@@ -364,3 +364,26 @@ ID. Use the canonical address for an unproved peer or when a literal local
 label shadows the token. Send and reply resolve against the current catalog
 and report ambiguity if a displayed suffix has more than one match. Stored
 and JSON addresses keep their existing forms.
+
+## 2026-12-16 retained peer display labels
+
+This supersedes the previous five-minute label expiry and carrier-change
+discard rules for human display. Keep the last confirmed label and kind
+for up to 1024 exact blocks of the checked peer identity. A newer
+authenticated Submit hint or complete roster confirms a replacement.
+A complete roster removes missing blocks and replaces relabelled rows.
+An unavailable row confirms presence and can keep the last known label
+and kind. Unavailable panes never observed live on this host show a dash
+for kind. Evict the least recently confirmed block when the cache fills.
+
+Retain these display values through expiry, link loss and a carrier change
+for the same peer. An identity change clears them. A checked carrier
+generation fences older exchanges. After five minutes or while the link
+is unavailable, the retained label accompanies the six-hex token.
+The existing demand and refresh intervals still apply. The data is display
+metadata. Send and reply still resolve from a fresh catalog.
+
+Header, history and linked roster displays use the live local candidate
+set to detect literal label collisions. An incomplete local observation
+can preserve the canonical fallback. A peer Resolve miss names the
+configured peer and keeps its pre-dispatch refusal code.

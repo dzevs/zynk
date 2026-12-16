@@ -133,8 +133,12 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
         "{unavailable}"
     );
     assert_eq!(unavailable[0]["kind"], "pi");
+    assert!(unavailable[1].get("kind").is_none());
+    assert!(unavailable[2].get("kind").is_none());
     assert!(link
-        .presentation(HOST, |view| view.hint(BLOCKS[0]).is_none())
+        .presentation(HOST, |view| {
+            view.hint(BLOCKS[0]).and_then(|pane| pane.label.as_deref()) == Some("reviewer")
+        })
         .unwrap());
     let expected = BLOCKS.map(|block| {
         json!({
@@ -207,9 +211,17 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
         .unwrap();
     let conv = sent["conversation_id"].as_str().unwrap();
 
-    for label in [Some("reviewer"), Some(named.as_str()), Some(name), None] {
+    for (label, live_shadow) in [
+        (Some("reviewer"), false),
+        (Some(named.as_str()), false),
+        (Some(named.as_str()), true),
+        (Some(name), false),
+        (None, false),
+    ] {
         *backend.history_labels.lock().unwrap() =
             label.map(|label| [(LOCAL.into(), label.into())].into());
+        *backend.literal.lock().unwrap() =
+            live_shadow.then(|| (named.clone(), vec![format!("fixture-attached/rex/{LOCAL}")]));
         let mut thread = history::thread(&mut reader, "fixture", conv).await.unwrap();
         let mut inbox = history::inbox(&mut reader, "fixture", Some("pi"), None, 20)
             .await
@@ -223,11 +235,7 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
             let first = poll_fn(|cx| Poll::Ready(view.as_mut().poll(cx))).await;
             assert!(first.is_ready(), "history waited on a live peer roster");
         }
-        let token = if label == Some(named.as_str()) {
-            &canonical
-        } else {
-            &named
-        };
+        let token = if live_shadow { &canonical } else { &named };
         for view in [thread.to_human(), inbox.to_human()] {
             assert!(view.contains(&format!("pi {token}")), "{view}");
             if token == &named {
@@ -257,6 +265,143 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
     assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
         .await
         .is_pending());
+}
+
+#[tokio::test]
+async fn v8_history_keeps_the_exact_label_with_short6_after_expiry_and_outage() {
+    use crate::{
+        authority::fixture_sender_from_key,
+        bridge::{wire, AdmittedPeer},
+        core::{
+            frame::{read_frame_async, write_frame_async},
+            presentation::{PanePresentation, Roster, RosterPane},
+        },
+        store::{history, writer::peer::tests::message},
+    };
+
+    const REMOTE: &str = "block:00000000-0000-0000-0000-0000008829b3";
+    const LOCAL: &str = "block:00000000-0000-0000-0000-000000301fae";
+    const RETAINED: &str = "claude t7-reviewer (macmini::8829b3)";
+    let (_temp, mut options, _, backend, ingress) = fixture();
+    let (link, outbound, _owned) =
+        Box::pin(link::Runtime::fixture_history_attached("macmini")).await;
+    let (remote_host, _) = link.history_peer().unwrap();
+    options.identity.backend_host_id = "fixture-attached".into();
+    options.identity.zynk_instance_id = "attached-store".into();
+    options.config.instance = "attached-store".into();
+    let mut copy = message();
+    copy.origin_backend_host_id.clone_from(&remote_host);
+    copy.origin_zynk_instance_id = "macmini".into();
+    copy.source.backend_host_id = remote_host;
+    copy.source.endpoint_id = REMOTE.into();
+    let source = fixture_sender_from_key(copy.source.clone(), Some("claude"));
+    copy.from = source.party().clone();
+    copy.source_identity = source.identity().clone();
+    copy.target.backend_host_id = options.identity.backend_host_id.clone();
+    copy.target.endpoint_id = LOCAL.into();
+    copy.to = copy.target.party(Some("pi".into()));
+    copy.destination_zynk_instance_id = Some(options.identity.zynk_instance_id.clone());
+    let mut daemon = Daemon::open(options.clone(), backend, ingress)
+        .await
+        .unwrap();
+    let service = Arc::get_mut(&mut daemon.service).unwrap();
+    service.link = Some(link.clone());
+    let sent = service
+        .engine
+        .receive_peer(AdmittedPeer::fixture(copy))
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery_status"], "submitted");
+    let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    let thread = history::thread(
+        &mut reader,
+        "fixture",
+        sent["conversation_id"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let inbox = history::inbox(&mut reader, "fixture", Some("pi"), None, 20)
+        .await
+        .unwrap();
+    reader.close().await.unwrap();
+
+    let peer = async {
+        let (mut stream, _) = outbound.listener.accept().await.unwrap();
+        let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        let wire::Request::Hello(hello) = wire::decode(&hello, wire::REQUEST_LIMIT).unwrap() else {
+            panic!("expected checked Hello")
+        };
+        let hello = wire::Response::Hello(wire::Hello {
+            from: hello.to,
+            to: hello.from,
+            carrier: hello.carrier,
+            role: wire::Role::Holder,
+        });
+        write_frame_async(
+            &mut stream,
+            &wire::encode(&hello, wire::REPLY_LIMIT).unwrap(),
+            wire::REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+        let roster = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wire::decode(&roster, wire::REQUEST_LIMIT).unwrap(),
+            wire::Request::Roster { blocks: None }
+        ));
+        let response = wire::Response::Roster(Roster {
+            panes: vec![RosterPane {
+                kind: "claude".into(),
+                pane: PanePresentation {
+                    block: REMOTE.into(),
+                    label: Some("t7-reviewer".into()),
+                    suffix: Some("08829b3".into()),
+                },
+            }],
+            unavailable: vec![],
+        });
+        write_frame_async(
+            &mut stream,
+            &wire::encode(&response, wire::ROSTER_REPLY_LIMIT).unwrap(),
+            wire::ROSTER_REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+    };
+    let (roster, ()) = tokio::join!(link.roster(RexAdapter::deadline()), peer);
+    roster.unwrap();
+    tokio::time::pause();
+    for (phase, expected) in [
+        ("fresh", "claude t7-reviewer (macmini::08829b3)"),
+        ("expired", RETAINED),
+        ("down", RETAINED),
+    ] {
+        if phase == "expired" {
+            tokio::time::advance(Duration::from_secs(301)).await;
+        }
+        let mut thread = thread.clone();
+        let mut inbox = inbox.clone();
+        for messages in [&mut thread.messages, &mut inbox.messages] {
+            service
+                .label_history(messages.as_mut().unwrap(), true, RexAdapter::deadline())
+                .await;
+        }
+        for result in [thread.to_human(), inbox.to_human()] {
+            assert!(result.contains(expected), "{phase}: {result}");
+        }
+        if phase == "expired" {
+            // Removing the owned listener deactivates history freshness without a roster call.
+            let path = outbound.listener.local_addr().unwrap();
+            std::fs::remove_file(path.as_pathname().unwrap()).unwrap();
+            assert!(link.history_peer().is_none());
+        }
+    }
 }
 
 #[tokio::test]
@@ -424,7 +569,7 @@ async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
         );
         let refused = wire::Response::Refused(SendError {
             code: "target_not_found".into(),
-            message: "owned target missing".into(),
+            message: "there is no matching local Rex terminal".into(),
             context: None,
         });
         write_frame_async(
@@ -440,7 +585,9 @@ async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
         () = resolve_refusal => {}
         result = &mut origin => panic!("preflight finished before Resolve: {:?}", result.err()),
     }
-    assert_eq!(origin.await.err().unwrap().code, "target_not_found");
+    let error = origin.await.err().unwrap();
+    assert_eq!(error.code, "target_not_found");
+    assert_eq!(error.message, format!("no matching Rex terminal on {name}"));
     assert!(
         link.history_peer().is_some(),
         "Resolve refusal cleared the healthy Hello"
