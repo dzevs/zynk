@@ -324,7 +324,7 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
             .1
             .get_flag("json")
     } else {
-        json || matches!(method, Method::Who | Method::Whoami)
+        json
     };
     Ok(Action::Rpc { method, json })
 }

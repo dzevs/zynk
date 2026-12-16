@@ -245,6 +245,124 @@ fn assert_no_runtime(locations: &Locations) {
     assert!(!locations.socket.as_ref().unwrap().exists());
 }
 
+fn identity_output(input: &[&str], value: serde_json::Value) -> Output {
+    let Action::Rpc { method, json } = crate::cli::parse(&args(input)).unwrap() else {
+        panic!("expected an identity request");
+    };
+    render(&method, value, json)
+}
+
+#[test]
+fn e1_who_shows_participants_and_unavailable_panes_in_text() {
+    let data = serde_json::json!({
+        "result": "ok",
+        "command": "zynk who",
+        "type": "zynk_who_result",
+        "socket_namespace": "/fixture/api.sock",
+        "participants": [
+            {"pane": "alpha/rex/block:a", "endpoint": "block:a", "agent": "claude"},
+            {"pane": "alpha/rex/block:b", "endpoint": "block:b"},
+            {"pane": "alpha/rex/block:c", "endpoint": "block:c", "identity_verification": "unverified"}
+        ],
+        "unavailable": [
+            {"pane": "alpha/rex/block:d", "endpoint": "block:d", "reason": "no_live_process"}
+        ],
+        "next": "qualified endpoints belong only to this runtime"
+    });
+    let json = identity_output(&["who", "--json"], data.clone());
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stdout, format!("{data}\n"));
+    assert!(json.stderr.is_empty());
+    let human = identity_output(&["who"], data);
+    assert_eq!(human.code, 0);
+    assert!(human.stderr.is_empty());
+    assert_eq!(
+        human.stdout,
+        concat!(
+            "Kind  Pane\n",
+            "claude  alpha/rex/block:a\n",
+            "plain  alpha/rex/block:b\n",
+            "unverified  alpha/rex/block:c\n",
+            "\nUnavailable panes\n",
+            "alpha/rex/block:d  no live process\n",
+        )
+    );
+}
+
+#[test]
+fn e1_who_names_an_empty_roster() {
+    let output = identity_output(
+        &["who"],
+        serde_json::json!({"result": "ok", "participants": [], "unavailable": []}),
+    );
+    assert_eq!(output.code, 0);
+    assert_eq!(output.stdout, "No live participants.\n");
+}
+
+#[test]
+fn e1_whoami_shows_the_caller_pane_kind_and_optional_cwd() {
+    let mut data = serde_json::json!({
+        "result": "ok",
+        "command": "zynk whoami",
+        "type": "zynk_whoami_result",
+        "socket_namespace": "/fixture/api.sock",
+        "agent": "codex",
+        "pane": "alpha/rex/block:a",
+        "endpoint": "block:a",
+        "cwd": "/fixture/with\nline break",
+        "next": "identity is the native pane and live Rex program_status kind"
+    });
+    let json = identity_output(&["whoami", "--json"], data.clone());
+    assert_eq!(json.code, 0);
+    assert_eq!(json.stdout, format!("{data}\n"));
+    assert!(json.stderr.is_empty());
+    let human = identity_output(&["whoami"], data.clone());
+    assert_eq!(human.code, 0);
+    assert!(human.stderr.is_empty());
+    assert_eq!(
+        human.stdout,
+        "Kind: codex\nPane: alpha/rex/block:a\nCwd: /fixture/with\\nline break\n"
+    );
+    data.as_object_mut().unwrap().remove("cwd");
+    data.as_object_mut().unwrap().remove("agent");
+    let plain = identity_output(&["whoami"], data);
+    assert_eq!(plain.stdout, "Kind: plain\nPane: alpha/rex/block:a\n");
+}
+
+#[test]
+fn e1_identity_refusals_remain_visible_in_both_formats() {
+    let (_temp, locations) = fixture();
+    std::fs::write(&locations.config, "broken {{ config").unwrap();
+    for command in ["who", "whoami"] {
+        let cli_json = run_with(&args(&[command, "--json"]), &locations);
+        assert_eq!(cli_json.code, 1);
+        let data: serde_json::Value = serde_json::from_str(&cli_json.stdout).unwrap();
+        assert_eq!(data["code"], "config_invalid");
+        assert_eq!(cli_json.stdout, format!("{data}\n"));
+        let cli_text = run_with(&args(&[command]), &locations);
+        assert_eq!(cli_text.code, 1);
+        assert!(cli_text.stdout.starts_with("[config_invalid] "));
+        assert!(cli_text.stdout.contains(data["next"].as_str().unwrap()));
+
+        let data = serde_json::json!({
+            "result": "failed", "command": format!("zynk {command}"),
+            "code": "backend_unavailable", "message": "Rex read deadline elapsed",
+            "context": {"rex_operation": "block.method"},
+            "next": "check Rex status"
+        });
+        let json = identity_output(&[command, "--json"], data.clone());
+        assert_eq!(json.code, 1);
+        assert_eq!(json.stdout, format!("{data}\n"));
+        let human = identity_output(&[command], data);
+        assert_eq!(human.code, 1);
+        assert_eq!(
+            human.stdout,
+            "[backend_unavailable] Rex read deadline elapsed\ncheck Rex status\n"
+        );
+    }
+    assert_no_runtime(&locations);
+}
+
 #[test]
 fn cli_execution_config_goldens_reject_future_backends_and_test_only_providers() {
     let (_temp, locations) = fixture();
