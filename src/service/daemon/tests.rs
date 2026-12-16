@@ -73,7 +73,11 @@ impl LocalIngress for Ingress {
     }
 }
 impl LocalBackend for Backend {
-    async fn history_pane_labels(&self, _: Instant) -> Option<crate::adapters::HistoryPaneLabels> {
+    async fn history_pane_labels(
+        &self,
+        _: bool,
+        _: Instant,
+    ) -> Option<crate::adapters::HistoryPaneLabels> {
         let by_block = self.history_labels.lock().unwrap().clone()?;
         let shadows = self
             .literal

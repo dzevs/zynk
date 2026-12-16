@@ -180,7 +180,8 @@ impl Roster {
 
 pub struct LocalRoster {
     pub(crate) roster: Roster,
-    pub(crate) labels: Option<HashSet<String>>,
+    pub(crate) catalog_literals: Option<HashSet<String>>,
+    pub(crate) live_shadows: HashSet<String>,
     pub(crate) unavailable: HashMap<String, UnavailablePane>,
 }
 

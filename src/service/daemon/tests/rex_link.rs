@@ -2,6 +2,8 @@ use super::*;
 use crate::core::config::{RexConfig, RexLinkConfig, RexLinkRole};
 use std::os::unix::fs::MetadataExt;
 
+mod json_shadow;
+
 #[tokio::test]
 async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addresses() {
     use crate::{

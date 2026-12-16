@@ -962,7 +962,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             && deadline.saturating_duration_since(now) > HISTORY_RESPONSE_RESERVE
         {
             let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
-            timeout_at(cutoff, self.backend.history_pane_labels(cutoff))
+            timeout_at(cutoff, self.backend.history_pane_labels(human, cutoff))
                 .await
                 .ok()
                 .flatten()
@@ -970,11 +970,19 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         } else {
             None
         };
-        let literal_labels: std::collections::HashSet<&str> = labels
-            .iter()
-            .flat_map(|labels| labels.shadows.iter())
-            .map(String::as_str)
-            .collect();
+        let literal_labels: std::collections::HashSet<&str> = if human {
+            labels
+                .iter()
+                .flat_map(|labels| labels.shadows.iter())
+                .map(String::as_str)
+                .collect()
+        } else {
+            labels
+                .iter()
+                .flat_map(|labels| labels.by_block.values())
+                .map(String::as_str)
+                .collect()
+        };
         if let Some(labels) = &labels {
             let peer = (!human)
                 .then(|| self.link.as_ref().and_then(|link| link.display_peer()))

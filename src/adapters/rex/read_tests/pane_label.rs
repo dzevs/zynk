@@ -198,7 +198,8 @@ async fn v8_only_live_literal_roots_shadow_named_remote_display() {
             .presentation_roster(None, None, true, RexAdapter::deadline())
             .await
             .unwrap();
-        assert_eq!(local.labels.unwrap().contains(TOKEN), shadowed);
+        assert!(local.catalog_literals.unwrap().contains(TOKEN));
+        assert_eq!(local.live_shadows.contains(TOKEN), shadowed);
         let result = crate::bridge::addressing::check_literal_collision(
             crate::bridge::addressing::parse(TOKEN, "host").unwrap(),
             &candidates,

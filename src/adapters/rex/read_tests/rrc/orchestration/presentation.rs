@@ -155,7 +155,7 @@ impl Pair {
         let name = NAMES[1 - from];
         let labels = self.fixtures[from]
             .adapter
-            .history_pane_labels(RexAdapter::deadline())
+            .history_pane_labels(true, RexAdapter::deadline())
             .await
             .unwrap();
         let remote = roster_section(name, &host, &roster, |pane| {

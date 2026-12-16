@@ -58,10 +58,14 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     match Box::pin(link.roster(cutoff)).await {
                         Ok((host, roster)) => {
                             let free = |token: &str| {
-                                local
-                                    .labels
-                                    .as_ref()
-                                    .is_none_or(|labels| !labels.contains(token))
+                                if human {
+                                    !local.live_shadows.contains(token)
+                                } else {
+                                    local
+                                        .catalog_literals
+                                        .as_ref()
+                                        .is_some_and(|labels| !labels.contains(token))
+                                }
                             };
                             let mut result = roster_section(name, &host, &roster, |pane| {
                                 if human {
@@ -74,9 +78,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                                     )
                                     .unwrap_or_else(|| canonical(&host, &pane.block))
                                 } else {
-                                    pane.remote_token(&host, name, |token| {
-                                        local.labels.is_some() && free(token)
-                                    })
+                                    pane.remote_token(&host, name, free)
                                 }
                             });
                             if human {

@@ -383,7 +383,8 @@ is unavailable, the retained label accompanies the six-hex token.
 The existing demand and refresh intervals still apply. The data is display
 metadata. Send and reply still resolve from a fresh catalog.
 
-Header, history and linked roster displays use the live local candidate
-set to detect literal label collisions. An incomplete local observation
-can preserve the canonical fallback. A peer Resolve miss names the
-configured peer and keeps its pre-dispatch refusal code.
+Headers, human history and human linked rosters use the live local
+candidate set to detect literal label collisions. An incomplete local
+observation can preserve the canonical fallback. Legacy JSON history and
+linked rosters detect collisions from the complete local catalog. A peer
+Resolve miss names the configured peer and keeps its pre-dispatch refusal code.

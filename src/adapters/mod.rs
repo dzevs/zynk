@@ -307,7 +307,8 @@ pub trait LocalBackend: DeliveryBackend {
             }
             Ok(LocalRoster {
                 roster,
-                labels: None,
+                catalog_literals: None,
+                live_shadows: Default::default(),
                 unavailable: Default::default(),
             })
         }
@@ -320,6 +321,7 @@ pub trait LocalBackend: DeliveryBackend {
     }
     fn history_pane_labels(
         &self,
+        _include_shadows: bool,
         _deadline: tokio::time::Instant,
     ) -> impl Future<Output = Option<HistoryPaneLabels>> + Send {
         async { None }

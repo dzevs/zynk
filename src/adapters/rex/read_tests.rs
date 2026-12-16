@@ -69,9 +69,9 @@ fn rex_read_cost_future_sizes_of_adapter_phases_are_bounded() {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     temp: TestTempDir,
-    adapter: RexAdapter,
+    pub(crate) adapter: RexAdapter,
     children: Vec<Child>,
     roots: Vec<Snapshot>,
     stop: oneshot::Sender<()>,
@@ -97,6 +97,23 @@ impl Drop for ActivePeer {
 }
 
 impl Fixture {
+    pub(crate) async fn with_address_literals(host: &str, labels: &[&str], live: bool) -> Self {
+        let fixture = Self::configured(labels.len() + 1, host, true).await;
+        {
+            let mut model = fixture.model.lock().unwrap();
+            for (index, label) in labels.iter().enumerate() {
+                let id = format!("00000000-0000-0000-0000-{:012}", index + 11);
+                model["pages"][format!("session:{id}")]["blocks"][0]["label"] = (*label).into();
+                if !live {
+                    model["processes"][format!("block:{id}")] =
+                        json!({"child": null, "last_exit": {"exit_code": 0}});
+                }
+            }
+        }
+        fixture.publish_model();
+        fixture
+    }
+
     async fn new(n: usize) -> Self {
         Self::configured(n, "host", false).await
     }
@@ -417,7 +434,7 @@ print(json.dumps(r))
         fs::read_to_string(self.temp.path().join("cli-reads")).unwrap()
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.stop.send(()).unwrap();
         self.server.await.unwrap();
         for child in &mut self.children {

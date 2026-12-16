@@ -20,7 +20,7 @@ mod diagnostics_tests;
 #[cfg(test)]
 mod fence_tests;
 #[cfg(test)]
-mod read_tests;
+pub(crate) mod read_tests;
 #[cfg(test)]
 mod test_readiness;
 
@@ -514,26 +514,36 @@ impl LocalBackend for RexAdapter {
                     .ok_or_else(|| unavailable("a roster pane is absent from its Rex catalog"))?;
                 row.pane = catalog.presentation(route);
             }
-            let labels = peer_local.is_none().then(|| {
-                let absent: HashSet<_> = roster
-                    .unavailable
-                    .iter()
-                    .filter(|row| {
-                        matches!(
-                            row.reason,
-                            UnavailableReason::Closed | UnavailableReason::NoLiveProcess
-                        )
-                    })
-                    .map(|row| row.endpoint.as_str())
-                    .collect();
-                catalog
+            let mut live_shadows = HashSet::new();
+            let catalog_literals = peer_local.is_none().then(|| {
+                let absent = include_unavailable.then(|| {
+                    roster
+                        .unavailable
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                row.reason,
+                                UnavailableReason::Closed | UnavailableReason::NoLiveProcess
+                            )
+                        })
+                        .map(|row| row.endpoint.as_str())
+                        .collect::<HashSet<_>>()
+                });
+                let mut literals = HashSet::new();
+                for route in catalog
                     .routes()
                     .iter()
-                    .filter(|route| {
-                        route.label.contains("::") && !absent.contains(route.block.as_str())
-                    })
-                    .map(|route| route.label.clone())
-                    .collect()
+                    .filter(|route| route.label.contains("::"))
+                {
+                    literals.insert(route.label.clone());
+                    if absent
+                        .as_ref()
+                        .is_some_and(|blocks| !blocks.contains(route.block.as_str()))
+                    {
+                        live_shadows.insert(route.label.clone());
+                    }
+                }
+                literals
             });
             let mut unavailable_panes = std::collections::HashMap::new();
             if include_unavailable {
@@ -552,7 +562,8 @@ impl LocalBackend for RexAdapter {
             }
             Ok(LocalRoster {
                 roster,
-                labels,
+                catalog_literals,
+                live_shadows,
                 unavailable: unavailable_panes,
             })
         }
@@ -582,14 +593,22 @@ impl LocalBackend for RexAdapter {
         result
     }
 
-    async fn history_pane_labels(&self, deadline: Instant) -> Option<HistoryPaneLabels> {
+    async fn history_pane_labels(
+        &self,
+        include_shadows: bool,
+        deadline: Instant,
+    ) -> Option<HistoryPaneLabels> {
         let mut scope = self.read_scope(deadline).await.ok()?;
         let result = async {
             let live = scope.observe_server(deadline).await?;
             // Display metadata needs a single listing, without the repeat used for proof.
             let catalog = scope.read_catalog(&live.record).await?;
-            let shadows =
-                Box::pin(live_literal_labels(&mut scope, &live, &catalog, deadline)).await;
+            // The JSON view uses the catalog alone and avoids live-root RPCs.
+            let shadows = if include_shadows {
+                Box::pin(live_literal_labels(&mut scope, &live, &catalog, deadline)).await
+            } else {
+                HashSet::new()
+            };
             Ok::<_, SendError>(HistoryPaneLabels {
                 by_block: catalog
                     .routes()
