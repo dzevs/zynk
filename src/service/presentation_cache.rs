@@ -89,6 +89,10 @@ impl PresentationCache {
         state.live.then(|| state.host.clone()).flatten()
     }
 
+    pub(super) fn last_host(&self) -> Option<String> {
+        self.state.lock().ok()?.host.clone()
+    }
+
     pub(crate) fn view<T>(&self, host: &str, use_view: impl FnOnce(View<'_>) -> T) -> Option<T> {
         let state = self.state.lock().ok()?;
         if state.live && state.host.as_deref() == Some(host) {

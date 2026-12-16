@@ -958,42 +958,46 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
         }
         let now = Instant::now();
-        if !(has_local || human)
-            || deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE
+        let labels = if (has_local || human)
+            && deadline.saturating_duration_since(now) > HISTORY_RESPONSE_RESERVE
         {
-            return;
-        }
-        let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
-        let Ok(Some(labels)) = timeout_at(cutoff, self.backend.history_pane_labels(cutoff)).await
-        else {
-            return;
+            let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
+            timeout_at(cutoff, self.backend.history_pane_labels(cutoff))
+                .await
+                .ok()
+                .flatten()
+                .filter(|_| Instant::now() < cutoff)
+        } else {
+            None
         };
-        if Instant::now() >= cutoff {
-            return;
-        }
-        let peer = (!human)
-            .then(|| self.link.as_ref().and_then(|link| link.display_peer()))
-            .flatten();
-        let literal_labels: std::collections::HashSet<&str> =
-            labels.values().map(String::as_str).collect();
-        for target in messages
-            .iter_mut()
-            .flat_map(crate::store::history::ThreadMessage::targets_mut)
-        {
-            if &target.host == host {
-                target.label = labels.get(&target.block).cloned();
-            } else if let Some((peer_host, name)) = &peer {
-                if &target.host == peer_host {
-                    let name = crate::core::header::uncontested_reply_name(
-                        name,
-                        &target.block,
-                        |address| !literal_labels.contains(address),
-                    );
-                    target.address = crate::core::header::remote_reply_address(
-                        &target.host,
-                        &target.block,
-                        name,
-                    );
+        let literal_labels: std::collections::HashSet<&str> = labels
+            .iter()
+            .flat_map(|labels| labels.values())
+            .map(String::as_str)
+            .collect();
+        if let Some(labels) = &labels {
+            let peer = (!human)
+                .then(|| self.link.as_ref().and_then(|link| link.display_peer()))
+                .flatten();
+            for target in messages
+                .iter_mut()
+                .flat_map(crate::store::history::ThreadMessage::targets_mut)
+            {
+                if &target.host == host {
+                    target.label = labels.get(&target.block).cloned();
+                } else if let Some((peer_host, name)) = &peer {
+                    if &target.host == peer_host {
+                        let name = crate::core::header::uncontested_reply_name(
+                            name,
+                            &target.block,
+                            |address| !literal_labels.contains(address),
+                        );
+                        target.address = crate::core::header::remote_reply_address(
+                            &target.host,
+                            &target.block,
+                            name,
+                        );
+                    }
                 }
             }
         }

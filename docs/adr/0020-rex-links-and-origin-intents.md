@@ -357,9 +357,10 @@ cannot refill the cache. The data conveys no routing or delivery authority.
 
 A live link can refresh the roster at most every 45 seconds on the
 readiness cadence, with demand in the last 90 seconds and no foreground
-read. History never waits for a refresh. With no safe cached suffix, a live
-peer uses `NAME::block:<uuid>` when the local catalog leaves that name and
-token free. A shadowed token or known-down link uses the canonical address.
-Send and reply resolve against the current catalog and report ambiguity if
-a displayed suffix has acquired more than one match. Stored and JSON
-addresses keep their existing forms.
+read. History never waits for a refresh. A cache miss or known-down link
+uses `NAME::<short6>` without a label for the peer from the last checked
+Hello in this daemon epoch. The six hex digits come from the stored block
+ID. Use the canonical address for an unproved peer or when a literal local
+label shadows the token. Send and reply resolve against the current catalog
+and report ambiguity if a displayed suffix has more than one match. Stored
+and JSON addresses keep their existing forms.

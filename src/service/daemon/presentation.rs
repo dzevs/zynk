@@ -104,14 +104,21 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         literal_labels: &HashSet<&str>,
     ) {
         let Some(link) = &self.link else { return };
-        let Some((host, name)) = link.history_peer() else {
-            return;
-        };
-        link.presentation(&host, |view| {
-            present_peer_targets(messages, &host, name, literal_labels, |block| {
-                view.hint(block)
-            });
-        });
+        if let Some((host, name)) = link.history_peer() {
+            if link
+                .presentation(&host, |view| {
+                    present_peer_targets(messages, &host, name, literal_labels, |block| {
+                        view.hint(block)
+                    });
+                })
+                .is_some()
+            {
+                return;
+            }
+        }
+        if let Some((host, name)) = link.last_presentation_peer() {
+            present_peer_targets(messages, &host, name, literal_labels, |_| None);
+        }
     }
 }
 

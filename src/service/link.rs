@@ -716,9 +716,13 @@ impl Runtime {
         self.config.peer_name()
     }
 
+    pub(super) fn last_presentation_peer(&self) -> Option<(String, &str)> {
+        Some((self.display.last_host()?, self.config.peer_name()))
+    }
+
     pub(super) fn history_peer(&self) -> Option<(String, &str)> {
-        // A missing local socket or unavailable holder makes display fall
-        // back immediately. A background roster must still check Hello.
+        // Use the last name for fallback, and live state for cached hints.
+        // A background roster must still check Hello.
         let host = self.display.live_host()?;
         let paths = PairPaths::from(&self.config);
         let outbound = if self.config.role == RexLinkRole::Holder {

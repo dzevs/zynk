@@ -1,9 +1,9 @@
 //! Owner-authored transcript envelopes and projections, with daemon-owned scope.
 use crate::{
     core::{
-        endpoint::valid_peer_host_id,
-        header::{escape_metadata, format_local_party, remote_reply_address},
-        presentation::PanePresentation,
+        endpoint::{valid_peer_host_id, valid_route_name},
+        header::{escape_metadata, format_local_party},
+        presentation::{canonical, PanePresentation},
         selector::{is_uuid, short_id},
     },
     store::db::DbError,
@@ -279,16 +279,21 @@ pub(crate) fn present_peer_targets<'a>(
         .flat_map(ThreadMessage::targets_mut)
         .filter(|target| target.host == host)
     {
-        let pane = hint(&target.block);
-        target.label = pane.and_then(|pane| pane.label.clone());
-        target.address = if let Some(pane) = pane.filter(|pane| pane.suffix.is_some()) {
-            pane.remote_token(host, name, |token| !literal_labels.contains(token))
+        if let Some(pane) = hint(&target.block).filter(|pane| pane.suffix.is_some()) {
+            target.label.clone_from(&pane.label);
+            target.address = pane.remote_token(host, name, |token| !literal_labels.contains(token));
         } else {
-            let name = crate::core::header::uncontested_reply_name(name, &target.block, |token| {
-                !literal_labels.contains(name) && !literal_labels.contains(token)
-            });
-            remote_reply_address(host, &target.block, name)
-        };
+            target.label = None;
+            let token = format!("{name}::{}", target.short_id);
+            target.address = if valid_route_name(name)
+                && !name.eq_ignore_ascii_case("peer")
+                && !literal_labels.contains(token.as_str())
+            {
+                token
+            } else {
+                canonical(host, &target.block)
+            };
+        }
     }
 }
 

@@ -69,6 +69,7 @@ async fn history_named_h1_capacity_and_exact_expiry() {
 async fn history_named_h1_retired_carrier_and_peer_results_cannot_refill_the_cache() {
     let cache = PresentationCache::default();
     let mut peer = peer();
+    assert!(cache.last_host().is_none());
     let mut carrier = carrier();
     let pane = hint(1);
     let old = cache.observe().checked(&peer, &carrier).unwrap();
@@ -96,9 +97,11 @@ async fn history_named_h1_retired_carrier_and_peer_results_cannot_refill_the_cac
     restarted.submit(&pane, Some("pi"));
     cache.observe().failed();
     assert!(cache.view(&peer.host_id, |_| ()).is_none());
+    assert_eq!(cache.last_host().as_deref(), Some(peer.host_id.as_str()));
     let pending = cache.observe();
     cache.retire();
     assert!(pending.checked(&peer, &carrier).is_none());
+    assert_eq!(cache.last_host().as_deref(), Some(peer.host_id.as_str()));
 }
 
 #[tokio::test(start_paused = true)]

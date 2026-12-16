@@ -420,6 +420,24 @@ async fn presentation_r5_rename_reconciles_and_new_ambiguity_refuses_with_candid
     let result = pair
         .send(0, &token, SendCommand::ZynkSend, "original request")
         .await;
+    let path = pair.fixtures[0].temp.path().join("messages.db");
+    let mut reader = crate::store::db::open_query_readonly_at(&path)
+        .await
+        .unwrap();
+    let mut cold = thread(&mut reader, "rrc", result["message_id"].as_str().unwrap())
+        .await
+        .unwrap();
+    reader.close().await.unwrap();
+    let messages = cold.messages.as_mut().unwrap();
+    present_peer_targets(messages, HOSTS[1], NAMES[1], &HashSet::new(), |_| None);
+    let copied = messages
+        .iter_mut()
+        .flat_map(crate::store::history::ThreadMessage::targets_mut)
+        .find(|target| target.host == HOSTS[1])
+        .unwrap()
+        .address
+        .clone();
+    assert_eq!(copied, "macmini::000010");
     set_label(&pair.fixtures[0], 0, "renamed source");
     set_label(&pair.fixtures[1], 0, "renamed target");
     let source = fixture_read_sender(pair.fixtures[0].adapter.clone(), pair.fixtures[0].roots[0])
@@ -451,7 +469,7 @@ async fn presentation_r5_rename_reconciles_and_new_ambiguity_refuses_with_candid
     let error = pair
         .attempt(
             0,
-            &token,
+            &copied,
             SendCommand::ZynkReply,
             "stale token must not type",
         )

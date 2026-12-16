@@ -19,7 +19,7 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
     let (_temp, mut options, _, backend, ingress) = fixture();
     let (link, outbound, _owned) = Box::pin(link::Runtime::fixture_history_attached()).await;
     let (remote_host, name) = link.history_peer().unwrap();
-    let named = format!("{name}::{REMOTE}");
+    let named = format!("{name}::afe7cc");
     options.identity.backend_host_id = "fixture-attached".into();
     options.identity.zynk_instance_id = "attached-store".into();
     options.config.instance = "attached-store".into();
@@ -52,9 +52,9 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
         .unwrap();
     let conv = sent["conversation_id"].as_str().unwrap();
 
-    for collision in [None, Some(named.as_str()), Some(name)] {
+    for label in [Some("reviewer"), Some(named.as_str()), Some(name), None] {
         *backend.history_labels.lock().unwrap() =
-            Some([(LOCAL.into(), collision.unwrap_or("reviewer").into())].into());
+            label.map(|label| [(LOCAL.into(), label.into())].into());
         let mut thread = history::thread(&mut reader, "fixture", conv).await.unwrap();
         let mut inbox = history::inbox(&mut reader, "fixture", Some("pi"), None, 20)
             .await
@@ -68,15 +68,36 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
             let first = poll_fn(|cx| Poll::Ready(view.as_mut().poll(cx))).await;
             assert!(first.is_ready(), "history waited on a live peer roster");
         }
-        let token = if collision.is_some() {
+        let token = if label == Some(named.as_str()) {
             &canonical
         } else {
             &named
         };
         for view in [thread.to_human(), inbox.to_human()] {
             assert!(view.contains(&format!("pi {token}")), "{view}");
+            if token == &named {
+                assert!(!view.contains(&canonical), "{view}");
+            }
         }
     }
+
+    let unproved = format!("unproved-host/rex/{REMOTE}");
+    let mut unknown = history::thread(&mut reader, "fixture", conv).await.unwrap();
+    let messages = unknown.messages.as_mut().unwrap();
+    for target in messages
+        .iter_mut()
+        .flat_map(crate::store::history::ThreadMessage::targets_mut)
+    {
+        if target.block == REMOTE {
+            target.host = "unproved-host".into();
+            target.address.clone_from(&unproved);
+        }
+    }
+    service
+        .label_history(messages, true, RexAdapter::deadline())
+        .await;
+    assert!(unknown.to_human().contains(&format!("pi {unproved}")));
+    assert!(!unknown.to_human().contains(&named));
     reader.close().await.unwrap();
     assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
         .await
@@ -115,6 +136,7 @@ async fn presentation_r2_down_link_history_never_waits_for_the_holder() {
     let service = Arc::get_mut(&mut daemon.service).unwrap();
     let remote_host = copy.source.backend_host_id.clone();
     let canonical = copy.from.pane.clone().unwrap();
+    let named = format!("{}::afe7cc", link.peer_name());
     link.fixture_display_peer(&remote_host);
     service.link = Some(link.clone());
     let sent = service
@@ -143,16 +165,10 @@ async fn presentation_r2_down_link_history_never_waits_for_the_holder() {
         let first = poll_fn(|cx| Poll::Ready(view.as_mut().poll(cx))).await;
         assert!(first.is_ready(), "history waited for the down holder");
     }
-    assert!(
-        thread.to_human().contains(&canonical),
-        "{}",
-        thread.to_human()
-    );
-    assert!(
-        inbox.to_human().contains(&canonical),
-        "{}",
-        inbox.to_human()
-    );
+    for view in [thread.to_human(), inbox.to_human()] {
+        assert!(view.contains(&format!("pi {named}")), "{view}");
+        assert!(!view.contains(&canonical), "{view}");
+    }
     assert_eq!(backend.writes.lock().unwrap().len(), 1);
     assert!(!carrier.path().join("cold-forward").exists());
     drop(held);
@@ -313,8 +329,11 @@ async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
             "history attempted a roster after the failed peer Hello"
         );
     }
-    assert!(thread.to_human().contains(&canonical));
-    assert!(inbox.to_human().contains(&canonical));
+    let named = format!("{name}::afe7cc");
+    for view in [thread.to_human(), inbox.to_human()] {
+        assert!(view.contains(&format!("pi {named}")), "{view}");
+        assert!(!view.contains(&canonical), "{view}");
+    }
     assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
         .await
         .is_pending());
