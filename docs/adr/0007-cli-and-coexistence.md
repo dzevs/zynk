@@ -261,9 +261,14 @@ supersedes the absolute invocation described above. An operator-managed
 approval list may include the exact bare guide command alongside the
 existing narrowly scoped zynk commands.
 
-The default Codex integration uses its user profile's `skills` directory
-under `~/.codex`. Pi keeps its own `~/.pi/agent/skills` directory. Pi also
-loads `~/.agents/skills`, so installation moves an exact managed legacy
-Codex stub out of that shared root after writing the Codex-profile copy.
-Explicit agent profiles continue to use their configured loader roots.
-Installation and removal preserve locally modified skill files.
+Codex and Pi use one shared stub at `~/.agents/skills/zynk/SKILL.md`.
+Both integrations report that path and the agent they share it with.
+The shared location applies with explicit agent profiles too. Installation
+publishes the shared stub before retiring an exact managed Pi copy from
+`~/.pi/agent/skills/zynk` or the selected Pi profile. Status reports a
+locally modified legacy file and an edit leaves it in the user's custody.
+
+A single-agent uninstall refuses removal of the shared stub and names its
+path. `zynk integration uninstall codex pi` removes the managed skill from
+both agents. It applies the same exact-content and custody checks to the
+shared and legacy copies.

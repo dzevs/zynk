@@ -80,7 +80,16 @@ fn managed_command(name: &'static str) -> Command {
         .subcommand(read("status"))
         .subcommand(edit("install"));
     if name == "integration" {
-        cmd = cmd.subcommand(edit("uninstall"));
+        cmd = cmd.subcommand(
+            command("uninstall")
+                .arg(
+                    Arg::new("agent")
+                        .value_parser(AgentParser)
+                        .required(true)
+                        .num_args(1..=2),
+                )
+                .after_help("Use zynk integration uninstall codex pi to remove the shared skill."),
+        );
     }
     cmd
 }
@@ -259,7 +268,27 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
                         agent: agent()?,
                         skill_only,
                     },
-                    "uninstall" => integrations::Action::Uninstall { agent: agent()? },
+                    "uninstall" => {
+                        let mut agents = values
+                            .get_many::<integrations::Agent>("agent")
+                            .into_iter()
+                            .flatten()
+                            .copied();
+                        let agent = agents
+                            .next()
+                            .ok_or_else(|| UsageError::Syntax("an agent is required".into()))?;
+                        match agents.next() {
+                            None => integrations::Action::Uninstall { agent },
+                            Some(other) if agent.shared_with() == Some(other) => {
+                                integrations::Action::UninstallShared
+                            }
+                            Some(_) => {
+                                return Err(UsageError::Syntax(
+                                    "only Codex and Pi can be uninstalled together".into(),
+                                ));
+                            }
+                        }
+                    }
                     _ => return Err(UsageError::Syntax("unknown integration command".into())),
                 };
                 return Ok(Action::Integration { command });

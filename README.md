@@ -69,7 +69,9 @@ inherit the label and input may reach the wrapper. See [ADR 0022](docs/adr/0022-
 
 All integrations are skill-only, with hook=not_required. Use
 `zynk integration install AGENT`, `zynk integration status` or
-`zynk integration uninstall AGENT` to manage the owned skill. They leave hooks.json untouched. The legacy internal
+`zynk integration uninstall AGENT` to manage the owned skill. Codex and Pi
+share `~/.agents/skills/zynk`, which `zynk integration uninstall codex pi`
+removes for both. They leave hooks.json untouched. The legacy internal
 codex-session-start command returns an immediate successful no-op.
 
 Codex tools must remain attributable to the requesting pane. A shared

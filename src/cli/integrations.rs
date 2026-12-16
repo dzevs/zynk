@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 mod files;
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Agent {
     Claude,
@@ -38,9 +38,16 @@ impl Agent {
     fn skill_dir(self) -> &'static str {
         match self {
             Self::Claude => ".claude/skills",
-            Self::Codex => ".codex/skills",
-            Self::Pi => ".pi/agent/skills",
+            Self::Codex | Self::Pi => ".agents/skills",
             Self::Agy => ".gemini/config/skills",
+        }
+    }
+
+    pub(super) fn shared_with(self) -> Option<Self> {
+        match self {
+            Self::Codex => Some(Self::Pi),
+            Self::Pi => Some(Self::Codex),
+            _ => None,
         }
     }
 
@@ -59,6 +66,7 @@ impl Agent {
 pub enum Action {
     Install { agent: Agent, skill_only: bool },
     Uninstall { agent: Agent },
+    UninstallShared,
     Status { json: bool, skill_only: bool },
 }
 
@@ -69,7 +77,7 @@ impl Action {
                 skill_only: true, ..
             } => "zynk skill install",
             Self::Install { .. } => "zynk integration install",
-            Self::Uninstall { .. } => "zynk integration uninstall",
+            Self::Uninstall { .. } | Self::UninstallShared => "zynk integration uninstall",
             Self::Status {
                 skill_only: true, ..
             } => "zynk skill status",
@@ -244,6 +252,7 @@ impl<'a> Assets<'a> {
     fn skill(&self, agent: Agent) -> PathBuf {
         self.profiles[agent as usize]
             .as_ref()
+            .filter(|_| agent.shared_with().is_none())
             .map_or_else(
                 || self.home.join(agent.skill_dir()),
                 |base| base.join("skills"),
@@ -251,12 +260,12 @@ impl<'a> Assets<'a> {
             .join("zynk/SKILL.md")
     }
 
-    fn legacy_codex_skill(&self, agent: Agent) -> Option<PathBuf> {
-        (matches!(agent, Agent::Codex)
-            && self.profiles[agent as usize]
-                .as_ref()
-                .is_none_or(|profile| profile == &self.home.join(".codex")))
-        .then(|| self.home.join(".agents/skills/zynk/SKILL.md"))
+    fn legacy_pi_skill(&self, shared: &Path) -> Option<PathBuf> {
+        let old = self.profiles[Agent::Pi as usize]
+            .as_ref()
+            .map_or_else(|| self.home.join(".pi/agent"), Clone::clone)
+            .join("skills/zynk/SKILL.md");
+        (old != shared).then_some(old)
     }
 
     fn skill_state(&self, file: Option<&Image>) -> &'static str {
@@ -282,27 +291,27 @@ impl<'a> Assets<'a> {
 
     pub(super) fn status(&self, skill_only: bool) -> Value {
         let mut rows = serde_json::Map::new();
+        let shared_path = self.skill(Agent::Codex);
+        let shared = files::read(&shared_path);
+        let legacy = self.legacy_pi_skill(&shared_path).map(|path| {
+            let existing = files::read(&path);
+            (path, existing)
+        });
         for agent in Agent::ALL {
-            let mut path = self.skill(agent);
-            let mut existing = files::read(&path);
-            let mut legacy = false;
-            if let Some(old) = self.legacy_codex_skill(agent) {
-                let old_file = files::read(&old);
-                if !matches!(&old_file, Ok(None)) {
-                    path = old;
-                    existing = old_file;
-                    legacy = true;
-                }
-            }
-            let skill = existing.as_ref().map_or("unknown", |image| {
-                match self.skill_state(image.as_ref()) {
-                    "installed" if legacy => "stale",
-                    state => state,
-                }
-            });
+            let path = self.skill(agent);
+            let individual;
+            let existing = if agent.shared_with().is_some() {
+                &shared
+            } else {
+                individual = files::read(&path);
+                &individual
+            };
+            let skill = existing
+                .as_ref()
+                .map_or("unknown", |image| self.skill_state(image.as_ref()));
             let mut row = json!({"skill":skill,"skill_path":path});
             if let Err(error) = existing {
-                row["skill_error"] = error.message.into();
+                row["skill_error"] = json!(error.message);
             } else if skill == "installed" {
                 row["skill_sha256"] = hash(self.stub.as_bytes()).into();
             } else if skill == "modified" {
@@ -311,6 +320,12 @@ impl<'a> Assets<'a> {
                 row["skill_fix"] = format!("{} skill install {}", self.binary, agent.name()).into();
             }
             report_stash(&mut row, "skill", &path);
+            if let Some(other) = agent.shared_with() {
+                row["skill_shared_with"] = other.name().into();
+                if let Some((old, existing)) = &legacy {
+                    self.report_legacy_pi(&mut row, old, existing, agent == Agent::Pi);
+                }
+            }
             if !skill_only {
                 row["hook"] = "not_required".into();
             }
@@ -320,9 +335,10 @@ impl<'a> Assets<'a> {
     }
 
     pub(super) fn change(&self, action: &Action) -> Result<Value, DbError> {
-        let (agent, install) = match *action {
-            Action::Install { agent, .. } => (agent, true),
-            Action::Uninstall { agent } => (agent, false),
+        let (agent, install, remove_shared) = match *action {
+            Action::Install { agent, .. } => (agent, true, false),
+            Action::Uninstall { agent } => (agent, false, false),
+            Action::UninstallShared => (Agent::Codex, false, true),
             Action::Status { .. } => return Err(conflict("status does not edit integrations")),
         };
         if self.locations.state.to_str().is_none() {
@@ -331,45 +347,102 @@ impl<'a> Assets<'a> {
             ));
         }
         let path = self.skill(agent);
-        let file = files::read(&path)?;
+        let file = self.editable_skill(&path)?;
         let skill = self.skill_state(file.as_ref());
-        if skill == "modified" {
+        let shared = agent.shared_with().is_some();
+        if shared && file.is_some() && !install && !remove_shared {
+            return Err(conflict(format!(
+                "{} serves both Codex and Pi. Use zynk integration uninstall codex pi to remove it from both.",
+                path.display()
+            )));
+        }
+        let legacy = if shared && (install || remove_shared || agent == Agent::Pi) {
+            match self.legacy_pi_skill(&path) {
+                Some(old) => self.editable_skill(&old)?.map(|image| (old, image)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        // Publish the shared skill before retiring the old Pi copy.
+        if install && matches!(skill, "missing" | "stale") {
+            files::write(&path, file.as_ref(), self.stub.as_bytes())?;
+        }
+        if let Some((old, image)) = legacy {
+            if let Err(error) = remove_skill(&old, &image) {
+                return Err(if install {
+                    DbError::new(
+                        error.code,
+                        format!("{} was installed; {}", path.display(), error.message),
+                    )
+                } else {
+                    error
+                });
+            }
+        }
+        if let (false, Some(image)) = (install, file.as_ref()) {
+            remove_skill(&path, image)?;
+        }
+        let mut result = json!({
+            "result": "ok", "command": action.command(),
+            "skill": if install {"installed"} else {"missing"}, "skill_path": path,
+        });
+        if remove_shared {
+            result["agents"] = json!([Agent::Codex, Agent::Pi]);
+        } else {
+            result["agent"] = json!(agent);
+        }
+        Ok(result)
+    }
+
+    fn editable_skill(&self, path: &Path) -> Result<Option<Image>, DbError> {
+        let file = files::read(path)?;
+        if self.skill_state(file.as_ref()) == "modified" {
             return Err(conflict(format!(
                 "{} has local changes; left alone",
                 path.display()
             )));
         }
-        let legacy = if let Some(old) = self.legacy_codex_skill(agent) {
-            let previous = files::read(&old)?;
-            if self.skill_state(previous.as_ref()) == "modified" {
-                return Err(conflict(format!(
-                    "{} has local changes; left alone",
-                    old.display()
-                )));
-            }
-            previous.map(|image| (old, image))
-        } else {
-            None
-        };
-        // Publish the Codex-private copy before taking away its shared copy.
-        // A concurrent legacy edit keeps its bytes and remains visible in status.
-        if install && matches!(skill, "missing" | "stale") {
-            files::write(&path, file.as_ref(), self.stub.as_bytes())?;
-        }
-        if let Some((old, image)) = legacy {
-            files::remove(&old, &image)?;
-            files::remove_managed_skill_dir(&old)?;
-        }
-        if let (false, Some(image)) = (install, file.as_ref()) {
-            files::remove(&path, image)?;
-            files::remove_managed_skill_dir(&path)?;
-        }
-        let result = json!({
-            "result": "ok", "command": action.command(), "agent": agent.name(),
-            "skill": if install {"installed"} else {"missing"}, "skill_path": path,
-        });
-        Ok(result)
+        Ok(file)
     }
+
+    fn report_legacy_pi(
+        &self,
+        row: &mut Value,
+        path: &Path,
+        existing: &Result<Option<Image>, DbError>,
+        show: bool,
+    ) {
+        let state = match existing {
+            Ok(None) => "missing",
+            Ok(Some(file)) if self.skill_state(Some(file)) == "modified" => "modified",
+            Ok(Some(_)) => "managed",
+            Err(_) => "unknown",
+        };
+        if matches!(state, "modified" | "unknown")
+            && matches!(row["skill"].as_str(), Some("missing" | "stale"))
+        {
+            row["skill_fix"] = format!(
+                "Review the {state} legacy Pi skill at {} before installing the shared skill.",
+                path.display()
+            )
+            .into();
+        }
+        if show {
+            if state != "missing" {
+                row["legacy_skill"] = json!({"path": path, "state": state});
+            }
+            if let Err(error) = existing {
+                row["legacy_skill"]["error"] = json!(error.message);
+            }
+            report_stash(row, "legacy_skill", path);
+        }
+    }
+}
+
+fn remove_skill(path: &Path, image: &Image) -> Result<(), DbError> {
+    files::remove(path, image)?;
+    files::remove_managed_skill_dir(path)
 }
 
 fn report_stash(row: &mut Value, kind: &str, path: &std::path::Path) {
@@ -399,17 +472,36 @@ pub(super) fn human_status(rows: &Value) -> String {
                 output.push_str(&format!("  {}\n", string(key)));
             }
         }
-        let kind = "skill";
-        if let Some(path) = row[format!("{kind}_stash")].as_str() {
+        if let Some(other) = row["skill_shared_with"].as_str() {
             output.push_str(&format!(
-                    "  {kind} staging directory at {} may belong to an in-progress zynk edit; do not remove it while an edit is running\n",
+                "  shared with {} at {}\n",
+                escape_metadata(other),
+                string("skill_path")
+            ));
+        }
+        if let Some(legacy) = row["legacy_skill"].as_object() {
+            let state = legacy["state"].as_str().unwrap_or("unknown");
+            let path = legacy["path"].as_str().unwrap_or("unknown");
+            output.push_str(&format!(
+                "  legacy Pi skill {state} at {}\n",
+                escape_metadata(path)
+            ));
+            if let Some(error) = legacy.get("error").and_then(Value::as_str) {
+                output.push_str(&format!("  {}\n", escape_metadata(error)));
+            }
+        }
+        for (kind, label) in [("skill", "skill"), ("legacy_skill", "legacy Pi skill")] {
+            if let Some(path) = row[format!("{kind}_stash")].as_str() {
+                output.push_str(&format!(
+                    "  {label} staging directory at {} may belong to an in-progress zynk edit; do not remove it while an edit is running\n",
                     escape_metadata(path)
                 ));
-        } else if let Some(message) = row[format!("{kind}_stash_error")].as_str() {
-            output.push_str(&format!(
-                "  {kind} staging check: {}\n",
-                escape_metadata(message)
-            ));
+            } else if let Some(message) = row[format!("{kind}_stash_error")].as_str() {
+                output.push_str(&format!(
+                    "  {label} staging check: {}\n",
+                    escape_metadata(message)
+                ));
+            }
         }
     }
     output
