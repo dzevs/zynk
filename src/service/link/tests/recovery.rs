@@ -118,6 +118,92 @@ async fn carrier_loss_recreates_after_unrelated_session_count_changes() {
     assert_eq!(f.destroyed_session().as_deref(), Some(NEW_SESSION));
 }
 
+async fn remapped_creation_is_preserved(remap: &str, recovering: bool) {
+    let f = Fixture::new().await;
+    if recovering {
+        Box::pin(f.lose_owned_session()).await;
+    }
+    let session = if recovering { NEW_SESSION } else { SESSION };
+    f.mark(remap);
+    let ready = Box::pin(f.refresh()).await;
+    assert!(
+        f.wait_file("remapped-forward", Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(
+        f.temp.path().join("remapped-create").exists(),
+        remap == "remap-before-create"
+    );
+    let pid = f.pid();
+    if ready {
+        // The red path published a child. Reap only that fixture process.
+        Box::pin(f.kill_and_reap()).await;
+    }
+    assert!(
+        !ready,
+        "{remap}: a forward on the remapped route was published"
+    );
+
+    let status = Box::pin(f.runtime.status()).await;
+    assert_eq!(status["available"], false);
+    assert_eq!(status["session_id"], session);
+    assert_eq!(status["outbound_path"], json!(f.outbound()));
+    let refusal = Box::pin(f.runtime.prepare_outbound(
+        Qualifier::Name(LABEL),
+        "owned".into(),
+        RexAdapter::deadline(),
+    ))
+    .await
+    .err()
+    .expect("the unconfirmed scope must refuse the route");
+    assert_eq!(refusal.code, "backend_host_unreachable");
+    assert!(refusal.message.contains("scope changed"), "{refusal:?}");
+    let context = refusal.context.unwrap();
+    assert_eq!(context["possible_owned_session"], session);
+    assert_eq!(context["outbound_path"], json!(f.outbound()));
+    assert_eq!(context["possible_owned_child"], false);
+    assert!(
+        native::snapshot(pid).is_none(),
+        "the pinned local child still runs"
+    );
+    {
+        let holder = f.runtime.holder.lock().await;
+        assert!(matches!(*holder, Holder::Preserved(_)));
+    }
+
+    // Even a restored label cannot cause an automatic retry of uncertain creation.
+    for marker in [remap, "wrong-host-now", "created"] {
+        fs::remove_file(f.temp.path().join(marker)).unwrap();
+    }
+    assert!(!Box::pin(f.refresh()).await);
+    assert!(!f.temp.path().join("created").exists());
+    assert!(f.runtime.close(RexAdapter::deadline()).await.is_err());
+    assert!(f.destroyed_session().is_none());
+    assert!(!f.temp.path().join("closed").exists());
+}
+
+#[tokio::test]
+async fn carrier_loss_remap_before_create_never_publishes_holder() {
+    for recovering in [true, false] {
+        Box::pin(remapped_creation_is_preserved(
+            "remap-before-create",
+            recovering,
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn carrier_loss_remap_before_forward_never_publishes_holder() {
+    for recovering in [true, false] {
+        Box::pin(remapped_creation_is_preserved(
+            "remap-before-forward",
+            recovering,
+        ))
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn carrier_loss_keeps_ambiguous_or_occupied_routes_until_they_clear() {
     for fault in [

@@ -131,6 +131,10 @@ fn current_executable() -> Result<PathBuf, DbError> {
         .map_err(|error| DbError::new("integration_io", format!("current executable: {error}")))
 }
 
+fn invocation() -> Result<String, DbError> {
+    quoted(&current_executable()?)
+}
+
 fn is_executable_file(path: &Path) -> bool {
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return false;
@@ -165,11 +169,11 @@ fn path_resolves_to(current: &Path, path_env: Option<&std::ffi::OsStr>) -> bool 
 
 pub(super) fn guide() -> Result<String, DbError> {
     let current = current_executable()?;
-    let command = skill_invocation(&current, std::env::var_os("PATH").as_deref())?;
-    let command_line = if command == "zynk" {
+    let binary = quoted(&current)?;
+    let command_line = if path_resolves_to(&current, std::env::var_os("PATH").as_deref()) {
         "Use `zynk` directly for the commands below.".to_string()
     } else {
-        format!("Use {command} wherever `zynk` appears below.")
+        format!("Use {binary} wherever `zynk` appears below.")
     };
     Ok(format!(
         "# Zynk v4 message guide ({})\n\n\
@@ -194,14 +198,6 @@ pub(super) fn guide() -> Result<String, DbError> {
          - Use Rex directly for tabs, sessions, or layout moves (`tab`, `workspace`, `pane move`, `pane focus` are not in zynk). This binary cannot reach v3 panes.\n",
         env!("CARGO_PKG_VERSION")
     ))
-}
-
-fn skill_invocation(current: &Path, path: Option<&std::ffi::OsStr>) -> Result<String, DbError> {
-    if path_resolves_to(current, path) {
-        Ok("zynk".into())
-    } else {
-        quoted(current)
-    }
 }
 
 pub(super) struct Assets<'a> {
@@ -234,12 +230,8 @@ impl<'a> Assets<'a> {
                 profiles[agent as usize] = Some(path);
             }
         }
-        let current = current_executable()?;
-        let binary = quoted(&current)?;
-        let stub = skill_stub(&skill_invocation(
-            &current,
-            std::env::var_os("PATH").as_deref(),
-        )?);
+        let binary = invocation()?;
+        let stub = skill_stub(&binary);
         Ok(Self {
             locations,
             home,
@@ -272,7 +264,6 @@ impl<'a> Assets<'a> {
         match file {
             None => "missing",
             Some(image) if image.bytes == self.stub.as_bytes() => "installed",
-            Some(image) if image.bytes == skill_stub("zynk").as_bytes() => "stale",
             Some(image)
                 if std::str::from_utf8(&image.bytes)
                     .ok()

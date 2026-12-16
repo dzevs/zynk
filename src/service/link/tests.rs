@@ -169,8 +169,8 @@ case "$1 ${{2-}}" in
     else
       : > "$root/active"
     fi
-    if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
     case " $* " in *' {NEW_SESSION} '*) : > "$root/cold-forward";; esac
+    if [ -f "$root/wrong-host-now" ]; then : > "$root/remapped-forward"; fi
     exec /bin/sleep 30;;
 esac
 if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 ${{2-}}" = 'hosts check' ]; }}; }} && /bin/mkdir "$root/claimed" 2>/dev/null; then
@@ -209,6 +209,11 @@ case "$scope $*" in
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
   'linked api call server.status -') /bin/cat >/dev/null
+    if [ -f "$root/wrong-host-now" ] &&
+       {{ [ -f "$root/remap-before-create" ] || [ -f "$root/remap-before-forward" ]; }}; then
+      # The post-launch stamp observes the route used by the fixture forward.
+      while [ ! -f "$root/remapped-forward" ]; do /bin/sleep 0.01; done
+    fi
     if [ -f "$root/wrong-host-now" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/"host_id":"[^"]*"/"host_id":"different-peer"/';
     elif [ -f "$root/change-absence-scope" ] && [ -f "$root/absence-read" ]; then
       printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-other-run/g'
@@ -216,7 +221,11 @@ case "$scope $*" in
       printf '%s\n' '{peer_status}' | /usr/bin/sed 's/"session_count":1/"session_count":2/'
     elif [ -f "$root/restarted-rex-again" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-newer-run/g; s/"pid":123/"pid":125/';
     elif [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
-    else printf '%s\n' '{peer_status}'; fi;;
+    else printf '%s\n' '{peer_status}'; fi
+    if [ -f "$root/arm-first-probe" ] && [ -f "$root/created" ]; then
+      while [ ! -f "$root/active" ]; do /bin/sleep 0.01; done
+      : > "$root/hold-linked"
+    fi;;
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
   *'forward ls -A --json')
     [ "$scope" != local ] || [ ! -f "$root/fail-local-forwards" ]
@@ -226,13 +235,17 @@ case "$scope $*" in
     elif orphan; then
       if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
     elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
-  'linked api call session.create -') /bin/cat >/dev/null; : > "$root/created"
+  'linked api call session.create -') /bin/cat >/dev/null
+    if [ -f "$root/remap-before-create" ]; then : > "$root/wrong-host-now"; fi
+    if [ -f "$root/wrong-host-now" ]; then : > "$root/remapped-create"; fi
+    : > "$root/created"
     if [ -f "$root/hold-create-receipt" ]; then
       while [ ! -f "$root/release-create" ]; do /bin/sleep 0.01; done
     fi
     if [ -f "$root/destroyed-outside" ]; then
       printf '%s\n' '{{"session_id":"{NEW_SESSION}","initial_windows":[]}}'
     else printf '%s\n' '{created}'; fi
+    if [ -f "$root/remap-before-forward" ]; then : > "$root/wrong-host-now"; fi
     if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
   'linked api call session.list -') /bin/cat >/dev/null
     : > "$root/absence-read"
@@ -571,8 +584,8 @@ async fn arrive_during_inspection(startup: bool) {
     let mut actor = None;
     let (stop, receiver) = watch::channel(false);
     let probe = if startup {
-        // The CLI switches on the hold only after the dedicated forward starts.
-        fixture.mark("arm-at-forward");
+        // Hold the first probe read after the startup stamp has been returned.
+        fixture.mark("arm-first-probe");
         let (writer, task) = Writer::start(
             &fixture.temp.path().join("startup.db"),
             runtime.store.clone(),
@@ -793,7 +806,7 @@ async fn m3_fixture_forward_pid_precedes_readiness_markers() {
     let fixture = Fixture::new().await;
     let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
     let (_, forward) = script.split_once("  'forward new')\n").unwrap();
-    let (forward, _) = forward.split_once(";;").unwrap();
+    let (forward, _) = forward.split_once("\n    exec /bin/sleep 30;;").unwrap();
     let line_for = |statement: &str| {
         forward
             .lines()
@@ -801,13 +814,25 @@ async fn m3_fixture_forward_pid_precedes_readiness_markers() {
             .unwrap_or_else(|| panic!("missing forward statement: {statement}"))
     };
     let publish = line_for(r#"/bin/mv "$root/forward-pid.tmp" "$root/forward-pid""#);
-    for marker in ["active", "replaced", "hold-linked"] {
+    for marker in ["active", "replaced", "cold-forward", "remapped-forward"] {
         let ready = line_for(&format!(r#": > "$root/{marker}""#));
         assert!(
             publish < ready,
             "{marker} is visible before the current PID"
         );
     }
+    let (_, status) = script
+        .split_once("  'linked api call server.status -')")
+        .unwrap();
+    let (status, _) = status.split_once(";;").unwrap();
+    let active = status
+        .find(r#"while [ ! -f "$root/active" ]"#)
+        .expect("probe hold waits for the forward's active marker");
+    let hold = status.find(r#": > "$root/hold-linked""#).unwrap();
+    assert!(
+        active < hold,
+        "the startup probe hold is visible before the PID"
+    );
 }
 
 #[tokio::test]

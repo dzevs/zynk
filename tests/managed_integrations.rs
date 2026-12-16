@@ -67,7 +67,20 @@ impl Fixture {
 }
 
 #[test]
-fn carrier_batch_stub_follows_the_running_binary_on_path() {
+fn carrier_batch_paired_uninstall_is_discoverable_in_help() {
+    let f = Fixture::new();
+    for args in [&["--help"][..], &["integration", "uninstall", "--help"]] {
+        let help = f.ok(args);
+        assert!(
+            help.lines()
+                .any(|line| line.trim() == "integration uninstall codex pi"),
+            "{args:?} is missing the paired uninstall"
+        );
+    }
+}
+
+#[test]
+fn carrier_batch_stub_keeps_quoted_absolute_invocation_on_path() {
     let f = Fixture::new();
     let matching = f.path("matching");
     fs::create_dir(&matching).unwrap();
@@ -83,8 +96,11 @@ fn carrier_batch_stub_follows_the_running_binary_on_path() {
         assert!(out.status.success(), "{out:?}");
         fs::read_to_string(&skill).unwrap()
     };
-    let bare = install(&matching);
-    assert!(bare.contains("\nzynk --skill\n"), "{bare}");
+    let matching_stub = install(&matching);
+    assert!(
+        matching_stub.contains("\n'/") && matching_stub.contains("' --skill\n"),
+        "{matching_stub}"
+    );
     let shadow = f.path("shadow");
     f.write("shadow/zynk", b"#!/bin/sh\nexit 0\n");
     fs::set_permissions(shadow.join("zynk"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -93,7 +109,7 @@ fn carrier_batch_stub_follows_the_running_binary_on_path() {
         absolute.contains("\n'") && absolute.contains("' --skill\n"),
         "{absolute}"
     );
-    assert_eq!(install(&matching), bare);
+    assert_eq!(matching_stub, absolute);
     f.ok(&["integration", "uninstall", "agy"]);
     assert!(!skill.exists());
 }

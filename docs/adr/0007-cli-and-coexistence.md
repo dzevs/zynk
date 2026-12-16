@@ -252,14 +252,7 @@ captures via `--format vt`. `pane list`/`get` and `wait agent-status` map Rex
 empty/unknown->`unknown`; any `blocked` record takes precedence over the root
 record).
 
-## 2026-12-16 skill invocation and loader ownership
-
-The installed stub uses the same invocation rule as the guide. It calls
-`zynk --skill` when the first executable `zynk` on PATH resolves to the
-installing binary. Otherwise it uses the shell-quoted absolute path. This
-supersedes the absolute invocation described above. An operator-managed
-approval list may include the exact bare guide command alongside the
-existing narrowly scoped zynk commands.
+## 2026-12-16 shared skill ownership
 
 Codex and Pi use one shared stub at `~/.agents/skills/zynk/SKILL.md`.
 Both integrations report that path and the agent they share it with.

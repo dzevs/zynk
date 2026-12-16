@@ -178,7 +178,7 @@ impl RexAdapter {
             Ok(()) => spawn_pinned(&cli, &registered, &session, &paths, local.native.uid).await,
             Err(error) => Err(error),
         };
-        let (child, native) = match child_and_pin {
+        let (mut child, native) = match child_and_pin {
             Ok(owned) => owned,
             Err(error) => {
                 if possible_child(&error) {
@@ -207,6 +207,36 @@ impl RexAdapter {
                 return Err(error);
             }
         };
+        let confirmed = cli
+            .read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
+            .await
+            .map_err(route_read_error)
+            .and_then(|after| {
+                if after == remote && expected_peer.is_none_or(|host| host == after.host_id) {
+                    Ok(())
+                } else {
+                    Err(uncertain(
+                        "registered Rex scope changed after carrier launch",
+                    ))
+                }
+            });
+        if let Err(error) = confirmed {
+            // The local child handle is ours. The session's remote custody is unproved.
+            let stopped = stop_unconfirmed_child(&mut child).await;
+            let cleanup = if stopped {
+                "local forward child stopped and session preserved"
+            } else {
+                "child shutdown was not confirmed and session preserved"
+            };
+            let error = with_custody_context(
+                error,
+                serde_json::json!({
+                    "outbound_path": paths.dial_listen,
+                    "possible_owned_child": !stopped
+                }),
+            );
+            return Err(unconfirmed_session(error, &session, cleanup));
+        }
         Ok(HeldForward {
             label: label.into(),
             session,
@@ -346,15 +376,18 @@ async fn spawn_pinned(
     {
         return Ok((child, pin));
     }
-    // The OS child handle is ours; this is not signalling an external PID.
-    let stopped = timeout_at(Instant::now() + CHILD_GRACE, child.kill())
-        .await
-        .is_ok_and(|result| result.is_ok());
+    let stopped = stop_unconfirmed_child(&mut child).await;
     let mut error = uncertain("could not prove the owned Rex forward child at launch");
     if !stopped {
         error.context = Some(serde_json::json!({"possible_owned_child":true}));
     }
     Err(error)
+}
+
+async fn stop_unconfirmed_child(child: &mut Child) -> bool {
+    timeout_at(Instant::now() + CHILD_GRACE, child.kill())
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 impl HeldForward {
