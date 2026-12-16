@@ -357,20 +357,12 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
             "--since must start with a valid YYYY-MM-DD date".into(),
         ));
     }
-    if filters.exact && matches!(mode, QueryMode::Vector) {
-        return Err(UsageError::Syntax(
-            "--exact cannot be combined with --mode vector".into(),
-        ));
-    }
-    if filters.fts_syntax && filters.exact {
-        return Err(UsageError::Syntax(
-            "--fts-syntax cannot be combined with --exact".into(),
-        ));
-    }
-    if filters.fts_syntax && matches!(mode, QueryMode::Vector) {
-        return Err(UsageError::Syntax(
-            "--fts-syntax cannot be combined with --mode vector".into(),
-        ));
+    if let Some((message, _)) = filters.validation_error(mode) {
+        return Err(if matches!(mode, QueryMode::Hybrid) {
+            UsageError::QueryFilter(message)
+        } else {
+            UsageError::Syntax(message)
+        });
     }
     let text = params
         .get_many::<String>("text")

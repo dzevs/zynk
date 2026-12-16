@@ -17,8 +17,9 @@ as boolean operators.
 - **`--exact`:** Unchanged; quotes the entire input as one FTS5 phrase.
 - **`--fts-syntax`:** Explicit opt-in that passes raw FTS5 `MATCH` syntax to
   SQLite; malformed FTS5 expressions continue to return `invalid_query`.
-  Combining `--fts-syntax` with `--exact` or `--mode vector` is a usage error
-  at the CLI and `invalid_filter` on the daemon boundary.
+- **Lexical constraints:** Each flag uses BM25 in `auto` and `fts`. The flags
+  are mutually exclusive and each is invalid with `vector` and `hybrid`.
+  The daemon returns `invalid_filter` before computing a query vector.
 - **Response transparency:** Successful lexical/hybrid JSON responses echo the
   effective FTS5 `MATCH` expression in `lexical_query` and include
   `filters.fts_syntax`. Vector-only responses omit `lexical_query`.

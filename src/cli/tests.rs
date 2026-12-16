@@ -51,7 +51,7 @@ fn cli_query_modes_keep_legacy_filters_and_exact_is_not_ignored_by_vector() {
         assert_eq!(serde_json::to_value(actual).unwrap(), mode);
         let exact = parse(&args(&["query", "alpha", "--mode", mode, "--exact"]));
         let fts_syntax = parse(&args(&["query", "alpha", "--mode", mode, "--fts-syntax"]));
-        if mode == "vector" {
+        if matches!(mode, "vector" | "hybrid") {
             assert!(exact.is_err());
             assert!(fts_syntax.is_err());
         } else {
@@ -80,6 +80,32 @@ fn cli_query_modes_keep_legacy_filters_and_exact_is_not_ignored_by_vector() {
                 json: false
             }
         ));
+    }
+}
+
+#[test]
+fn reaudit_f1_cli_refuses_hybrid_lexical_constraints_before_dial() {
+    let locations = execution::Locations {
+        config: "/unused/config.toml".into(),
+        state: "/unused/state".into(),
+        socket: Err("unused socket".into()),
+    };
+    for flag in ["--exact", "--fts-syntax"] {
+        let result = execution::run_with(
+            &args(&[
+                "query",
+                "GO landing #696",
+                "--mode",
+                "hybrid",
+                flag,
+                "--json",
+            ]),
+            &locations,
+        );
+        let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(result.code, 1, "{value}");
+        assert_eq!(value["code"], "invalid_filter", "{value}");
+        assert!(value["message"].as_str().unwrap().contains(flag));
     }
 }
 

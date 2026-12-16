@@ -29,8 +29,9 @@ Provisioning is explicit and separate from starting the daemon:
 Auto uses BM25 when off and honest RRF/BM25 degradation when enabled. Fts always
 uses lexical ranking. Vector-only never substitutes FTS; an unusable index is
 vector_unavailable. Hybrid retains the lexical leg when its vector leg degrades.
-JSON reports the actual ranking, model and index freshness. --exact quotes the
-lexical expression for auto/fts/hybrid; vector plus --exact is a usage error.
+JSON reports the actual ranking, model and index freshness. `--exact` quotes
+the lexical expression as a phrase. `--fts-syntax` uses raw FTS5 syntax. Both
+flags use BM25 in `auto` and `fts` and are invalid with `vector` or `hybrid`.
 
 Unfiltered vector and hybrid queries use the vec0 KNN index directly. Filtered
 queries (--workspace, --conversation, --agent, --since, --type, --branch, --cwd,

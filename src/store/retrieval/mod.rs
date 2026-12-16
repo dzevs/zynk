@@ -67,31 +67,16 @@ async fn query_with_model_and_cap(
             "supply a non-empty query",
         );
     }
-    if matches!(mode, QueryMode::Vector) && filters.exact {
-        return QueryResponse::invalid_filter(
-            "--exact cannot be combined with --mode vector",
-            serde_json::json!({"mode":"vector","exact":true}),
-        );
-    }
-    if filters.fts_syntax && filters.exact {
-        return QueryResponse::invalid_filter(
-            "--fts-syntax cannot be combined with --exact",
-            serde_json::json!({"exact":true,"fts_syntax":true}),
-        );
-    }
-    if matches!(mode, QueryMode::Vector) && filters.fts_syntax {
-        return QueryResponse::invalid_filter(
-            "--fts-syntax cannot be combined with --mode vector",
-            serde_json::json!({"mode":"vector","fts_syntax":true}),
-        );
+    if let Some((message, context)) = filters.validation_error(mode) {
+        return QueryResponse::invalid_filter(message, context);
     }
     if matches!(model, EmbeddingModel::Off) && matches!(mode, QueryMode::Vector | QueryMode::Hybrid)
     {
         return QueryResponse::failed("embeddings_off", "embeddings are off; explicit vector or hybrid retrieval is unavailable",
             serde_json::json!({"provider":"off","mode":mode}), "use auto/fts, or explicitly configure fastembed and provision its model; no automatic backfill occurs");
     }
-    let vector = match (model.id(), mode) {
-        (Some(model_id), mode) if !matches!(mode, QueryMode::Fts) => Some(
+    let vector = match model.id() {
+        Some(model_id) if filters.uses_vector(mode) => Some(
             vector::knn_search_with_cap(conn, model_id, query_vector, &filters, filtered_cap).await,
         ),
         _ => None,
@@ -184,6 +169,10 @@ async fn query_with_model_and_cap(
     let mut response = QueryResponse::ok(text, &filters, hits, ranking, vector_index);
     response.lexical_query = Some(lexical_query);
     response.provider = Some(model.provider_name().into());
+    if let (QueryMode::Auto, Some((flag, _))) = (mode, filters.lexical_constraint()) {
+        response.next = format!("lexical FTS/BM25 results; {flag} requires lexical matches");
+        return response;
+    }
     response.next = if response.vector_index.as_ref().is_some_and(|index| index["complete"] == false) {
         if filters.has_row_filters() {
             "the vector leg may be incomplete: filtered candidate limit reached; use narrower filters or --mode fts for exhaustive lexical filtering"
@@ -415,6 +404,39 @@ impl Default for QueryFilters {
 }
 
 impl QueryFilters {
+    fn lexical_constraint(&self) -> Option<(&'static str, &'static str)> {
+        if self.exact {
+            Some(("--exact", "exact"))
+        } else if self.fts_syntax {
+            Some(("--fts-syntax", "fts_syntax"))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn uses_vector(&self, mode: QueryMode) -> bool {
+        !matches!(mode, QueryMode::Fts) && self.lexical_constraint().is_none()
+    }
+
+    pub(crate) fn validation_error(&self, mode: QueryMode) -> Option<(String, serde_json::Value)> {
+        if self.exact && self.fts_syntax && !matches!(mode, QueryMode::Vector) {
+            return Some((
+                "--fts-syntax cannot be combined with --exact".into(),
+                serde_json::json!({"exact":true,"fts_syntax":true}),
+            ));
+        }
+        let mode_name = match mode {
+            QueryMode::Vector => "vector",
+            QueryMode::Hybrid => "hybrid",
+            QueryMode::Auto | QueryMode::Fts => return None,
+        };
+        let (flag, field) = self.lexical_constraint()?;
+        Some((
+            format!("{flag} cannot be combined with --mode {mode_name}"),
+            serde_json::json!({"mode":mode_name,(field):true}),
+        ))
+    }
+
     fn effective_limit(&self) -> i64 {
         self.limit.clamp(1, MAX_LIMIT) as i64
     }

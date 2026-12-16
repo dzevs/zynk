@@ -906,3 +906,83 @@ async fn filtered_vector_cap_boundary_and_agent_cwd_filters() {
     drop(writer);
     task.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn reaudit_f1_lexical_constraints_exclude_vector_neighbors() {
+    let (temp, writer, task) = fixture().await;
+    let phrase = seed(&writer, "GO landing #696", None).await;
+    let neighbor = seed(&writer, "GO landing delayed #696 with bar", None).await;
+    writer.fixture_sql("INSERT INTO embedding_models (id,provider,model_name,dim,normalize,vec_table,created_at) VALUES ('fake@1','fake','fake@1',4,1,'message_vec_fake_1','now')").await.unwrap();
+    writer.fixture_sql("CREATE VIRTUAL TABLE message_vec_fake_1 USING vec0(message_rowid INTEGER PRIMARY KEY, embedding float[4] distance_metric=cosine)").await.unwrap();
+    writer.fixture_sql("INSERT INTO message_vec_fake_1(message_rowid,embedding) SELECT rowid,CASE WHEN body LIKE '%bar' THEN '[1,0,0,0]' ELSE '[0,1,0,0]' END FROM messages").await.unwrap();
+    let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
+        .await
+        .unwrap();
+    let vector = Some(&[1.0, 0.0, 0.0, 0.0][..]);
+
+    let control = query(
+        &mut reader,
+        "GO landing",
+        QueryFilters::default(),
+        QueryMode::Auto,
+        EmbeddingModel::Fake,
+        vector,
+    )
+    .await;
+    let mut observed = Vec::new();
+    for (text, flag, exact, fts_syntax) in [
+        ("GO landing #696", "--exact", true, false),
+        ("go NOT bar", "--fts-syntax", false, true),
+    ] {
+        let filters = QueryFilters {
+            exact,
+            fts_syntax,
+            ..QueryFilters::default()
+        };
+        let auto = query(
+            &mut reader,
+            text,
+            filters.clone(),
+            QueryMode::Auto,
+            EmbeddingModel::Fake,
+            vector,
+        )
+        .await;
+        let hybrid = query(
+            &mut reader,
+            text,
+            filters,
+            QueryMode::Hybrid,
+            EmbeddingModel::Fake,
+            vector,
+        )
+        .await;
+        observed.push((
+            auto.ranking,
+            auto.results
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.message_id, hit.matched_modes))
+                .collect::<Vec<_>>(),
+            auto.next.contains(flag),
+            hybrid.code,
+        ));
+    }
+    reader.close().await.unwrap();
+    drop(writer);
+    task.join().await.unwrap();
+
+    assert_eq!(control.ranking.as_deref(), Some("rrf"));
+    assert!(control
+        .results
+        .unwrap()
+        .iter()
+        .any(|hit| { hit.message_id == neighbor && hit.vector_rank.is_some() }));
+    let expected = (
+        Some("bm25".to_owned()),
+        vec![(phrase, vec!["bm25".into()])],
+        true,
+        Some("invalid_filter".to_owned()),
+    );
+    assert_eq!(observed, vec![expected.clone(), expected]);
+}

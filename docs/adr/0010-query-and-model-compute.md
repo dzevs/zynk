@@ -7,9 +7,9 @@ This is the v4 ADR namespace, not an edit to historical v3 ADR 0010.
 query adds --mode auto|fts|vector|hybrid without removing legacy spellings.
 Auto is provider-driven. Off ordinary/FTS reports real BM25 with provider=off;
 off vector/hybrid fails embeddings_off. Enabled auto/hybrid retain the carried
-RRF/BM25 degradation. Vector-only cannot silently substitute FTS. --exact is
-the existing lexical phrase option for auto/fts/hybrid; with vector it is a
-usage error, not an ignored option. Read errors retain complete read-F4 JSON.
+RRF/BM25 degradation. Vector-only cannot silently substitute FTS. The lexical
+constraints in the [addendum](0010-addendum-query-plaintext.md) use BM25 in
+auto and fts. Read errors retain complete read-F4 JSON.
 
 db backfill-embeddings is an explicit daemon mutation, not a CLI DB writer or
 startup action. Bounded batches use only the configured active model, queue

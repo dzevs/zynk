@@ -195,8 +195,9 @@ Explicit fastembed provisioning and backfill are described in
 and hybrid; vector-only never silently becomes lexical search. Lexical queries
 treat text as plain text by default (splitting on whitespace and quoting each
 token for FTS5); `--exact` matches the full input as one phrase, `--fts-syntax`
-opts into raw FTS5 syntax (mutually exclusive with `--exact` and `--mode vector`),
-and JSON results echo the effective expression in `lexical_query`.
+opts into raw FTS5 syntax. These flags are mutually exclusive and use BM25
+in `auto` and `fts`. Both are invalid with `vector` or `hybrid`. JSON results
+echo the effective expression in `lexical_query`.
 
 ## Development
 
