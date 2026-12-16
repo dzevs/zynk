@@ -186,9 +186,10 @@ Zynk adds no Rex registration or alternate transport.
 
 Use `NAME::SELECTOR` with the configured peer instance on either side or
 the registered label on the holder. The attached side also accepts
-`peer::SELECTOR`. Copy the remote sender address from a message header or
-the history JSON `address` field to reply. A named address of the form
-`NAME/rex/ENDPOINT` uses the same link as `NAME::ENDPOINT`.
+`peer::SELECTOR`. To reply, copy only the `NAME/rex/ENDPOINT` or
+`HOST/rex/ENDPOINT` token after the agent kind in the header. You can also
+use `from_target.address` from inbox or thread JSON. A named address uses
+the same link as `NAME::ENDPOINT` when no checked host has that name.
 `HOST/rex/ENDPOINT` remains canonical, including for literal local labels
 with `::`. Bare selectors and history queries are local. The label-less origin
 host ID is announced within the cooperative same-user model, not independently

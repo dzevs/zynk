@@ -1,7 +1,7 @@
 //! Owner-authored transcript envelopes and projections, with daemon-owned scope.
 use crate::{
     core::{
-        endpoint::valid_route_name,
+        endpoint::valid_peer_host_id,
         header::{escape_metadata, format_local_party},
         selector::{is_uuid, short_id},
     },
@@ -211,7 +211,7 @@ impl ReplyTarget {
     fn from_pane(pane: Option<String>) -> Option<Self> {
         let pane = pane?;
         let (host, block) = pane.split_once("/rex/")?;
-        if !valid_route_name(host) || !is_uuid(block.strip_prefix("block:")?) {
+        if !valid_peer_host_id(host) || !is_uuid(block.strip_prefix("block:")?) {
             return None;
         }
         Some(Self {

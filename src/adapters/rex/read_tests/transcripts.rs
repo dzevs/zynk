@@ -221,6 +221,53 @@ async fn reaudit_f3_transcripts_keep_original_fields_and_add_live_reply_targets(
     }).await;
 }
 
+#[tokio::test]
+async fn crosshost_history_uses_canonical_sender_when_local_label_collides() {
+    tokio::task::LocalSet::new().run_until(async {
+        let fixture = Fixture::configured(2, "host", true).await;
+        let root = fixture.temp.path();
+        let db = root.join("store/messages.db");
+        let socket = root.join("run/z.sock");
+        let identity = StoreIdentity { backend_host_id: "host".into(), zynk_instance_id: "default".into() };
+        let (writer, actor) = Writer::start(&db, identity.clone(), socket.display().to_string()).await.unwrap();
+        let linked = seed_linked(&writer).await;
+        drop(writer);
+        actor.join().await.unwrap();
+        let config = Config::parse(&format!(
+            "[backend.rex.link]\nrole = 'attached'\npeer_instance = 'owned-peer'\nholder_dir = '{}'\nattached_dir = '{}'\n",
+            root.join("holder").display(), root.join("attached").display(),
+        )).unwrap();
+        let locations = Locations {
+            config: root.join("config.toml"),
+            state: root.join("store"),
+            socket: Ok(socket.clone()),
+        };
+        let rex = Arc::new(fixture.adapter.clone());
+        let mut daemon = Daemon::open(ServiceOptions { socket, db, config, identity },
+            rex.clone(), Arc::new(HistoryIngress)).await.unwrap();
+        daemon.fixture_display_peer(rex, "origin-host").await;
+        let daemon = tokio::task::spawn_local(daemon.run());
+        let alias = format!("owned-peer/rex/{LABELLED}");
+        let canonical = format!("origin-host/rex/{LABELLED}");
+        let start = fixture.requests.lock().unwrap().len();
+        let before = json_response(invoke(&locations, &["thread", &linked, "--json"]).await);
+        assert_eq!(message(&before, &linked)["from_target"]["address"], alias);
+        assert_single_listing(&fixture.requests.lock().unwrap()[start..]);
+        {
+            let mut model = fixture.model.lock().unwrap();
+            let session = model["sessions"]["sessions"][0]["session_id"].as_str().unwrap().to_owned();
+            model["pages"][&session]["blocks"][0]["label"] = json!(alias);
+        }
+        let start = fixture.requests.lock().unwrap().len();
+        let inbox = json_response(invoke(&locations, &["inbox", "--agent", "pi", "--json"]).await);
+        assert_eq!(message(&inbox, &linked)["from_target"]["address"], canonical);
+        assert_single_listing(&fixture.requests.lock().unwrap()[start..]);
+        invoke(&locations, &["server", "stop"]).await;
+        daemon.await.unwrap().unwrap();
+        fixture.close().await;
+    }).await;
+}
+
 fn assert_single_listing(reads: &[String]) {
     assert_eq!(
         reads.iter().filter(|op| *op == "session.list").count(),

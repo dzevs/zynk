@@ -40,13 +40,22 @@ fn submission(writer: &crate::store::writer::Writer) -> crate::core::submission:
         retry_only: false,
     }
 }
-async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
+async fn remote_submit_counts(holder_origin: bool, endpoints: usize, check_reply_label: bool) {
     use crate::{
         bridge::channel::{Context, OriginExchange},
         store::writer::{OriginAdmission, OriginDraft},
     };
     let origin = Fixture::configured(endpoints, "origin-host", true).await;
     let destination = Fixture::configured(endpoints, "destination-host", true).await;
+    if check_reply_label {
+        let mut model = destination.model.lock().unwrap();
+        let session = model["sessions"]["sessions"][0]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        model["pages"][&session]["blocks"][0]["label"] =
+            "owned-peer/rex/block:00000000-0000-0000-0000-000000000010".into();
+    }
     for (fixture, host) in [(&origin, "destination-host"), (&destination, "origin-host")] {
         fixture.model.lock().unwrap()["peer"]["host_id"] = host.into();
         fixture.model.lock().unwrap()["peer"]["instance_id"] = "instance".into();
@@ -55,6 +64,8 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
     let (origin_engine, origin_task, origin_id) = real_engine(&origin, "origin-store").await;
     let (destination_engine, destination_task, destination_id) =
         real_engine(&destination, "destination-store").await;
+    let destination_engine =
+        destination_engine.with_peer_label(check_reply_label.then(|| "owned-peer".into()));
     let side = |holder| {
         if holder {
             link::LinkSide::Holder {
@@ -296,14 +307,19 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize) {
 #[tokio::test]
 async fn rrc_02_remote_submit_holder_to_attached_has_no_local_api_spawns() {
     for endpoints in [1, 6, 15] {
-        remote_submit_counts(true, endpoints).await;
+        remote_submit_counts(true, endpoints, false).await;
     }
 }
 #[tokio::test]
 async fn rrc_02_remote_submit_attached_to_holder_has_no_local_api_spawns() {
     for endpoints in [1, 6, 15] {
-        remote_submit_counts(false, endpoints).await;
+        remote_submit_counts(false, endpoints, false).await;
     }
+}
+
+#[tokio::test]
+async fn crosshost_header_uses_canonical_sender_when_local_label_collides() {
+    remote_submit_counts(true, 2, true).await;
 }
 
 async fn assert_definite_submit_refusal(

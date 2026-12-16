@@ -1,11 +1,11 @@
 //! Carried awareness header and pure sidecar fields. No receipt producer.
+use crate::core::endpoint::valid_route_name;
 #[cfg(test)]
 use crate::core::header_config::HeaderOptions;
 use crate::core::header_config::{
     HeaderConfig, HeaderField, HeaderStyle, DEFAULT_HEADER_MAX_WIDTH,
 };
 use crate::core::message::Party;
-use crate::core::{endpoint::valid_route_name, selector::is_uuid};
 use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
@@ -217,10 +217,19 @@ fn party_display(
     format!("{agent} {}", or_dash(party.pane.as_deref()))
 }
 
+pub(crate) fn uncontested_reply_name<'a>(
+    name: &'a str,
+    local_host: &str,
+    block: &str,
+    is_free: impl FnOnce(&str) -> bool,
+) -> Option<&'a str> {
+    (name != local_host && is_free(&format!("{name}/rex/{block}"))).then_some(name)
+}
+
 pub(crate) fn remote_reply_address(host: &str, block: &str, name: Option<&str>) -> String {
-    if let Some(name) = name.filter(|name| {
-        valid_route_name(name) && !name.eq_ignore_ascii_case("peer") && !is_uuid(name)
-    }) {
+    if let Some(name) =
+        name.filter(|name| valid_route_name(name) && !name.eq_ignore_ascii_case("peer"))
+    {
         let address = format!("{name}/rex/{block}");
         if fits_header_field(&format!("reply: {address}")) {
             return address;

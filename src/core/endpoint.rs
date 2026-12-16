@@ -1,9 +1,12 @@
 use super::message::{lowercase_hex_sha256, Party};
 
 pub(crate) fn valid_route_name(name: &str) -> bool {
+    !name.starts_with('-') && valid_peer_host_id(name)
+}
+
+pub(crate) fn valid_peer_host_id(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && !name.starts_with('-')
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
@@ -94,6 +97,7 @@ pub struct ResolvedTarget {
     key: EndpointKey,
     party: Party,
     rex: Option<crate::adapters::rex::PinnedTerminal>,
+    catalog_address_labels: Option<Vec<String>>,
 }
 
 impl ResolvedTarget {
@@ -105,6 +109,7 @@ impl ResolvedTarget {
             key,
             party,
             rex: Some(rex),
+            catalog_address_labels: None,
         };
         resolved.validate()?;
         Ok(resolved)
@@ -118,6 +123,7 @@ impl ResolvedTarget {
             key,
             party,
             rex: None,
+            catalog_address_labels: None,
         };
         resolved.validate()?;
         Ok(resolved)
@@ -135,6 +141,17 @@ impl ResolvedTarget {
 
     pub(crate) fn rex_pin(&self) -> Option<&crate::adapters::rex::PinnedTerminal> {
         self.rex.as_ref()
+    }
+
+    pub(crate) fn with_catalog_address_labels(mut self, labels: Vec<String>) -> Self {
+        self.catalog_address_labels = Some(labels);
+        self
+    }
+
+    pub(crate) fn catalog_address_is_free(&self, address: &str) -> bool {
+        self.catalog_address_labels
+            .as_ref()
+            .is_some_and(|labels| !labels.iter().any(|label| label == address))
     }
 }
 

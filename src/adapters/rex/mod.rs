@@ -261,7 +261,15 @@ impl RexAdapter {
             if scope.observe_server(deadline).await? != live {
                 return Err(unavailable("the selected Rex terminal generation changed"));
             }
-            Ok(target)
+            // Keep only labels that could shadow a carried remote address.
+            // The same complete inventory resolved and pinned the target.
+            let labels = inventory
+                .routes()
+                .iter()
+                .filter(|route| route.label.contains("/rex/"))
+                .map(|route| route.label.clone())
+                .collect();
+            Ok(target.with_catalog_address_labels(labels))
         }
         .await;
         scope.close().await;

@@ -299,3 +299,17 @@ registered label and the attached side still accepts literal `peer::`.
 `NAME/rex/ENDPOINT` resolves like `NAME::ENDPOINT` for a link name.
 Canonical host IDs and exact local host addresses retain precedence. A
 qualified alias still checks for a literal local label collision.
+
+## Resolving and displaying reply addresses (2026-12-16)
+
+A Rex path first selects any checked candidate whose host ID equals the
+first component. An exact local host address remains local. With one
+admitted peer and no exact host ID match, a configured name can select that
+peer by alias. For example, `mac/rex/block:X` can name the `actual-peer`
+host when its configured peer instance is `mac`. If a checked host ID is
+`mac`, that canonical route wins regardless of the ID's shape. Explicit
+reconciliation stays on the recorded canonical host.
+
+Headers and history use the canonical address when a named address matches
+a local label in the catalog already read for the operation. History also
+uses the canonical address when the opportunistic catalog read is unavailable.

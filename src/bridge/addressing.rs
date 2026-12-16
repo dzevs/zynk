@@ -1,5 +1,8 @@
 //! Peer addressing is a selector, never a connect address.
-use crate::core::{endpoint::valid_route_name, message::SendError, selector::is_uuid};
+use crate::core::{
+    endpoint::{valid_peer_host_id, valid_route_name},
+    message::SendError,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qualifier<'a> {
@@ -20,17 +23,17 @@ pub enum Address<'a> {
 pub fn parse<'a>(raw: &'a str, local_host: &str) -> Result<Address<'a>, SendError> {
     let mut parts = raw.splitn(3, '/');
     if let (Some(host), Some("rex"), Some(endpoint)) = (parts.next(), parts.next(), parts.next()) {
-        if valid_route_name(host) && !endpoint.is_empty() && !endpoint.contains('/') {
+        if !endpoint.is_empty() && !endpoint.contains('/') {
             if host == local_host {
                 return Ok(Address::Local(raw));
             }
-            if is_uuid(host) {
+            if valid_peer_host_id(host) {
+                validate_selector(endpoint)?;
                 return Ok(Address::Remote {
                     qualifier: Qualifier::CanonicalHost(host),
                     selector: raw,
                 });
             }
-            return qualified(host, Qualifier::Name(host), endpoint);
         }
     }
     let Some((name, selector)) = raw.split_once("::") else {
@@ -49,17 +52,21 @@ fn qualified<'a>(
     qualifier: Qualifier<'a>,
     selector: &'a str,
 ) -> Result<Address<'a>, SendError> {
-    if !valid_route_name(name)
-        || selector.is_empty()
-        || selector.len() > 4096
-        || selector.chars().any(char::is_control)
-    {
+    if !valid_route_name(name) {
         return Err(error("invalid_params", "invalid qualified Rex selector"));
     }
+    validate_selector(selector)?;
     Ok(Address::Remote {
         qualifier,
         selector,
     })
+}
+
+fn validate_selector(selector: &str) -> Result<(), SendError> {
+    if selector.is_empty() || selector.len() > 4096 || selector.chars().any(char::is_control) {
+        return Err(error("invalid_params", "invalid qualified Rex selector"));
+    }
+    Ok(())
 }
 
 fn error(code: &'static str, message: &'static str) -> SendError {
@@ -102,6 +109,28 @@ pub struct Candidate<T> {
     pub registered_label: Option<String>,
     pub peer_instance: String,
     pub value: T,
+}
+
+/// Only a new submission can fall back to a configured name. Reconciliation
+/// keeps the recorded canonical host even when its spelling is now an alias.
+pub fn submission_qualifier<'a, T>(
+    qualifier: Qualifier<'a>,
+    holder: bool,
+    live: &[Candidate<T>],
+) -> Qualifier<'a> {
+    if let Qualifier::CanonicalHost(host) = qualifier {
+        if valid_route_name(host)
+            && !host.eq_ignore_ascii_case("peer")
+            && !live.iter().any(|route| route.host_id == host)
+            && live.iter().any(|route| {
+                route.peer_instance == host
+                    || (holder && route.registered_label.as_deref() == Some(host))
+            })
+        {
+            return Qualifier::Name(host);
+        }
+    }
+    qualifier
 }
 
 pub fn select_channel<'a, T>(

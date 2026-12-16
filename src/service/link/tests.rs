@@ -681,6 +681,34 @@ async fn crosshost_peer_instance_enters_inspection_on_both_roles() {
 }
 
 #[tokio::test]
+async fn crosshost_non_uuid_canonical_host_reaches_the_checked_route() {
+    use crate::bridge::addressing::{parse, Address};
+    let fixture = Fixture::new().await;
+    fixture.boot().await;
+    let Address::Remote { qualifier, .. } =
+        parse("fixture-peer/rex/block:terminal", "fixture-local").unwrap()
+    else {
+        panic!("a remote Rex path");
+    };
+    let result = fixture
+        .runtime
+        .inspect_route(
+            Some(qualifier),
+            RexAdapter::deadline(),
+            Inspection::Outbound,
+            true,
+        )
+        .await;
+    fixture.close().await;
+    let route = result.unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(!route.path_alias);
+    assert_eq!(
+        route.context.independently_observed_rex.unwrap().0,
+        "fixture-peer"
+    );
+}
+
+#[tokio::test]
 async fn m3_fixture_forward_pid_is_published_atomically() {
     let fixture = Fixture::new().await;
     let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();

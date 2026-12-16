@@ -1,15 +1,20 @@
 use super::socket::BoundSocket;
 use crate::{
-    adapters::rex::{
-        link::{
-            CarrierIdentity, CarrierListenerPin, CarrierSocket, HeldForward, LinkSide, PairPaths,
+    adapters::{
+        rex::{
+            link::{
+                CarrierIdentity, CarrierListenerPin, CarrierSocket, HeldForward, LinkSide,
+                PairPaths,
+            },
+            RexAdapter,
         },
-        RexAdapter,
+        InputEffect, LocalBackend,
     },
-    adapters::InputEffect,
     authority::unix_path::{require_absent_leaf, CheckedPath},
     bridge::{
-        addressing::{select_channel, Candidate, Qualifier},
+        addressing::{
+            reject_literal_collision, select_channel, submission_qualifier, Candidate, Qualifier,
+        },
         channel::{Announcement, Context, OriginExchange, ResolvedExchange},
         PeerClient, PeerFailure, PeerFuture, PeerMessage, PeerReconciliation, PeerReply,
     },
@@ -159,15 +164,15 @@ struct CheckedRoute {
     context: Context,
     custody: CarrierIdentity,
     announcement: Option<Announcement>,
+    path_alias: bool,
 }
 
 async fn preflight<R>(
     call_deadline: Instant,
-    selector: String,
-    inspect: impl AsyncFnOnce(Instant) -> Result<R, SendError>,
+    inspect: impl AsyncFnOnce(Instant) -> Result<(R, String), SendError>,
     hello: impl AsyncFnOnce(R, Instant) -> Result<OriginExchange, SendError>,
 ) -> Result<ResolvedExchange, SendError> {
-    let route = inspect(RexAdapter::deadline().min(call_deadline)).await?;
+    let (route, selector) = inspect(RexAdapter::deadline().min(call_deadline)).await?;
     let peer_deadline = || (RexAdapter::deadline() + PEER_TRANSPORT_MARGIN).min(call_deadline);
     let start = Instant::now();
     let opened = hello(route, peer_deadline()).await;
@@ -436,10 +441,23 @@ impl Runtime {
     ) -> Result<ResolvedExchange, SendError> {
         preflight(
             call_deadline,
-            selector,
             async |deadline| {
-                self.inspect_route(Some(qualifier), deadline, Inspection::Outbound)
-                    .await
+                let route = self
+                    .inspect_route(Some(qualifier), deadline, Inspection::Outbound, true)
+                    .await?;
+                let selector = if route.path_alias {
+                    let locals = timeout_at(call_deadline, self.rex.literal_addresses(&selector))
+                        .await
+                        .map_err(|_| {
+                            unreachable_link("local Rex label check exceeded the call deadline")
+                        })??;
+                    reject_literal_collision(&locals)?;
+                    let (_, endpoint) = selector.split_once("/rex/").ok_or_else(unregistered)?;
+                    endpoint.to_owned()
+                } else {
+                    selector
+                };
+                Ok((route, selector))
             },
             async |route, deadline| self.hello_on_route(route, deadline).await,
         )
@@ -452,7 +470,9 @@ impl Runtime {
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
-        let route = self.inspect_route(qualifier, deadline, purpose).await?;
+        let route = self
+            .inspect_route(qualifier, deadline, purpose, false)
+            .await?;
         self.hello_on_route(route, deadline).await
     }
 
@@ -461,6 +481,7 @@ impl Runtime {
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
         purpose: Inspection,
+        allow_path_alias: bool,
     ) -> Result<CheckedRoute, SendError> {
         let holder = self.config.role == RexLinkRole::Holder;
         if qualifier.is_some_and(|name| match name {
@@ -474,6 +495,7 @@ impl Runtime {
         }
         let (context, custody) = self.context(deadline, purpose).await?;
         let announcement = self.announced.lock().ok().and_then(|stored| stored.clone());
+        let mut path_alias = false;
         if let Some(qualifier) = qualifier {
             let candidates: Vec<_> = context
                 .independently_observed_rex
@@ -492,15 +514,22 @@ impl Runtime {
                     value: (),
                 })
                 .collect();
+            let selected = if allow_path_alias {
+                submission_qualifier(qualifier, holder, &candidates)
+            } else {
+                qualifier
+            };
+            path_alias = selected != qualifier;
             let known = candidates.is_empty()
                 || matches!(qualifier, Qualifier::Peer)
-                || matches!(qualifier, Qualifier::Name(name) if self.config.matches_peer_name(name));
-            select_channel(qualifier, holder, known, &candidates)?;
+                || matches!(selected, Qualifier::Name(name) if self.config.matches_peer_name(name));
+            select_channel(selected, holder, known, &candidates)?;
         }
         Ok(CheckedRoute {
             context,
             custody,
             announcement,
+            path_alias,
         })
     }
 
@@ -513,6 +542,7 @@ impl Runtime {
             context,
             custody,
             announcement,
+            ..
         } = route;
         let (socket, path_pin) = custody
             .dial_pinned(deadline)
@@ -573,6 +603,11 @@ impl Runtime {
                 *stored = Some(host.to_owned());
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_display_peer(&self, host: &str) {
+        self.remember_display_peer(host);
     }
 
     pub(super) fn display_peer(&self) -> Option<(String, &str)> {

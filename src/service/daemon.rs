@@ -189,6 +189,16 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         self.service.engine.fixture_effect_polls()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn fixture_display_peer(&mut self, rex: Arc<RexAdapter>, host: &str) {
+        self.attach_rex_link(rex).await.unwrap();
+        self.service
+            .link
+            .as_ref()
+            .unwrap()
+            .fixture_display_peer(host);
+    }
+
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
         let service = Arc::get_mut(&mut self.service).ok_or_else(|| {
             DbError::new(
@@ -931,41 +941,50 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         deadline: Instant,
     ) {
         let host = &self.options.identity.backend_host_id;
-        let peer = self.link.as_ref().and_then(|link| link.display_peer());
+        let mut has_local = false;
         for target in messages
             .iter_mut()
             .flat_map(crate::store::history::ThreadMessage::targets_mut)
         {
             if &target.host == host {
                 target.address.clone_from(&target.block);
-            } else if let Some((peer_host, name)) = &peer {
-                if &target.host == peer_host {
-                    target.address = crate::core::header::remote_reply_address(
-                        &target.host,
-                        &target.block,
-                        Some(name),
-                    );
-                }
+                has_local = true;
             }
         }
         let now = Instant::now();
-        if deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
+        if !has_local || deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
             return;
         }
         let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
-        let mut targets = messages
-            .iter_mut()
-            .flat_map(crate::store::history::ThreadMessage::targets_mut)
-            .filter(|target| &target.host == host)
-            .peekable();
-        if targets.peek().is_none() {
+        let Ok(Some(labels)) = timeout_at(cutoff, self.backend.history_pane_labels(cutoff)).await
+        else {
+            return;
+        };
+        if Instant::now() >= cutoff {
             return;
         }
-        if let Ok(Some(labels)) = timeout_at(cutoff, self.backend.history_pane_labels(cutoff)).await
+        let peer = self.link.as_ref().and_then(|link| link.display_peer());
+        let literal_labels: std::collections::HashSet<&str> =
+            labels.values().map(String::as_str).collect();
+        for target in messages
+            .iter_mut()
+            .flat_map(crate::store::history::ThreadMessage::targets_mut)
         {
-            if Instant::now() < cutoff {
-                for target in targets {
-                    target.label = labels.get(&target.block).cloned();
+            if &target.host == host {
+                target.label = labels.get(&target.block).cloned();
+            } else if let Some((peer_host, name)) = &peer {
+                if &target.host == peer_host {
+                    let name = crate::core::header::uncontested_reply_name(
+                        name,
+                        host,
+                        &target.block,
+                        |address| !literal_labels.contains(address),
+                    );
+                    target.address = crate::core::header::remote_reply_address(
+                        &target.host,
+                        &target.block,
+                        name,
+                    );
                 }
             }
         }
