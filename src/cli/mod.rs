@@ -27,6 +27,7 @@ pub enum Action {
 pub enum UsageError {
     Syntax(String),
     QueryFilter(String),
+    LexicalFilter(crate::store::retrieval::LexicalFilterError),
     QueryEmpty(String),
 }
 

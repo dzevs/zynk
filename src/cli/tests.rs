@@ -84,28 +84,94 @@ fn cli_query_modes_keep_legacy_filters_and_exact_is_not_ignored_by_vector() {
 }
 
 #[test]
-fn reaudit_f1_cli_refuses_hybrid_lexical_constraints_before_dial() {
+fn next_hint_cli_reports_lexical_refusal_before_dial() {
+    use serde_json::json;
+
     let locations = execution::Locations {
         config: "/unused/config.toml".into(),
         state: "/unused/state".into(),
         socket: Err("unused socket".into()),
     };
-    for flag in ["--exact", "--fts-syntax"] {
-        let result = execution::run_with(
-            &args(&[
-                "query",
-                "GO landing #696",
-                "--mode",
-                "hybrid",
-                flag,
-                "--json",
-            ]),
-            &locations,
-        );
+    let cases = [
+        (
+            &["--exact"][..],
+            "--exact cannot be combined with --mode hybrid",
+            json!({"mode":"hybrid","exact":true}),
+            "use --mode auto or --mode fts with --exact, or drop --exact for hybrid ranking",
+        ),
+        (
+            &["--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --mode hybrid",
+            json!({"mode":"hybrid","fts_syntax":true}),
+            "use --mode auto or --mode fts with --fts-syntax, or drop --fts-syntax for hybrid ranking",
+        ),
+        (
+            &["--exact", "--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --exact",
+            json!({"exact":true,"fts_syntax":true}),
+            "use either --exact or --fts-syntax, not both",
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (flags, message, context, next) in cases {
+        let mut input = vec!["query", "GO landing #696", "--mode", "hybrid", "--json"];
+        input.extend(flags);
+        let result = execution::run_with(&args(&input), &locations);
         let value: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
         assert_eq!(result.code, 1, "{value}");
+        assert!(result.stderr.is_empty());
         assert_eq!(value["code"], "invalid_filter", "{value}");
-        assert!(value["message"].as_str().unwrap().contains(flag));
+        assert_eq!(value["message"], message);
+        observed.push((value["context"].clone(), value["next"].clone()));
+        expected.push((context, json!(next)));
+    }
+    assert_eq!(observed, expected);
+}
+
+#[test]
+fn next_hint_cli_preserves_since_hint_and_legacy_syntax_exit() {
+    let locations = execution::Locations {
+        config: "/unused/config.toml".into(),
+        state: "/unused/state".into(),
+        socket: Err("unused socket".into()),
+    };
+    let since = execution::run_with(
+        &args(&["query", "alpha", "--since", "yesterday", "--json"]),
+        &locations,
+    );
+    let value: serde_json::Value = serde_json::from_str(&since.stdout).unwrap();
+    assert_eq!(since.code, 1);
+    assert_eq!(value["code"], "invalid_filter");
+    assert_eq!(value["context"], serde_json::json!({}));
+    assert_eq!(
+        value["next"],
+        "correct the filter value (--since must be RFC3339; --limit a non-negative integer)"
+    );
+    for (mode, flags, message) in [
+        (
+            "vector",
+            &["--exact"][..],
+            "--exact cannot be combined with --mode vector",
+        ),
+        (
+            "vector",
+            &["--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --mode vector",
+        ),
+        (
+            "auto",
+            &["--exact", "--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --exact",
+        ),
+    ] {
+        let mut input = vec!["query", "alpha", "--mode", mode, "--json"];
+        input.extend(flags);
+        let result = execution::run_with(&args(&input), &locations);
+        assert_eq!(result.code, 2, "{input:?}");
+        assert!(result.stdout.is_empty(), "{input:?}");
+        assert_eq!(result.stderr.lines().next(), Some(message), "{input:?}");
+        assert!(result.stderr.contains("Usage:"), "{input:?}");
     }
 }
 

@@ -75,6 +75,81 @@ pub(super) fn submit() -> Method {
 }
 
 #[tokio::test]
+async fn next_hint_daemon_rpc_returns_lexical_filter_guidance() {
+    use crate::store::retrieval::{QueryFilters, QueryMode};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options.clone(), backend, ingress).await.unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let cases = [
+                (
+                    QueryMode::Hybrid,
+                    true,
+                    false,
+                    "--exact cannot be combined with --mode hybrid",
+                    json!({"mode":"hybrid","exact":true}),
+                    "use --mode auto or --mode fts with --exact, or drop --exact for hybrid ranking",
+                ),
+                (
+                    QueryMode::Hybrid,
+                    false,
+                    true,
+                    "--fts-syntax cannot be combined with --mode hybrid",
+                    json!({"mode":"hybrid","fts_syntax":true}),
+                    "use --mode auto or --mode fts with --fts-syntax, or drop --fts-syntax for hybrid ranking",
+                ),
+                (
+                    QueryMode::Vector,
+                    true,
+                    false,
+                    "--exact cannot be combined with --mode vector",
+                    json!({"mode":"vector","exact":true}),
+                    "use --mode auto or --mode fts with --exact, or drop --exact for vector ranking",
+                ),
+                (
+                    QueryMode::Auto,
+                    true,
+                    true,
+                    "--fts-syntax cannot be combined with --exact",
+                    json!({"exact":true,"fts_syntax":true}),
+                    "use either --exact or --fts-syntax, not both",
+                ),
+            ];
+            let mut observed = Vec::new();
+            let mut expected = Vec::new();
+            let mut stream = UnixStream::connect(&options.socket).await.unwrap();
+            assert_eq!(
+                exchange(&mut stream, &request(&options, Method::Hello)).await["result"],
+                "ok"
+            );
+            for (mode, exact, fts_syntax, message, context, next) in cases {
+                let method = Method::Query {
+                    text: "alpha".into(),
+                    filters: Box::new(QueryFilters {
+                        exact,
+                        fts_syntax,
+                        ..QueryFilters::default()
+                    }),
+                    mode,
+                };
+                let value = exchange(&mut stream, &request(&options, method)).await;
+                assert_eq!(value["result"], "failed", "{value}");
+                assert_eq!(value["code"], "invalid_filter", "{value}");
+                assert_eq!(value["message"], message);
+                observed.push((value["context"].clone(), value["next"].clone()));
+                expected.push((context, json!(next)));
+            }
+            drop(stream);
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(observed, expected);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn pane_identity_pi03_major_four_cli_is_refused_by_major_five_daemon() {
     tokio::task::LocalSet::new()
         .run_until(async {

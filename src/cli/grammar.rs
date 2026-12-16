@@ -357,11 +357,11 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
             "--since must start with a valid YYYY-MM-DD date".into(),
         ));
     }
-    if let Some((message, _)) = filters.validation_error(mode) {
+    if let Some(error) = filters.validation_error(mode) {
         return Err(if matches!(mode, QueryMode::Hybrid) {
-            UsageError::QueryFilter(message)
+            UsageError::LexicalFilter(error)
         } else {
-            UsageError::Syntax(message)
+            UsageError::Syntax(error.message)
         });
     }
     let text = params

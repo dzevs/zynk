@@ -67,8 +67,8 @@ async fn query_with_model_and_cap(
             "supply a non-empty query",
         );
     }
-    if let Some((message, context)) = filters.validation_error(mode) {
-        return QueryResponse::invalid_filter(message, context);
+    if let Some(error) = filters.validation_error(mode) {
+        return error.into_response();
     }
     if matches!(model, EmbeddingModel::Off) && matches!(mode, QueryMode::Vector | QueryMode::Hybrid)
     {
@@ -403,6 +403,19 @@ impl Default for QueryFilters {
     }
 }
 
+#[derive(Debug)]
+pub struct LexicalFilterError {
+    pub(crate) message: String,
+    context: serde_json::Value,
+    next: String,
+}
+
+impl LexicalFilterError {
+    pub(crate) fn into_response(self) -> QueryResponse {
+        QueryResponse::failed("invalid_filter", self.message, self.context, &self.next)
+    }
+}
+
 impl QueryFilters {
     fn lexical_constraint(&self) -> Option<(&'static str, &'static str)> {
         if self.exact {
@@ -418,12 +431,13 @@ impl QueryFilters {
         !matches!(mode, QueryMode::Fts) && self.lexical_constraint().is_none()
     }
 
-    pub(crate) fn validation_error(&self, mode: QueryMode) -> Option<(String, serde_json::Value)> {
+    pub(crate) fn validation_error(&self, mode: QueryMode) -> Option<LexicalFilterError> {
         if self.exact && self.fts_syntax && !matches!(mode, QueryMode::Vector) {
-            return Some((
-                "--fts-syntax cannot be combined with --exact".into(),
-                serde_json::json!({"exact":true,"fts_syntax":true}),
-            ));
+            return Some(LexicalFilterError {
+                message: "--fts-syntax cannot be combined with --exact".into(),
+                context: serde_json::json!({"exact":true,"fts_syntax":true}),
+                next: "use either --exact or --fts-syntax, not both".into(),
+            });
         }
         let mode_name = match mode {
             QueryMode::Vector => "vector",
@@ -431,10 +445,13 @@ impl QueryFilters {
             QueryMode::Auto | QueryMode::Fts => return None,
         };
         let (flag, field) = self.lexical_constraint()?;
-        Some((
-            format!("{flag} cannot be combined with --mode {mode_name}"),
-            serde_json::json!({"mode":mode_name,(field):true}),
-        ))
+        Some(LexicalFilterError {
+            message: format!("{flag} cannot be combined with --mode {mode_name}"),
+            context: serde_json::json!({"mode":mode_name,(field):true}),
+            next: format!(
+                "use --mode auto or --mode fts with {flag}, or drop {flag} for {mode_name} ranking"
+            ),
+        })
     }
 
     fn effective_limit(&self) -> i64 {

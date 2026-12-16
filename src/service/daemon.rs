@@ -971,9 +971,8 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             } if !text.trim().is_empty() => filters.validation_error(*mode),
             _ => None,
         };
-        if let Some((message, context)) = query_error {
-            let response = crate::store::retrieval::QueryResponse::invalid_filter(message, context);
-            return Ok(serde_json::to_value(response).map_err(json_error)?);
+        if let Some(error) = query_error {
+            return Ok(serde_json::to_value(error.into_response()).map_err(json_error)?);
         }
         if !matches!(
             method,

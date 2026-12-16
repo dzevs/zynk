@@ -6,7 +6,7 @@ use crate::{
         protocol::Method,
         MAX_REQUEST_BYTES,
     },
-    store::db::DbError,
+    store::{db::DbError, retrieval::QueryResponse},
 };
 use std::{io::Read, path::PathBuf};
 
@@ -140,6 +140,9 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
         }
         Err(UsageError::QueryEmpty(message)) => {
             return query_usage_failure(args, "invalid_query", message);
+        }
+        Err(UsageError::LexicalFilter(error)) => {
+            return query_refusal_output(args, error.into_response());
         }
     };
     match action {
@@ -286,9 +289,12 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
 }
 
 fn query_usage_failure(args: &[String], code: &str, message: String) -> Output {
-    let mut response =
-        crate::store::retrieval::QueryResponse::invalid_filter(message, serde_json::json!({}));
+    let mut response = QueryResponse::invalid_filter(message, serde_json::json!({}));
     response.code = Some(code.into());
+    query_refusal_output(args, response)
+}
+
+fn query_refusal_output(args: &[String], response: QueryResponse) -> Output {
     if args.iter().any(|arg| arg == "--json") {
         match serde_json::to_value(response) {
             Ok(value) => json_output(value),
