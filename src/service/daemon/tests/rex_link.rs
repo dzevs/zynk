@@ -80,6 +80,167 @@ async fn presentation_r2_down_link_history_never_waits_for_the_holder() {
 }
 
 #[tokio::test]
+async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
+    use crate::{
+        authority::fixture_sender_from_key,
+        bridge::{addressing::Qualifier, wire, AdmittedPeer},
+        core::frame::{read_frame_async, write_frame_async},
+        store::{history, writer::peer::tests::message},
+    };
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    use tokio::io::AsyncReadExt;
+
+    const REMOTE: &str = "block:00000000-0000-0000-0000-000000afe7cc";
+    const LOCAL: &str = "block:00000000-0000-0000-0000-000000301fae";
+    let (_temp, mut options, _, backend, ingress) = fixture();
+    let (link, outbound, _owned) = Box::pin(link::Runtime::fixture_history_attached()).await;
+    let (remote_host, name) = link.history_peer().unwrap();
+    options.identity.backend_host_id = "fixture-attached".into();
+    options.identity.zynk_instance_id = "attached-store".into();
+    options.config.instance = "attached-store".into();
+    let mut copy = message();
+    copy.origin_backend_host_id = remote_host.clone();
+    copy.origin_zynk_instance_id = name.into();
+    copy.source.backend_host_id = remote_host;
+    copy.source.endpoint_id = REMOTE.into();
+    let source = fixture_sender_from_key(copy.source.clone(), Some("pi"));
+    copy.from = source.party().clone();
+    copy.source_identity = source.identity().clone();
+    copy.target.backend_host_id = options.identity.backend_host_id.clone();
+    copy.target.endpoint_id = LOCAL.into();
+    copy.to = copy.target.party(Some("pi".into()));
+    copy.destination_zynk_instance_id = Some(options.identity.zynk_instance_id.clone());
+    let canonical = copy.source.address();
+    *backend.history_labels.lock().unwrap() = Some([(LOCAL.into(), "reviewer".into())].into());
+    let mut daemon = Daemon::open(options.clone(), backend.clone(), ingress)
+        .await
+        .unwrap();
+    let service = Arc::get_mut(&mut daemon.service).unwrap();
+    service.link = Some(link.clone());
+    let sent = service
+        .engine
+        .receive_peer(AdmittedPeer::fixture(copy))
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery_status"], "submitted");
+    let mut reader = crate::store::db::open_query_readonly_at(&options.db)
+        .await
+        .unwrap();
+    let conv = sent["conversation_id"].as_str().unwrap();
+    let mut thread = history::thread(&mut reader, "fixture", conv).await.unwrap();
+    let mut inbox = history::inbox(&mut reader, "fixture", Some("pi"), None, 20)
+        .await
+        .unwrap();
+    reader.close().await.unwrap();
+
+    let mut origin = Box::pin(link.prepare_outbound(
+        Qualifier::Name(name),
+        REMOTE.into(),
+        Instant::now() + Duration::from_secs(10),
+    ));
+    let resolve_refusal = async {
+        let (mut stream, _) = outbound.listener.accept().await.unwrap();
+        let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        let wire::Request::Hello(hello) = wire::decode(&hello, wire::REQUEST_LIMIT).unwrap() else {
+            panic!("expected checked Hello first")
+        };
+        let response = wire::Response::Hello(wire::Hello {
+            from: hello.to,
+            to: hello.from,
+            role: wire::Role::Holder,
+            carrier: hello.carrier,
+        });
+        write_frame_async(
+            &mut stream,
+            &wire::encode(&response, wire::REPLY_LIMIT).unwrap(),
+            wire::REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+        let request = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        assert!(
+            matches!(wire::decode(&request, wire::REQUEST_LIMIT).unwrap(),
+                wire::Request::Resolve { selector } if selector == REMOTE)
+        );
+        let refused = wire::Response::Refused(SendError {
+            code: "target_not_found".into(),
+            message: "owned target missing".into(),
+            context: None,
+        });
+        write_frame_async(
+            &mut stream,
+            &wire::encode(&refused, wire::REPLY_LIMIT).unwrap(),
+            wire::REPLY_LIMIT,
+        )
+        .await
+        .unwrap();
+    };
+    tokio::select! {
+        biased;
+        () = resolve_refusal => {}
+        result = &mut origin => panic!("preflight finished before Resolve: {:?}", result.err()),
+    }
+    assert_eq!(origin.await.err().unwrap().code, "target_not_found");
+    assert!(
+        link.history_peer().is_some(),
+        "Resolve refusal cleared the healthy Hello"
+    );
+
+    let mut origin = Box::pin(link.prepare_outbound(
+        Qualifier::Name(name),
+        REMOTE.into(),
+        Instant::now() + Duration::from_secs(10),
+    ));
+    let hold_hello = async {
+        let (mut stream, _) = outbound.listener.accept().await.unwrap();
+        let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wire::decode::<wire::Request>(&hello, wire::REQUEST_LIMIT).unwrap(),
+            wire::Request::Hello(_)
+        ));
+        stream
+    };
+    let mut stream = tokio::select! {
+        biased;
+        stream = hold_hello => stream,
+        result = &mut origin => panic!("preflight finished before Hello: {:?}", result.err()),
+    };
+    // The open daemon has a blocking writer. Pause after the inspection and
+    // advance the clock explicitly with Hello outstanding.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(origin.await.err().unwrap().code, "peer_zynk_unavailable");
+    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    for messages in [&mut thread.messages, &mut inbox.messages] {
+        let mut view = Box::pin(service.label_history(
+            messages.as_mut().unwrap(),
+            true,
+            RexAdapter::deadline(),
+        ));
+        let first = poll_fn(|cx| Poll::Ready(view.as_mut().poll(cx))).await;
+        assert!(
+            first.is_ready(),
+            "history attempted a roster after the failed peer Hello"
+        );
+    }
+    assert!(thread.to_human().contains(&canonical));
+    assert!(inbox.to_human().contains(&canonical));
+    assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
+        .await
+        .is_pending());
+    assert_eq!(backend.writes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn carrier_loss_local_send_and_reply_work_with_the_holder_down() {
     use crate::{authority::fixture_sender_from_key, core::endpoint::fixture_key};
 

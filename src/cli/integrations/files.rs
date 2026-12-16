@@ -20,6 +20,12 @@ pub(super) struct Image {
     inode: u64,
 }
 
+impl Image {
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        (self.device, self.inode) == (other.device, other.inode)
+    }
+}
+
 pub(super) fn conflict(message: impl Into<String>) -> DbError {
     DbError::new("integration_conflict", message)
 }

@@ -252,12 +252,17 @@ impl<'a> Assets<'a> {
             .join("zynk/SKILL.md")
     }
 
-    fn legacy_pi_skill(&self, shared: &Path) -> Option<PathBuf> {
-        let old = self.profiles[Agent::Pi as usize]
-            .as_ref()
-            .map_or_else(|| self.home.join(".pi/agent"), Clone::clone)
-            .join("skills/zynk/SKILL.md");
-        (old != shared).then_some(old)
+    fn legacy_skills(&self, shared: &Path) -> Vec<(Agent, PathBuf)> {
+        [Agent::Codex, Agent::Pi]
+            .into_iter()
+            .filter_map(|agent| {
+                let profile = self.profiles[agent as usize]
+                    .clone()
+                    .or_else(|| (agent == Agent::Pi).then(|| self.home.join(".pi/agent")))?;
+                let path = profile.join("skills/zynk/SKILL.md");
+                (path != shared).then_some((agent, path))
+            })
+            .collect()
     }
 
     fn skill_state(&self, file: Option<&Image>) -> &'static str {
@@ -284,10 +289,21 @@ impl<'a> Assets<'a> {
         let mut rows = serde_json::Map::new();
         let shared_path = self.skill(Agent::Codex);
         let shared = files::read(&shared_path);
-        let legacy = self.legacy_pi_skill(&shared_path).map(|path| {
-            let existing = files::read(&path);
-            (path, existing)
-        });
+        let active = shared.as_ref().ok().and_then(Option::as_ref);
+        let legacy: Vec<_> = self
+            .legacy_skills(&shared_path)
+            .into_iter()
+            .filter_map(|(owner, path)| {
+                let existing = files::read(&path);
+                let alias = existing
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .zip(active)
+                    .is_some_and(|(old, active)| old.same_file(active));
+                (!alias).then_some((owner, path, existing))
+            })
+            .collect();
         for agent in Agent::ALL {
             let path = self.skill(agent);
             let individual;
@@ -313,8 +329,8 @@ impl<'a> Assets<'a> {
             report_stash(&mut row, "skill", &path);
             if let Some(other) = agent.shared_with() {
                 row["skill_shared_with"] = other.name().into();
-                if let Some((old, existing)) = &legacy {
-                    self.report_legacy_pi(&mut row, old, existing, agent == Agent::Pi);
+                for (owner, old, existing) in &legacy {
+                    self.report_legacy_skill(&mut row, *owner, old, existing, agent == *owner);
                 }
             }
             if !skill_only {
@@ -342,38 +358,83 @@ impl<'a> Assets<'a> {
         let skill = self.skill_state(file.as_ref());
         let shared = agent.shared_with().is_some();
         if shared && file.is_some() && !install && !remove_shared {
-            return Err(conflict(format!(
-                "{} serves both Codex and Pi. Use zynk integration uninstall codex pi to remove it from both.",
-                path.display()
-            )));
+            return Err(shared_uninstall_required(&path));
         }
-        let legacy = if shared && (install || remove_shared || agent == Agent::Pi) {
-            match self.legacy_pi_skill(&path) {
-                Some(old) => self.editable_skill(&old)?.map(|image| (old, image)),
-                None => None,
-            }
+        let legacy_paths = if shared {
+            self.legacy_skills(&path)
         } else {
-            None
+            Vec::new()
         };
-        // Publish the shared skill before retiring the old Pi copy.
+        let mut legacy: Vec<(&Path, Image)> = Vec::new();
+        for (owner, old) in &legacy_paths {
+            if !install && !remove_shared && *owner != agent {
+                continue;
+            }
+            let Some(image) = self.editable_skill(old)? else {
+                continue;
+            };
+            if file.as_ref().is_some_and(|active| active.same_file(&image))
+                || legacy.iter().any(|(_, known)| known.same_file(&image))
+            {
+                continue;
+            }
+            if !install
+                && !remove_shared
+                && legacy_paths.iter().any(|(other, name)| {
+                    *other != agent
+                        && (name == old
+                            || files::read(name)
+                                .is_ok_and(|seen| seen.is_some_and(|seen| seen.same_file(&image))))
+                })
+            {
+                return Err(shared_uninstall_required(old));
+            }
+            legacy.push((old, image));
+        }
+        // Publish the shared skill before retiring old copies.
         if install && matches!(skill, "missing" | "stale") {
             files::write(&path, file.as_ref(), self.stub.as_bytes())?;
         }
-        if let Some((old, image)) = legacy {
-            if let Err(error) = remove_skill(&old, &image) {
-                return Err(if install {
-                    DbError::new(
-                        error.code,
-                        format!("{} was installed; {}", path.display(), error.message),
-                    )
-                } else {
-                    error
-                });
+        let mut removed = Vec::new();
+        let result = (|| {
+            for (old, image) in &legacy {
+                files::remove(old, image)?;
+                removed.push(*old);
+                files::remove_managed_skill_dir(old)?;
             }
-        }
-        if let (false, Some(image)) = (install, file.as_ref()) {
-            remove_skill(&path, image)?;
-        }
+            if let (false, Some(image)) = (install, file.as_ref()) {
+                remove_skill(&path, image)?;
+            }
+            if remove_shared {
+                for asset in std::iter::once(path.as_path())
+                    .chain(legacy_paths.iter().map(|(_, path)| path.as_path()))
+                {
+                    if files::read(asset)?.is_some() {
+                        return Err(conflict(format!(
+                            "{} is still present after uninstall",
+                            asset.display()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        result.map_err(|error| {
+            if removed.is_empty() && legacy.is_empty() {
+                return error;
+            }
+            let state = files::read(&path)
+                .as_ref()
+                .map_or("unknown", |image| self.skill_state(image.as_ref()));
+            let mut details = vec![error.message];
+            details.extend(
+                removed
+                    .iter()
+                    .map(|old| format!("{} removed", old.display())),
+            );
+            details.push(format!("shared skill at {} is {state}", path.display()));
+            DbError::new(error.code, details.join(". "))
+        })?;
         let mut result = json!({
             "result": "ok", "command": action.command(),
             "skill": if install {"installed"} else {"missing"}, "skill_path": path,
@@ -397,9 +458,10 @@ impl<'a> Assets<'a> {
         Ok(file)
     }
 
-    fn report_legacy_pi(
+    fn report_legacy_skill(
         &self,
         row: &mut Value,
+        owner: Agent,
         path: &Path,
         existing: &Result<Option<Image>, DbError>,
         show: bool,
@@ -414,7 +476,8 @@ impl<'a> Assets<'a> {
             && matches!(row["skill"].as_str(), Some("missing" | "stale"))
         {
             row["skill_fix"] = format!(
-                "Review the {state} legacy Pi skill at {} before installing the shared skill.",
+                "Review the {state} {} at {} before installing the shared skill.",
+                legacy_label(owner),
                 path.display()
             )
             .into();
@@ -428,6 +491,21 @@ impl<'a> Assets<'a> {
             }
             report_stash(row, "legacy_skill", path);
         }
+    }
+}
+
+fn shared_uninstall_required(path: &Path) -> DbError {
+    conflict(format!(
+        "{} serves both Codex and Pi. Use zynk integration uninstall codex pi to remove it from both.",
+        path.display()
+    ))
+}
+
+fn legacy_label(agent: Agent) -> &'static str {
+    if agent == Agent::Codex {
+        "legacy Codex skill"
+    } else {
+        "legacy Pi skill"
     }
 }
 
@@ -474,14 +552,15 @@ pub(super) fn human_status(rows: &Value) -> String {
             let state = legacy["state"].as_str().unwrap_or("unknown");
             let path = legacy["path"].as_str().unwrap_or("unknown");
             output.push_str(&format!(
-                "  legacy Pi skill {state} at {}\n",
+                "  {} {state} at {}\n",
+                legacy_label(agent),
                 escape_metadata(path)
             ));
             if let Some(error) = legacy.get("error").and_then(Value::as_str) {
                 output.push_str(&format!("  {}\n", escape_metadata(error)));
             }
         }
-        for (kind, label) in [("skill", "skill"), ("legacy_skill", "legacy Pi skill")] {
+        for (kind, label) in [("skill", "skill"), ("legacy_skill", legacy_label(agent))] {
             if let Some(path) = row[format!("{kind}_stash")].as_str() {
                 output.push_str(&format!(
                     "  {label} staging directory at {} may belong to an in-progress zynk edit; do not remove it while an edit is running\n",

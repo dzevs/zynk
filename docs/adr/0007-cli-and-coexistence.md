@@ -274,3 +274,16 @@ instance and working directory. Their `--json` forms retain the existing
 response bytes. `who --linked` adds an explicit peer section on either
 link role. Its JSON rows include the host ID and full canonical address.
 The visible pane token can be copied into `send` or `reply`.
+
+## 2026-12-16 legacy Codex profiles and shared uninstall
+
+With an explicit `CODEX_HOME`, the previous installer could leave a managed
+stub under that profile's `skills/zynk` directory. Status reports this copy
+when it is distinct from the shared skill. Installation publishes the
+shared skill before retiring exact managed copies from the selected legacy
+profiles. An alias of the shared file still serves both agents. Modified
+copies and paths whose custody cannot be verified require manual review.
+
+Paired uninstall checks that the shared and legacy skill files are absent.
+If an edit fails after a legacy removal, the error reports the committed
+removal and the observed state of the shared file.

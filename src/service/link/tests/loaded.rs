@@ -26,60 +26,69 @@ struct Topology {
 
 mod carrier_loss;
 
+impl Runtime {
+    pub(in crate::service) async fn fixture_history_attached(
+    ) -> (Arc<Self>, BoundSocket, TestTempDir) {
+        use crate::bridge::wire::{self, ExpectedHello};
+        let topology = Topology::new();
+        let side = Role::Attached;
+        let (rex, _) = topology.adapter(side, (Duration::ZERO, Duration::ZERO));
+        let facts = topology
+            .inspect(&rex, side, RexAdapter::deadline())
+            .await
+            .unwrap();
+        let context = context(&facts, side);
+        let peer_scope = scope(Role::Holder);
+        let runtime = Runtime::bind(
+            RexLinkConfig {
+                role: RexLinkRole::Attached,
+                label: None,
+                peer_instance: peer_scope.zynk_instance_id.clone(),
+                holder_dir: topology.paths.reverse_target.parent().unwrap().into(),
+                attached_dir: topology.paths.dial_target.parent().unwrap().into(),
+            },
+            StoreIdentity {
+                backend_host_id: context.local.host_id.clone(),
+                zynk_instance_id: context.local.zynk_instance_id.clone(),
+            },
+            Arc::new(rex),
+            &topology.root.path().join("api.sock"),
+            &topology.root.path().join("store.db"),
+        )
+        .await
+        .unwrap();
+        let seen = wire::check_hello(
+            Hello {
+                from: peer_scope.clone(),
+                to: context.local.clone(),
+                role: Role::Holder,
+                carrier: context.carrier.clone(),
+            },
+            ExpectedHello {
+                local: &context.local,
+                peer_instance: &context.peer_instance,
+                independently_observed_rex: None,
+                carrier: &context.carrier,
+                role: Role::Holder,
+            },
+        )
+        .unwrap();
+        runtime.remember(context.announcement(&seen));
+        let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
+            .await
+            .unwrap();
+        (Arc::new(runtime), outbound, topology.root)
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn presentation_r2_live_history_roster_expires_within_its_fixed_budget() {
     use crate::{
-        bridge::wire::{self, ExpectedHello},
+        bridge::wire,
         core::frame::{read_frame_async, write_frame_async},
     };
     use tokio::io::AsyncReadExt;
-    let topology = Topology::new();
-    let side = Role::Attached;
-    let (rex, _) = topology.adapter(side, (Duration::ZERO, Duration::ZERO));
-    let facts = topology
-        .inspect(&rex, side, RexAdapter::deadline())
-        .await
-        .unwrap();
-    let context = context(&facts, side);
-    let peer_scope = scope(Role::Holder);
-    let runtime = Runtime::bind(
-        RexLinkConfig {
-            role: RexLinkRole::Attached,
-            label: None,
-            peer_instance: peer_scope.zynk_instance_id.clone(),
-            holder_dir: topology.paths.reverse_target.parent().unwrap().into(),
-            attached_dir: topology.paths.dial_target.parent().unwrap().into(),
-        },
-        StoreIdentity {
-            backend_host_id: context.local.host_id.clone(),
-            zynk_instance_id: context.local.zynk_instance_id.clone(),
-        },
-        Arc::new(rex),
-        &topology.root.path().join("api.sock"),
-        &topology.root.path().join("store.db"),
-    )
-    .await
-    .unwrap();
-    let seen = wire::check_hello(
-        Hello {
-            from: peer_scope.clone(),
-            to: context.local.clone(),
-            role: Role::Holder,
-            carrier: context.carrier.clone(),
-        },
-        ExpectedHello {
-            local: &context.local,
-            peer_instance: &context.peer_instance,
-            independently_observed_rex: None,
-            carrier: &context.carrier,
-            role: Role::Holder,
-        },
-    )
-    .unwrap();
-    runtime.remember(context.announcement(&seen));
-    let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
-        .await
-        .unwrap();
+    let (runtime, outbound, _owned) = Runtime::fixture_history_attached().await;
     assert!(runtime.history_peer().is_some());
     let caller = Instant::now() + Duration::from_secs(15);
     let (result, ()) = tokio::join!(

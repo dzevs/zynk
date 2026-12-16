@@ -482,21 +482,26 @@ impl Runtime {
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
-        let checked = self.inspect_route(qualifier, deadline, purpose).await;
-        let result = match checked {
-            Ok(route) => self.hello_on_route(route, deadline).await,
-            Err(error) if purpose == Inspection::Probe && *self.foreground.borrow() != 0 => {
-                return Err(error);
-            }
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
-            self.display_live.store(false, Ordering::Relaxed);
-        }
-        result
+        let route = self.inspect_route(qualifier, deadline, purpose).await?;
+        self.hello_on_route(route, deadline).await
     }
 
     async fn inspect_route(
+        &self,
+        qualifier: Option<Qualifier<'_>>,
+        deadline: Instant,
+        purpose: Inspection,
+    ) -> Result<CheckedRoute, SendError> {
+        let inspected = self.checked_route(qualifier, deadline, purpose).await;
+        // A background probe can yield to a foreground read on a live link.
+        let yielded = purpose == Inspection::Probe && *self.foreground.borrow() != 0;
+        if inspected.is_err() && !yielded {
+            self.display_live.store(false, Ordering::Relaxed);
+        }
+        inspected
+    }
+
+    async fn checked_route(
         &self,
         qualifier: Option<Qualifier<'_>>,
         deadline: Instant,
@@ -549,6 +554,19 @@ impl Runtime {
         route: CheckedRoute,
         deadline: Instant,
     ) -> Result<OriginExchange, SendError> {
+        let opened = self.checked_hello(route, deadline).await;
+        match &opened {
+            Ok(exchange) => self.remember_display_peer(&exchange.peer().host_id),
+            Err(_) => self.display_live.store(false, Ordering::Relaxed),
+        }
+        opened
+    }
+
+    async fn checked_hello(
+        &self,
+        route: CheckedRoute,
+        deadline: Instant,
+    ) -> Result<OriginExchange, SendError> {
         let CheckedRoute {
             context,
             custody,
@@ -563,7 +581,6 @@ impl Runtime {
         if self.config.role == RexLinkRole::Holder {
             self.remember_hello(&custody, path_pin, deadline).await?;
         }
-        self.remember_display_peer(&exchange.peer().host_id);
         Ok(exchange)
     }
 

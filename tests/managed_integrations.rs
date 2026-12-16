@@ -118,6 +118,176 @@ const SHARED_SKILL: &str = ".agents/skills/zynk/SKILL.md";
 const LEGACY_PI_SKILL: &str = ".pi/agent/skills/zynk/SKILL.md";
 const OLD_MANAGED_STUB: &str = "---\nname: zynk\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\nRun the installed binary's guide:\n\n\x60\x60\x60sh\n'/old/zynk' --skill\n\x60\x60\x60\n";
 
+const CODEX_LEGACY_PROFILE: &str = "profile-codex";
+const CODEX_LEGACY_SKILL: &str = "profile-codex/skills/zynk/SKILL.md";
+
+fn codex_profile(f: &Fixture) -> Command {
+    let mut command = f.command();
+    command.env("CODEX_HOME", f.path(CODEX_LEGACY_PROFILE));
+    command
+}
+
+#[test]
+fn g3m_01_shared_install_retires_the_base_codex_profile_stub() {
+    for agent in ["codex", "pi"] {
+        let f = Fixture::new();
+        // 41027404's quoted stub, pointing at the former binary.
+        f.write(CODEX_LEGACY_SKILL, OLD_MANAGED_STUB);
+        f.write("profile-codex/skills/zynk/notes.txt", "owned notes");
+        let before = codex_profile(&f)
+            .args(["integration", "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(before.status.success(), "{before:?}");
+        let install = codex_profile(&f)
+            .args(["skill", "install", agent])
+            .output()
+            .unwrap();
+        assert!(install.status.success(), "{install:?}");
+        assert!(f.path(SHARED_SKILL).is_file());
+        assert!(
+            !f.path(CODEX_LEGACY_SKILL).exists(),
+            "legacy profile copy survives {agent} install"
+        );
+        let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+        assert_eq!(
+            before["integrations"]["codex"]["legacy_skill"],
+            json!({"path": f.path(CODEX_LEGACY_SKILL), "state": "managed"})
+        );
+        assert_eq!(
+            fs::read(f.path("profile-codex/skills/zynk/notes.txt")).unwrap(),
+            b"owned notes"
+        );
+    }
+}
+
+#[test]
+fn g3m_01_paired_uninstall_retires_an_exact_active_codex_profile_copy() {
+    let f = Fixture::new();
+    f.ok(&["integration", "install", "codex"]);
+    f.write(CODEX_LEGACY_SKILL, fs::read(f.path(SHARED_SKILL)).unwrap());
+    f.write(LEGACY_PI_SKILL, OLD_MANAGED_STUB);
+    let output = codex_profile(&f)
+        .args(["integration", "uninstall", "codex", "pi"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for path in [SHARED_SKILL, LEGACY_PI_SKILL, CODEX_LEGACY_SKILL] {
+        assert!(
+            !f.path(path).exists(),
+            "uninstall succeeded with {path} still present"
+        );
+    }
+}
+
+#[test]
+fn g3m_01_modified_codex_legacy_blocks_edit_and_is_reported() {
+    for args in [
+        &["integration", "install", "pi"][..],
+        &["integration", "uninstall", "codex", "pi"],
+    ] {
+        let f = Fixture::new();
+        f.ok(&["integration", "install", "pi"]);
+        let shared = fs::read(f.path(SHARED_SKILL)).unwrap();
+        let sentinel = format!("{OLD_MANAGED_STUB}\nLocal operator instructions\n");
+        f.write(CODEX_LEGACY_SKILL, &sentinel);
+        let edit = codex_profile(&f).args(args).output().unwrap();
+        assert_eq!(edit.status.code(), Some(1), "{args:?}: {edit:?}");
+        let report: Value = serde_json::from_slice(&edit.stdout).unwrap();
+        assert_eq!(report["code"], "integration_conflict");
+        assert!(report["message"]
+            .as_str()
+            .unwrap()
+            .contains(f.path(CODEX_LEGACY_SKILL).to_str().unwrap()));
+        assert_eq!(fs::read(f.path(SHARED_SKILL)).unwrap(), shared);
+        assert_eq!(
+            fs::read(f.path(CODEX_LEGACY_SKILL)).unwrap(),
+            sentinel.as_bytes()
+        );
+        let status = codex_profile(&f)
+            .args(["skill", "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(
+            status["integrations"]["codex"]["legacy_skill"],
+            json!({"path": f.path(CODEX_LEGACY_SKILL), "state": "modified"})
+        );
+    }
+}
+
+#[test]
+fn g3m_01_codex_profile_alias_to_shared_is_not_a_legacy_copy() {
+    let f = Fixture::new();
+    let install = |profile: &str| {
+        f.command()
+            .env("CODEX_HOME", profile)
+            .args(["integration", "install", "codex"])
+            .output()
+            .unwrap()
+    };
+    let first = install("~/.agents/.");
+    assert!(first.status.success(), "{first:?}");
+    let shared = f.path(SHARED_SKILL);
+    assert!(
+        shared.is_file(),
+        "install retired the active file via the profile alias"
+    );
+    // Exercise the second spelling on case-insensitive filesystems.
+    if f.path(".AGENTS/skills/zynk/SKILL.md").is_file() {
+        let case_alias = install("~/.AGENTS");
+        assert!(case_alias.status.success(), "{case_alias:?}");
+        assert!(shared.is_file());
+    }
+    let caller = |args: &[&str]| {
+        f.command()
+            .env("CODEX_HOME", "~/.agents/.")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let status: Value =
+        serde_json::from_slice(&caller(&["integration", "status", "--json"]).stdout).unwrap();
+    assert!(status["integrations"]["codex"]
+        .get("legacy_skill")
+        .is_none());
+    let result = caller(&["integration", "uninstall", "codex", "pi"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!shared.exists());
+}
+
+#[test]
+fn g3m_a1_paired_uninstall_reports_a_committed_removal_on_shared_failure() {
+    let f = Fixture::new();
+    f.ok(&["integration", "install", "pi"]);
+    f.write(LEGACY_PI_SKILL, OLD_MANAGED_STUB);
+    let shared = f.path(SHARED_SKILL);
+    let legacy = f.path(LEGACY_PI_SKILL);
+    let dir = shared.parent().unwrap();
+    let original = fs::read(&shared).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = f.run(&["integration", "uninstall", "codex", "pi"]);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!legacy.exists());
+    assert_eq!(fs::read(&shared).unwrap(), original);
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["code"], "integration_io");
+    let message = outcome["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{} removed", legacy.display())),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "shared skill at {} is installed",
+            shared.display()
+        )),
+        "{message}"
+    );
+}
+
 fn uninstall_args(agent: &str) -> Vec<&str> {
     if matches!(agent, "codex" | "pi") {
         vec!["integration", "uninstall", "codex", "pi"]
