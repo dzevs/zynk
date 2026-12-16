@@ -51,11 +51,8 @@ Operator clarification, 2026-12-16: sender and target cwd are best-effort
 pane metadata from the existing process observation: foreground.cwd first,
 then child.cwd (the pane shell) if the foreground cwd is absent or unreadable.
 Only basic path sanity applies: absolute, bounded, without control characters.
-When both Rex fields are absent or invalid, Linux reads the verified caller's
-cwd for the sender. For the target and pane list/get, Linux takes the first
-readable valid cwd among the foreground process's direct children in PID order.
-This fallback uses procfs and adds no Rex call. Cwd never establishes authority
-or changes the native caller/owner/kind proof.
+There is no PID/UID owner matching for cwd and no additional native or Rex read.
+Cwd never establishes authority or changes the native caller/owner/kind proof.
 Existing source cwd and target foreground_cwd columns retain these per-message
 anchors; body/hash/FTS content remain independent of the header.
 
@@ -75,10 +72,27 @@ the last 6 lowercase hex characters of the block UUID. Neither session names
 nor the local host ID appear in local party lines. Remote/linked parties keep
 the configured Rex link label rule (`<label>/rex/<block_id>`, falling back to
 the canonical address). Both sender and target labels come from the live Rex
-catalog read at send time (`route.label`) without extra Rex calls. Labels
-never enter canonical addresses or stored history.
+catalog read at send time (`route.label`) without extra Rex calls; labels are
+display-only and never enter canonical panes, JSON fields, replies or history.
 
-Inbox and thread use the same label and short-ID display for historical Rex
-blocks. Their JSON target objects carry the stored block ID and short ID.
-One bounded local catalog listing supplies live labels at read time. Missing
-and remote labels appear as null, and imported v3 panes have null targets.
+## 2026-12-16: re-audit fixes
+
+This supersedes the clause “no additional native or Rex read” in the cwd
+clarification, and the clause “labels are display-only and never enter
+canonical panes, JSON fields, replies or history” in the local pane label
+section.
+
+Use `foreground.cwd` first, then `child.cwd`. When both Rex values are absent
+or invalid, Linux reads the verified caller's cwd for the sender. For the
+target and `pane list` or `pane get`, Linux uses the first readable valid cwd
+among the foreground process's direct children, in ascending PID order.
+The fallback uses procfs. Darwin uses the Rex values. Cwd remains metadata
+for display and retrieval, independent of the native caller and owner proof.
+
+`inbox` and `thread` use the header's party formatter. The text shows the
+agent, live label and short block ID. An empty or `shell` label leaves the
+agent and short ID. JSON adds `from_target` and `to_target` with the stored
+block ID, short ID and live local label or null. One bounded Rex catalog
+listing supplies the labels. Remote and unavailable labels are null, and
+non-v4 panes have null targets. Stored addresses and endpoint anchors retain
+their existing values.
