@@ -24,6 +24,10 @@ impl Announcement {
     pub fn scope(&self) -> &Scope {
         &self.peer
     }
+
+    pub(crate) fn carrier(&self) -> &CarrierIds {
+        &self.carrier
+    }
 }
 
 pub struct OriginExchange {

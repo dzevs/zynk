@@ -97,12 +97,36 @@ async fn history_named_h1_retired_carrier_and_peer_results_cannot_refill_the_cac
     new.submit(&pane, Some("pi"));
     peer.rex_instance_id = "rex-b".into();
     let restarted = cache.observe().checked(&peer, &carrier).unwrap();
-    new.submit(&pane, Some("pi"));
+    new.submit(&superseded, Some("agy"));
+    new.roster(&Roster::default());
     assert_eq!(
-        cache.view(&peer.host_id, |view| view.entries.len()),
-        Some(0)
+        cache.view(&peer.host_id, |view| {
+            assert!(view.known_suffix(&pane.block).is_none());
+            (
+                view.hint(&pane.block).and_then(|pane| pane.label.clone()),
+                view.kind(&pane.block).map(str::to_owned),
+            )
+        }),
+        Some((pane.label.clone(), Some("pi".into()))),
+        "a Rex-only restart must retain the label and kind without a fresh suffix"
     );
-    restarted.submit(&pane, Some("pi"));
+    let relabelled = hint(2);
+    restarted.roster(&roster(&relabelled));
+    cache
+        .view(&peer.host_id, |view| {
+            assert!(view.hint(&pane.block).is_none());
+            assert_eq!(
+                view.hint(&relabelled.block)
+                    .and_then(|pane| pane.label.as_deref()),
+                relabelled.label.as_deref()
+            );
+        })
+        .unwrap();
+    cache
+        .observe()
+        .checked(&peer, &carrier)
+        .unwrap()
+        .submit(&pane, Some("pi"));
     cache.observe().failed();
     assert_eq!(
         cache.view(&peer.host_id, |view| {
@@ -121,6 +145,22 @@ async fn history_named_h1_retired_carrier_and_peer_results_cannot_refill_the_cac
             .kind(&pane.block)
             .map(str::to_owned)),
         Some(Some("pi".into()))
+    );
+
+    peer.zynk_instance_id = "replacement-store".into();
+    let new_store = cache.observe().checked(&peer, &carrier).unwrap();
+    restarted.roster(&roster(&pane));
+    assert_eq!(
+        cache.view(&peer.host_id, |view| view.entries.len()),
+        Some(0)
+    );
+    new_store.submit(&pane, Some("pi"));
+    let previous_host = std::mem::replace(&mut peer.host_id, "replacement-host".into());
+    cache.observe().checked(&peer, &carrier).unwrap();
+    assert!(cache.view(&previous_host, |_| ()).is_none());
+    assert_eq!(
+        cache.view(&peer.host_id, |view| view.entries.len()),
+        Some(0)
     );
 }
 
@@ -221,6 +261,10 @@ async fn history_named_h1_roster_refresh_requires_recent_demand_and_keeps_its_ra
     let cache = PresentationCache::default();
     let peer = peer();
     let checked = cache.observe().checked(&peer, &carrier()).unwrap();
+    assert!(checked.reserve_refresh());
+    let duplicate = cache.observe().checked(&peer, &carrier()).unwrap();
+    assert!(!duplicate.reserve_refresh());
+    tokio::time::advance(REFRESH_INTERVAL).await;
     assert!(!checked.reserve_refresh());
     cache.demand();
     assert!(checked.reserve_refresh());

@@ -138,7 +138,8 @@ async fn attached_recovery() {
     let service = tokio::task::spawn_local(daemon.run_until(async { stopped.await.unwrap() }));
 
     // A checked native stream from the owned in-process forwarder. The
-    // fixture holder only answers status Hello and accepts no records.
+    // fixture holder answers checked Hello and full roster, and records
+    // remain forbidden on this readiness stream.
     let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
         .await
         .unwrap();
@@ -168,13 +169,32 @@ async fn attached_recovery() {
             )
             .await
             .unwrap();
-            assert!(
-                matches!(
-                    read_frame_async(&mut stream, wire::REQUEST_LIMIT).await,
-                    Err(FrameError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
-                ),
-                "refused sends cannot be replayed after Hello"
-            );
+            match read_frame_async(&mut stream, wire::REQUEST_LIMIT).await {
+                Ok(body) => {
+                    assert!(
+                        matches!(
+                            wire::decode(&body, wire::REQUEST_LIMIT).unwrap(),
+                            Request::Roster { blocks: None }
+                        ),
+                        "refused sends cannot be replayed after Hello"
+                    );
+                    let reply = Response::Roster(Roster::default());
+                    write_frame_async(
+                        &mut stream,
+                        &wire::encode(&reply, wire::ROSTER_REPLY_LIMIT).unwrap(),
+                        wire::ROSTER_REPLY_LIMIT,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(matches!(
+                        read_frame_async(&mut stream, wire::REQUEST_LIMIT).await,
+                        Err(FrameError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+                    ));
+                }
+                Err(FrameError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                }
+                Err(error) => panic!("unexpected frame error: {error:?}"),
+            }
         }
     });
 

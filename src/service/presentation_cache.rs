@@ -41,6 +41,7 @@ struct State {
 struct Binding {
     carrier: CarrierIds,
     generation: u64,
+    warmup_pending: bool,
 }
 
 struct Entry {
@@ -120,10 +121,18 @@ impl PresentationCache {
         }
     }
 
-    pub(super) fn refresh_due(&self) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| state.refresh_due(Instant::now()))
+    pub(super) fn refresh_due_for(&self, peer: &Scope, carrier: &CarrierIds) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.binding(peer, carrier).is_some() && state.refresh_due(Instant::now())
+        })
+    }
+
+    pub(super) fn warmup_pending_for(&self, peer: &Scope, carrier: &CarrierIds) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .binding(peer, carrier)
+                .is_some_and(|binding| binding.warmup_pending)
+        })
     }
 
     #[cfg(test)]
@@ -139,10 +148,19 @@ impl PresentationCache {
 }
 
 impl State {
+    fn binding(&self, peer: &Scope, carrier: &CarrierIds) -> Option<&Binding> {
+        self.active
+            .as_ref()
+            .filter(|binding| self.peer.as_ref() == Some(peer) && &binding.carrier == carrier)
+    }
+
     fn refresh_due(&self, now: Instant) -> bool {
         self.live
-            && self.demand_until.is_some_and(|until| now < until)
-            && self.refresh_at.is_none_or(|at| now >= at)
+            && self.active.as_ref().is_some_and(|binding| {
+                binding.warmup_pending
+                    || (self.demand_until.is_some_and(|until| now < until)
+                        && self.refresh_at.is_none_or(|at| now >= at))
+            })
     }
 
     fn trim_entries(&mut self) {
@@ -164,24 +182,25 @@ impl State {
 impl<'a> Observation<'a> {
     pub(super) fn checked(self, peer: &Scope, carrier: &CarrierIds) -> Option<Checked<'a>> {
         let mut state = self.cache.state.lock().ok()?;
-        let same_peer = state.peer.as_ref() == Some(peer);
-        let same = same_peer
-            && state
-                .active
-                .as_ref()
-                .is_some_and(|binding| &binding.carrier == carrier);
+        let same = state.binding(peer, carrier).is_some();
         if self.order < state.latest && !(same && state.live) {
             return None;
         }
-        if !same_peer {
-            state.entries.clear();
-            state.roster_order = 0;
+        if state.peer.as_ref() != Some(peer) {
+            if state.peer.as_ref().is_none_or(|previous| {
+                previous.host_id != peer.host_id
+                    || previous.zynk_instance_id != peer.zynk_instance_id
+            }) {
+                state.entries.clear();
+                state.roster_order = 0;
+            }
             state.peer = Some(peer.clone());
         }
         if !same {
             state.active = Some(Binding {
                 carrier: carrier.clone(),
                 generation: self.order,
+                warmup_pending: true,
             });
         }
         let generation = state.active.as_ref()?.generation;
@@ -277,7 +296,9 @@ impl Checked<'_> {
 
     pub(super) fn reserve_refresh(&self) -> bool {
         self.update(|state, now| {
-            if state.refresh_due(now) {
+            let due = state.refresh_due(now);
+            if let Some(binding) = state.active.as_mut().filter(|_| due) {
+                binding.warmup_pending = false;
                 state.refresh_at = Some(now + REFRESH_INTERVAL);
                 true
             } else {

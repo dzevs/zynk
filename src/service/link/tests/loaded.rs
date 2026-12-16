@@ -25,6 +25,7 @@ struct Topology {
 }
 
 mod carrier_loss;
+mod roster_on_verify;
 
 impl Topology {
     async fn bind_attached(&self, peer_instance: &str) -> (Arc<Runtime>, Context) {
@@ -262,7 +263,7 @@ async fn history_named_g3_attached_refresh_survives_explicit_foreign_adoption() 
             runtime.inspections.load(Ordering::Relaxed),
             before_refresh + 1
         );
-        assert!(!runtime.display.refresh_due());
+        assert!(!runtime.attached_refresh_due());
         assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
             .await
             .is_pending());
@@ -281,6 +282,14 @@ async fn history_named_h1_attached_refresh_has_demand_foreground_and_deadline_bo
     use tokio::io::AsyncReadExt;
     let (runtime, outbound, _owned) = Runtime::fixture_history_attached("holder-store").await;
     assert!(runtime.history_peer().is_some());
+    let announced = runtime.announced.lock().unwrap().clone().unwrap();
+    let initial = runtime
+        .display
+        .observe()
+        .checked(announced.scope(), announced.carrier())
+        .unwrap();
+    assert!(initial.reserve_refresh());
+    tokio::time::advance(Duration::from_secs(45)).await;
     let inspections = runtime.inspections.load(Ordering::Relaxed);
     runtime.probe_presentation(false).await;
     assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);

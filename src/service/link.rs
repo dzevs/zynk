@@ -39,7 +39,7 @@ use std::{
 };
 use tokio::{
     net::UnixStream,
-    sync::watch,
+    sync::{watch, Notify},
     time::{timeout_at, Instant},
 };
 use tracing::Instrument;
@@ -87,6 +87,7 @@ pub(super) struct Runtime {
     announced: Mutex<Option<Announcement>>,
     display_peer_host: Mutex<Option<String>>,
     display: PresentationCache,
+    presentation_wake: Notify,
     inspections: AtomicU64,
 }
 
@@ -222,6 +223,7 @@ impl Runtime {
             announced: Mutex::new(None),
             display_peer_host: Mutex::new(None),
             display: PresentationCache::default(),
+            presentation_wake: Notify::new(),
             inspections: AtomicU64::new(1),
         })
     }
@@ -281,16 +283,24 @@ impl Runtime {
             };
             tokio::select! {
                 biased;
-                _=stop.changed()=>break,
-                _=tokio::time::sleep(delay)=>{}
+                _ = stop.changed() => break,
+                _ = self.presentation_wake.notified(), if !holder => {}
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
 
+    fn attached_refresh_due(&self) -> bool {
+        let announced = self.announced.lock().is_ok_and(|value| {
+            value
+                .as_ref()
+                .is_some_and(|seen| self.display.refresh_due_for(seen.scope(), seen.carrier()))
+        });
+        announced && self.history_peer().is_some()
+    }
+
     async fn probe_presentation(&self, holder: bool) {
-        if *self.foreground.borrow() != 0
-            || (!holder && (!self.display.refresh_due() || self.history_peer().is_none()))
-        {
+        if *self.foreground.borrow() != 0 || (!holder && !self.attached_refresh_due()) {
             return;
         }
         let deadline = RexAdapter::deadline();
@@ -703,7 +713,14 @@ impl Runtime {
     pub(super) fn remember(&self, observation: Announcement) {
         self.remember_display_peer(&observation.scope().host_id);
         if let Ok(mut value) = self.announced.lock() {
+            let wake = self.config.role == RexLinkRole::Attached
+                && self
+                    .display
+                    .warmup_pending_for(observation.scope(), observation.carrier());
             *value = Some(observation);
+            if wake {
+                self.presentation_wake.notify_one();
+            }
         }
     }
 

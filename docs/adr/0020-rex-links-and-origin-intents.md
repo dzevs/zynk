@@ -388,3 +388,19 @@ candidate set to detect literal label collisions. An incomplete local
 observation can preserve the canonical fallback. Legacy JSON history and
 linked rosters detect collisions from the complete local catalog. A peer
 Resolve miss names the configured peer and keeps its pre-dispatch refusal code.
+
+## 2026-12-17 roster warmup after checked Hello
+
+The first checked Hello of a presentation generation makes one full
+background roster fetch due, independent of recent history demand. The
+holder uses its checked probe exchange. On the attached side a matching
+checked origin announcement wakes maintenance, which checks the reverse
+Hello before requesting the roster. The existing four-second read limit
+and foreground priority apply. Subsequent background refreshes use the
+existing demand window and rate limit. History continues to read memory.
+
+For retained labels and kinds, peer identity means the host ID and Zynk
+instance ID. A Rex-only restart preserves these entries. Full Rex scope
+and carrier still fence the presentation generation and suffix freshness.
+The first complete checked roster prunes missing blocks. A changed host
+ID or Zynk instance ID clears the retained entries.

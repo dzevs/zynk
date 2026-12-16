@@ -171,6 +171,10 @@ case "$1 ${{2-}}" in
     fi
     case " $* " in *' {NEW_SESSION} '*) : > "$root/cold-forward";; esac
     if [ -f "$root/wrong-host-now" ]; then : > "$root/remapped-forward"; fi
+    if [ -f "$root/roster-forward-exe" ]; then
+      export ZYNK_TEST_ROSTER_FORWARD="$root"
+      exec "$(/bin/cat "$root/roster-forward-exe")" --exact service::link::tests::loaded::roster_on_verify::v9_g1_holder_first_verified_hello_warms_once_without_demand
+    fi
     exec /bin/sleep 30;;
 esac
 if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 ${{2-}}" = 'hosts check' ]; }}; }} && /bin/mkdir "$root/claimed" 2>/dev/null; then
