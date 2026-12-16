@@ -67,8 +67,12 @@ pub enum Method {
     },
     #[serde(rename = "history.thread")]
     Thread { selector: String },
+    #[serde(rename = "history.thread_view")]
+    ThreadView { selector: String },
     #[serde(rename = "history.inbox")]
     Inbox { agent: Option<String>, limit: usize },
+    #[serde(rename = "history.inbox_view")]
+    InboxView { agent: Option<String>, limit: usize },
     #[serde(rename = "history.query")]
     Query {
         text: String,
@@ -79,8 +83,12 @@ pub enum Method {
     Trace { trace_id: String },
     #[serde(rename = "identity.whoami")]
     Whoami,
+    #[serde(rename = "identity.whoami_view")]
+    WhoamiView,
     #[serde(rename = "identity.who")]
     Who,
+    #[serde(rename = "identity.roster")]
+    WhoView { linked: bool },
     #[serde(rename = "server.status")]
     Status,
     #[serde(rename = "server.stop")]
@@ -105,7 +113,9 @@ impl Method {
             Self::Submit(_)
                 | Self::Reconcile { .. }
                 | Self::Whoami
+                | Self::WhoamiView
                 | Self::Inbox { agent: None, .. }
+                | Self::InboxView { agent: None, .. }
         )
     }
 
@@ -114,12 +124,12 @@ impl Method {
             Self::Hello => "zynk protocol",
             Self::Submit(params) => params.command.as_str(),
             Self::Reconcile { command, .. } => command.as_str(),
-            Self::Thread { .. } => "zynk thread",
-            Self::Inbox { .. } => "zynk inbox",
+            Self::Thread { .. } | Self::ThreadView { .. } => "zynk thread",
+            Self::Inbox { .. } | Self::InboxView { .. } => "zynk inbox",
             Self::Query { .. } => "zynk query",
             Self::Trace { .. } => "zynk trace",
-            Self::Whoami => "zynk whoami",
-            Self::Who => "zynk who",
+            Self::Whoami | Self::WhoamiView => "zynk whoami",
+            Self::Who | Self::WhoView { .. } => "zynk who",
             Self::Status => "zynk status",
             Self::Stop => "zynk server stop",
             Self::IssueId => "zynk request-id",
@@ -128,5 +138,9 @@ impl Method {
             Self::Backup => "zynk db backup",
             Self::Adopt => "zynk db adopt",
         }
+    }
+
+    pub(crate) fn identity_view(&self) -> bool {
+        matches!(self, Self::WhoamiView | Self::WhoView { .. })
     }
 }

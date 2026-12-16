@@ -3,7 +3,7 @@ use crate::{
     core::{
         header::{
             display_home, escape_metadata, is_agent_target, prepend_header,
-            render_message_header_with_labels, uncontested_reply_name, HeaderLabels,
+            render_message_header_with_labels, HeaderLabels,
         },
         header_config::HeaderConfig,
         message::{now_rfc3339, SendError},
@@ -272,6 +272,7 @@ impl<A: DeliveryBackend> Engine<A> {
         call_deadline: Instant,
     ) -> Result<serde_json::Value, DbError> {
         let source = Arc::new(prepared.source().clone());
+        let exchange = exchange.with_presentation(source.presentation().cloned());
         let record = self
             .writer
             .seal_origin(prepared, exchange.destination().clone())
@@ -357,13 +358,8 @@ impl<A: DeliveryBackend> Engine<A> {
         let text = if matches!(&*send, peers::Work::Origin(..)) {
             String::new()
         } else if is_agent_target(send.target_party()) {
-            let remote = self.peer_label.as_deref().and_then(|name| {
-                let target = send.local_target()?;
-                let block = send.from().endpoint.as_deref()?;
-                uncontested_reply_name(name, block, |address| {
-                    target.catalog_address_is_free(address)
-                })
-            });
+            let peer_name = self.peer_label.as_deref();
+            let remote_address = send.remote_address(peer_name);
             let header = render_message_header_with_labels(
                 send.from(),
                 send.target_party(),
@@ -372,7 +368,8 @@ impl<A: DeliveryBackend> Engine<A> {
                 &self.header,
                 display_home().as_deref(),
                 HeaderLabels {
-                    remote,
+                    remote_address: remote_address.as_deref(),
+                    hosts: peer_name.zip(send.destination_instance()),
                     from: send.sender_label(),
                     to: send.target_label(),
                 },

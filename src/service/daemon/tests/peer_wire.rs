@@ -42,11 +42,87 @@ fn submit(copy: PeerMessage) -> Request {
         remaining_ms: 2500,
         fingerprint: copy.fingerprint().unwrap(),
         copy: Box::new(copy),
+        presentation: None,
     }
 }
 
 #[tokio::test]
-async fn pane_identity_pi03_revision_one_hello_is_refused_before_dispatch() {
+async fn presentation_d1_carried_label_reaches_the_destination_header() {
+    use crate::{
+        authority::fixture_sender_from_key,
+        bridge::wire::{self, REQUEST_LIMIT},
+        core::{frame::write_frame_async, header_config::HeaderField},
+    };
+    const SOURCE: &str = "block:00000000-0000-0000-0000-000000afe7cc";
+    let (_temp, mut options, _, backend, ingress) = fixture();
+    options.config.header.fields.push(HeaderField::Reply);
+    let mut daemon = Daemon::open(options, backend.clone(), ingress)
+        .await
+        .unwrap();
+    Arc::get_mut(&mut daemon.service).unwrap().engine.peer_label = Some("macmini".into());
+    let (context, hello, mut copy) = frame();
+    copy.source.endpoint_id = SOURCE.into();
+    let source = fixture_sender_from_key(copy.source.clone(), Some("claude"));
+    copy.from = source.party().clone();
+    copy.source_identity = source.identity().clone();
+    let resolved = ResolvedTarget::from_backend(copy.target.clone(), copy.to.clone())
+        .unwrap()
+        .with_catalog_address_labels(vec![]);
+    *backend.resolve_override.lock().unwrap() = Some(Ok(resolved));
+    let action = submit(copy);
+    let mut envelope: Value =
+        serde_json::from_slice(&wire::encode(&action, REQUEST_LIMIT).unwrap()).unwrap();
+    envelope["data"]["params"]["presentation"] =
+        serde_json::json!({"block": SOURCE, "label": "reviewer", "suffix": "afe7cc"});
+    let (_streams, mut send, receive) = fixture_pair(context.carrier.clone()).await;
+    let deadline = Instant::now() + TARGET_SLOT_LIMIT;
+    let (served, result) = tokio::join!(
+        daemon.service.engine.serve_peer(receive, context, deadline),
+        async {
+            send.write_request(&Request::Hello(hello), deadline)
+                .await
+                .unwrap();
+            assert!(matches!(
+                send.read_response(deadline).await.unwrap(),
+                Response::Hello(_)
+            ));
+            write_frame_async(
+                send.fixture_stream(),
+                &serde_json::to_vec(&envelope).unwrap(),
+                REQUEST_LIMIT,
+            )
+            .await
+            .unwrap();
+            send.read_response(deadline).await.unwrap()
+        }
+    );
+    assert!(served.is_ok(), "{served:?}");
+    assert!(
+        matches!(result, Response::Outcome(ref receipt) if receipt.result["delivery_status"] == "submitted"),
+        "{result:?}"
+    );
+    let calls = backend.writes.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].contains("from: claude reviewer (macmini::afe7cc)"),
+        "{}",
+        calls[0]
+    );
+    assert!(
+        calls[0].contains("hosts: macmini -> default"),
+        "{}",
+        calls[0]
+    );
+    assert!(
+        calls[0].contains("reply: zynk reply macmini::afe7cc"),
+        "{}",
+        calls[0]
+    );
+    assert!(calls[0].ends_with("alpha pure destination body"));
+}
+
+#[tokio::test]
+async fn presentation_r3_revision_two_hello_is_refused_before_dispatch() {
     use crate::core::frame::write_frame_async;
     let (_temp, options, _, backend, ingress) = fixture();
     let daemon = Daemon::open(options.clone(), backend.clone(), ingress)
@@ -60,7 +136,7 @@ async fn pane_identity_pi03_revision_one_hello_is_refused_before_dispatch() {
             .unwrap(),
     )
     .unwrap();
-    envelope["revision"] = 1.into();
+    envelope["revision"] = 2.into();
     let (server, response) = tokio::join!(
         daemon.service.engine.serve_peer(receive, context, deadline),
         async {
@@ -92,7 +168,7 @@ async fn pane_identity_pi03_revision_one_hello_is_refused_before_dispatch() {
 }
 
 #[tokio::test]
-async fn pane_identity_pi03_revision_two_origin_refuses_revision_one_hello() {
+async fn presentation_r3_revision_three_origin_refuses_revision_two_hello() {
     use crate::{
         bridge::channel::OriginExchange,
         core::frame::{read_frame_async, write_frame_async},
@@ -111,7 +187,7 @@ async fn pane_identity_pi03_revision_two_origin_refuses_revision_one_hello() {
             .await
             .unwrap();
         let envelope: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(envelope["revision"], 2);
+        assert_eq!(envelope["revision"], 3);
         assert!(matches!(
             crate::bridge::wire::decode::<Request>(&bytes, bytes.len()).unwrap(),
             Request::Hello(_)
@@ -126,7 +202,7 @@ async fn pane_identity_pi03_revision_two_origin_refuses_revision_one_hello() {
             &crate::bridge::wire::encode(&reply, crate::bridge::wire::REPLY_LIMIT).unwrap(),
         )
         .unwrap();
-        envelope["revision"] = 1.into();
+        envelope["revision"] = 2.into();
         write_frame_async(
             old.fixture_stream(),
             &serde_json::to_vec(&envelope).unwrap(),
@@ -499,6 +575,7 @@ async fn m3_last_slice_peer_refuses_bad_fingerprint_before_creating_a_copy() {
                     remaining_ms: 2500,
                     fingerprint: "0".repeat(64),
                     copy: Box::new(copy),
+                    presentation: None,
                 },
                 deadline,
             )
@@ -583,6 +660,7 @@ async fn m3_peer_ingress_commits_one_copy_and_query_returns_the_record_without_r
             remaining_ms: 2500,
             fingerprint: key.fingerprint.clone(),
             copy: Box::new(copy),
+            presentation: None,
         },
         true,
     )

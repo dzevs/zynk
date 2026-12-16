@@ -26,6 +26,104 @@ struct Topology {
 
 mod carrier_loss;
 
+#[tokio::test(start_paused = true)]
+async fn presentation_r2_live_history_roster_expires_within_its_fixed_budget() {
+    use crate::{
+        bridge::wire::{self, ExpectedHello},
+        core::frame::{read_frame_async, write_frame_async},
+    };
+    use tokio::io::AsyncReadExt;
+    let topology = Topology::new();
+    let side = Role::Attached;
+    let (rex, _) = topology.adapter(side, (Duration::ZERO, Duration::ZERO));
+    let facts = topology
+        .inspect(&rex, side, RexAdapter::deadline())
+        .await
+        .unwrap();
+    let context = context(&facts, side);
+    let peer_scope = scope(Role::Holder);
+    let runtime = Runtime::bind(
+        RexLinkConfig {
+            role: RexLinkRole::Attached,
+            label: None,
+            peer_instance: peer_scope.zynk_instance_id.clone(),
+            holder_dir: topology.paths.reverse_target.parent().unwrap().into(),
+            attached_dir: topology.paths.dial_target.parent().unwrap().into(),
+        },
+        StoreIdentity {
+            backend_host_id: context.local.host_id.clone(),
+            zynk_instance_id: context.local.zynk_instance_id.clone(),
+        },
+        Arc::new(rex),
+        &topology.root.path().join("api.sock"),
+        &topology.root.path().join("store.db"),
+    )
+    .await
+    .unwrap();
+    let seen = wire::check_hello(
+        Hello {
+            from: peer_scope.clone(),
+            to: context.local.clone(),
+            role: Role::Holder,
+            carrier: context.carrier.clone(),
+        },
+        ExpectedHello {
+            local: &context.local,
+            peer_instance: &context.peer_instance,
+            independently_observed_rex: None,
+            carrier: &context.carrier,
+            role: Role::Holder,
+        },
+    )
+    .unwrap();
+    runtime.remember(context.announcement(&seen));
+    let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
+        .await
+        .unwrap();
+    assert!(runtime.history_peer().is_some());
+    let caller = Instant::now() + Duration::from_secs(15);
+    let (result, ()) = tokio::join!(
+        runtime.roster(Some(vec![OTHER_DIAL.into()]), caller),
+        async {
+            let (mut stream, _) = outbound.listener.accept().await.unwrap();
+            let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                .await
+                .unwrap();
+            let Request::Hello(hello) = wire::decode(&hello, wire::REQUEST_LIMIT).unwrap() else {
+                panic!("authenticated Hello must precede the roster")
+            };
+            assert_eq!(hello.role, Role::Attached);
+            let response = Response::Hello(Hello {
+                from: hello.to,
+                to: hello.from,
+                role: Role::Holder,
+                carrier: hello.carrier,
+            });
+            write_frame_async(
+                &mut stream,
+                &wire::encode(&response, wire::REPLY_LIMIT).unwrap(),
+                wire::REPLY_LIMIT,
+            )
+            .await
+            .unwrap();
+            let roster = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                .await
+                .unwrap();
+            assert!(
+                matches!(wire::decode(&roster, wire::REQUEST_LIMIT).unwrap(),
+                Request::Roster { blocks: Some(blocks) } if blocks == [OTHER_DIAL])
+            );
+            tokio::time::advance(HISTORY_PEER_LIMIT + Duration::from_millis(1)).await;
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+    );
+    assert_eq!(result.unwrap_err().code, "backend_host_unreachable");
+    assert!(
+        Instant::now() < caller,
+        "history consumed the caller's full deadline"
+    );
+}
+
 impl Topology {
     fn new() -> Self {
         let root = TestTempDir::new();

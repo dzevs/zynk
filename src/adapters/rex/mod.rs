@@ -266,7 +266,7 @@ impl RexAdapter {
             let labels = inventory
                 .routes()
                 .iter()
-                .filter(|route| route.label.contains("::block:"))
+                .filter(|route| route.label.contains("::"))
                 .map(|route| route.label.clone())
                 .collect();
             Ok(target.with_catalog_address_labels(labels))
@@ -459,6 +459,69 @@ impl LocalBackend for RexAdapter {
         let result = async {
             let (live, catalog) = scope.inventory(deadline).await?;
             observe_rex_topology(&mut scope, catalog.routes(), &live, deadline).await
+        }
+        .await;
+        scope.close().await;
+        result
+    }
+
+    async fn presentation_roster(
+        &self,
+        blocks: Option<&[String]>,
+        peer_local: Option<&crate::bridge::wire::Scope>,
+        deadline: Instant,
+    ) -> Result<crate::core::presentation::LocalRoster, SendError> {
+        use crate::core::presentation::{LocalRoster, Roster};
+        let cli = self.cli(deadline).await?;
+        let cli = if peer_local.is_some() {
+            cli.for_link(None)
+        } else {
+            cli.clone()
+        };
+        let mut scope = self.read_scope_with(cli, deadline).await?;
+        let result = async {
+            let (server, catalog) = scope.inventory(deadline).await?;
+            if peer_local.is_some_and(|local| {
+                local.host_id != server.record.epoch.host_id
+                    || local.rex_instance_id != server.record.epoch.instance_id
+            }) {
+                return Err(unavailable(
+                    "the local Rex scope changed before the roster read",
+                ));
+            }
+            let selected;
+            let routes = if let Some(blocks) = blocks {
+                selected = catalog
+                    .routes()
+                    .iter()
+                    .filter(|route| blocks.contains(&route.block))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &selected
+            } else {
+                catalog.routes()
+            };
+            let topology = observe_rex_topology(&mut scope, routes, &server, deadline).await?;
+            let mut roster = Roster::from_topology(topology);
+            for row in &mut roster.panes {
+                if Instant::now() >= deadline {
+                    return Err(unavailable("Rex roster deadline elapsed"));
+                }
+                let route = routes
+                    .iter()
+                    .find(|route| route.block == row.pane.block)
+                    .ok_or_else(|| unavailable("a roster pane is absent from its Rex catalog"))?;
+                row.pane = catalog.presentation(route);
+            }
+            let labels = peer_local.is_none().then(|| {
+                catalog
+                    .routes()
+                    .iter()
+                    .filter(|route| route.label.contains("::"))
+                    .map(|route| route.label.clone())
+                    .collect()
+            });
+            Ok(LocalRoster { roster, labels })
         }
         .await;
         scope.close().await;

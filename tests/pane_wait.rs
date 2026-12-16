@@ -446,6 +446,23 @@ fn pane_list_json_and_human_translate_rex_blocks_across_sessions() {
 }
 
 #[test]
+fn presentation_workspace_miss_points_to_the_linked_roster() {
+    let rex = FakeRex::standard();
+    let text = rex.run(&["pane", "list", "--workspace", "unmatched-peer"], &[]);
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        "No panes.\nUse zynk who --linked to list linked panes.\n"
+    );
+    let json = rex.run(
+        &["pane", "list", "--workspace", "unmatched-peer", "--json"],
+        &[],
+    );
+    assert!(json.status.success());
+    assert_eq!(parse_json(&json.stdout)["panes"], serde_json::json!([]));
+}
+
+#[test]
 fn pane_get_resolves_full_id_bare_uuid_label_and_unique_short_suffix() {
     let rex = FakeRex::standard();
     for target in [

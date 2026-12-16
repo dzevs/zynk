@@ -20,7 +20,8 @@ test('v4 README keeps current pane identity and operational caveats', () => {
     /\bagy\b/, /program_status/, /current PID, birth and UID/, /historical generation continuity/,
     /skill-only/, /hook=not_required/, /codex-session-start/, /--no-daemon/,
     /incompatible feature settings/, /refuses multiline input/, /target_bracketed_paste_required/,
-    /peer revision 2/, /--retry-request/, /synchronous=NORMAL/]) assert.match(text, pattern);
+    /peer revision 3/, /who --linked/, /NAME::<short>/, /--retry-request/,
+    /synchronous=NORMAL/]) assert.match(text, pattern);
   assert.doesNotMatch(text, /G05|PreInvocation|OSC 7577|program_resume_records/);
 });
 

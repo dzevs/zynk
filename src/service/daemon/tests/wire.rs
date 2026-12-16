@@ -545,6 +545,32 @@ async fn who_wire_keeps_participant_bytes_and_reports_an_empty_unavailable_list(
 }
 
 #[tokio::test]
+async fn presentation_e2_who_linked_preserves_the_local_roster_with_an_explicit_unavailable_peer() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, options, locations, backend, ingress) = fixture();
+            let daemon = Daemon::open(options, backend.clone(), ingress)
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+            let text = cli(&locations, &["who", "--linked"]).await;
+            let json = cli(&locations, &["who", "--linked", "--json"]).await;
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            assert_eq!(text.code, 0, "{text:?}");
+            assert_eq!(json.code, 0, "{json:?}");
+            assert!(text.stdout.contains("Kind  Pane  Label"), "{text:?}");
+            assert!(text.stdout.contains("Remote panes unavailable"), "{text:?}");
+            let roster = value(&json);
+            assert_eq!(roster["local"]["panes"][0]["host"], "host");
+            assert_eq!(roster["local"]["panes"][0]["address"], "host/rex/b");
+            assert_eq!(roster["remote"]["available"], false);
+            assert!(backend.writes.lock().unwrap().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn send_wait_ipc_shutdown_returns_definite_refusal_to_a_queued_caller() {
     tokio::task::LocalSet::new()
         .run_until(async {

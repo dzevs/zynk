@@ -2,7 +2,7 @@ use super::{integrations, Action, UsageError};
 use crate::{
     core::{
         config::Config,
-        header::escape_metadata,
+        header::{display_label, escape_metadata, format_local_party},
         message::{Party, SendError, SendOutcome, TargetResolution},
         protocol::Method,
         MAX_REQUEST_BYTES,
@@ -26,7 +26,7 @@ macro_rules! send_reply_usage {
 pub const HELP: &str = concat!(
     "Zynk message service\n\nUsage: zynk <command> [options]\n\n",
     send_reply_usage!(),
-    "  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact|--fts-syntax] [filters] [--json]\n    Plain text by default; --exact matches a phrase; --fts-syntax passes raw FTS5.\n    Both flags use BM25 in auto/fts and are invalid in vector/hybrid.\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--json]\n    Text by default. In JSON, omitted terminals appear in unavailable.\n  pane list [--workspace SESSION] [--json]\n  pane get ID [--json]\n  pane read ID [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi]\n    detection maps to visible.\n  pane run ID [--] COMMAND...\n  pane split ID [--direction right|down] [--cwd DIR] [--json] [-- COMMAND...]\n  pane send-text ID [--] TEXT...\n  pane send-keys ID [--] KEY...\n  pane close ID\n  wait output ID (--match S | --regex R) [--source visible|recent|recent-unwrapped|detection] [--lines N] [--timeout MS] [--raw]\n  wait agent-status ID --status idle|working|blocked|done|unknown [--timeout MS]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status [--json]\n  db backup [--json]\n    Online snapshot of the native v4 store into <state>/backups/.\n  db adopt [--json]\n    Move a foreign store bundle aside non-destructively and start an empty v4 store (no import).\n  db backfill-embeddings [--json]\n  skill install AGENT\n  skill status [--json]\n  integration install|uninstall AGENT\n  integration uninstall codex pi\n  integration status [--json]\n    AGENT: claude, codex, pi, agy\n  completion SHELL\n  --skill, --default-config, --version, --help\n\n`pane` and `wait` wrap `rex` on PATH client-side using Rex block IDs, bare UUIDs, pane labels, or unique hex suffixes (6+ chars). Session names are not selectors; v3 pane IDs no longer exist; V3 and v4 do not route to each other.\n",
+    "  thread ID [--json]\n  inbox [--agent LABEL] [--limit N] [--json]\n  trace ID [--json]\n  query TEXT [--mode auto|fts|vector|hybrid] [--exact|--fts-syntax] [filters] [--json]\n    Plain text by default; --exact matches a phrase; --fts-syntax passes raw FTS5.\n    Both flags use BM25 in auto/fts and are invalid in vector/hybrid.\n    Filters: --workspace --conversation --agent --since --type --branch --cwd --trace --limit\n  whoami [--json]\n  who [--linked] [--json]\n    List local panes. Add --linked to include the configured Rex peer.\n  pane list [--workspace SESSION] [--json]\n  pane get ID [--json]\n  pane read ID [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi]\n    detection maps to visible.\n  pane run ID [--] COMMAND...\n  pane split ID [--direction right|down] [--cwd DIR] [--json] [-- COMMAND...]\n  pane send-text ID [--] TEXT...\n  pane send-keys ID [--] KEY...\n  pane close ID\n  wait output ID (--match S | --regex R) [--source visible|recent|recent-unwrapped|detection] [--lines N] [--timeout MS] [--raw]\n  wait agent-status ID --status idle|working|blocked|done|unknown [--timeout MS]\n  request-id [--json]\n  status [--json]\n  server run [--instance NAME]\n  server stop\n  config check\n  db status [--json]\n  db backup [--json]\n    Online snapshot of the native v4 store into <state>/backups/.\n  db adopt [--json]\n    Move a foreign store bundle aside non-destructively and start an empty v4 store (no import).\n  db backfill-embeddings [--json]\n  skill install AGENT\n  skill status [--json]\n  integration install|uninstall AGENT\n  integration uninstall codex pi\n  integration status [--json]\n    AGENT: claude, codex, pi, agy\n  completion SHELL\n  --skill, --default-config, --version, --help\n\n`pane` and `wait` wrap `rex` on PATH client-side using Rex block IDs, bare UUIDs, pane labels, or unique hex suffixes (6+ chars). Session names are not selectors; v3 pane IDs no longer exist; V3 and v4 do not route to each other.\n",
 );
 
 const SEND_HELP: &str = concat!(
@@ -446,9 +446,7 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     let ok = value["result"] == "ok";
     let code = if ok { 0 } else { 1 };
     let string = |key: &str| value[key].as_str().unwrap_or("");
-    if !ok
-        && (value["code"] == "store_unavailable" || matches!(method, Method::Who | Method::Whoami))
-    {
+    if !ok && (value["code"] == "store_unavailable" || method.identity_view()) {
         if matches!(method, Method::Status) && value["running"] == true {
             return text(
                 1,
@@ -521,8 +519,8 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
             text(0,format!("daemon: running\ninstance: {}\nsocket: {}\nDB: {} / {} / {}\nrequest epoch: {}\nadapter: {}\nmodel: {} ({})\n",
                 safe(&value["instance"]),safe(&value["socket_namespace"]),safe(&value["db"]["format"]),safe(&value["db"]["journal_mode"]),safe(&value["db"]["synchronous"]),safe(&value["request_epoch"]),adapter,safe(&value["model"]["provider"]),model))
         }
-        Method::Who => text(code, render_who(&value)),
-        Method::Whoami => text(code, render_whoami(&value)),
+        Method::WhoView { .. } => text(code, render_who(&value)),
+        Method::WhoamiView => text(code, render_whoami(&value)),
         Method::Query { .. } => {
             match serde_json::from_value::<crate::store::retrieval::QueryResponse>(value) {
                 Ok(response) => text(code, format!("{}\n", response.to_human())),
@@ -532,7 +530,7 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
                 ),
             }
         }
-        Method::Thread { .. } => {
+        Method::Thread { .. } | Method::ThreadView { .. } => {
             match serde_json::from_value::<crate::store::history::ThreadResponse>(value) {
                 Ok(response) => text(code, format!("{}\n", response.to_human())),
                 Err(error) => read_failure(
@@ -541,7 +539,7 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
                 ),
             }
         }
-        Method::Inbox { .. } => {
+        Method::Inbox { .. } | Method::InboxView { .. } => {
             match serde_json::from_value::<crate::store::history::InboxResponse>(value) {
                 Ok(response) => text(code, format!("{}\n", response.to_human())),
                 Err(error) => read_failure(
@@ -569,33 +567,46 @@ fn render(method: &Method, value: serde_json::Value, json: bool) -> Output {
     }
 }
 
-fn identity_kind(party: &serde_json::Value) -> &str {
-    if party["identity_verification"] == "unverified" {
-        "unverified"
-    } else {
-        party["agent"].as_str().unwrap_or("plain")
-    }
-}
-
-fn identity_pane(party: &serde_json::Value) -> String {
-    escape_metadata(party["pane"].as_str().unwrap_or("?"))
-}
-
 fn render_who(value: &serde_json::Value) -> String {
-    let participants = value["participants"]
+    let mut output = String::new();
+    render_roster_section(&value["local"], &mut output);
+    if let Some(remote) = value.get("remote") {
+        output.push('\n');
+        if remote["available"] == true {
+            render_roster_section(remote, &mut output);
+        } else {
+            if let Some(name) = remote["name"].as_str() {
+                output.push_str(&format!("{}\n", escape_metadata(name)));
+            }
+            output.push_str(&format!(
+                "Remote panes unavailable [{}] {}\n",
+                escape_metadata(remote["code"].as_str().unwrap_or("unknown")),
+                escape_metadata(remote["message"].as_str().unwrap_or(""))
+            ));
+        }
+    }
+    output
+}
+
+fn render_roster_section(value: &serde_json::Value, output: &mut String) {
+    let participants = value["panes"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut output = if participants.is_empty() {
-        String::from("No live participants.\n")
+    if let Some(name) = value["name"].as_str() {
+        output.push_str(&format!("{}\n", escape_metadata(name)));
+    }
+    if participants.is_empty() {
+        output.push_str("No live participants.\n");
     } else {
-        String::from("Kind  Pane\n")
-    };
+        output.push_str("Kind  Pane  Label\n");
+    }
     for party in participants {
         output.push_str(&format!(
-            "{}  {}\n",
-            escape_metadata(identity_kind(party)),
-            identity_pane(party)
+            "{}  {}  {}\n",
+            escape_metadata(party["kind"].as_str().unwrap_or("?")),
+            escape_metadata(party["pane"].as_str().unwrap_or("?")),
+            escape_metadata(display_label(party["label"].as_str()).unwrap_or("-"))
         ));
     }
     if let Some(unavailable) = value["unavailable"]
@@ -610,30 +621,31 @@ fn render_who(value: &serde_json::Value) -> String {
                 .replace('_', " ");
             output.push_str(&format!(
                 "{}  {}\n",
-                identity_pane(pane),
+                escape_metadata(pane["pane"].as_str().unwrap_or("?")),
                 escape_metadata(&reason)
             ));
         }
     }
-    output
 }
 
 fn render_whoami(value: &serde_json::Value) -> String {
-    let mut output = format!(
-        "Kind: {}\nPane: {}\n",
-        escape_metadata(identity_kind(value)),
-        identity_pane(value)
+    let heading = format_local_party(
+        value["agent"].as_str().unwrap_or("plain"),
+        value["selector"].as_str().unwrap_or("?"),
+        value["label"].as_str(),
     );
-    if let Some(cwd) = value["cwd"].as_str() {
-        output.push_str(&format!("Cwd: {}\n", escape_metadata(cwd)));
-    }
-    output
+    format!(
+        "{}\nInstance: {}\nCwd: {}\n",
+        escape_metadata(&heading),
+        escape_metadata(value["instance"].as_str().unwrap_or("?")),
+        escape_metadata(value["cwd"].as_str().unwrap_or("-"))
+    )
 }
 
 fn failure(action: &Action, error: impl Into<super::client::CallError>) -> Output {
     let error = error.into();
     if let Action::Rpc { method, json } = action {
-        if matches!(method, Method::Who | Method::Whoami) {
+        if method.identity_view() {
             return render(method, read_error_value(method.command(), &error), *json);
         }
         let submit = match method {

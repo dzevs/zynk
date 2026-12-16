@@ -157,6 +157,7 @@ impl<A: LocalBackend> Engine<A> {
                 remaining_ms,
                 fingerprint,
                 copy,
+                presentation,
             } => {
                 let effect_end = wire::destination_deadline(
                     anchor,
@@ -193,7 +194,10 @@ impl<A: LocalBackend> Engine<A> {
                             context: None,
                         });
                     }
-                    let admitted = context.admit_copy(socket, &origin, target, *copy);
+                    let presentation =
+                        presentation.filter(|hint| hint.valid_for(&copy.source.endpoint_id));
+                    let mut admitted = context.admit_copy(socket, &origin, target, *copy);
+                    admitted.presentation = presentation;
                     self.receive_peer_until(admitted, effect_end)
                         .await
                         .map_err(db_error)?
@@ -229,6 +233,29 @@ impl<A: LocalBackend> Engine<A> {
                     None => Response::NotRecorded { key },
                 };
                 socket.write_response(&response, deadline).await
+            }
+            Request::Roster { blocks } => {
+                let cutoff = deadline.min(crate::adapters::rex::RexAdapter::deadline());
+                let local = Box::pin(self.adapter.presentation_roster(
+                    blocks.as_deref(),
+                    Some(&context.local),
+                    cutoff,
+                ))
+                .await?;
+                if Instant::now() >= cutoff
+                    || !local
+                        .roster
+                        .valid_for(&context.local.host_id, blocks.as_deref())
+                {
+                    return Err(SendError {
+                        code: "backend_unavailable".into(),
+                        message: "Rex did not provide a bounded current pane roster".into(),
+                        context: None,
+                    });
+                }
+                socket
+                    .write_roster_response(&Response::Roster(local.roster), cutoff)
+                    .await
             }
             _ => Err(mismatch()),
         }

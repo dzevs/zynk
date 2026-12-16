@@ -5,7 +5,11 @@ use crate::{
         wire::{self, CarrierIds, PeerEffect, Phase, Request, Response},
         PeerDestination, PeerFailure, PeerMessage, PeerQuery, PeerReconciliation, ReceiptBinding,
     },
-    core::{message::SendError, TARGET_SLOT_LIMIT},
+    core::{
+        message::SendError,
+        presentation::{PanePresentation, Roster},
+        TARGET_SLOT_LIMIT,
+    },
 };
 use tokio::time::Instant;
 
@@ -32,6 +36,7 @@ pub struct ResolvedExchange {
     link: OriginExchange,
     destination: PeerDestination,
     resolved_at: Instant,
+    presentation: Option<PanePresentation>,
 }
 
 pub struct ReceivedEffect {
@@ -140,7 +145,27 @@ impl OriginExchange {
             link: self,
             destination,
             resolved_at,
+            presentation: None,
         })
+    }
+
+    pub(crate) async fn roster(
+        mut self,
+        blocks: Option<Vec<String>>,
+        deadline: Instant,
+    ) -> Result<(String, Roster), SendError> {
+        let request = Request::Roster { blocks };
+        Phase::Ready.advance(&request)?;
+        self.socket.write_request(&request, deadline).await?;
+        match (self.socket.read_roster_response(deadline).await?, request) {
+            (Response::Roster(roster), Request::Roster { blocks })
+                if roster.valid_for(&self.peer.host_id, blocks.as_deref()) =>
+            {
+                Ok((self.peer.host_id, roster))
+            }
+            (Response::Refused(error), _) => Err(pre_dispatch_refusal(error)),
+            _ => Err(mismatch()),
+        }
     }
 
     pub async fn query(
@@ -163,6 +188,11 @@ impl OriginExchange {
 }
 
 impl ResolvedExchange {
+    pub(crate) fn with_presentation(mut self, hint: Option<PanePresentation>) -> Self {
+        self.presentation = hint;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_deadline(&self) -> Instant {
         self.resolved_at + TARGET_SLOT_LIMIT
@@ -205,15 +235,20 @@ impl ResolvedExchange {
             PeerFailure::BeforeDispatch(invalid("cannot encode the declared peer copy"))
         })?;
         let binding = ReceiptBinding::from(&copy);
+        let presentation = self
+            .presentation
+            .take()
+            .filter(|hint| hint.valid_for(&copy.source.endpoint_id));
         let request = Request::Submit {
             remaining_ms,
             fingerprint: key.fingerprint.clone(),
             copy: Box::new(copy),
+            presentation,
         };
         if let Err(error) = self
             .link
             .socket
-            .write_dispatch(&request, deadline, &effect)
+            .write_dispatch(request, deadline, &effect)
             .await
         {
             return Err(if effect.has_written() {

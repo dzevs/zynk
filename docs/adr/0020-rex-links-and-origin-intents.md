@@ -323,3 +323,25 @@ epoch. Remote submissions refuse before dispatch while the link is
 unavailable. Local messaging continues during recovery. The holder can
 also complete cleanup when the exact owned session is already absent,
 with the existing checks on the child and outbound path.
+
+## 2026-12-16 linked pane presentation
+
+This supersedes the earlier named peer display rule for headers and human
+history. Where a checked Rex catalog proves a unique selector, the remote
+party displays as `<agent> <label> (NAME::<short>)`, or as
+`<agent> NAME::<short>` for an empty or `shell` label. The Reply field uses
+that token and the hosts line uses the routing and local instance names.
+Use the canonical address when the hint or catalog is unavailable or a
+literal local label shadows the token. Keep the whole address visible.
+Local headers and full stored and JSON addresses keep their existing forms.
+Every send and reply resolves its selector against a fresh catalog.
+
+Peer revision 3 adds a bounded roster exchange after authenticated Hello
+on both roles. Full rosters serve `who --linked` and a single filtered
+exchange supplies optional human history presentation. History skips an
+unavailable peer and caps a live peer lookup at 1250 ms within the call
+budget. The sender presentation in Submit comes from the existing source
+catalog and is scoped to the exact endpoint. It stays outside PeerMessage,
+the durable identity and the request fingerprint. No store migration is
+needed. Mixed peer revisions refuse before input. Roll out and roll back
+the two hosts together.

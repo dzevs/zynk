@@ -103,6 +103,7 @@ impl Context {
             target,
             peer_host_id: origin.peer().host_id.clone(),
             peer_zynk_instance_id: origin.peer().zynk_instance_id.clone(),
+            presentation: None,
             channel_audit: Some(serde_json::json!({
                 "rex_carrier":self.carrier,
                 "local_forwarder":socket.native_audit(),

@@ -5,16 +5,19 @@ use tokio::time::Instant;
 
 use super::{PeerMessage, PeerQuery, ReceiptBinding};
 use crate::core::{
-    endpoint::EndpointKey, message::SendError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
-    TARGET_SLOT_LIMIT,
+    endpoint::EndpointKey,
+    message::SendError,
+    presentation::{valid_filter, PanePresentation, Roster},
+    MAX_REPLY_BYTES, MAX_REQUEST_BYTES, TARGET_SLOT_LIMIT,
 };
 
 pub const APP: &str = "zynk.v4";
 pub const PROTOCOL: &str = "zynk.v4.peer";
-pub const REVISION: u32 = 2;
+pub const REVISION: u32 = 3;
 const FRAME_HEADER_BYTES: usize = 8;
 pub const REQUEST_LIMIT: usize = MAX_REQUEST_BYTES - FRAME_HEADER_BYTES;
 pub const REPLY_LIMIT: usize = MAX_REPLY_BYTES - FRAME_HEADER_BYTES;
+pub(crate) const ROSTER_REPLY_LIMIT: usize = REQUEST_LIMIT;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,9 +93,15 @@ pub enum Request {
         remaining_ms: u32,
         fingerprint: String,
         copy: Box<PeerMessage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presentation: Option<PanePresentation>,
     },
     Query {
         key: PeerQuery,
+    },
+    Roster {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocks: Option<Vec<String>>,
     },
 }
 
@@ -114,6 +123,7 @@ pub enum Response {
         key: PeerQuery,
     },
     Refused(SendError),
+    Roster(Roster),
 }
 
 pub(crate) trait PeerFrame: DeserializeOwned {
@@ -122,7 +132,7 @@ pub(crate) trait PeerFrame: DeserializeOwned {
 
 impl PeerFrame for Request {
     fn recognizes(method: &str) -> bool {
-        matches!(method, "hello" | "resolve" | "submit" | "query")
+        matches!(method, "hello" | "resolve" | "submit" | "query" | "roster")
     }
 }
 
@@ -130,7 +140,7 @@ impl PeerFrame for Response {
     fn recognizes(method: &str) -> bool {
         matches!(
             method,
-            "hello" | "resolved" | "outcome" | "not_recorded" | "refused"
+            "hello" | "resolved" | "outcome" | "not_recorded" | "refused" | "roster"
         )
     }
 }
@@ -165,6 +175,12 @@ impl Phase {
             }
             (Self::Ready, Request::Query { .. })
             | (Self::Ready | Self::Resolved, Request::Submit { .. }) => Ok(Self::Finished),
+            (Self::Ready, Request::Roster { blocks }) => {
+                if !valid_filter(blocks.as_deref()) {
+                    return Err(invalid("peer roster filter is outside its bounds"));
+                }
+                Ok(Self::Finished)
+            }
             _ => Err(mismatch(
                 "peer frame is not permitted in this exchange phase",
             )),
@@ -395,6 +411,20 @@ pub fn encode<T: Serialize>(data: &T, limit: usize) -> Result<Vec<u8>, SendError
     .map_err(|_| invalid("peer envelope exceeds its frame budget"))
 }
 
+pub(crate) fn encode_dispatch(mut request: Request, limit: usize) -> Result<Vec<u8>, SendError> {
+    let encoded = encode(&request, limit);
+    if encoded.is_err() {
+        if let Request::Submit { presentation, .. } = &mut request {
+            if presentation.take().is_some() {
+                // Fit of the real Submit is independent of its optional display.
+                // No socket has been written at this point.
+                return encode(&request, limit);
+            }
+        }
+    }
+    encoded
+}
+
 pub(crate) fn decode<T: PeerFrame>(bytes: &[u8], limit: usize) -> Result<T, SendError> {
     if bytes.len() > limit.min(REPLY_LIMIT) {
         return Err(invalid("peer envelope exceeds its frame budget"));
@@ -460,6 +490,7 @@ pub(crate) fn preview_submit(
             remaining_ms: 5000,
             fingerprint: "0".repeat(64),
             copy: Box::new(copy),
+            presentation: None,
         },
         REQUEST_LIMIT - super::PeerDestination::DESCRIPTOR_BYTES,
     )

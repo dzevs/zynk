@@ -1,11 +1,15 @@
 use super::wire::{id, text, unavailable, Server};
-use crate::core::message::SendError;
+use crate::core::{
+    message::SendError,
+    presentation::{PanePresentation, MAX_PANES},
+    selector::{block_uuid_hex, matches_local_block},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const TERMINAL: &str = "com.superlogical.terminal";
-const MAX_ITEMS: usize = 1024;
+const MAX_ITEMS: usize = MAX_PANES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Route {
@@ -140,10 +144,63 @@ impl Catalog {
         &self.routes
     }
 
+    pub(crate) fn presentation(&self, route: &Route) -> PanePresentation {
+        let suffix = block_uuid_hex(&route.block).and_then(|hex| {
+            (6..=hex.len())
+                .map(|len| &hex[hex.len() - len..])
+                .find(|token| {
+                    !self.routes.iter().any(|other| {
+                        other.block != route.block
+                            && matches_local_block(&other.block, &other.label, token)
+                    })
+                })
+                .map(str::to_owned)
+        });
+        PanePresentation {
+            block: route.block.clone(),
+            label: (!route.label.is_empty()).then(|| route.label.clone()),
+            suffix,
+        }
+    }
+
     pub(crate) fn session_label(&self, session_id: &str) -> &str {
         self.sessions
             .get(session_id)
             .map(String::as_str)
             .unwrap_or("")
     }
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_d3_catalog_checks_uuid_suffixes_and_literal_labels_together() {
+    let route = |block: &str, label: &str| Route {
+        session: "session:fixture".into(),
+        block: block.into(),
+        label: label.into(),
+    };
+    let source = route("block:00000000-0000-0000-0000-111111abcdef", "reviewer");
+    let other = route("block:00000000-0000-0000-0000-222222abcdef", "1abcdef");
+    let catalog = Catalog::fixture(
+        Server {
+            epoch: super::wire::Epoch {
+                host_id: "host".into(),
+                instance_id: "instance".into(),
+            },
+            pid: 1,
+            socket: "/unpolled".into(),
+            session_count: 1,
+        },
+        vec![source.clone(), other.clone()],
+    );
+    assert!(matches_local_block(&other.block, &other.label, "abcdef"));
+    assert!(matches_local_block(&other.block, &other.label, "1abcdef"));
+    let view = catalog.presentation(&source);
+    assert_eq!(view.suffix.as_deref(), Some("11abcdef"));
+    assert!(matches_local_block(
+        &source.block,
+        &source.label,
+        "11abcdef"
+    ));
+    assert!(!matches_local_block(&other.block, &other.label, "11abcdef"));
 }

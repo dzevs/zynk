@@ -5,7 +5,9 @@ use crate::{
         rex_stream::RexStreamPeer,
         unix_path::{inspect, CheckedPath},
     },
-    bridge::wire::{self, CarrierIds, Request, Response, REPLY_LIMIT, REQUEST_LIMIT},
+    bridge::wire::{
+        self, CarrierIds, Request, Response, REPLY_LIMIT, REQUEST_LIMIT, ROSTER_REPLY_LIMIT,
+    },
     core::{
         frame::{read_frame_async, write_frame_async, FrameError},
         message::SendError,
@@ -241,6 +243,16 @@ impl CarrierSocket {
         begin: impl FnOnce(),
     ) -> Result<(), SendError> {
         let bytes = wire::encode(value, limit)?;
+        self.send_frame(&bytes, limit, deadline, begin).await
+    }
+
+    async fn send_frame(
+        &mut self,
+        bytes: &[u8],
+        limit: usize,
+        deadline: Instant,
+        begin: impl FnOnce(),
+    ) -> Result<(), SendError> {
         // Do not poll the socket even once once this exchange has expired.
         if !self.peer.current() {
             return Err(stale_forwarder());
@@ -249,7 +261,7 @@ impl CarrierSocket {
             return Err(unavailable());
         }
         begin();
-        timeout_at(deadline, write_frame_async(&mut self.stream, &bytes, limit))
+        timeout_at(deadline, write_frame_async(&mut self.stream, bytes, limit))
             .await
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())
@@ -307,16 +319,25 @@ impl CarrierSocket {
 
     pub(crate) async fn write_dispatch(
         &mut self,
-        value: &Request,
+        value: Request,
         deadline: Instant,
         effect: &crate::adapters::InputEffect,
     ) -> Result<(), SendError> {
-        self.send(value, REQUEST_LIMIT, deadline, || effect.mark_written())
+        let bytes = wire::encode_dispatch(value, REQUEST_LIMIT)?;
+        self.send_frame(&bytes, REQUEST_LIMIT, deadline, || effect.mark_written())
             .await
     }
 
     pub async fn read_response(&mut self, deadline: Instant) -> Result<Response, SendError> {
         self.receive(REPLY_LIMIT, deadline, unavailable).await
+    }
+
+    pub(crate) async fn read_roster_response(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Response, SendError> {
+        self.receive(ROSTER_REPLY_LIMIT, deadline, unavailable)
+            .await
     }
 
     pub async fn read_request(&mut self, deadline: Instant) -> Result<Request, SendError> {
@@ -341,6 +362,14 @@ impl CarrierSocket {
         deadline: Instant,
     ) -> Result<(), SendError> {
         self.send(value, REPLY_LIMIT, deadline, || {}).await
+    }
+
+    pub(crate) async fn write_roster_response(
+        &mut self,
+        value: &Response,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        self.send(value, ROSTER_REPLY_LIMIT, deadline, || {}).await
     }
 }
 

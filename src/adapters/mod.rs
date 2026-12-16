@@ -255,14 +255,15 @@ pub struct Topology {
     pub unavailable: Vec<UnavailableTerminal>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnavailableTerminal {
     pub endpoint: String,
     pub pane: String,
     pub reason: UnavailableReason,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
     Closed,
@@ -280,6 +281,28 @@ pub trait LocalBackend: DeliveryBackend {
         target: &str,
     ) -> impl Future<Output = Result<ResolvedTarget, SendError>> + Send;
     fn topology(&self) -> impl Future<Output = Result<Topology, SendError>> + Send;
+    fn presentation_roster(
+        &self,
+        blocks: Option<&[String]>,
+        _peer_local: Option<&crate::bridge::wire::Scope>,
+        _deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<crate::core::presentation::LocalRoster, SendError>> + Send
+    {
+        async move {
+            use crate::core::presentation::{LocalRoster, Roster};
+            let mut roster = Roster::from_topology(self.topology().await?);
+            if let Some(blocks) = blocks {
+                roster.panes.retain(|row| blocks.contains(&row.pane.block));
+                roster
+                    .unavailable
+                    .retain(|row| blocks.contains(&row.endpoint));
+            }
+            Ok(LocalRoster {
+                roster,
+                labels: None,
+            })
+        }
+    }
     fn literal_addresses(
         &self,
         _label: &str,

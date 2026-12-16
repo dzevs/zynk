@@ -110,7 +110,7 @@ pub(super) fn surface() -> Command {
                 .subcommand(query_command()),
         )
         .subcommand(read("whoami"))
-        .subcommand(read("who"))
+        .subcommand(read("who").arg(flag("linked")))
         .subcommand(read("status"))
         .subcommand(read("request-id"))
         .subcommand(managed_command("skill"))
@@ -228,10 +228,17 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
         .unwrap_or(false);
     let method =
         match name {
-            "thread" => Method::Thread {
+            "thread" if json => Method::Thread {
                 selector: required(params, "selector")?,
             },
-            "inbox" => Method::Inbox {
+            "thread" => Method::ThreadView {
+                selector: required(params, "selector")?,
+            },
+            "inbox" if json => Method::Inbox {
+                agent: optional(params, "agent"),
+                limit: limit(params)?,
+            },
+            "inbox" => Method::InboxView {
                 agent: optional(params, "agent"),
                 limit: limit(params)?,
             },
@@ -244,8 +251,12 @@ pub(super) fn parse(args: &[String]) -> Result<Action, UsageError> {
                     UsageError::Syntax("a zynk query command is required".into())
                 })?)
             }
-            "whoami" => Method::Whoami,
-            "who" => Method::Who,
+            "whoami" if json => Method::Whoami,
+            "whoami" => Method::WhoamiView,
+            "who" if json && !params.get_flag("linked") => Method::Who,
+            "who" => Method::WhoView {
+                linked: params.get_flag("linked"),
+            },
             "status" => Method::Status,
             "request-id" => Method::IssueId,
             "skill" | "integration" => {

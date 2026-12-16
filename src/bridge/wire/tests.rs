@@ -10,7 +10,7 @@ fn pane_identity_peer_revision_two_rejects_revision_one() {
     )
     .unwrap();
     let mut envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(envelope["revision"], 2);
+    assert_eq!(envelope["revision"], 3);
     envelope["revision"] = 1.into();
     assert_eq!(
         decode::<Request>(&serde_json::to_vec(&envelope).unwrap(), REQUEST_LIMIT)
@@ -223,6 +223,7 @@ fn m3_peer_exchange_requires_hello_binds_a_single_action_and_never_reopens() {
         remaining_ms: 500,
         fingerprint: copy.fingerprint().unwrap(),
         copy: Box::new(copy),
+        presentation: None,
     };
     assert_eq!(
         Phase::First.advance(&query).unwrap_err().code,
@@ -395,4 +396,66 @@ fn m3_peer_exchange_receipts_bind_correlation_command_body_and_submission_proof(
     object.insert("result".into(), "failed".into());
     object.insert("error".into(),serde_json::json!({"code":"delivery_unknown","message":"ACK lost","context":{"effect":"unknown"}}));
     assert!(matches!(check(unknown).unwrap(), PeerEffect::Unknown));
+}
+#[test]
+fn presentation_roster_is_bounded_and_uses_its_own_checked_exchange() {
+    let block = "block:00000000-0000-0000-0000-000000000001".to_owned();
+    let request = Request::Roster {
+        blocks: Some(vec![block.clone()]),
+    };
+    assert_eq!(Phase::Ready.advance(&request).unwrap(), Phase::Finished);
+    for phase in [Phase::First, Phase::Resolved, Phase::Finished] {
+        assert_eq!(
+            phase.advance(&request).unwrap_err().code,
+            "protocol_mismatch"
+        );
+    }
+    for blocks in [
+        vec![],
+        vec![block.clone(), block],
+        vec!["not a block".into()],
+    ] {
+        assert_eq!(
+            Phase::Ready
+                .advance(&Request::Roster {
+                    blocks: Some(blocks)
+                })
+                .unwrap_err()
+                .code,
+            "peer_record_invalid"
+        );
+    }
+}
+
+#[test]
+fn presentation_submit_omits_the_hint_at_the_existing_frame_limit() {
+    use crate::core::presentation::PanePresentation;
+    let copy = crate::store::writer::peer::tests::message();
+    let fingerprint = copy.fingerprint().unwrap();
+    let mut request = Request::Submit {
+        remaining_ms: 2000,
+        fingerprint: fingerprint.clone(),
+        copy: Box::new(copy),
+        presentation: None,
+    };
+    let plain = encode(&request, REQUEST_LIMIT).unwrap();
+    let Request::Submit { presentation, .. } = &mut request else {
+        unreachable!()
+    };
+    *presentation = Some(PanePresentation {
+        block: "block:00000000-0000-0000-0000-000000afe7cc".into(),
+        label: Some("reviewer".into()),
+        suffix: Some("afe7cc".into()),
+    });
+    assert!(encode(&request, plain.len()).is_err());
+    assert_eq!(encode_dispatch(request, plain.len()).unwrap(), plain);
+    let Request::Submit {
+        copy,
+        presentation: None,
+        ..
+    } = decode(&plain, plain.len()).unwrap()
+    else {
+        panic!("the complete message must fit with no hint")
+    };
+    assert_eq!(copy.fingerprint().unwrap(), fingerprint);
 }

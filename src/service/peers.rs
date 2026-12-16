@@ -111,9 +111,30 @@ impl Work {
         }
     }
     pub(super) fn sender_label(&self) -> Option<&str> {
+        if let Self::Destination(copy) = self {
+            return copy.presentation.as_ref()?.label.as_deref();
+        }
         self.source()
             .and_then(crate::authority::VerifiedSender::rex_pin)
             .map(|pin| pin.terminal.route.label.as_str())
+    }
+    pub(super) fn remote_address(&self, name: Option<&str>) -> Option<String> {
+        let Self::Destination(copy) = self else {
+            return None;
+        };
+        Some(
+            copy.presentation
+                .as_ref()?
+                .remote_token(&copy.peer_host_id, name?, |address| {
+                    copy.target.catalog_address_is_free(address)
+                }),
+        )
+    }
+    pub(super) fn destination_instance(&self) -> Option<&str> {
+        let Self::Destination(copy) = self else {
+            return None;
+        };
+        copy.message.destination_zynk_instance_id.as_deref()
     }
     pub(super) fn target_label(&self) -> Option<&str> {
         self.local_target()

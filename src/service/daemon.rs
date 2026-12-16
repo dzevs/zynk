@@ -31,6 +31,7 @@ const MAX_CONNECTIONS: usize = 32;
 const HISTORY_LABEL_LIMIT: Duration = Duration::from_millis(150);
 const HISTORY_RESPONSE_RESERVE: Duration = Duration::from_millis(100);
 const BACKUP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+mod presentation;
 
 #[doc(hidden)]
 pub fn init_foreground_diagnostics() {
@@ -938,6 +939,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     async fn label_history(
         &self,
         messages: &mut [crate::store::history::ThreadMessage],
+        human: bool,
         deadline: Instant,
     ) {
         let host = &self.options.identity.backend_host_id;
@@ -952,7 +954,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
         }
         let now = Instant::now();
-        if !has_local || deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
+        if !(has_local || human)
+            || deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE
+        {
             return;
         }
         let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
@@ -963,7 +967,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         if Instant::now() >= cutoff {
             return;
         }
-        let peer = self.link.as_ref().and_then(|link| link.display_peer());
+        let peer = (!human)
+            .then(|| self.link.as_ref().and_then(|link| link.display_peer()))
+            .flatten();
         let literal_labels: std::collections::HashSet<&str> =
             labels.values().map(String::as_str).collect();
         for target in messages
@@ -986,6 +992,10 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     );
                 }
             }
+        }
+        if human {
+            self.present_history_peer(messages, &literal_labels, deadline)
+                .await;
         }
     }
 
@@ -1079,7 +1089,10 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     serde_json::json!({"result":"ok","command":method.command(),"type":"zynk_who_result","socket_namespace":namespace,"participants":topology.participants,"unavailable":topology.unavailable,"next":"qualified endpoints belong only to this runtime"}),
                 )
             }
-            Method::Whoami => {
+            Method::WhoView { linked } => {
+                Ok(self.present_roster(&namespace, *linked, deadline).await?)
+            }
+            Method::Whoami | Method::WhoamiView => {
                 let source = self.authenticated(origin, method).await?;
                 source.validate_policy()?;
                 let mut value = serde_json::to_value(source.party()).map_err(json_error)?;
@@ -1089,6 +1102,15 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 value["socket_namespace"] = namespace.as_ref().into();
                 value["next"] =
                     "identity is the native pane and live Rex program_status kind".into();
+                if matches!(method, Method::WhoamiView) {
+                    let hint = source.presentation();
+                    value["selector"] = hint
+                        .and_then(|pane| pane.suffix.as_deref())
+                        .or_else(|| source.party().pane.as_deref())
+                        .into();
+                    value["label"] = hint.and_then(|pane| pane.label.as_deref()).into();
+                    value["instance"] = self.options.config.instance.clone().into();
+                }
                 Ok(value)
             }
             Method::Submit(params) => self.submit(params, method, origin, deadline).await,
@@ -1098,17 +1120,22 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 let source = self.authenticated(origin, method).await?;
                 Ok(self.engine.reconcile(source, request_id).await?)
             }
-            Method::Thread { selector } => {
+            Method::Thread { selector } | Method::ThreadView { selector } => {
                 let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
                 let mut response =
                     crate::store::history::thread(&mut reader, &namespace, selector).await?;
                 reader.close().await?;
                 if let Some(messages) = &mut response.messages {
-                    self.label_history(messages, deadline).await;
+                    self.label_history(
+                        messages,
+                        matches!(method, Method::ThreadView { .. }),
+                        deadline,
+                    )
+                    .await;
                 }
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
-            Method::Inbox { agent, limit } => {
+            Method::Inbox { agent, limit } | Method::InboxView { agent, limit } => {
                 let caller = if agent.is_none() {
                     Some(self.authenticated(origin, method).await?)
                 } else {
@@ -1125,7 +1152,12 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 .await?;
                 reader.close().await?;
                 if let Some(messages) = &mut response.messages {
-                    self.label_history(messages, deadline).await;
+                    self.label_history(
+                        messages,
+                        matches!(method, Method::InboxView { .. }),
+                        deadline,
+                    )
+                    .await;
                 }
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }

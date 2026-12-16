@@ -28,7 +28,7 @@ pub(crate) async fn fixture_read_sender(
     caller: Snapshot,
 ) -> Result<VerifiedSender, SendError> {
     RexIngress::new(backend)
-        .prove(caller, &Method::Whoami, RexAdapter::deadline())
+        .prove(caller, &Method::WhoamiView, RexAdapter::deadline())
         .await
 }
 
@@ -351,8 +351,8 @@ async fn prove(
     deadline: Instant,
 ) -> Result<VerifiedSender, SendError> {
     let scope_only = match method {
-        Method::Inbox { agent: None, .. } => true,
-        Method::Submit(_) | Method::Reconcile { .. } | Method::Whoami => false,
+        Method::Inbox { agent: None, .. } | Method::InboxView { agent: None, .. } => true,
+        Method::Submit(_) | Method::Reconcile { .. } | Method::Whoami | Method::WhoamiView => false,
         _ => return Err(unverified()),
     };
     let uid = unsafe { libc::geteuid() };
@@ -464,6 +464,8 @@ async fn prove(
     }
     party.cwd = backend.cwd(route, caller.principal.pid);
     crate::adapters::rex::metadata::git(&mut party, deadline).await;
+    let presentation = matches!(method, Method::Submit(_) | Method::WhoamiView)
+        .then(|| catalog.presentation(route));
     if Instant::now() >= deadline {
         return Err(unverified());
     }
@@ -473,6 +475,7 @@ async fn prove(
         endpoint,
         party,
         identity,
+        presentation,
     };
     sender.validate_policy()?;
     Ok(sender)

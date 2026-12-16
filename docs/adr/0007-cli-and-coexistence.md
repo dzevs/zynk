@@ -265,3 +265,12 @@ A single-agent uninstall refuses removal of the shared stub and names its
 path. `zynk integration uninstall codex pi` removes the managed skill from
 both agents. It applies the same exact-content and custody checks to the
 shared and legacy copies.
+
+## 2026-12-16 identity and roster views
+
+`who` prints Kind, Pane and Label for local participants, followed by
+unavailable panes. `whoami` prints the caller in header form with the
+instance and working directory. Their `--json` forms retain the existing
+response bytes. `who --linked` adds an explicit peer section on either
+link role. Its JSON rows include the host ID and full canonical address.
+The visible pane token can be copied into `send` or `reply`.

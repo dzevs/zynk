@@ -226,7 +226,11 @@ impl ReplyTarget {
     fn display<'a>(agent: &'a str, target: Option<&Self>) -> Cow<'a, str> {
         match target {
             Some(target) if !target.address.is_empty() && target.address != target.block => {
-                Cow::Owned(escape_metadata(&format!("{agent} {}", target.address)))
+                Cow::Owned(escape_metadata(&format_local_party(
+                    agent,
+                    &target.address,
+                    target.label.as_deref(),
+                )))
             }
             Some(target) => Cow::Owned(escape_metadata(&format_local_party(
                 agent,
@@ -259,6 +263,29 @@ impl ThreadMessage {
             ReplyTarget::display(&self.from, from),
             ReplyTarget::display(&self.to, to),
         )
+    }
+}
+
+pub(crate) fn present_peer_targets(
+    messages: &mut [ThreadMessage],
+    host: &str,
+    name: &str,
+    literal_labels: &std::collections::HashSet<&str>,
+    roster: &crate::core::presentation::Roster,
+) {
+    let hints: std::collections::HashMap<_, _> = roster
+        .panes
+        .iter()
+        .map(|row| (&row.pane.block, &row.pane))
+        .collect();
+    for target in messages.iter_mut().flat_map(ThreadMessage::targets_mut) {
+        if target.host == host {
+            if let Some(hint) = hints.get(&target.block) {
+                target.address =
+                    hint.remote_token(host, name, |token| !literal_labels.contains(token));
+                target.label.clone_from(&hint.label);
+            }
+        }
     }
 }
 

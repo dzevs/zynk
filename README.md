@@ -96,8 +96,10 @@ Restart agy to restore the mode.
 
 ## Send and reconcile
 
-`zynk who --json` lists targets; `zynk whoami --json` reports the caller's
-pane and kind. Send with `zynk send TARGET -- TEXT` and continue with
+`zynk who` shows the kind, copyable pane selector and label of local
+participants. `zynk whoami` shows your pane in header form, followed by the
+instance and working directory. Use `--json` on either command for the
+structured identity response. Send with `zynk send TARGET -- TEXT` and continue with
 `zynk reply TARGET -- TEXT`. Local targets accept `block:<uuid>`, bare
 `<uuid>`, an exact Rex pane label, or a case-insensitive hex UUID suffix of at
 least 6 characters across all local sessions; ambiguous matches refuse before
@@ -116,9 +118,10 @@ receipt hooks.
 
 Keep the request ID for delivery_unknown. Explicit `--retry-request ID`
 queries the stored outcome without sending input again. An absent old-epoch
-ID cannot start an effect. Both hosts must run peer revision 2 together;
-CLI and daemon upgrade together to local IPC major 5. Mixed versions refuse
-before input. Historical rows stay readable; new session fields are NULL.
+ID cannot start an effect. Both hosts must run peer revision 3 together.
+Upgrade the CLI and daemon together on each host. Local IPC remains major 5.
+Mixed peer revisions refuse before input. Historical rows stay readable and
+new session fields are NULL.
 
 The SQLite ledger uses WAL and synchronous=NORMAL. Process-crash consistency
 does not promise every acknowledged write survives power loss. `zynk db backup [--json]`
@@ -188,9 +191,17 @@ Zynk adds no Rex registration or alternate transport.
 
 Use `NAME::SELECTOR` with the configured peer instance on either side or
 the registered label on the holder. The attached side also accepts
-`peer::SELECTOR`. To reply, copy only the `NAME::block:<uuid>` token or
-the canonical `HOST/rex/block:<uuid>` token after the agent kind in the
-header. You can also use `from_target.address` from inbox or thread JSON.
+`peer::SELECTOR`. To reply from a header or a text history view, copy only
+the `NAME::<short>` token in parentheses or after the agent kind. When the
+display uses `HOST/rex/block:<uuid>`, copy that full token. You can also use
+`from_target.address` from inbox or thread JSON.
+
+`zynk who --linked` shows the local and configured peer rosters on either
+host. Copy a remote Pane token directly into `zynk send`. Add `--json` for
+the host ID and canonical address in each row. The remote section reports
+an unavailable link explicitly. Send and reply resolve every selector
+against a fresh catalog and report ambiguity with candidates.
+
 Use a canonical address for literal local labels with `::`. Bare selectors
 and history queries are local. The label-less origin
 host ID is announced within the cooperative same-user model, not independently

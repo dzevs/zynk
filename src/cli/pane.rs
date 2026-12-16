@@ -366,9 +366,13 @@ pub(super) fn run_pane(command: PaneCommand) -> Output {
                             "panes": panes,
                         }))
                     } else {
+                        let mut stdout = format_pane_table(&panes);
+                        if panes.is_empty() && workspace.is_some() {
+                            stdout.push_str("Use zynk who --linked to list linked panes.\n");
+                        }
                         Output {
                             code: 0,
-                            stdout: format_pane_table(&panes),
+                            stdout,
                             stderr: String::new(),
                         }
                     }

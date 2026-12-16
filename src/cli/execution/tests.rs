@@ -253,6 +253,40 @@ fn identity_output(input: &[&str], value: serde_json::Value) -> Output {
 }
 
 #[test]
+fn presentation_e1_who_uses_roster_rows_and_whoami_uses_the_header_form() {
+    let roster = serde_json::json!({
+        "result": "ok",
+        "local": {
+            "name": "void",
+            "panes": [
+                {"kind": "claude", "pane": "301fae", "label": "sysadmin", "host": "local-id",
+                 "address": "local-id/rex/block:00000000-0000-0000-0000-000000301fae"}
+            ],
+            "unavailable": []
+        }
+    });
+    let output = identity_output(&["who"], roster);
+    assert_eq!(output.code, 0);
+    assert!(output.stdout.contains("Kind  Pane  Label"), "{output:?}");
+    assert!(
+        output.stdout.contains("claude  301fae  sysadmin"),
+        "{output:?}"
+    );
+    let identity = identity_output(
+        &["whoami"],
+        serde_json::json!({
+            "result": "ok", "agent": "claude", "label": "sysadmin", "selector": "301fae",
+            "instance": "void", "cwd": "/fixture"
+        }),
+    );
+    assert_eq!(identity.code, 0);
+    assert_eq!(
+        identity.stdout,
+        "claude sysadmin (301fae)\nInstance: void\nCwd: /fixture\n"
+    );
+}
+
+#[test]
 fn e1_who_shows_participants_and_unavailable_panes_in_text() {
     let data = serde_json::json!({
         "result": "ok",
@@ -273,16 +307,31 @@ fn e1_who_shows_participants_and_unavailable_panes_in_text() {
     assert_eq!(json.code, 0);
     assert_eq!(json.stdout, format!("{data}\n"));
     assert!(json.stderr.is_empty());
-    let human = identity_output(&["who"], data);
+    let human = identity_output(
+        &["who"],
+        serde_json::json!({
+            "result": "ok",
+            "local": {
+                "name": "alpha",
+                "panes": [
+                    {"kind": "claude", "pane": "301fae", "label": "sysadmin"},
+                    {"kind": "plain", "pane": "aabb11", "label": "shell"},
+                    {"kind": "unverified", "pane": "aabb12", "label": null}
+                ],
+                "unavailable": data["unavailable"]
+            }
+        }),
+    );
     assert_eq!(human.code, 0);
     assert!(human.stderr.is_empty());
     assert_eq!(
         human.stdout,
         concat!(
-            "Kind  Pane\n",
-            "claude  alpha/rex/block:a\n",
-            "plain  alpha/rex/block:b\n",
-            "unverified  alpha/rex/block:c\n",
+            "alpha\n",
+            "Kind  Pane  Label\n",
+            "claude  301fae  sysadmin\n",
+            "plain  aabb11  -\n",
+            "unverified  aabb12  -\n",
             "\nUnavailable panes\n",
             "alpha/rex/block:d  no live process\n",
         )
@@ -293,10 +342,10 @@ fn e1_who_shows_participants_and_unavailable_panes_in_text() {
 fn e1_who_names_an_empty_roster() {
     let output = identity_output(
         &["who"],
-        serde_json::json!({"result": "ok", "participants": [], "unavailable": []}),
+        serde_json::json!({"result": "ok", "local": {"name": "alpha", "panes": [], "unavailable": []}}),
     );
     assert_eq!(output.code, 0);
-    assert_eq!(output.stdout, "No live participants.\n");
+    assert_eq!(output.stdout, "alpha\nNo live participants.\n");
 }
 
 #[test]
@@ -316,17 +365,19 @@ fn e1_whoami_shows_the_caller_pane_kind_and_optional_cwd() {
     assert_eq!(json.code, 0);
     assert_eq!(json.stdout, format!("{data}\n"));
     assert!(json.stderr.is_empty());
+    data["selector"] = "301fae".into();
+    data["instance"] = "alpha".into();
     let human = identity_output(&["whoami"], data.clone());
     assert_eq!(human.code, 0);
     assert!(human.stderr.is_empty());
     assert_eq!(
         human.stdout,
-        "Kind: codex\nPane: alpha/rex/block:a\nCwd: /fixture/with\\nline break\n"
+        "codex 301fae\nInstance: alpha\nCwd: /fixture/with\\nline break\n"
     );
     data.as_object_mut().unwrap().remove("cwd");
     data.as_object_mut().unwrap().remove("agent");
     let plain = identity_output(&["whoami"], data);
-    assert_eq!(plain.stdout, "Kind: plain\nPane: alpha/rex/block:a\n");
+    assert_eq!(plain.stdout, "plain 301fae\nInstance: alpha\nCwd: -\n");
 }
 
 #[test]

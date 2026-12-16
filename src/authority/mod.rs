@@ -113,6 +113,7 @@ pub struct VerifiedSender {
     party: Party,
     identity: serde_json::Value,
     rex: Option<RexSenderPin>,
+    presentation: Option<crate::core::presentation::PanePresentation>,
 }
 
 impl VerifiedSender {
@@ -132,6 +133,9 @@ impl VerifiedSender {
     }
     pub(crate) fn rex_pin(&self) -> Option<&RexSenderPin> {
         self.rex.as_ref()
+    }
+    pub(crate) fn presentation(&self) -> Option<&crate::core::presentation::PanePresentation> {
+        self.presentation.as_ref()
     }
 }
 
@@ -184,6 +188,7 @@ pub(crate) fn fixture_sender_from_key(
     let identity = serde_json::json!({"endpoint":endpoint,"agent":party.agent});
     VerifiedSender {
         rex: None,
+        presentation: None,
         endpoint,
         party,
         identity,

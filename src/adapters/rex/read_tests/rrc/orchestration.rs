@@ -1,5 +1,7 @@
 use super::*;
 
+mod presentation;
+
 async fn real_engine(
     fixture: &Fixture,
     instance: &str,
@@ -53,8 +55,7 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize, check_reply
             .as_str()
             .unwrap()
             .to_owned();
-        model["pages"][&session]["blocks"][0]["label"] =
-            "owned-peer::block:00000000-0000-0000-0000-000000000010".into();
+        model["pages"][&session]["blocks"][0]["label"] = "owned-peer::000010".into();
     }
     for (fixture, host) in [(&origin, "destination-host"), (&destination, "origin-host")] {
         fixture.model.lock().unwrap()["peer"]["host_id"] = host.into();
@@ -80,6 +81,7 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize, check_reply
         .await
         .unwrap();
     let expected_source = source.party().clone();
+    let expected_source_label = source.rex_pin().unwrap().terminal.route.label.clone();
     let index = if endpoints == 1 { 10 } else { 11 };
     let target_block = format!("block:00000000-0000-0000-0000-{index:012}");
     let target_session = format!("session:00000000-0000-0000-0000-{index:012}");
@@ -230,9 +232,10 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize, check_reply
         &crate::core::header_config::HeaderConfig::default(),
         crate::core::header::display_home().as_deref(),
         crate::core::header::HeaderLabels {
-            remote: None,
-            from: None,
+            hosts: check_reply_label.then_some(("owned-peer", "destination-store")),
+            from: Some(&expected_source_label),
             to: expected_target_label.as_deref(),
+            ..Default::default()
         },
     );
     assert_eq!(

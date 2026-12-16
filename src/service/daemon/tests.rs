@@ -45,6 +45,7 @@ struct Backend {
     resolve_override: Mutex<Option<Result<ResolvedTarget, SendError>>>,
     literal: Mutex<Option<(String, Vec<String>)>>,
     fail_literal: AtomicBool,
+    history_labels: Mutex<Option<std::collections::BTreeMap<String, String>>>,
     topology_bytes: std::sync::atomic::AtomicUsize,
     topology_calls: Semaphore,
 }
@@ -72,6 +73,12 @@ impl LocalIngress for Ingress {
     }
 }
 impl LocalBackend for Backend {
+    async fn history_pane_labels(
+        &self,
+        _: Instant,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        self.history_labels.lock().unwrap().clone()
+    }
     async fn literal_addresses(&self, label: &str) -> Result<Vec<String>, SendError> {
         if self.fail_literal.load(Ordering::SeqCst) {
             return Err(error("backend_unavailable"));
@@ -214,6 +221,7 @@ fn fixture_at(root: &std::path::Path) -> (ServiceOptions, Locations, Arc<Backend
         resolve_override: Mutex::new(None),
         literal: Mutex::new(None),
         fail_literal: AtomicBool::new(false),
+        history_labels: Mutex::new(None),
         topology_bytes: 0.into(),
         topology_calls: Semaphore::new(0),
     });

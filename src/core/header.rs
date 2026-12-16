@@ -12,7 +12,8 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HeaderLabels<'a> {
-    pub remote: Option<&'a str>,
+    pub remote_address: Option<&'a str>,
+    pub hosts: Option<(&'a str, &'a str)>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
 }
@@ -53,21 +54,30 @@ pub(crate) fn render_message_header_with_labels(
         .as_deref()
         .filter(|v| !v.is_empty())
         .unwrap_or("non-agent");
-    let remote = from
-        .host
-        .as_deref()
-        .zip(from.endpoint.as_deref())
-        .filter(|(host, _)| {
-            from.backend.as_deref() == Some("rex") && Some(*host) != to.host.as_deref()
-        })
-        .map(|(host, block)| remote_reply_address(host, block, labels.remote));
+    let remote =
+        from.host
+            .as_deref()
+            .zip(from.endpoint.as_deref())
+            .filter(|(host, _)| {
+                from.backend.as_deref() == Some("rex") && Some(*host) != to.host.as_deref()
+            })
+            .map(|(host, block)| {
+                labels.remote_address.map(Cow::Borrowed).unwrap_or_else(|| {
+                    Cow::Owned(crate::core::presentation::canonical(host, block))
+                })
+            });
     let preserve_address = remote.is_some() && !compact;
     let mut fields = Vec::new();
     let mut from_line = if let Some(address) = &remote {
-        let line = format!("from: {sender} {address}");
+        let line = format!("from: {}", format_local_party(sender, address, labels.from));
         if preserve_address && !fits_header_field(&line) {
-            fields.push(Field::plain(format!("from: {sender}")));
-            format!("  {address}")
+            if let Some(label) = display_label(labels.from) {
+                fields.push(Field::middle(format!("from: {sender} {label}")));
+                format!("  ({address})")
+            } else {
+                fields.push(Field::plain(format!("from: {sender}")));
+                format!("  {address}")
+            }
         } else {
             line
         }
@@ -151,6 +161,7 @@ pub(crate) fn render_message_header_with_labels(
     }
     if let (Some(origin), Some(destination)) = (from.host.as_deref(), to.host.as_deref()) {
         if origin != destination {
+            let (origin, destination) = labels.hosts.unwrap_or((origin, destination));
             fields.push(Field::middle(format!("hosts: {origin} -> {destination}")));
         }
     }
@@ -174,6 +185,8 @@ pub(crate) fn render_message_header_with_labels(
             .map_or(DEFAULT_HEADER_MAX_WIDTH, |address| {
                 let prefix = if show(HeaderField::Reply) {
                     "reply: ".len()
+                } else if display_label(labels.from).is_some() {
+                    4
                 } else {
                     2
                 };
@@ -199,7 +212,7 @@ fn short_block_id(endpoint: &str) -> Option<String> {
     String::from_utf8(hex[hex.len() - 6..].to_vec()).ok()
 }
 
-fn display_label(label: Option<&str>) -> Option<&str> {
+pub(crate) fn display_label(label: Option<&str>) -> Option<&str> {
     label
         .map(str::trim)
         .filter(|value| !value.is_empty() && *value != "shell")
@@ -242,15 +255,16 @@ fn named_reply_address(name: &str, block: &str) -> String {
 }
 
 pub(crate) fn remote_reply_address(host: &str, block: &str, name: Option<&str>) -> String {
-    if let Some(name) =
-        name.filter(|name| valid_route_name(name) && !name.eq_ignore_ascii_case("peer"))
-    {
-        let address = named_reply_address(name, block);
-        if fits_header_field(&format!("reply: {address}")) {
-            return address;
-        }
+    name.and_then(|name| checked_named_reply_address(name, block))
+        .unwrap_or_else(|| format!("{host}/rex/{block}"))
+}
+
+pub(crate) fn checked_named_reply_address(name: &str, selector: &str) -> Option<String> {
+    if !valid_route_name(name) || name.eq_ignore_ascii_case("peer") {
+        return None;
     }
-    format!("{host}/rex/{block}")
+    let address = named_reply_address(name, selector);
+    fits_header_field(&format!("reply: {address}")).then_some(address)
 }
 
 fn fits_header_field(text: &str) -> bool {
@@ -1223,9 +1237,9 @@ mod owner_display_tests {
             &HeaderConfig::default(),
             None,
             HeaderLabels {
-                remote: None,
                 from: Some("sysadmin"),
                 to: Some("shell"),
+                ..HeaderLabels::default()
             },
         );
         assert!(
@@ -1241,6 +1255,52 @@ mod owner_display_tests {
         assert_eq!(before, serde_json::to_value((&from, &to)).unwrap());
         assert_eq!(reply_pane(&from), format!("{LOCAL}/rex/{BLOCK_A}"));
     }
+
+    #[test]
+    fn presentation_d4_local_headers_match_the_parent_bytes() {
+        let from = party(LOCAL, BLOCK_A, "pi");
+        let to = party(LOCAL, BLOCK_B, "claude");
+        // Captured from 2adec709 with the same local parties and record.
+        for (style, expected) in [
+            (
+                HeaderStyle::Full,
+                "76a8417aa5d7349d47c255933d0582e1aa2b41318a220482e9f59a2a9c9c394e",
+            ),
+            (
+                HeaderStyle::Compact,
+                "43962c2936108c100449de9c17bf37ffd21c7dc87a00392fb36dececa9b24b57",
+            ),
+        ] {
+            let config = HeaderConfig {
+                style,
+                fields: vec![
+                    HeaderField::To,
+                    HeaderField::Cwd,
+                    HeaderField::Conversation,
+                    HeaderField::Reply,
+                ],
+            };
+            let header = render_message_header_with_labels(
+                &from,
+                &to,
+                &record(),
+                Some("review"),
+                &config,
+                None,
+                HeaderLabels {
+                    from: Some("sysadmin"),
+                    to: Some("reviewer"),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                crate::core::message::lowercase_hex_sha256(header.as_bytes()),
+                expected,
+                "{style:?}"
+            );
+        }
+    }
+
     #[test]
     fn crosshost_full_header_preserves_the_reply_address_with_a_long_cwd() {
         let mut from = party(REMOTE, BLOCK_A, "codex");
@@ -1249,6 +1309,7 @@ mod owner_display_tests {
         let mut config = HeaderConfig::default();
         config.fields.push(HeaderField::Reply);
         for name in ["macmini", "void"] {
+            let address = format!("{name}::333333");
             let rendered = render_message_header_with_labels(
                 &from,
                 &to,
@@ -1257,11 +1318,10 @@ mod owner_display_tests {
                 &config,
                 None,
                 HeaderLabels {
-                    remote: Some(name),
+                    remote_address: Some(&address),
                     ..HeaderLabels::default()
                 },
             );
-            let address = format!("{name}::{BLOCK_A}");
             assert!(
                 rendered.contains(&format!("from: codex {address}")),
                 "{rendered}"
@@ -1298,7 +1358,9 @@ mod owner_display_tests {
                 &config,
                 None,
                 HeaderLabels {
-                    remote: name,
+                    remote_address: name
+                        .and_then(|name| checked_named_reply_address(name, "333333"))
+                        .as_deref(),
                     ..HeaderLabels::default()
                 },
             );
@@ -1337,15 +1399,12 @@ mod owner_display_tests {
             &config,
             None,
             HeaderLabels {
-                remote: Some("macmini"),
-                from: None,
+                remote_address: Some("macmini::333333"),
                 to: Some("helper"),
+                ..HeaderLabels::default()
             },
         );
-        assert!(
-            rendered.contains(&format!("from: pi macmini::{BLOCK_A}")),
-            "{rendered}"
-        );
+        assert!(rendered.contains("from: pi macmini::333333"), "{rendered}");
         assert!(rendered.contains("to:   agy helper (444444)"), "{rendered}");
         assert!(rendered.lines().all(|line| display_width(line) <= 100));
         let compact = HeaderConfig {

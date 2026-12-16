@@ -81,6 +81,10 @@ impl Fixture {
 }
 
 impl Runtime {
+    pub(in crate::service) async fn fixture_hold_holder(&self) -> impl Drop + '_ {
+        self.holder.lock().await
+    }
+
     pub(in crate::service) async fn fixture_destroyed_holder() -> (Arc<Self>, TestTempDir) {
         let f = Fixture::new().await;
         Box::pin(f.lose_owned_session()).await;

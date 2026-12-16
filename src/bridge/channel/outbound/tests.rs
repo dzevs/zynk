@@ -341,6 +341,7 @@ async fn run(lose_reply: bool, expire_resolved: bool) {
                 remaining_ms,
                 fingerprint,
                 copy: frame,
+                ..
             } = request.unwrap()
             else {
                 panic!("expected a single submit on the resolved stream")

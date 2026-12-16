@@ -106,6 +106,7 @@ pub struct AdmittedPeer {
     pub(crate) target: ResolvedTarget,
     pub(crate) peer_host_id: String,
     pub(crate) peer_zynk_instance_id: String,
+    pub(crate) presentation: Option<crate::core::presentation::PanePresentation>,
     channel_audit: Option<serde_json::Value>,
 }
 
@@ -361,6 +362,7 @@ impl AdmittedPeer {
             peer_zynk_instance_id: message.origin_zynk_instance_id.clone(),
             message,
             channel_audit: None,
+            presentation: None,
         }
     }
 }

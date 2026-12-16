@@ -19,6 +19,7 @@ use crate::{
     core::{
         config::{Config, RexLinkConfig, RexLinkRole},
         message::SendError,
+        presentation::Roster,
     },
     store::{
         db::DbError,
@@ -27,9 +28,10 @@ use crate::{
     },
 };
 use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -83,6 +85,7 @@ pub(super) struct Runtime {
     foreground: watch::Sender<usize>,
     announced: Mutex<Option<Announcement>>,
     display_peer_host: Mutex<Option<String>>,
+    display_live: AtomicBool,
     inspections: AtomicU64,
 }
 
@@ -150,13 +153,15 @@ enum Inspection {
     Status,
     Outbound,
     Inbound,
+    Roster,
 }
 
 struct ForegroundRead<'a>(&'a watch::Sender<usize>);
 
 // Hello and Resolve include a Rex tunnel round trip as well as the peer's
 // own read budget. This margin never applies to Submit or to the receiver.
-const PEER_TRANSPORT_MARGIN: Duration = Duration::from_millis(500);
+pub(super) const PEER_TRANSPORT_MARGIN: Duration = Duration::from_millis(500);
+const HISTORY_PEER_LIMIT: Duration = Duration::from_millis(1250);
 
 struct CheckedRoute {
     context: Context,
@@ -214,6 +219,7 @@ impl Runtime {
             foreground,
             announced: Mutex::new(None),
             display_peer_host: Mutex::new(None),
+            display_live: AtomicBool::new(false),
             inspections: AtomicU64::new(1),
         })
     }
@@ -277,6 +283,7 @@ impl Runtime {
                 Holder::Held(held, _) => Some(held.session().into()),
                 _ => None,
             };
+            self.display_live.store(false, Ordering::Relaxed);
             std::mem::replace(&mut *guard, Holder::Refreshing(session))
         };
         let next = match previous {
@@ -475,8 +482,18 @@ impl Runtime {
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<OriginExchange, SendError> {
-        let route = self.inspect_route(qualifier, deadline, purpose).await?;
-        self.hello_on_route(route, deadline).await
+        let checked = self.inspect_route(qualifier, deadline, purpose).await;
+        let result = match checked {
+            Ok(route) => self.hello_on_route(route, deadline).await,
+            Err(error) if purpose == Inspection::Probe && *self.foreground.borrow() != 0 => {
+                return Err(error);
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.display_live.store(false, Ordering::Relaxed);
+        }
+        result
     }
 
     async fn inspect_route(
@@ -595,6 +612,7 @@ impl Runtime {
             if stored.as_deref() != Some(host) {
                 *stored = Some(host.to_owned());
             }
+            self.display_live.store(true, Ordering::Relaxed);
         }
     }
 
@@ -606,6 +624,67 @@ impl Runtime {
     pub(super) fn display_peer(&self) -> Option<(String, &str)> {
         let host = self.display_peer_host.lock().ok()?.clone()?;
         Some((host, self.config.peer_name()))
+    }
+
+    pub(super) fn peer_name(&self) -> &str {
+        self.config.peer_name()
+    }
+
+    pub(super) fn history_peer(&self) -> Option<(String, &str)> {
+        // This is a cheap scheduling check. The roster exchange still does
+        // its own inspected carrier and Hello before reading any pane data.
+        if !self.display_live.load(Ordering::Relaxed) {
+            return None;
+        }
+        let paths = PairPaths::from(&self.config);
+        let outbound = if self.config.role == RexLinkRole::Holder {
+            let mut guard = self.holder.try_lock().ok()?;
+            let Holder::Held(child, None) = &mut *guard else {
+                return None;
+            };
+            if child.exited() || child.takeover_pending() {
+                return None;
+            }
+            paths.dial_listen
+        } else {
+            paths.reverse_listen
+        };
+        let metadata = std::fs::symlink_metadata(outbound).ok()?;
+        if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        self.display_peer()
+    }
+
+    pub(super) async fn roster(
+        &self,
+        blocks: Option<Vec<String>>,
+        deadline: Instant,
+    ) -> Result<(String, Roster), SendError> {
+        let deadline = if blocks.is_some() {
+            if self.history_peer().is_none() {
+                return Err(unreachable_link(
+                    "the Rex peer is unavailable for history display",
+                ));
+            }
+            deadline.min(Instant::now() + HISTORY_PEER_LIMIT)
+        } else {
+            deadline
+        };
+        let result = timeout_at(
+            deadline,
+            Box::pin(async {
+                let exchange = self.open(None, deadline, Inspection::Roster).await?;
+                exchange.roster(blocks, deadline).await
+            }),
+        )
+        .await;
+        if Instant::now() >= deadline {
+            return Err(unreachable_link(
+                "the Rex peer pane roster deadline elapsed",
+            ));
+        }
+        result.map_err(|_| unreachable_link("the Rex peer pane roster deadline elapsed"))?
     }
 
     pub(super) async fn status(&self) -> serde_json::Value {
@@ -640,6 +719,7 @@ impl Runtime {
     }
 
     pub(super) async fn close(&self, deadline: Instant) -> Result<(), SendError> {
+        self.display_live.store(false, Ordering::Relaxed);
         let owned = {
             let mut holder = self.holder.lock().await;
             if matches!(*holder, Holder::Refreshing(_)) {
