@@ -1,9 +1,9 @@
 //! Owner-authored transcript envelopes and projections, with daemon-owned scope.
 use crate::{
     core::{
-        endpoint::{valid_peer_host_id, valid_route_name},
+        endpoint::valid_peer_host_id,
         header::{escape_metadata, format_local_party},
-        presentation::{canonical, PanePresentation},
+        presentation::{canonical, human_peer_token, PanePresentation},
         selector::{is_uuid, short_id},
     },
     store::db::DbError,
@@ -87,6 +87,11 @@ pub async fn inbox(
         .into(),
     );
     response.endpoint = endpoint.map(|key| key.address());
+    if agent.is_none() {
+        response.caller_heading = caller
+            .and_then(crate::authority::VerifiedSender::inbox_heading)
+            .map(str::to_owned);
+    }
     response.next = if agent.is_some() {
         "explicit label-wide history across endpoints; not the default inbox"
     } else {
@@ -279,21 +284,13 @@ pub(crate) fn present_peer_targets<'a>(
         .flat_map(ThreadMessage::targets_mut)
         .filter(|target| target.host == host)
     {
-        if let Some(pane) = hint(&target.block).filter(|pane| pane.suffix.is_some()) {
-            target.label.clone_from(&pane.label);
-            target.address = pane.remote_token(host, name, |token| !literal_labels.contains(token));
-        } else {
-            target.label = None;
-            let token = format!("{name}::{}", target.short_id);
-            target.address = if valid_route_name(name)
-                && !name.eq_ignore_ascii_case("peer")
-                && !literal_labels.contains(token.as_str())
-            {
-                token
-            } else {
-                canonical(host, &target.block)
-            };
-        }
+        let pane = hint(&target.block).filter(|pane| pane.suffix.is_some());
+        target.label = pane.and_then(|pane| pane.label.clone());
+        let cached = pane.and_then(|pane| pane.suffix.as_deref());
+        target.address = human_peer_token(name, &target.block, None, cached, |token| {
+            !literal_labels.contains(token)
+        })
+        .unwrap_or_else(|| canonical(host, &target.block));
     }
 }
 
@@ -359,6 +356,8 @@ pub struct InboxResponse {
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_heading: Option<String>,
     pub next: String,
 }
 
@@ -624,6 +623,7 @@ impl InboxResponse {
             identity_verification: None,
             scope: None,
             endpoint: None,
+            caller_heading: None,
             next,
         }
     }
@@ -648,6 +648,7 @@ impl InboxResponse {
             identity_verification: None,
             scope: None,
             endpoint: None,
+            caller_heading: None,
             next: next.to_string(),
         }
     }
@@ -670,13 +671,16 @@ impl InboxResponse {
         }
         let msgs = self.messages.as_deref().unwrap_or(&[]);
         let mut out = String::new();
-        out.push_str(&format!(
-            "inbox for {}\n",
-            self.agent
-                .as_deref()
-                .or(self.endpoint.as_deref())
-                .unwrap_or("?")
-        ));
+        let heading = match &self.caller_heading {
+            Some(heading) => Cow::Owned(escape_metadata(heading)),
+            None => Cow::Borrowed(
+                self.agent
+                    .as_deref()
+                    .or(self.endpoint.as_deref())
+                    .unwrap_or("?"),
+            ),
+        };
+        out.push_str(&format!("inbox for {heading}\n"));
         if self.scope.as_deref() == Some("agent_label") {
             out.push_str("explicit label-wide history\n");
         }
@@ -803,6 +807,56 @@ impl TraceResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projected_peer_history(name: &str, shadow: Option<&str>) -> (String, String) {
+        let endpoint = "block:00000000-0000-0000-0000-000000afe7cc";
+        let mut row: ThreadMessage = serde_json::from_value(serde_json::json!({
+            "message_id":"msg_fixture", "conversation_id":"conv_fixture",
+            "conversation_seq":1, "workspace_id":"", "tab_id":"",
+            "from":"agy", "to":"pi", "created_at":"2026-12-16T00:00:00Z", "body":"owned body"
+        }))
+        .unwrap();
+        row.targets = Some(ReplyTargets {
+            from_target: ReplyTarget::from_pane(Some(format!("peer-host/rex/{endpoint}"))),
+            to_target: None,
+        });
+        let pane = PanePresentation {
+            block: endpoint.into(),
+            label: Some("reviewer".into()),
+            suffix: Some("0afe7cc".into()),
+        };
+        present_peer_targets(
+            std::slice::from_mut(&mut row),
+            "peer-host",
+            name,
+            &shadow.into_iter().collect(),
+            |_| Some(&pane),
+        );
+        let thread = ThreadResponse::ok("conv_fixture".into(), "owned".into(), vec![row.clone()]);
+        let inbox = InboxResponse::ok("pi".into(), "owned".into(), vec![row]);
+        (thread.to_human(), inbox.to_human())
+    }
+
+    #[test]
+    fn history_named_g3_shadowed_long_history_token_tries_short6() {
+        let (thread, inbox) = projected_peer_history("macmini", Some("macmini::0afe7cc"));
+        for output in [thread, inbox] {
+            assert!(
+                output.contains("agy reviewer (macmini::afe7cc)"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_named_g3_long_name_history_token_has_no_header_width_limit() {
+        let name = "m".repeat(100);
+        let (thread, inbox) = projected_peer_history(&name, None);
+        let expected = format!("agy reviewer ({name}::0afe7cc)");
+        for output in [thread, inbox] {
+            assert!(output.contains(&expected), "{output}");
+        }
+    }
 
     #[test]
     fn carrier_batch_history_text_keeps_the_routable_remote_party() {

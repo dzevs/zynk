@@ -233,10 +233,32 @@ impl Runtime {
     }
 
     pub(super) async fn maintain(&self, writer: Writer, mut stop: watch::Receiver<bool>) {
-        if *stop.borrow() || writer.ready().await.is_err() {
-            return;
-        }
         let holder = self.config.role == RexLinkRole::Holder;
+        let mut readiness_failures = 0u32;
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            let ready = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                result = writer.ready() => result.is_ok(),
+            };
+            if ready {
+                break;
+            }
+            if holder {
+                return;
+            }
+            // An explicit adopt can make a foreign store ready in this epoch.
+            let delay = holder_retry_delay(readiness_failures);
+            readiness_failures = readiness_failures.saturating_add(1);
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
         let mut failures = 0u32;
         while !*stop.borrow() {
             // The bounded lifecycle action owns any created session until it

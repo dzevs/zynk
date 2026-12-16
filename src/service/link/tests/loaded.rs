@@ -26,40 +26,47 @@ struct Topology {
 
 mod carrier_loss;
 
-impl Runtime {
-    pub(in crate::service) async fn fixture_history_attached(
-        peer_instance: &str,
-    ) -> (Arc<Self>, BoundSocket, TestTempDir) {
-        use crate::bridge::wire::{self, ExpectedHello};
-        let topology = Topology::new();
+impl Topology {
+    async fn bind_attached(&self, peer_instance: &str) -> (Arc<Runtime>, Context) {
         let side = Role::Attached;
-        let (rex, _) = topology.adapter(side, (Duration::ZERO, Duration::ZERO));
-        let facts = topology
+        let (rex, _) = self.adapter(side, (Duration::ZERO, Duration::ZERO));
+        let facts = self
             .inspect(&rex, side, RexAdapter::deadline())
             .await
             .unwrap();
         let mut context = context(&facts, side);
-        let mut peer_scope = scope(Role::Holder);
         context.peer_instance = peer_instance.into();
-        peer_scope.zynk_instance_id = peer_instance.into();
         let runtime = Runtime::bind(
             RexLinkConfig {
                 role: RexLinkRole::Attached,
                 label: None,
-                peer_instance: peer_scope.zynk_instance_id.clone(),
-                holder_dir: topology.paths.reverse_target.parent().unwrap().into(),
-                attached_dir: topology.paths.dial_target.parent().unwrap().into(),
+                peer_instance: peer_instance.into(),
+                holder_dir: self.paths.reverse_target.parent().unwrap().into(),
+                attached_dir: self.paths.dial_target.parent().unwrap().into(),
             },
             StoreIdentity {
                 backend_host_id: context.local.host_id.clone(),
                 zynk_instance_id: context.local.zynk_instance_id.clone(),
             },
             Arc::new(rex),
-            &topology.root.path().join("api.sock"),
-            &topology.root.path().join("store.db"),
+            &self.root.path().join("api.sock"),
+            &self.root.path().join("store.db"),
         )
         .await
         .unwrap();
+        (Arc::new(runtime), context)
+    }
+}
+
+impl Runtime {
+    pub(in crate::service) async fn fixture_history_attached(
+        peer_instance: &str,
+    ) -> (Arc<Self>, BoundSocket, TestTempDir) {
+        use crate::bridge::wire::{self, ExpectedHello};
+        let topology = Topology::new();
+        let (runtime, context) = topology.bind_attached(peer_instance).await;
+        let mut peer_scope = scope(Role::Holder);
+        peer_scope.zynk_instance_id = peer_instance.into();
         let seen = wire::check_hello(
             Hello {
                 from: peer_scope.clone(),
@@ -85,8 +92,184 @@ impl Runtime {
         let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
             .await
             .unwrap();
-        (Arc::new(runtime), outbound, topology.root)
+        (runtime, outbound, topology.root)
     }
+}
+
+#[tokio::test]
+async fn history_named_g3_attached_refresh_survives_explicit_foreign_adoption() {
+    use crate::{
+        bridge::wire,
+        core::{
+            frame::{read_frame_async, write_frame_async},
+            header_config::HeaderConfig,
+            presentation::{PanePresentation, RosterPane},
+        },
+        service::Engine,
+    };
+    use sqlx::Connection;
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let topology = Topology::new();
+    let holder = scope(Role::Holder);
+    let (runtime, context) = topology.bind_attached(&holder.zynk_instance_id).await;
+    let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
+        .await
+        .unwrap();
+    let path = topology.root.path().join("store.db");
+    let mut foreign = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE unrelated (body TEXT)")
+        .execute(&mut foreign)
+        .await
+        .unwrap();
+    foreign.close().await.unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let (writer, actor) = Writer::start(&path, runtime.store.clone(), "foreign-attach".into())
+        .await
+        .unwrap();
+    let epoch = writer.epoch().issue().unwrap();
+    let (stop, receiver) = watch::channel(false);
+    let mut maintenance = Box::pin(runtime.maintain(writer.clone(), receiver));
+    let inspections = runtime.inspections.load(Ordering::Relaxed);
+    let first_poll = poll_fn(|cx| Poll::Ready(maintenance.as_mut().poll(cx))).await;
+    // The writer's FIFO readiness barrier observes the first check before adopt.
+    assert_eq!(writer.ready().await.unwrap_err().code, "store_unavailable");
+    let exited = first_poll.is_ready()
+        || poll_fn(|cx| Poll::Ready(maintenance.as_mut().poll(cx)))
+            .await
+            .is_ready();
+    assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);
+    assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
+        .await
+        .is_pending());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let adopted = writer.relocate().await.unwrap();
+    assert!(writer.ready().await.is_ok());
+    assert!(epoch.belongs_to(writer.epoch()));
+    assert_eq!(adopted["imported"], false);
+    let saved = Path::new(adopted["moved_to"].as_str().unwrap()).join("store.db");
+    assert_eq!(std::fs::read(saved).unwrap(), bytes);
+
+    let engine = Engine::new(writer.clone(), runtime.rex.clone(), HeaderConfig::default());
+    let deadline = RexAdapter::deadline();
+    let (announced, ()) = tokio::join!(
+        async {
+            let (stream, _) = runtime.accept().await.unwrap();
+            let observation = runtime.observe_presentation();
+            let (context, socket) = runtime.ingress(stream, deadline).await.unwrap();
+            Box::pin(engine.serve_peer_observed(socket, context, deadline, Some(observation)))
+                .await
+                .unwrap()
+        },
+        async {
+            let mut stream = UnixStream::connect(&topology.paths.dial_target)
+                .await
+                .unwrap();
+            let hello = Request::Hello(Hello {
+                from: holder.clone(),
+                to: context.local.clone(),
+                role: Role::Holder,
+                carrier: context.carrier.clone(),
+            });
+            write_frame_async(
+                &mut stream,
+                &wire::encode(&hello, wire::REQUEST_LIMIT).unwrap(),
+                wire::REQUEST_LIMIT,
+            )
+            .await
+            .unwrap();
+            let frame = read_frame_async(&mut stream, wire::REPLY_LIMIT)
+                .await
+                .unwrap();
+            assert!(matches!(wire::decode(&frame, wire::REPLY_LIMIT).unwrap(),
+                    Response::Hello(reply) if reply.carrier == context.carrier));
+        },
+    );
+    runtime.remember(announced);
+    assert!(runtime.history_peer().is_some());
+    runtime.demand_presentation();
+    assert!(
+        !exited,
+        "foreign readiness permanently stopped the attached worker before adopted history demand"
+    );
+
+    let before_refresh = runtime.inspections.load(Ordering::Relaxed);
+    tokio::join!(maintenance.as_mut(), async {
+        timeout_at(Instant::now() + Duration::from_secs(12), async {
+            let (mut stream, _) = outbound.listener.accept().await.unwrap();
+            let body = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                .await
+                .unwrap();
+            let Request::Hello(hello) = wire::decode(&body, wire::REQUEST_LIMIT).unwrap() else {
+                panic!("the refresh must check Hello");
+            };
+            assert_eq!(hello.carrier, context.carrier);
+            let response = Response::Hello(Hello {
+                from: hello.to,
+                to: hello.from,
+                carrier: hello.carrier,
+                role: Role::Holder,
+            });
+            write_frame_async(
+                &mut stream,
+                &wire::encode(&response, wire::REPLY_LIMIT).unwrap(),
+                wire::REPLY_LIMIT,
+            )
+            .await
+            .unwrap();
+            let body = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                .await
+                .unwrap();
+            assert!(matches!(
+                wire::decode(&body, wire::REQUEST_LIMIT).unwrap(),
+                Request::Roster { blocks: None }
+            ));
+            let response = Response::Roster(Roster {
+                panes: vec![RosterPane {
+                    kind: "pi".into(),
+                    pane: PanePresentation {
+                        block: OTHER_DIAL.into(),
+                        label: Some("after adopt".into()),
+                        suffix: Some("000003".into()),
+                    },
+                }],
+                unavailable: vec![],
+            });
+            write_frame_async(
+                &mut stream,
+                &wire::encode(&response, wire::ROSTER_REPLY_LIMIT).unwrap(),
+                wire::ROSTER_REPLY_LIMIT,
+            )
+            .await
+            .unwrap();
+            while runtime.presentation(&holder.host_id, |view| view.hint(OTHER_DIAL).is_some())
+                != Some(true)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("adopted maintenance must finish one bounded checked roster");
+        assert_eq!(
+            runtime.inspections.load(Ordering::Relaxed),
+            before_refresh + 1
+        );
+        assert!(!runtime.display.refresh_due());
+        assert!(poll_fn(|cx| Poll::Ready(outbound.listener.poll_accept(cx)))
+            .await
+            .is_pending());
+        stop.send_replace(true);
+    });
+    drop((maintenance, engine, writer));
+    actor.join().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

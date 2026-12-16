@@ -15,6 +15,7 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
     use serde_json::json;
 
     const HOST: &str = "fixture-holder";
+    const LIVE: &str = "block:00000000-0000-0000-0000-000000301fae";
     const BLOCKS: [&str; 3] = [
         "block:00000000-0000-0000-0000-000000afe7cc",
         "block:00000000-0000-0000-0000-000000beef12",
@@ -27,7 +28,14 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
     let service = Arc::get_mut(&mut daemon.service).unwrap();
     service.link = Some(link.clone());
     let missing = || Roster {
-        panes: vec![],
+        panes: vec![RosterPane {
+            pane: PanePresentation {
+                block: LIVE.into(),
+                label: Some("editor".into()),
+                suffix: None,
+            },
+            kind: "claude".into(),
+        }],
         unavailable: BLOCKS
             .iter()
             .map(|block| UnavailableTerminal {
@@ -137,6 +145,14 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
     assert_eq!(
         machine["remote"]["unavailable"].to_string(),
         json!(expected).to_string()
+    );
+    assert_eq!(text["remote"]["panes"][0]["pane"], "macmini::301fae");
+    assert_eq!(
+        machine["remote"]["panes"][0],
+        json!({
+            "host": HOST, "address": canonical(HOST, LIVE), "pane": canonical(HOST, LIVE),
+            "kind": "claude", "label": "editor",
+        })
     );
 }
 

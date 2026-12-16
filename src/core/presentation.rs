@@ -1,5 +1,6 @@
 //! Ephemeral Rex presentation. These values carry no sender or input authority.
 use super::{
+    endpoint::valid_route_name,
     header::checked_named_reply_address,
     message::Party,
     selector::{block_uuid_hex, is_short_hex_id, matches_local_block, unique_suffix},
@@ -50,6 +51,27 @@ impl PanePresentation {
 
 pub(crate) fn canonical(host: &str, block: &str) -> String {
     format!("{host}/rex/{block}")
+}
+
+pub(crate) fn human_peer_token(
+    name: &str,
+    block: &str,
+    proved: Option<&str>,
+    cached: Option<&str>,
+    free: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !valid_route_name(name) || name.eq_ignore_ascii_case("peer") {
+        return None;
+    }
+    let hex = block_uuid_hex(block)?;
+    let short = &hex[hex.len() - 6..];
+    for suffix in [proved, cached, Some(short)].into_iter().flatten() {
+        let token = format!("{name}::{suffix}");
+        if free(&token) {
+            return Some(token);
+        }
+    }
+    None
 }
 
 fn valid_block(block: &str) -> bool {

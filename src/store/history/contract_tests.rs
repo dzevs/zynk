@@ -169,7 +169,10 @@ async fn history_default_inbox_is_endpoint_only_and_explicit_agent_is_visibly_wi
         assert!(response.agent.is_none());
         assert_eq!(response.scope.as_deref(), Some("endpoint"));
         assert_eq!(response.endpoint.as_deref(), Some("host/rex/b"));
-        assert!(response.to_human().contains("host/rex/b"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response.to_json()).unwrap()["endpoint"],
+            "host/rex/b"
+        );
     }
     let response = inbox(&mut reader, "ns", Some("pi"), None, 50)
         .await

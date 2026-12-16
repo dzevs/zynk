@@ -2,7 +2,7 @@ use super::{
     native::{self, Snapshot},
     placement::{excludes_unproven_root, select_root, unverified, Candidate},
     rex_owner::{reported_kind, Classification},
-    rex_pins::{refuse_pinned_ancestor, PinAttempt, PinStorage},
+    rex_pins::{classify, refuse_pinned_ancestor, PinAttempt, PinStorage},
     LocalIngress, VerifiedSender,
 };
 use crate::{
@@ -13,12 +13,20 @@ use crate::{
         },
         Topology, UnavailableReason, UnavailableTerminal,
     },
-    core::{endpoint::EndpointKey, message::SendError, protocol::Method},
+    core::{
+        endpoint::EndpointKey, header::format_local_party, message::SendError, protocol::Method,
+        selector::short_id,
+    },
     store::{db::DbError, owner_pins::Retirement, writer::Writer},
 };
 use serde_json::{json, Value};
-use std::future::Future;
-use tokio::{sync::watch, time::Instant};
+use std::{future::Future, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{timeout_at, Instant},
+};
+
+const INBOX_KIND_LIMIT: Duration = Duration::from_millis(150);
 
 pub struct RexIngress(IngressState<RexAdapter>);
 
@@ -27,8 +35,17 @@ pub(crate) async fn fixture_read_sender(
     backend: RexAdapter,
     caller: Snapshot,
 ) -> Result<VerifiedSender, SendError> {
+    fixture_read_sender_for(backend, caller, &Method::WhoamiView).await
+}
+
+#[cfg(test)]
+pub(crate) async fn fixture_read_sender_for(
+    backend: RexAdapter,
+    caller: Snapshot,
+    method: &Method,
+) -> Result<VerifiedSender, SendError> {
     RexIngress::new(backend)
-        .prove(caller, &Method::WhoamiView, RexAdapter::deadline())
+        .prove(caller, method, RexAdapter::deadline())
         .await
 }
 
@@ -480,6 +497,28 @@ async fn prove(
     if Instant::now() >= deadline {
         return Err(unverified());
     }
+    let inbox_heading = if matches!(method, Method::InboxView { agent: None, .. }) {
+        // The inbox scope is already proved. A local kind read only decorates
+        // the heading and never observes or persists an owner pin.
+        let cutoff = deadline.min(Instant::now() + INBOX_KIND_LIMIT);
+        let class = match timeout_at(cutoff, backend.program_status(route, cutoff)).await {
+            Ok(Ok(status)) if Instant::now() < cutoff => {
+                classify(Some(caller), root, uid, &status, |pid| backend.native(pid)).ok()
+            }
+            _ => None,
+        };
+        let kind = match class {
+            Some(Classification::Agent(owner)) => owner.agent.label(),
+            Some(Classification::Plain) => "plain",
+            None => "unverified",
+        };
+        let selector = catalog
+            .suffix(&route.block)
+            .unwrap_or_else(|| short_id(&route.block));
+        Some(format_local_party(kind, &selector, Some(&route.label)))
+    } else {
+        None
+    };
     let identity = json!({"endpoint":endpoint,"agent":party.agent,"owner_generation":owner_birth});
     let sender = VerifiedSender {
         rex: pin,
@@ -487,6 +526,7 @@ async fn prove(
         party,
         identity,
         presentation,
+        inbox_heading,
     };
     sender.validate_policy()?;
     Ok(sender)

@@ -14,6 +14,106 @@ const SESS_0: &str = "session:00000000-0000-0000-0000-000000000010";
 const SESS_1: &str = "session:00000000-0000-0000-0000-000000000011";
 const SESS_2: &str = "session:00000000-0000-0000-0000-000000000012";
 
+struct InboxIngress {
+    adapter: RexAdapter,
+    root: Mutex<Snapshot>,
+}
+
+impl crate::authority::LocalIngress for InboxIngress {
+    async fn caller(
+        &self,
+        _: &crate::authority::UnixCaller,
+        method: &crate::core::protocol::Method,
+    ) -> Result<crate::authority::VerifiedSender, crate::core::message::SendError> {
+        let caller = *self.root.lock().unwrap();
+        crate::authority::fixture_read_sender_for(self.adapter.clone(), caller, method).await
+    }
+}
+
+#[tokio::test]
+async fn history_named_g3_implicit_inbox_uses_the_native_callers_header_form() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = Fixture::configured(3, "host", true).await;
+            configure_blocks(
+                &fixture,
+                &[
+                    (SESS_0, "editable", BLOCK_0, "implementer", "/fixture"),
+                    (SESS_1, "unlabeled", BLOCK_1, "", "/fixture"),
+                    (SESS_2, "sender", BLOCK_2, "sender", "/fixture"),
+                ],
+            );
+            let (options, locations, _) = setup_locations(&fixture);
+            let ingress = Arc::new(InboxIngress {
+                adapter: fixture.adapter.clone(),
+                root: Mutex::new(fixture.roots[0]),
+            });
+            let daemon = Daemon::open(options, Arc::new(fixture.adapter.clone()), ingress.clone())
+                .await
+                .unwrap();
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let empty = cli_call(&locations, &["inbox"]).await;
+            let empty_json = cli_call(&locations, &["inbox", "--json"]).await;
+            *ingress.root.lock().unwrap() = fixture.roots[2];
+            for (block, body) in [
+                (BLOCK_0, "only for the labeled pane"),
+                (BLOCK_1, "only for the unlabeled pane"),
+            ] {
+                let sent = cli_call(&locations, &["send", block, "--", body]).await;
+                assert_eq!(sent.code, 0, "{}", sent.stdout);
+            }
+            *ingress.root.lock().unwrap() = fixture.roots[0];
+            let labeled = cli_call(&locations, &["inbox"]).await;
+            let labeled_json = cli_call(&locations, &["inbox", "--json"]).await;
+            *ingress.root.lock().unwrap() = fixture.roots[1];
+            let unlabeled = cli_call(&locations, &["inbox"]).await;
+            let explicit = cli_call(&locations, &["inbox", "--agent", "pi"]).await;
+            assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
+            task.await.unwrap().unwrap();
+            fixture.close().await;
+
+            assert_eq!(
+                empty.stdout,
+                "inbox for pi implementer (301fae)\n0 message(s)\n"
+            );
+            assert!(
+                labeled
+                    .stdout
+                    .starts_with("inbox for pi implementer (301fae)\n"),
+                "{}",
+                labeled.stdout
+            );
+            assert!(labeled.stdout.contains("only for the labeled pane"));
+            assert!(!labeled.stdout.contains("only for the unlabeled pane"));
+            assert!(
+                unlabeled.stdout.starts_with("inbox for pi abcdef\n"),
+                "{}",
+                unlabeled.stdout
+            );
+            assert!(unlabeled.stdout.contains("only for the unlabeled pane"));
+            assert!(!unlabeled.stdout.contains("only for the labeled pane"));
+            assert!(
+                explicit
+                    .stdout
+                    .starts_with("inbox for pi\nexplicit label-wide history\n"),
+                "{}",
+                explicit.stdout
+            );
+            assert!(explicit.stdout.contains("only for the unlabeled pane"));
+            assert!(explicit.stdout.contains("only for the labeled pane"));
+            for (output, count) in [(empty_json, 0), (labeled_json, 1)] {
+                assert_eq!(output.code, 0, "{}", output.stdout);
+                let row: Value = serde_json::from_str(&output.stdout).unwrap();
+                assert_eq!(row["endpoint"], format!("host/rex/{BLOCK_0}"));
+                assert_eq!(row["scope"], "endpoint");
+                assert_eq!(row["count"], count);
+                assert!(row.get("caller_heading").is_none());
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn history_named_w2_local_unavailable_uses_catalog_suffix_and_keeps_json_bytes() {
     tokio::task::LocalSet::new()

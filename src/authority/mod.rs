@@ -12,9 +12,9 @@ pub(crate) mod rex_owner;
 mod rex_pins;
 #[cfg(test)]
 pub(crate) use rex::fixture_prove_cleared_owner;
-#[cfg(test)]
-pub(crate) use rex::fixture_read_sender;
 pub use rex::RexIngress;
+#[cfg(test)]
+pub(crate) use rex::{fixture_read_sender, fixture_read_sender_for};
 pub(crate) use rex::{observe_rex_target, observe_rex_topology, RexSenderPin};
 #[cfg(test)]
 pub(crate) use rex_pins::fixture_classify;
@@ -114,6 +114,7 @@ pub struct VerifiedSender {
     identity: serde_json::Value,
     rex: Option<RexSenderPin>,
     presentation: Option<crate::core::presentation::PanePresentation>,
+    inbox_heading: Option<String>,
 }
 
 impl VerifiedSender {
@@ -136,6 +137,9 @@ impl VerifiedSender {
     }
     pub(crate) fn presentation(&self) -> Option<&crate::core::presentation::PanePresentation> {
         self.presentation.as_ref()
+    }
+    pub(crate) fn inbox_heading(&self) -> Option<&str> {
+        self.inbox_heading.as_deref()
     }
 }
 
@@ -189,6 +193,7 @@ pub(crate) fn fixture_sender_from_key(
     VerifiedSender {
         rex: None,
         presentation: None,
+        inbox_heading: None,
         endpoint,
         party,
         identity,

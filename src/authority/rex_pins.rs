@@ -635,7 +635,7 @@ fn pin_error(error: DbError) -> SendError {
     }
 }
 
-fn classify(
+pub(super) fn classify(
     caller: Option<Snapshot>,
     root: Snapshot,
     uid: u32,

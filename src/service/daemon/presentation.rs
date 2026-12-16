@@ -2,10 +2,8 @@ use super::{link, LocalBackend, LocalIngress, Service};
 use crate::{
     adapters::rex::RexAdapter,
     core::{
-        endpoint::valid_route_name,
         message::SendError,
-        presentation::{canonical, roster_section},
-        selector::block_uuid_hex,
+        presentation::{canonical, human_peer_token, roster_section},
     },
     store::history::{present_peer_targets, ThreadMessage},
 };
@@ -63,26 +61,34 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                                 local
                                     .labels
                                     .as_ref()
-                                    .is_some_and(|labels| !labels.contains(token))
+                                    .is_none_or(|labels| !labels.contains(token))
                             };
                             let mut result = roster_section(name, &host, &roster, |pane| {
-                                pane.remote_token(&host, name, free)
+                                if human {
+                                    human_peer_token(
+                                        name,
+                                        &pane.block,
+                                        pane.suffix.as_deref(),
+                                        None,
+                                        free,
+                                    )
+                                    .unwrap_or_else(|| canonical(&host, &pane.block))
+                                } else {
+                                    pane.remote_token(&host, name, |token| {
+                                        local.labels.is_some() && free(token)
+                                    })
+                                }
                             });
                             if human {
                                 let proved = roster.sole_unavailable_suffix();
                                 unavailable_text(&mut result, |block| {
                                     let project = |cached: Option<&str>, kind: Option<&str>| {
-                                        let token = unavailable_peer_token(
+                                        let token = human_peer_token(
                                             name,
                                             block,
                                             proved.as_deref(),
                                             cached,
-                                            |token| {
-                                                local
-                                                    .labels
-                                                    .as_ref()
-                                                    .is_none_or(|labels| !labels.contains(token))
-                                            },
+                                            free,
                                         );
                                         (token, kind.map(str::to_owned))
                                     };
@@ -133,27 +139,6 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     }
 }
 
-fn unavailable_peer_token(
-    name: &str,
-    block: &str,
-    proved: Option<&str>,
-    cached: Option<&str>,
-    free: impl Fn(&str) -> bool,
-) -> Option<String> {
-    if !valid_route_name(name) || name.eq_ignore_ascii_case("peer") {
-        return None;
-    }
-    let hex = block_uuid_hex(block)?;
-    let short = &hex[hex.len() - 6..];
-    for suffix in [proved, cached, Some(short)].into_iter().flatten() {
-        let token = format!("{name}::{suffix}");
-        if free(&token) {
-            return Some(token);
-        }
-    }
-    None
-}
-
 fn unavailable_text(
     section: &mut Value,
     presentation: impl Fn(&str) -> (Option<String>, Option<String>),
@@ -178,7 +163,7 @@ fn unavailable_text(
 fn history_named_w2_peer_unavailable_uses_a_free_token() {
     const BLOCK: &str = "block:00000000-0000-0000-0000-000000afe7cc";
     let token = |name, proved, cached, shadowed: &[&str]| {
-        unavailable_peer_token(name, BLOCK, proved, cached, |token| {
+        human_peer_token(name, BLOCK, proved, cached, |token| {
             !shadowed.contains(&token)
         })
     };
