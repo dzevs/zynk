@@ -383,6 +383,8 @@ fn history_named_w2_unavailable_text_uses_the_proved_token_and_known_kind() {
         "remote": {"name": "macmini", "available": true, "panes": [], "unavailable": [
             {"pane": "peer/rex/block:00000000-0000-0000-0000-000000afe7cc",
              "display_pane": "macmini::afe7cc", "reason": "no_live_process"},
+            {"pane": "peer/rex/block:00000000-0000-0000-0000-000000beef12",
+             "display_pane": "macmini::beef12", "reason": "root_changed"},
             {"pane": "peer/rex/block:ambiguous", "reason": "root_unproven"}
         ]}
     });
@@ -395,6 +397,12 @@ fn history_named_w2_unavailable_text_uses_the_proved_token_and_known_kind() {
         output
             .stdout
             .contains("-  macmini::afe7cc           no live process\n"),
+        "{output:?}"
+    );
+    assert!(
+        output
+            .stdout
+            .contains("-  macmini::beef12           root changed\n"),
         "{output:?}"
     );
     assert!(

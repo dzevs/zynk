@@ -28,6 +28,7 @@ mod carrier_loss;
 
 impl Runtime {
     pub(in crate::service) async fn fixture_history_attached(
+        peer_instance: &str,
     ) -> (Arc<Self>, BoundSocket, TestTempDir) {
         use crate::bridge::wire::{self, ExpectedHello};
         let topology = Topology::new();
@@ -37,8 +38,10 @@ impl Runtime {
             .inspect(&rex, side, RexAdapter::deadline())
             .await
             .unwrap();
-        let context = context(&facts, side);
-        let peer_scope = scope(Role::Holder);
+        let mut context = context(&facts, side);
+        let mut peer_scope = scope(Role::Holder);
+        context.peer_instance = peer_instance.into();
+        peer_scope.zynk_instance_id = peer_instance.into();
         let runtime = Runtime::bind(
             RexLinkConfig {
                 role: RexLinkRole::Attached,
@@ -93,7 +96,7 @@ async fn history_named_h1_attached_refresh_has_demand_foreground_and_deadline_bo
         core::frame::{read_frame_async, write_frame_async},
     };
     use tokio::io::AsyncReadExt;
-    let (runtime, outbound, _owned) = Runtime::fixture_history_attached().await;
+    let (runtime, outbound, _owned) = Runtime::fixture_history_attached("holder-store").await;
     assert!(runtime.history_peer().is_some());
     let inspections = runtime.inspections.load(Ordering::Relaxed);
     runtime.probe_presentation(false).await;

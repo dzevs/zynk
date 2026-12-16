@@ -44,7 +44,8 @@ struct Binding {
 }
 
 struct Entry {
-    pane: Option<PanePresentation>,
+    pane: PanePresentation,
+    available: bool,
     kind: Option<String>,
     expires: Instant,
 }
@@ -197,7 +198,8 @@ impl Checked<'_> {
             state.entries.insert(
                 pane.block.clone(),
                 Entry {
-                    pane: Some(pane.clone()),
+                    pane: pane.clone(),
+                    available: true,
                     kind: kind.map(str::to_owned),
                     expires: now + TTL,
                 },
@@ -212,24 +214,21 @@ impl Checked<'_> {
                 state.entries.insert(
                     row.pane.block.clone(),
                     Entry {
-                        pane: Some(row.pane.clone()),
+                        pane: row.pane.clone(),
+                        available: true,
                         kind: Some(row.kind.clone()),
                         expires: now + TTL,
                     },
                 );
             }
             for row in &roster.unavailable {
-                if let Some(entry) = old
+                if let Some(mut entry) = old
                     .remove(&row.endpoint)
                     .filter(|entry| now < entry.expires)
                 {
-                    state.entries.insert(
-                        row.endpoint.clone(),
-                        Entry {
-                            pane: None,
-                            ..entry
-                        },
-                    );
+                    entry.available = false;
+                    entry.pane.label = None;
+                    state.entries.insert(row.endpoint.clone(), entry);
                 }
             }
             state.refresh_at = Some(now + REFRESH_INTERVAL);
@@ -257,7 +256,12 @@ impl View<'_> {
     }
 
     pub(crate) fn hint(&self, block: &str) -> Option<&PanePresentation> {
-        self.entry(block)?.pane.as_ref()
+        let entry = self.entry(block)?;
+        entry.available.then_some(&entry.pane)
+    }
+
+    pub(super) fn known_suffix(&self, block: &str) -> Option<&str> {
+        self.entry(block)?.pane.suffix.as_deref()
     }
 
     pub(super) fn kind(&self, block: &str) -> Option<&str> {

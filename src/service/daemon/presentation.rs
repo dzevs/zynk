@@ -2,9 +2,10 @@ use super::{link, LocalBackend, LocalIngress, Service};
 use crate::{
     adapters::rex::RexAdapter,
     core::{
-        header::checked_named_reply_address,
+        endpoint::valid_route_name,
         message::SendError,
         presentation::{canonical, roster_section},
+        selector::block_uuid_hex,
     },
     store::history::{present_peer_targets, ThreadMessage},
 };
@@ -68,17 +69,27 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                                 pane.remote_token(&host, name, free)
                             });
                             if human {
-                                let token = roster
-                                    .sole_unavailable_suffix()
-                                    .and_then(|suffix| checked_named_reply_address(name, &suffix))
-                                    .filter(|token| free(token));
+                                let proved = roster.sole_unavailable_suffix();
                                 unavailable_text(&mut result, |block| {
-                                    let kind = link
-                                        .presentation(&host, |view| {
-                                            view.kind(block).map(str::to_owned)
-                                        })
-                                        .flatten();
-                                    (token.clone(), kind)
+                                    let project = |cached: Option<&str>, kind: Option<&str>| {
+                                        let token = unavailable_peer_token(
+                                            name,
+                                            block,
+                                            proved.as_deref(),
+                                            cached,
+                                            |token| {
+                                                local
+                                                    .labels
+                                                    .as_ref()
+                                                    .is_none_or(|labels| !labels.contains(token))
+                                            },
+                                        );
+                                        (token, kind.map(str::to_owned))
+                                    };
+                                    link.presentation(&host, |view| {
+                                        project(view.known_suffix(block), view.kind(block))
+                                    })
+                                    .unwrap_or_else(|| project(None, None))
                                 });
                             }
                             result["available"] = true.into();
@@ -122,6 +133,27 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     }
 }
 
+fn unavailable_peer_token(
+    name: &str,
+    block: &str,
+    proved: Option<&str>,
+    cached: Option<&str>,
+    free: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !valid_route_name(name) || name.eq_ignore_ascii_case("peer") {
+        return None;
+    }
+    let hex = block_uuid_hex(block)?;
+    let short = &hex[hex.len() - 6..];
+    for suffix in [proved, cached, Some(short)].into_iter().flatten() {
+        let token = format!("{name}::{suffix}");
+        if free(&token) {
+            return Some(token);
+        }
+    }
+    None
+}
+
 fn unavailable_text(
     section: &mut Value,
     presentation: impl Fn(&str) -> (Option<String>, Option<String>),
@@ -139,4 +171,32 @@ fn unavailable_text(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_named_w2_peer_unavailable_uses_a_free_token() {
+    const BLOCK: &str = "block:00000000-0000-0000-0000-000000afe7cc";
+    let token = |name, proved, cached, shadowed: &[&str]| {
+        unavailable_peer_token(name, BLOCK, proved, cached, |token| {
+            !shadowed.contains(&token)
+        })
+    };
+    assert_eq!(
+        token("macmini", Some("0afe7cc"), None, &[]).as_deref(),
+        Some("macmini::0afe7cc")
+    );
+    assert_eq!(
+        token("macmini", None, Some("0afe7cc"), &["macmini::0afe7cc"]).as_deref(),
+        Some("macmini::afe7cc")
+    );
+    assert!(token(
+        "macmini",
+        None,
+        Some("0afe7cc"),
+        &["macmini::0afe7cc", "macmini::afe7cc"]
+    )
+    .is_none());
+    assert!(token("peer", None, None, &[]).is_none());
+    assert!(token("invalid/alias", None, None, &[]).is_none());
 }

@@ -3,6 +3,144 @@ use crate::core::config::{RexConfig, RexLinkConfig, RexLinkRole};
 use std::os::unix::fs::MetadataExt;
 
 #[tokio::test]
+async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addresses() {
+    use crate::{
+        adapters::{UnavailableReason, UnavailableTerminal},
+        bridge::wire::{self, Hello, Request, Response, Role},
+        core::{
+            frame::{read_frame_async, write_frame_async},
+            presentation::{canonical, PanePresentation, Roster, RosterPane},
+        },
+    };
+    use serde_json::json;
+
+    const HOST: &str = "fixture-holder";
+    const BLOCKS: [&str; 3] = [
+        "block:00000000-0000-0000-0000-000000afe7cc",
+        "block:00000000-0000-0000-0000-000000beef12",
+        "block:00000000-0000-0000-0000-000000ca11ed",
+    ];
+    let (_temp, options, _, backend, ingress) = fixture();
+    let (link, outbound, _owned) =
+        Box::pin(link::Runtime::fixture_history_attached("macmini")).await;
+    let mut daemon = Daemon::open(options, backend, ingress).await.unwrap();
+    let service = Arc::get_mut(&mut daemon.service).unwrap();
+    service.link = Some(link.clone());
+    let missing = || Roster {
+        panes: vec![],
+        unavailable: BLOCKS
+            .iter()
+            .map(|block| UnavailableTerminal {
+                pane: canonical(HOST, block),
+                endpoint: (*block).into(),
+                reason: UnavailableReason::OwnerUnverified,
+            })
+            .collect(),
+    };
+    let ((text, machine), ()) = tokio::join!(
+        async {
+            let former = service
+                .present_roster("fixture", true, false, RexAdapter::deadline())
+                .await
+                .unwrap();
+            assert_eq!(
+                former["remote"]["panes"][0]["address"],
+                canonical(HOST, BLOCKS[0])
+            );
+            let text = service
+                .present_roster("fixture", true, true, RexAdapter::deadline())
+                .await
+                .unwrap();
+            let machine = service
+                .present_roster("fixture", true, false, RexAdapter::deadline())
+                .await
+                .unwrap();
+            (text, machine)
+        },
+        async {
+            let former = Roster {
+                panes: vec![RosterPane {
+                    kind: "pi".into(),
+                    pane: PanePresentation {
+                        block: BLOCKS[0].into(),
+                        suffix: Some("0afe7cc".into()),
+                        label: Some("reviewer".into()),
+                    },
+                }],
+                unavailable: vec![],
+            };
+            for roster in [former, missing(), missing()] {
+                let (mut stream, _) = outbound.listener.accept().await.unwrap();
+                let frame = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                    .await
+                    .unwrap();
+                let Request::Hello(hello) = wire::decode(&frame, wire::REQUEST_LIMIT).unwrap()
+                else {
+                    panic!("roster must first check Hello")
+                };
+                let reply = Response::Hello(Hello {
+                    from: hello.to,
+                    to: hello.from,
+                    carrier: hello.carrier,
+                    role: Role::Holder,
+                });
+                write_frame_async(
+                    &mut stream,
+                    &wire::encode(&reply, wire::REPLY_LIMIT).unwrap(),
+                    wire::REPLY_LIMIT,
+                )
+                .await
+                .unwrap();
+                let frame = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    wire::decode(&frame, wire::REQUEST_LIMIT).unwrap(),
+                    Request::Roster { blocks: None }
+                ));
+                let reply = Response::Roster(roster);
+                write_frame_async(
+                    &mut stream,
+                    &wire::encode(&reply, wire::ROSTER_REPLY_LIMIT).unwrap(),
+                    wire::ROSTER_REPLY_LIMIT,
+                )
+                .await
+                .unwrap();
+            }
+        }
+    );
+
+    assert_eq!(text["remote"]["available"], true);
+    let unavailable = &text["remote"]["unavailable"];
+    assert_eq!(
+        unavailable[1]["display_pane"], "macmini::beef12",
+        "{unavailable}"
+    );
+    assert_eq!(
+        unavailable[2]["display_pane"], "macmini::ca11ed",
+        "{unavailable}"
+    );
+    assert_eq!(
+        unavailable[0]["display_pane"], "macmini::0afe7cc",
+        "{unavailable}"
+    );
+    assert_eq!(unavailable[0]["kind"], "pi");
+    assert!(link
+        .presentation(HOST, |view| view.hint(BLOCKS[0]).is_none())
+        .unwrap());
+    let expected = BLOCKS.map(|block| {
+        json!({
+            "host": HOST, "address": canonical(HOST, block), "pane": canonical(HOST, block),
+            "endpoint": block, "reason": "owner_unverified"
+        })
+    });
+    assert_eq!(
+        machine["remote"]["unavailable"].to_string(),
+        json!(expected).to_string()
+    );
+}
+
+#[tokio::test]
 async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_labels() {
     use crate::{
         authority::fixture_sender_from_key,
@@ -17,7 +155,8 @@ async fn history_named_h2_h3_live_miss_does_not_call_the_peer_and_checks_local_l
     const REMOTE: &str = "block:00000000-0000-0000-0000-000000afe7cc";
     const LOCAL: &str = "block:00000000-0000-0000-0000-000000301fae";
     let (_temp, mut options, _, backend, ingress) = fixture();
-    let (link, outbound, _owned) = Box::pin(link::Runtime::fixture_history_attached()).await;
+    let (link, outbound, _owned) =
+        Box::pin(link::Runtime::fixture_history_attached("holder-store")).await;
     let (remote_host, name) = link.history_peer().unwrap();
     let named = format!("{name}::afe7cc");
     options.identity.backend_host_id = "fixture-attached".into();
@@ -193,7 +332,8 @@ async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
     const REMOTE: &str = "block:00000000-0000-0000-0000-000000afe7cc";
     const LOCAL: &str = "block:00000000-0000-0000-0000-000000301fae";
     let (_temp, mut options, _, backend, ingress) = fixture();
-    let (link, outbound, _owned) = Box::pin(link::Runtime::fixture_history_attached()).await;
+    let (link, outbound, _owned) =
+        Box::pin(link::Runtime::fixture_history_attached("holder-store")).await;
     let (remote_host, name) = link.history_peer().unwrap();
     options.identity.backend_host_id = "fixture-attached".into();
     options.identity.zynk_instance_id = "attached-store".into();
