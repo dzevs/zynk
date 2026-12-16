@@ -286,5 +286,11 @@ pub trait LocalBackend: DeliveryBackend {
     ) -> impl Future<Output = Result<Vec<String>, SendError>> + Send {
         async { Ok(Vec::new()) }
     }
+    fn history_pane_labels(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Option<std::collections::BTreeMap<String, String>>> + Send {
+        async { None }
+    }
     fn health(&self) -> impl Future<Output = Result<serde_json::Value, SendError>> + Send;
 }

@@ -53,8 +53,8 @@ pub(crate) fn render_message_header_with_labels(
         .filter(|v| !v.is_empty())
         .unwrap_or("non-agent");
     let mut fields = vec![Field::middle(format!(
-        "from: {sender} {}{}",
-        pane_display(from, to.host.as_deref(), labels.remote, labels.from),
+        "from: {}{}",
+        party_display(sender, from, to.host.as_deref(), labels.remote, labels.from),
         if show(HeaderField::Cwd) {
             format!("  cwd: {}", cwd_display(from.cwd.as_deref(), home))
         } else {
@@ -64,9 +64,14 @@ pub(crate) fn render_message_header_with_labels(
     for field in &config.fields {
         match field {
             HeaderField::To => fields.push(Field::middle(format!(
-                "to:   {} {}{}",
-                or_dash(to.agent.as_deref()),
-                pane_display(to, to.host.as_deref(), labels.remote, labels.to),
+                "to:   {}{}",
+                party_display(
+                    or_dash(to.agent.as_deref()),
+                    to,
+                    to.host.as_deref(),
+                    labels.remote,
+                    labels.to
+                ),
                 if show(HeaderField::Cwd) {
                     format!("  cwd: {}", cwd_display(to.cwd.as_deref(), home))
                 } else {
@@ -155,31 +160,32 @@ fn display_label(label: Option<&str>) -> Option<&str> {
         .filter(|value| !value.is_empty() && *value != "shell")
 }
 
-fn pane_display<'a>(
-    party: &'a Party,
+pub(crate) fn format_local_party(agent: &str, id: &str, label: Option<&str>) -> String {
+    match display_label(label) {
+        Some(label) => format!("{agent} {label} ({id})"),
+        None => format!("{agent} {id}"),
+    }
+}
+
+fn party_display(
+    agent: &str,
+    party: &Party,
     local_host: Option<&str>,
     remote_label: Option<&str>,
     pane_label: Option<&str>,
-) -> Cow<'a, str> {
+) -> String {
     if party.backend.as_deref() == Some("rex") {
         if let (Some(host), Some(endpoint)) = (party.host.as_deref(), party.endpoint.as_deref()) {
             if Some(host) == local_host {
                 let short = short_block_id(endpoint);
-                let id = short.as_deref().unwrap_or(endpoint);
-                return match display_label(pane_label) {
-                    Some(label) => Cow::Owned(format!("{label} ({id})")),
-                    None => match short {
-                        Some(short) => Cow::Owned(short),
-                        None => Cow::Borrowed(endpoint),
-                    },
-                };
+                return format_local_party(agent, short.as_deref().unwrap_or(endpoint), pane_label);
             }
             if let Some(label) = remote_label {
-                return Cow::Owned(format!("{label}/rex/{endpoint}"));
+                return format!("{agent} {label}/rex/{endpoint}");
             }
         }
     }
-    Cow::Borrowed(or_dash(party.pane.as_deref()))
+    format!("{agent} {}", or_dash(party.pane.as_deref()))
 }
 
 pub(crate) fn escape_metadata(text: &str) -> String {

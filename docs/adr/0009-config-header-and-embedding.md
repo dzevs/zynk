@@ -75,5 +75,10 @@ the last 6 lowercase hex characters of the block UUID. Neither session names
 nor the local host ID appear in local party lines. Remote/linked parties keep
 the configured Rex link label rule (`<label>/rex/<block_id>`, falling back to
 the canonical address). Both sender and target labels come from the live Rex
-catalog read at send time (`route.label`) without extra Rex calls; labels are
-display-only and never enter canonical panes, JSON fields, replies or history.
+catalog read at send time (`route.label`) without extra Rex calls. Labels
+never enter canonical addresses or stored history.
+
+Inbox and thread use the same label and short-ID display for historical Rex
+blocks. Their JSON target objects carry the stored block ID and short ID.
+One bounded local catalog listing supplies live labels at read time. Missing
+and remote labels appear as null, and imported v3 panes have null targets.

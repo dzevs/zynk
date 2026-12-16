@@ -815,6 +815,7 @@ async fn who_f2_owned_control_keeps_other_routes_usable_without_replay() {
 }
 
 mod metadata;
+mod transcripts;
 
 mod cwd_fallback;
 

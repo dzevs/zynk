@@ -478,6 +478,29 @@ impl LocalBackend for RexAdapter {
         result
     }
 
+    async fn history_pane_labels(
+        &self,
+        deadline: Instant,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut scope = self.read_scope(deadline).await.ok()?;
+        let result = async {
+            let live = scope.observe_server(deadline).await?;
+            // Display metadata needs a single listing, without the repeat used for proof.
+            scope.read_catalog(&live.record).await
+        }
+        .await;
+        scope.close().await;
+        Some(
+            result
+                .ok()?
+                .routes()
+                .iter()
+                .filter(|route| !route.label.is_empty())
+                .map(|route| (route.block.clone(), route.label.clone()))
+                .collect(),
+        )
+    }
+
     async fn health(&self) -> Result<Value, SendError> {
         RexAdapter::health(self).await
     }

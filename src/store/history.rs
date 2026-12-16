@@ -1,6 +1,14 @@
 //! Owner-authored transcript envelopes and projections, with daemon-owned scope.
-use crate::store::db::DbError;
+use crate::{
+    core::{
+        endpoint::valid_route_name,
+        header::{escape_metadata, format_local_party},
+        selector::{is_uuid, short_id},
+    },
+    store::db::DbError,
+};
 use sqlx::{Row, SqliteConnection};
+use std::borrow::Cow;
 
 // These reads run on the v4 store validated for the service's stable host
 // and instance. The live socket name is response provenance, not a row key.
@@ -23,6 +31,7 @@ pub async fn thread(
     let messages = collect(
         conn,
         sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&conversation),
+        true,
     )
     .await?;
     checked(ThreadResponse::ok(conversation, namespace.into(), messages))
@@ -63,6 +72,7 @@ pub async fn inbox(
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(agent.or(anchor.as_deref()))
             .bind(limit.clamp(1, 500) as i64),
+        true,
     )
     .await?;
     let mut response = InboxResponse::ok(agent.unwrap_or("").into(), namespace.into(), messages);
@@ -101,19 +111,25 @@ pub async fn trace(
         }
     };
     let sql = format!("{MESSAGE_SELECT} WHERE {STORE_SCOPE} AND json_extract(m.meta_json,'$.trace_id')=? ORDER BY a.local_order ASC,m.created_at ASC,m.conversation_seq ASC,m.id ASC");
-    let messages = collect(conn, sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&trace)).await?;
+    let messages = collect(
+        conn,
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&trace),
+        false,
+    )
+    .await?;
     checked(TraceResponse::ok(trace, namespace.into(), messages))
 }
 
 async fn collect<'q>(
     conn: &mut SqliteConnection,
     query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    include_targets: bool,
 ) -> Result<Vec<ThreadMessage>, DbError> {
     let mut rows = query.fetch(conn);
     let mut messages = Vec::new();
     let mut remaining = crate::core::MAX_REPLY_BYTES;
     while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
-        let message = row_to_message(&row?)?;
+        let message = row_to_message(&row?, include_targets)?;
         let bytes = crate::core::frame::encode_json(&message, remaining).map_err(reply_error)?;
         remaining = remaining.checked_sub(bytes.len() + 1).ok_or_else(|| {
             DbError::new(
@@ -170,6 +186,74 @@ pub struct ThreadMessage {
     pub delivery_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_override: Option<crate::adapters::ProgramStatus>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    targets: Option<ReplyTargets>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ReplyTargets {
+    from_target: Option<ReplyTarget>,
+    to_target: Option<ReplyTarget>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReplyTarget {
+    pub(crate) block: String,
+    short_id: String,
+    pub(crate) label: Option<String>,
+    #[serde(skip)]
+    pub(crate) host: String,
+}
+
+impl ReplyTarget {
+    fn from_pane(pane: Option<String>) -> Option<Self> {
+        let pane = pane?;
+        let (host, block) = pane.split_once("/rex/")?;
+        if !valid_route_name(host) || !is_uuid(block.strip_prefix("block:")?) {
+            return None;
+        }
+        Some(Self {
+            block: block.into(),
+            short_id: short_id(block),
+            label: None,
+            host: host.into(),
+        })
+    }
+
+    fn display<'a>(agent: &'a str, target: Option<&Self>) -> Cow<'a, str> {
+        match target {
+            Some(target) => Cow::Owned(escape_metadata(&format_local_party(
+                agent,
+                &target.short_id,
+                target.label.as_deref(),
+            ))),
+            None => Cow::Borrowed(agent),
+        }
+    }
+}
+
+impl ThreadMessage {
+    pub(crate) fn targets_mut(&mut self) -> impl Iterator<Item = &mut ReplyTarget> {
+        self.targets
+            .iter_mut()
+            .flat_map(|targets| [&mut targets.from_target, &mut targets.to_target])
+            .filter_map(Option::as_mut)
+    }
+
+    fn display_parties(&self) -> (Cow<'_, str>, Cow<'_, str>) {
+        let from = self
+            .targets
+            .as_ref()
+            .and_then(|targets| targets.from_target.as_ref());
+        let to = self
+            .targets
+            .as_ref()
+            .and_then(|targets| targets.to_target.as_ref());
+        (
+            ReplyTarget::display(&self.from, from),
+            ReplyTarget::display(&self.to, to),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -286,6 +370,8 @@ SELECT \
   m.branch AS branch, \
   m.cwd AS cwd, \
   m.body AS body, \
+  fp.pane_id AS from_pane, \
+  tp.pane_id AS to_pane, \
   fp.agent_label AS from_agent, \
   tp.agent_label AS to_agent, \
   json_extract(m.meta_json, '$.trace_id') AS trace_id, \
@@ -295,7 +381,10 @@ FROM messages m \
 JOIN conversation_participants fp ON fp.id = m.from_participant_id \
 JOIN conversation_participants tp ON tp.id = m.to_participant_id LEFT JOIN v4_attempts a ON a.message_id = m.id ";
 
-fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbError> {
+fn row_to_message(
+    row: &sqlx::sqlite::SqliteRow,
+    include_targets: bool,
+) -> Result<ThreadMessage, DbError> {
     Ok(ThreadMessage {
         message_id: row.try_get("id")?,
         conversation_id: row.try_get("conversation_id")?,
@@ -314,6 +403,14 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<ThreadMessage, DbErro
         trace_id: row.try_get::<Option<String>, _>("trace_id")?,
         delivery_status: row.try_get::<Option<String>, _>("delivery_status")?,
         status_override: super::force_audit::read(row)?,
+        targets: if include_targets {
+            Some(ReplyTargets {
+                from_target: ReplyTarget::from_pane(row.try_get("from_pane")?),
+                to_target: ReplyTarget::from_pane(row.try_get("to_pane")?),
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -443,12 +540,13 @@ impl ThreadResponse {
             self.conversation_id.as_deref().unwrap_or("?")
         ));
         for m in msgs {
+            let (from, to) = m.display_parties();
             out.push_str(&format!(
                 "#{}  {}  {}→{}  [{}]  {}\n    {}\n",
                 m.conversation_seq,
                 m.message_id,
-                m.from,
-                m.to,
+                from,
+                to,
                 m.delivery_status.as_deref().unwrap_or("?"),
                 m.message_type.as_deref().unwrap_or("-"),
                 m.body,
@@ -542,11 +640,12 @@ impl InboxResponse {
             out.push_str("explicit label-wide history\n");
         }
         for m in msgs {
+            let (from, to) = m.display_parties();
             out.push_str(&format!(
                 "{}  {}→{}  [{}]  {}\n    {}\n",
                 m.message_id,
-                m.from,
-                m.to,
+                from,
+                to,
                 m.delivery_status.as_deref().unwrap_or("?"),
                 m.message_type.as_deref().unwrap_or("-"),
                 m.body,

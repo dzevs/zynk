@@ -19,7 +19,7 @@ use crate::{
     },
 };
 use sqlx::Connection;
-use std::{future::Future, os::fd::AsFd, path::PathBuf, sync::Arc};
+use std::{future::Future, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::UnixStream,
     sync::{watch, Semaphore},
@@ -28,6 +28,8 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 32;
+const HISTORY_LABEL_LIMIT: Duration = Duration::from_millis(150);
+const HISTORY_RESPONSE_RESERVE: Duration = Duration::from_millis(100);
 const BACKUP_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[doc(hidden)]
@@ -655,6 +657,12 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         );
         match encode_json(&response, MAX_REPLY_BYTES) {
             Err(FrameError::TooLarge { .. }) => {
+                if clear_history_labels(&mut response.data) {
+                    match encode_json(&response, MAX_REPLY_BYTES) {
+                        Err(FrameError::TooLarge { .. }) => {}
+                        fits => return fits,
+                    }
+                }
                 response.data = oversized_response(&response.data);
                 encode_json(&response, MAX_REPLY_BYTES)
             }
@@ -919,6 +927,35 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
         }
     }
 
+    async fn label_history(
+        &self,
+        messages: &mut [crate::store::history::ThreadMessage],
+        deadline: Instant,
+    ) {
+        let now = Instant::now();
+        if deadline.saturating_duration_since(now) <= HISTORY_RESPONSE_RESERVE {
+            return;
+        }
+        let cutoff = (deadline - HISTORY_RESPONSE_RESERVE).min(now + HISTORY_LABEL_LIMIT);
+        let host = &self.options.identity.backend_host_id;
+        let mut targets = messages
+            .iter_mut()
+            .flat_map(crate::store::history::ThreadMessage::targets_mut)
+            .filter(|target| &target.host == host)
+            .peekable();
+        if targets.peek().is_none() {
+            return;
+        }
+        if let Ok(Some(labels)) = timeout_at(cutoff, self.backend.history_pane_labels(cutoff)).await
+        {
+            if Instant::now() < cutoff {
+                for target in targets {
+                    target.label = labels.get(&target.block).cloned();
+                }
+            }
+        }
+    }
+
     async fn handle(
         &self,
         method: &Method,
@@ -1031,9 +1068,12 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
             }
             Method::Thread { selector } => {
                 let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response =
+                let mut response =
                     crate::store::history::thread(&mut reader, &namespace, selector).await?;
                 reader.close().await?;
+                if let Some(messages) = &mut response.messages {
+                    self.label_history(messages, deadline).await;
+                }
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
             Method::Inbox { agent, limit } => {
@@ -1043,7 +1083,7 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                     None
                 };
                 let mut reader = crate::store::db::open_query_readonly_at(&self.options.db).await?;
-                let response = crate::store::history::inbox(
+                let mut response = crate::store::history::inbox(
                     &mut reader,
                     &namespace,
                     agent.as_deref(),
@@ -1052,6 +1092,9 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 )
                 .await?;
                 reader.close().await?;
+                if let Some(messages) = &mut response.messages {
+                    self.label_history(messages, deadline).await;
+                }
                 Ok(serde_json::to_value(response).map_err(json_error)?)
             }
             Method::Trace { trace_id } => {
@@ -1470,6 +1513,30 @@ impl From<sqlx::Error> for Failure {
     fn from(error: sqlx::Error) -> Self {
         DbError::from(error).into()
     }
+}
+
+fn clear_history_labels(data: &mut serde_json::Value) -> bool {
+    if !matches!(data["command"].as_str(), Some("zynk thread" | "zynk inbox")) {
+        return false;
+    }
+    let mut cleared = false;
+    if let Some(messages) = data
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for message in messages {
+            for field in ["from_target", "to_target"] {
+                if let Some(label) = message
+                    .get_mut(field)
+                    .and_then(|target| target.get_mut("label"))
+                {
+                    cleared |= !label.is_null();
+                    *label = serde_json::Value::Null;
+                }
+            }
+        }
+    }
+    cleared
 }
 
 fn json_error(error: serde_json::Error) -> DbError {

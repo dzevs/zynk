@@ -365,7 +365,7 @@ impl ReadScope<'_> {
         Ok((last, catalog))
     }
 
-    async fn read_catalog(&mut self, server: &Server) -> Result<Catalog, SendError> {
+    pub(super) async fn read_catalog(&mut self, server: &Server) -> Result<Catalog, SendError> {
         let selected = sessions(&self.read(Read::Sessions).await?)?;
         let mut pages = BTreeMap::new();
         for session in selected.keys() {

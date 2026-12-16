@@ -126,7 +126,10 @@ separate query-only connection without stalling live delivery. Foreign stores
 fail closed: `zynk db adopt [--json]` moves a foreign database bundle aside
 non-destructively and initializes a fresh empty v4 store; v4 has no `db import`
 command and never imports v3 history automatically. `thread`, `trace`, `inbox`
-and `query` read local history.
+and `query` read local history. `inbox` and `thread` show live local pane labels
+and short IDs. Their JSON rows include `from_target` and `to_target` with the
+stored Rex block, short ID, and any live local label. An imported v3 party
+has a null target.
 
 ## Pane and wait wrappers
 
