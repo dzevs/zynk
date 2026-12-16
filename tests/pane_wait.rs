@@ -119,7 +119,11 @@ JSON
           process)
             case "$blk" in
               "{BLOCK_CLAUDE}")
-                echo '{{"last_exit":null,"child":{{"pid":10,"user_id":1000,"name":"zsh","cwd":"/home/user/repo"}},"foreground":{{"pid":11,"user_id":1000,"name":"claude","cwd":"/home/user/repo/sub"}}}}'
+                if [ -n "${{FAKE_CLAUDE_PROCESS:-}}" ]; then
+                  printf '%s\n' "$FAKE_CLAUDE_PROCESS"
+                else
+                  echo '{{"last_exit":null,"child":{{"pid":10,"user_id":1000,"name":"zsh","cwd":"/home/user/repo"}},"foreground":{{"pid":11,"user_id":1000,"name":"claude","cwd":"/home/user/repo/sub"}}}}'
+                fi
                 ;;
               "{BLOCK_SHELL}")
                 echo '{{"last_exit":null,"child":{{"pid":20,"user_id":1000,"name":"zsh","cwd":"/tmp/shell"}},"foreground":{{"pid":20,"user_id":1000,"name":"zsh","cwd":"/tmp/shell"}}}}'
@@ -281,6 +285,54 @@ esac
 fn parse_json(bytes: &[u8]) -> Value {
     let text = String::from_utf8_lossy(bytes);
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid json ({e}): {text}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reaudit_f2_pane_list_and_get_use_first_foreground_child_cwd() {
+    let rex = FakeRex::standard();
+    let first_cwd = rex.path().join("first");
+    let later_cwd = rex.path().join("later");
+    fs::create_dir(&first_cwd).unwrap();
+    fs::create_dir(&later_cwd).unwrap();
+    let spawn = |cwd: &Path| {
+        Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(cwd)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = spawn(&first_cwd);
+    let mut later = spawn(&later_cwd);
+    let ordered = first.id() < later.id();
+    let process = serde_json::json!({
+        "last_exit": null,
+        "child": {"pid": std::process::id(), "cwd": null},
+        "foreground": {"pid": std::process::id(), "cwd": null},
+    })
+    .to_string();
+    let env = [("FAKE_CLAUDE_PROCESS", process.as_str())];
+    let list = rex.run(&["pane", "list", "--json"], &env);
+    let get = rex.run(&["pane", "get", BLOCK_CLAUDE, "--json"], &env);
+    first.kill().unwrap();
+    later.kill().unwrap();
+    first.wait().unwrap();
+    later.wait().unwrap();
+    let expected = if ordered { first_cwd } else { later_cwd };
+    assert_eq!((list.status.code(), get.status.code()), (Some(0), Some(0)));
+    let list = parse_json(&list.stdout);
+    let get = parse_json(&get.stdout);
+    let listed = list["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["id"] == BLOCK_CLAUDE)
+        .unwrap();
+    assert_eq!(
+        (listed["cwd"].as_str(), get["pane"]["cwd"].as_str()),
+        (expected.to_str(), expected.to_str()),
+        "{get}"
+    );
 }
 
 #[test]

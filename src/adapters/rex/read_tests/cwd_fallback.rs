@@ -1,7 +1,7 @@
 use super::*;
 use tokio::io::AsyncBufReadExt;
 
-struct OwnedProcess(Snapshot);
+pub(super) struct OwnedProcess(pub(super) Snapshot);
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
         if native::snapshot(self.0.principal.pid) == Some(self.0) {

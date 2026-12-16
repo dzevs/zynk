@@ -61,6 +61,111 @@ impl crate::authority::LocalIngress for ProvenIngress {
 
 #[tokio::test]
 async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
+    let fixture = Fixture::new(2).await;
+    {
+        let mut model = fixture.model.lock().unwrap();
+        for (block, cwd) in [("block:b0", "/owned/source"), ("block:b1", "/owned/target")] {
+            model["processes"][block]["child"]["cwd"] = json!(cwd);
+            model["processes"][block]["foreground"]["cwd"] = json!(cwd);
+        }
+    }
+    assert_cwd_roundtrip(
+        &fixture,
+        fixture.roots[0],
+        "pi",
+        "/owned/source",
+        Some("/owned/target"),
+    )
+    .await;
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reaudit_f2_sender_and_target_cwd_reach_header_and_store() {
+    let mut fixture = Fixture::new(2).await;
+    let caller_cwd = fixture.temp.path().join("caller");
+    let target_cwd = fixture.temp.path().join("destination");
+    fs::create_dir(&caller_cwd).unwrap();
+    fs::create_dir(&target_cwd).unwrap();
+    let caller = native_cwd_tree(&mut fixture, 0, &caller_cwd).await;
+    let target_child = native_cwd_tree(&mut fixture, 1, &target_cwd).await;
+    assert_cwd_roundtrip(
+        &fixture,
+        caller.0,
+        "codex",
+        caller_cwd.to_str().unwrap(),
+        target_cwd.to_str(),
+    )
+    .await;
+    drop((caller, target_child));
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reaudit_f2_no_target_cwd_stays_absent_without_refusing() {
+    let fixture = Fixture::new(2).await;
+    fixture.model.lock().unwrap()["processes"]["block:b0"]["foreground"]["cwd"] =
+        json!("/owned/source");
+    assert_cwd_roundtrip(&fixture, fixture.roots[0], "pi", "/owned/source", None).await;
+    fixture.close().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn native_cwd_tree(
+    fixture: &mut Fixture,
+    index: usize,
+    cwd: &std::path::Path,
+) -> super::cwd_fallback::OwnedProcess {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut parent = tokio::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"(cd "$1" && exec /bin/sh -c 'printf "%s
+" "$$"; exec /bin/sleep 60') & wait"#,
+            "owned",
+        ])
+        .arg(cwd)
+        .current_dir(fixture.temp.path())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let root = native::snapshot(parent.id().unwrap()).unwrap();
+    let mut line = String::new();
+    timeout_at(
+        Instant::now() + Duration::from_secs(2),
+        tokio::io::BufReader::new(parent.stdout.take().unwrap()).read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let child =
+        super::cwd_fallback::OwnedProcess(native::snapshot(line.trim().parse().unwrap()).unwrap());
+    assert_eq!(child.0.parent, root.principal.pid);
+    fixture.children.push(parent);
+    fixture.roots[index] = root;
+    let block = format!("block:b{index}");
+    let mut model = fixture.model.lock().unwrap();
+    model["processes"][&block] = json!({
+        "child":{"pid":root.principal.pid,"user_id":root.uid,"cwd":null},
+        "foreground":{"pid":root.principal.pid,"user_id":root.uid,"cwd":null},
+        "last_exit":null,
+    });
+    model["statuses"][&block]["records"][0] =
+        json!({"app":"codex","owner":{"pid":root.principal.pid},"state":"working"});
+    child
+}
+
+async fn assert_cwd_roundtrip(
+    fixture: &Fixture,
+    caller: Snapshot,
+    agent: &str,
+    source_cwd: &str,
+    target_cwd: Option<&str>,
+) {
     use crate::{
         cli::execution::{run_with, Locations},
         core::config::Config,
@@ -69,15 +174,7 @@ async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
     };
     tokio::task::LocalSet::new()
         .run_until(async {
-            let fixture = Fixture::new(2).await;
-            {
-                let mut model = fixture.model.lock().unwrap();
-                for (block, cwd) in [("block:b0", "/owned/source"), ("block:b1", "/owned/target")] {
-                    model["processes"][block]["child"]["cwd"] = json!(cwd);
-                    model["processes"][block]["foreground"]["cwd"] = json!(cwd);
-                }
-            }
-            let source = fixture_read_sender(fixture.adapter.clone(), fixture.roots[0])
+            let source = fixture_read_sender(fixture.adapter.clone(), caller)
                 .await
                 .unwrap();
             let db = fixture.temp.path().join("store/messages.db");
@@ -122,13 +219,13 @@ async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
             let message = sent["message_id"].as_str().unwrap().to_owned();
             let thread = call(vec!["thread".into(), message.clone(), "--json".into()]).await;
             let query = call(
-                ["query", "header-cwd", "--exact", "--cwd", "/owned/source", "--json"]
+                ["query", "header-cwd", "--exact", "--cwd", source_cwd, "--json"]
                     .map(str::to_owned)
                     .to_vec(),
             )
             .await;
             let misses = call(
-                ["query", "header-cwd", "--exact", "--cwd", "/owned/target", "--json"]
+                ["query", "header-cwd", "--exact", "--cwd", target_cwd.unwrap_or("/owned/absent"), "--json"]
                     .map(str::to_owned)
                     .to_vec(),
             )
@@ -158,7 +255,6 @@ async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
                         .to_owned()
                 })
                 .collect::<Vec<_>>();
-            fixture.close().await;
             assert_eq!(sent["result"], "ok", "{sent}");
             assert_eq!(thread.code, 0, "{}", thread.stderr);
             assert_eq!(query.code, 0, "stdout={} stderr={}", query.stdout, query.stderr);
@@ -166,20 +262,26 @@ async fn header_cwd_send_thread_query_roundtrip_keeps_canonical_participants() {
             let thread: Value = serde_json::from_str(&thread.stdout).unwrap();
             let query: Value = serde_json::from_str(&query.stdout).unwrap();
             let misses: Value = serde_json::from_str(&misses.stdout).unwrap();
-            assert_eq!(thread["messages"][0]["cwd"], "/owned/source");
+            assert_eq!(thread["messages"][0]["cwd"], source_cwd);
             assert_eq!(thread["messages"][0]["body"], "header-cwd exact body");
             assert_eq!(query["count"], 1, "{query}");
             assert_eq!(query["results"][0]["message_id"], message, "{query}");
             assert_eq!(misses["count"], 0, "{misses}");
-            assert_eq!(parties, vec![("host/rex/block:b0".into(), "host/rex/block:b1".into(), Some("/owned/source".into()), Some("/owned/target".into()))]);
+            assert_eq!(parties, vec![("host/rex/block:b0".into(), "host/rex/block:b1".into(), Some(source_cwd.into()), target_cwd.map(str::to_owned))]);
             assert_eq!(paste.len(), 1);
+            let display_cwd = |cwd: &str| {
+                std::env::var("HOME")
+                    .ok()
+                    .and_then(|home| cwd.strip_prefix(&home).filter(|rest| rest.starts_with('/')).map(|rest| format!("~{rest}")))
+                    .unwrap_or_else(|| cwd.to_owned())
+            };
             assert!(
-                paste[0].contains("from: pi b0 (block:b0)  cwd: /owned/source"),
+                paste[0].contains(&format!("from: {agent} b0 (block:b0)  cwd: {}", display_cwd(source_cwd))),
                 "{}",
                 paste[0]
             );
             assert!(
-                paste[0].contains("to:   pi b1 (block:b1)  cwd: /owned/target"),
+                paste[0].contains(&format!("to:   {agent} b1 (block:b1)  cwd: {}", display_cwd(target_cwd.unwrap_or("-")))),
                 "{}",
                 paste[0]
             );

@@ -915,17 +915,13 @@ fn get_pane(target: &str) -> Result<PaneInfo, PaneError> {
 }
 
 fn extract_cwds(process: &Value) -> (Option<String>, Option<String>) {
-    let child = process
-        .pointer("/child/cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let foreground = process
-        .pointer("/foreground/cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let cwd = child.or_else(|| foreground.clone());
+    use crate::adapters::rex::metadata::{foreground_child_cwd, reported_cwd};
+
+    let child = reported_cwd(process, "child");
+    let foreground = reported_cwd(process, "foreground");
+    let cwd = child
+        .or_else(|| foreground.clone())
+        .or_else(|| foreground_child_cwd(process));
     (cwd, foreground)
 }
 

@@ -51,8 +51,11 @@ Operator clarification, 2026-12-16: sender and target cwd are best-effort
 pane metadata from the existing process observation: foreground.cwd first,
 then child.cwd (the pane shell) if the foreground cwd is absent or unreadable.
 Only basic path sanity applies: absolute, bounded, without control characters.
-There is no PID/UID owner matching for cwd and no additional native or Rex read.
-Cwd never establishes authority or changes the native caller/owner/kind proof.
+When both Rex fields are absent or invalid, Linux reads the verified caller's
+cwd for the sender. For the target and pane list/get, Linux takes the first
+readable valid cwd among the foreground process's direct children in PID order.
+This fallback uses procfs and adds no Rex call. Cwd never establishes authority
+or changes the native caller/owner/kind proof.
 Existing source cwd and target foreground_cwd columns retain these per-message
 anchors; body/hash/FTS content remain independent of the header.
 

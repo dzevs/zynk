@@ -58,7 +58,7 @@ trait Observations: Send + Sync {
         deadline: Instant,
     ) -> impl Future<Output = Result<Value, SendError>> + Send;
     fn native(&self, pid: u32) -> Option<Snapshot>;
-    fn cwd(&self, _route: &Route) -> Option<String> {
+    fn cwd(&self, _route: &Route, _caller_pid: u32) -> Option<String> {
         None
     }
 }
@@ -88,8 +88,8 @@ impl Observations for crate::adapters::rex::ReadScope<'_> {
     fn native(&self, pid: u32) -> Option<Snapshot> {
         native::snapshot(pid)
     }
-    fn cwd(&self, route: &Route) -> Option<String> {
-        crate::adapters::rex::ReadScope::cwd(self, route)
+    fn cwd(&self, route: &Route, caller_pid: u32) -> Option<String> {
+        crate::adapters::rex::ReadScope::cwd(self, route, Some(caller_pid))
     }
 }
 
@@ -462,7 +462,7 @@ async fn prove(
             Classification::Agent(_) => {}
         }
     }
-    party.cwd = backend.cwd(route);
+    party.cwd = backend.cwd(route, caller.principal.pid);
     crate::adapters::rex::metadata::git(&mut party, deadline).await;
     if Instant::now() >= deadline {
         return Err(unverified());

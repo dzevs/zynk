@@ -408,22 +408,18 @@ impl ReadScope<'_> {
         })
     }
 
-    pub(crate) fn cwd(&self, route: &Route) -> Option<String> {
+    pub(crate) fn cwd(&self, route: &Route, caller_pid: Option<u32>) -> Option<String> {
         let (block, process) = self.process_metadata.as_ref()?;
         if block != &route.block {
             return None;
         }
-        ["foreground", "child"].into_iter().find_map(|kind| {
-            let value = &process[kind];
-            value["cwd"]
-                .as_str()
-                .filter(|cwd| {
-                    cwd.len() <= 4096
-                        && std::path::Path::new(cwd).is_absolute()
-                        && !cwd.chars().any(char::is_control)
-                })
-                .map(str::to_owned)
-        })
+        ["foreground", "child"]
+            .into_iter()
+            .find_map(|kind| super::metadata::reported_cwd(process, kind))
+            .or_else(|| match caller_pid {
+                Some(pid) => super::metadata::native_cwd(pid),
+                None => super::metadata::foreground_child_cwd(process),
+            })
     }
 
     pub(crate) async fn program_status(

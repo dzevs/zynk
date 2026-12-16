@@ -282,7 +282,7 @@ impl RexAdapter {
             Classification::Agent(owner) => Some(owner.agent.label().into()),
         };
         let mut party = key.party(label);
-        party.cwd = scope.cwd(result);
+        party.cwd = scope.cwd(result, None);
         metadata::git(&mut party, deadline).await;
         ResolvedTarget::from_rex(RexTargetProof {
             key,
