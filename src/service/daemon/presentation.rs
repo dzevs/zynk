@@ -36,12 +36,8 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 .unwrap_or_else(|| canonical(host, &pane.block))
         });
         if human {
-            unavailable_text(&mut local_section, |block| {
-                let row = local.unavailable.get(block);
-                (
-                    row.and_then(|row| row.suffix.clone()),
-                    row.and_then(|row| row.kind).map(str::to_owned),
-                )
+            unavailable_tokens(&mut local_section, |block| {
+                local.unavailable_suffixes.get(block).cloned()
             });
         }
         let mut result = json!({
@@ -83,21 +79,20 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                             });
                             if human {
                                 let proved = roster.sole_unavailable_suffix();
-                                unavailable_text(&mut result, |block| {
-                                    let project = |cached: Option<&str>, kind: Option<&str>| {
-                                        let token = human_peer_token(
+                                unavailable_tokens(&mut result, |block| {
+                                    let project = |cached: Option<&str>| {
+                                        human_peer_token(
                                             name,
                                             block,
                                             proved.as_deref(),
                                             cached,
                                             free,
-                                        );
-                                        (token, kind.map(str::to_owned))
+                                        )
                                     };
                                     link.presentation(&host, |view| {
-                                        project(view.known_suffix(block), view.kind(block))
+                                        project(view.known_suffix(block))
                                     })
-                                    .unwrap_or_else(|| project(None, None))
+                                    .unwrap_or_else(|| project(None))
                                 });
                             }
                             result["available"] = true.into();
@@ -139,19 +134,12 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
     }
 }
 
-fn unavailable_text(
-    section: &mut Value,
-    presentation: impl Fn(&str) -> (Option<String>, Option<String>),
-) {
+fn unavailable_tokens(section: &mut Value, token: impl Fn(&str) -> Option<String>) {
     if let Some(rows) = section["unavailable"].as_array_mut() {
         for row in rows {
             if let Some(block) = row["endpoint"].as_str() {
-                let (token, kind) = presentation(block);
-                if let Some(token) = token {
+                if let Some(token) = token(block) {
                     row["display_pane"] = token.into();
-                }
-                if let Some(kind) = kind {
-                    row["kind"] = kind.into();
                 }
             }
         }

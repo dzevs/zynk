@@ -25,6 +25,7 @@ struct Topology {
 }
 
 mod carrier_loss;
+mod hello_publication;
 mod roster_on_verify;
 
 impl Topology {
@@ -85,11 +86,8 @@ impl Runtime {
         )
         .unwrap();
         runtime
-            .display
-            .observe()
-            .checked(seen.peer(), &context.carrier)
+            .publish_inbound(runtime.observe_presentation(), &context.announcement(&seen))
             .unwrap();
-        runtime.remember(context.announcement(&seen));
         let outbound = BoundSocket::bind(&topology.paths.reverse_listen)
             .await
             .unwrap();
@@ -161,14 +159,18 @@ async fn history_named_g3_attached_refresh_survives_explicit_foreign_adoption() 
 
     let engine = Engine::new(writer.clone(), runtime.rex.clone(), HeaderConfig::default());
     let deadline = RexAdapter::deadline();
-    let (announced, ()) = tokio::join!(
+    let ((), ()) = tokio::join!(
         async {
             let (stream, _) = runtime.accept().await.unwrap();
             let observation = runtime.observe_presentation();
             let (context, socket) = runtime.ingress(stream, deadline).await.unwrap();
-            Box::pin(engine.serve_peer_observed(socket, context, deadline, Some(observation)))
-                .await
-                .unwrap()
+            Box::pin(
+                engine.serve_peer_observed(socket, context, deadline, |announcement| {
+                    runtime.publish_inbound(observation, announcement)
+                }),
+            )
+            .await
+            .unwrap();
         },
         async {
             let mut stream = UnixStream::connect(&topology.paths.dial_target)
@@ -194,7 +196,6 @@ async fn history_named_g3_attached_refresh_survives_explicit_foreign_adoption() 
                     Response::Hello(reply) if reply.carrier == context.carrier));
         },
     );
-    runtime.remember(announced);
     assert!(runtime.history_peer().is_some());
     runtime.demand_presentation();
     assert!(
@@ -419,11 +420,14 @@ impl Topology {
                     ]}),
                     None => json!({"forwards":[]}),
                 },
+                ["api", "call", "session.list", "-"] => {
+                    json!({"sessions":[{"session_id":pair.as_ref().unwrap().session,"label":"carrier"}]})
+                }
                 ["api", "call", "session.list_blocks", "-"] => {
                     let ids = pair.as_ref().unwrap();
                     json!({"blocks":[
-                      {"block_id":ids.dial,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":ids.owner},
-                      {"block_id":ids.listen,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":ids.owner}
+                      {"block_id":ids.dial,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":ids.owner,"label":"dial"},
+                      {"block_id":ids.listen,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":ids.owner,"label":"listen"}
                     ]})
                 }
                 ["api", "call", "client.list", "-"] => {

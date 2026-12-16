@@ -1,7 +1,7 @@
 //! In-memory display data from checked peer exchanges.
 use crate::{
     bridge::wire::{CarrierIds, Scope},
-    core::presentation::{PanePresentation, Roster, MAX_PANES},
+    core::presentation::{PanePresentation, Roster, RosterPane, MAX_PANES},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -45,8 +45,7 @@ struct Binding {
 }
 
 struct Entry {
-    pane: PanePresentation,
-    kind: Option<String>,
+    presentation: RosterPane,
     confirmed: u64,
     generation: u64,
     expires: Instant,
@@ -57,7 +56,7 @@ pub(crate) struct Observation<'a> {
     order: u64,
 }
 
-pub(super) struct Checked<'a> {
+pub(crate) struct Checked<'a> {
     cache: &'a PresentationCache,
     generation: u64,
     order: u64,
@@ -127,14 +126,6 @@ impl PresentationCache {
         })
     }
 
-    pub(super) fn warmup_pending_for(&self, peer: &Scope, carrier: &CarrierIds) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            state
-                .binding(peer, carrier)
-                .is_some_and(|binding| binding.warmup_pending)
-        })
-    }
-
     #[cfg(test)]
     pub(super) fn fixture_host(&self, host: &str) {
         let mut state = self.state.lock().unwrap();
@@ -180,7 +171,17 @@ impl State {
 }
 
 impl<'a> Observation<'a> {
+    #[cfg(test)]
     pub(super) fn checked(self, peer: &Scope, carrier: &CarrierIds) -> Option<Checked<'a>> {
+        self.checked_with(peer, carrier, |_| {})
+    }
+
+    pub(crate) fn checked_with(
+        self,
+        peer: &Scope,
+        carrier: &CarrierIds,
+        publish: impl FnOnce(bool),
+    ) -> Option<Checked<'a>> {
         let mut state = self.cache.state.lock().ok()?;
         let same = state.binding(peer, carrier).is_some();
         if self.order < state.latest && !(same && state.live) {
@@ -203,12 +204,18 @@ impl<'a> Observation<'a> {
                 warmup_pending: true,
             });
         }
-        let generation = state.active.as_ref()?.generation;
+        let binding = state.active.as_ref()?;
+        let generation = binding.generation;
+        let warmup_pending = binding.warmup_pending;
         if self.order < generation {
             return None;
         }
         state.live = true;
         state.latest = state.latest.max(self.order);
+        // Publish while the binding and its order are still current.
+        if self.order == state.latest {
+            publish(warmup_pending);
+        }
         Some(Checked {
             cache: self.cache,
             generation,
@@ -261,8 +268,10 @@ impl Checked<'_> {
             state.entries.insert(
                 pane.block.clone(),
                 Entry {
-                    pane: pane.clone(),
-                    kind: kind.map(str::to_owned),
+                    presentation: RosterPane {
+                        pane: pane.clone(),
+                        kind: kind.unwrap_or("plain").into(),
+                    },
                     confirmed: self.order,
                     generation: self.generation,
                     expires: now + TTL,
@@ -315,22 +324,21 @@ impl View<'_> {
     }
 
     pub(crate) fn hint(&self, block: &str) -> Option<&PanePresentation> {
-        self.entry(block).map(|entry| &entry.pane)
+        self.entry(block).map(|entry| &entry.presentation.pane)
     }
 
     pub(crate) fn known_suffix(&self, block: &str) -> Option<&str> {
         let entry = self.entry(block)?;
         if self.live_generation == Some(entry.generation) && self.now < entry.expires {
-            entry.pane.suffix.as_deref()
+            entry.presentation.pane.suffix.as_deref()
         } else {
             None
         }
     }
 
-    pub(super) fn kind(&self, block: &str) -> Option<&str> {
-        self.entry(block)?
-            .kind
-            .as_deref()
-            .filter(|kind| matches!(*kind, "claude" | "codex" | "pi" | "agy"))
+    #[cfg(test)]
+    fn kind(&self, block: &str) -> Option<&str> {
+        let kind = self.entry(block)?.presentation.kind.as_str();
+        matches!(kind, "claude" | "codex" | "pi" | "agy").then_some(kind)
     }
 }

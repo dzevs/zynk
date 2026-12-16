@@ -373,7 +373,7 @@ fn history_named_w1_linked_roster_aligns_escaped_columns_per_host() {
 }
 
 #[test]
-fn history_named_w2_unavailable_text_uses_the_proved_token_and_known_kind() {
+fn v9_g2_unavailable_text_uses_dash_and_proved_tokens() {
     let data = serde_json::json!({
         "result": "ok",
         "local": {"name": "void", "panes": [], "unavailable": [{
@@ -382,16 +382,35 @@ fn history_named_w2_unavailable_text_uses_the_proved_token_and_known_kind() {
         }]},
         "remote": {"name": "macmini", "available": true, "panes": [], "unavailable": [
             {"pane": "peer/rex/block:00000000-0000-0000-0000-000000afe7cc",
-             "display_pane": "macmini::afe7cc", "reason": "no_live_process"},
+             "kind": "pi", "display_pane": "macmini::afe7cc", "reason": "no_live_process"},
             {"pane": "peer/rex/block:00000000-0000-0000-0000-000000beef12",
              "display_pane": "macmini::beef12", "reason": "root_changed"},
             {"pane": "peer/rex/block:ambiguous", "reason": "root_unproven"}
         ]}
     });
+    let machine = serde_json::json!({
+        "result": "ok",
+        "command": "zynk who",
+        "type": "zynk_who_result",
+        "socket_namespace": "/fixture/api.sock",
+        "participants": [],
+        "unavailable": [{
+            "pane": "local/rex/block:00000000-0000-0000-0000-0000000ffcf7",
+            "endpoint": "block:00000000-0000-0000-0000-0000000ffcf7",
+            "reason": "owner_unverified"
+        }],
+        "next": "qualified endpoints belong only to this runtime"
+    });
+    let json = identity_output(&["who", "--json"], machine.clone());
+    assert_eq!(json.stdout, format!("{machine}\n"));
+    println!("V9_G2_LOCAL_JSON={}", json.stdout.trim_end());
+    let plain = identity_output(&["who"], data.clone());
     let output = identity_output(&["who", "--linked"], data);
+
     assert!(
-        output.stdout.contains("agy  0ffcf7  owner unverified\n"),
-        "{output:?}"
+        plain.stdout.contains("-  0ffcf7  owner unverified\n")
+            && output.stdout.contains("-  0ffcf7  owner unverified\n"),
+        "stale agy kind must render as a dash: {plain:?}, {output:?}"
     );
     assert!(
         output

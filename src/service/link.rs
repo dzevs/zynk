@@ -568,31 +568,6 @@ impl Runtime {
         deadline: Instant,
         purpose: Inspection,
     ) -> Result<CheckedRoute<'_>, SendError> {
-        let observation = self.display.observe();
-        let inspected = self.checked_route(qualifier, deadline, purpose).await;
-        match inspected {
-            Ok((context, custody, announcement)) => Ok(CheckedRoute {
-                context,
-                custody,
-                announcement,
-                observation,
-            }),
-            Err(error) => {
-                // A background probe can yield to a foreground read on a live link.
-                if purpose != Inspection::Probe || *self.foreground.borrow() == 0 {
-                    observation.failed();
-                }
-                Err(error)
-            }
-        }
-    }
-
-    async fn checked_route(
-        &self,
-        qualifier: Option<Qualifier<'_>>,
-        deadline: Instant,
-        purpose: Inspection,
-    ) -> Result<(Context, CarrierIdentity, Option<Announcement>), SendError> {
         let holder = self.config.role == RexLinkRole::Holder;
         if qualifier.is_some_and(|name| match name {
             Qualifier::Peer => holder,
@@ -603,7 +578,17 @@ impl Runtime {
         }) {
             return Err(unregistered());
         }
-        let (context, custody) = self.context(deadline, purpose).await?;
+        let observation = self.display.observe();
+        let (context, custody) = match self.context(deadline, purpose).await {
+            Ok(inspected) => inspected,
+            Err(error) => {
+                // A background probe can yield to a foreground read on a live link.
+                if purpose != Inspection::Probe || *self.foreground.borrow() == 0 {
+                    observation.failed();
+                }
+                return Err(error);
+            }
+        };
         let announcement = self.announced.lock().ok().and_then(|stored| stored.clone());
         if let Some(qualifier) = qualifier {
             let candidates: Vec<_> = context
@@ -628,7 +613,12 @@ impl Runtime {
                 || matches!(qualifier, Qualifier::Name(name) if self.config.matches_peer_name(name));
             select_channel(qualifier, holder, known, &candidates)?;
         }
-        Ok((context, custody, announcement))
+        Ok(CheckedRoute {
+            context,
+            custody,
+            announcement,
+            observation,
+        })
     }
 
     async fn hello_on_route<'a>(
@@ -647,8 +637,9 @@ impl Runtime {
             .await
         {
             Ok(exchange) => {
-                let checked = observation.checked(exchange.peer(), exchange.carrier());
-                self.remember_display_peer(&exchange.peer().host_id);
+                let checked = observation.checked_with(exchange.peer(), exchange.carrier(), |_| {
+                    self.remember_display_peer(&exchange.peer().host_id);
+                });
                 Ok((exchange, checked))
             }
             Err(error) => {
@@ -710,18 +701,23 @@ impl Runtime {
         Ok((context, socket))
     }
 
-    pub(super) fn remember(&self, observation: Announcement) {
-        self.remember_display_peer(&observation.scope().host_id);
-        if let Ok(mut value) = self.announced.lock() {
-            let wake = self.config.role == RexLinkRole::Attached
-                && self
-                    .display
-                    .warmup_pending_for(observation.scope(), observation.carrier());
-            *value = Some(observation);
-            if wake {
-                self.presentation_wake.notify_one();
-            }
-        }
+    pub(super) fn publish_inbound<'a>(
+        &self,
+        observation: Observation<'a>,
+        announcement: &Announcement,
+    ) -> Option<Checked<'a>> {
+        let mut value = self.announced.lock().ok()?;
+        observation.checked_with(
+            announcement.scope(),
+            announcement.carrier(),
+            |warmup_pending| {
+                self.remember_display_peer(&announcement.scope().host_id);
+                *value = Some(announcement.clone());
+                if self.config.role == RexLinkRole::Attached && warmup_pending {
+                    self.presentation_wake.notify_one();
+                }
+            },
+        )
     }
 
     fn remember_display_peer(&self, host: &str) {

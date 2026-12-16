@@ -120,6 +120,7 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
         }
     );
 
+    println!("V9_G2_LINKED_JSON={machine}");
     assert_eq!(text["remote"]["available"], true);
     let unavailable = &text["remote"]["unavailable"];
     assert_eq!(
@@ -134,7 +135,10 @@ async fn history_named_w2_peer_unavailable_rows_keep_short_tokens_and_json_addre
         unavailable[0]["display_pane"], "macmini::0afe7cc",
         "{unavailable}"
     );
-    assert_eq!(unavailable[0]["kind"], "pi");
+    assert!(
+        unavailable[0].get("kind").is_none(),
+        "the unavailable former pi row must omit its stale display kind: {unavailable}"
+    );
     assert!(unavailable[1].get("kind").is_none());
     assert!(unavailable[2].get("kind").is_none());
     assert!(link

@@ -192,12 +192,13 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
 
     #[cfg(test)]
     pub(crate) async fn fixture_display_peer(&mut self, rex: Arc<RexAdapter>, host: &str) {
+        self.fixture_rex_link(rex).await.fixture_display_peer(host);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn fixture_rex_link(&mut self, rex: Arc<RexAdapter>) -> Arc<link::Runtime> {
         self.attach_rex_link(rex).await.unwrap();
-        self.service
-            .link
-            .as_ref()
-            .unwrap()
-            .fixture_display_peer(host);
+        self.service.link.as_ref().unwrap().clone()
     }
 
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
@@ -434,11 +435,10 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
                                 }
                                 let observation = link.observe_presentation();
                                 let Ok((context,socket)) = link.ingress(stream,deadline).await else { return };
-                                if let Ok(announcement) = service.engine.serve_peer_observed(
-                                    socket,context,Instant::now()+CALL_LIMIT,Some(observation),
-                                ).await {
-                                    link.remember(announcement);
-                                }
+                                let _ = service.engine.serve_peer_observed(
+                                    socket,context,Instant::now()+CALL_LIMIT,
+                                    |announcement| link.publish_inbound(observation, announcement),
+                                ).await;
                             }=>{},
                         }
                     });

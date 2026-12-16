@@ -471,7 +471,7 @@ impl LocalBackend for RexAdapter {
         include_unavailable: bool,
         deadline: Instant,
     ) -> Result<crate::core::presentation::LocalRoster, SendError> {
-        use crate::core::presentation::{LocalRoster, Roster, UnavailablePane};
+        use crate::core::presentation::{LocalRoster, Roster};
         let cli = self.cli(deadline).await?;
         let cli = if peer_local.is_some() {
             cli.for_link(None)
@@ -501,8 +501,7 @@ impl LocalBackend for RexAdapter {
             } else {
                 catalog.routes()
             };
-            let mut topology = observe_rex_topology(&mut scope, routes, &server, deadline).await?;
-            let kinds = std::mem::take(&mut topology.unavailable_kinds);
+            let topology = observe_rex_topology(&mut scope, routes, &server, deadline).await?;
             let mut roster = Roster::from_topology(topology);
             for row in &mut roster.panes {
                 if Instant::now() >= deadline {
@@ -545,26 +544,22 @@ impl LocalBackend for RexAdapter {
                 }
                 literals
             });
-            let mut unavailable_panes = std::collections::HashMap::new();
+            let mut unavailable_suffixes = std::collections::HashMap::new();
             if include_unavailable {
                 for row in &roster.unavailable {
                     if Instant::now() >= deadline {
                         return Err(unavailable("Rex roster deadline elapsed"));
                     }
-                    unavailable_panes.insert(
-                        row.endpoint.clone(),
-                        UnavailablePane {
-                            suffix: catalog.suffix(&row.endpoint),
-                            kind: kinds.get(&row.endpoint).copied(),
-                        },
-                    );
+                    if let Some(suffix) = catalog.suffix(&row.endpoint) {
+                        unavailable_suffixes.insert(row.endpoint.clone(), suffix);
+                    }
                 }
             }
             Ok(LocalRoster {
                 roster,
                 catalog_literals,
                 live_shadows,
-                unavailable: unavailable_panes,
+                unavailable_suffixes,
             })
         }
         .await;

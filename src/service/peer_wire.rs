@@ -1,4 +1,4 @@
-use super::presentation_cache::{Checked, Observation};
+use super::presentation_cache::Checked;
 use super::Engine;
 use crate::{
     adapters::{rex::link::CarrierSocket, LocalBackend},
@@ -28,22 +28,22 @@ impl<A: LocalBackend> Engine<A> {
         context: Context,
         deadline: Instant,
     ) -> Result<Announcement, SendError> {
-        self.serve_peer_observed(socket, context, deadline, None)
+        self.serve_peer_observed(socket, context, deadline, |_| None)
             .await
     }
 
-    pub(crate) async fn serve_peer_observed(
+    pub(crate) async fn serve_peer_observed<'a>(
         &self,
         mut socket: CarrierSocket,
         context: Context,
         deadline: Instant,
-        observation: Option<Observation<'_>>,
+        on_hello: impl FnOnce(&Announcement) -> Option<Checked<'a>>,
     ) -> Result<Announcement, SendError> {
         if socket.carrier() != &context.carrier {
             return Err(mismatch());
         }
         match self
-            .serve_checked(&mut socket, &context, deadline, observation)
+            .serve_checked(&mut socket, &context, deadline, on_hello)
             .await
         {
             Ok(announcement) => Ok(announcement),
@@ -68,12 +68,12 @@ impl<A: LocalBackend> Engine<A> {
         }
     }
 
-    async fn serve_checked(
+    async fn serve_checked<'a>(
         &self,
         socket: &mut CarrierSocket,
         context: &Context,
         deadline: Instant,
-        observation: Option<Observation<'_>>,
+        on_hello: impl FnOnce(&Announcement) -> Option<Checked<'a>>,
     ) -> Result<Announcement, SendError> {
         let request = socket.read_request(deadline).await?;
         let phase = Phase::First.advance(&request)?;
@@ -89,8 +89,7 @@ impl<A: LocalBackend> Engine<A> {
                 deadline,
             )
             .await?;
-        let presentation =
-            observation.and_then(|seen| seen.checked(origin.peer(), &context.carrier));
+        let presentation = on_hello(&announcement);
         let request = match socket
             .read_request(deadline.min(initial + crate::core::TARGET_SLOT_LIMIT))
             .await

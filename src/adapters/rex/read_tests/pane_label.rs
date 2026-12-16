@@ -135,6 +135,7 @@ async fn history_named_w2_local_unavailable_uses_catalog_suffix_and_keeps_json_b
             })).await.unwrap();
             let task = tokio::task::spawn_local(daemon.run());
             let text = cli_call(&locations, &["who"]).await;
+            let linked_text = cli_call(&locations, &["who", "--linked"]).await;
             let linked = cli_call(&locations, &["who", "--linked", "--json"]).await;
             let local = cli_call(&locations, &["who", "--json"]).await;
             assert_eq!(cli_call(&locations, &["server", "stop"]).await.code, 0);
@@ -142,7 +143,10 @@ async fn history_named_w2_local_unavailable_uses_catalog_suffix_and_keeps_json_b
             fixture.close().await;
 
             assert_eq!(text.code, 0, "{}", text.stdout);
-            assert!(text.stdout.contains("agy  0abcdef  owner unverified\n"), "{}", text.stdout);
+            assert_eq!(linked_text.code, 0, "{}", linked_text.stdout);
+            for view in [text, linked_text] {
+                assert!(view.stdout.contains("-  0abcdef  owner unverified\n"), "{}", view.stdout);
+            }
             let canonical = format!("host/rex/{BLOCK_1}");
             let omitted = json!({"pane":canonical,"endpoint":BLOCK_1,"reason":"owner_unverified"});
             assert_eq!(linked.code, 0, "{}", linked.stdout);

@@ -253,8 +253,6 @@ pub trait DeliveryBackend: Send + Sync + 'static {
 pub struct Topology {
     pub participants: Vec<crate::core::message::Party>,
     pub unavailable: Vec<UnavailableTerminal>,
-    #[serde(skip)]
-    pub(crate) unavailable_kinds: std::collections::HashMap<String, &'static str>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -309,7 +307,7 @@ pub trait LocalBackend: DeliveryBackend {
                 roster,
                 catalog_literals: None,
                 live_shadows: Default::default(),
-                unavailable: Default::default(),
+                unavailable_suffixes: Default::default(),
             })
         }
     }

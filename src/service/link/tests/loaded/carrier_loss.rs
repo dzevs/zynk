@@ -12,7 +12,7 @@ use crate::{
     service::daemon::{Daemon, ServiceOptions},
 };
 
-struct Ingress;
+pub(super) struct Ingress;
 
 impl LocalIngress for Ingress {
     async fn caller(&self, _: &UnixCaller, _: &Method) -> Result<VerifiedSender, SendError> {

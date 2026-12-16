@@ -1,7 +1,7 @@
 use super::{
     native::{self, Snapshot},
     placement::{excludes_unproven_root, select_root, unverified, Candidate},
-    rex_owner::{reported_kind, Classification},
+    rex_owner::Classification,
     rex_pins::{classify, refuse_pinned_ancestor, PinAttempt, PinStorage},
     LocalIngress, VerifiedSender,
 };
@@ -197,7 +197,6 @@ async fn observe_topology(
 ) -> Result<Topology, SendError> {
     let mut observed = Vec::with_capacity(routes.len());
     let mut unavailable = Vec::new();
-    let mut unavailable_kinds = std::collections::HashMap::new();
     for route in routes {
         let omitted = |reason| UnavailableTerminal {
             endpoint: route.block.clone(),
@@ -228,9 +227,6 @@ async fn observe_topology(
         {
             Ok(observation) => observation,
             Err(_) => {
-                if let Some(kind) = reported_kind(&status) {
-                    unavailable_kinds.insert(route.block.clone(), kind);
-                }
                 unavailable.push(omitted(UnavailableReason::OwnerUnverified));
                 continue;
             }
@@ -243,16 +239,10 @@ async fn observe_topology(
         let Some(unchanged) =
             roster_read(same_root(backend, route, server, terminal.root, deadline).await)?
         else {
-            if let Classification::Agent(owner) = &terminal.owner {
-                unavailable_kinds.insert(route.block.clone(), owner.agent.label());
-            }
             unavailable.push(omitted(UnavailableReason::Closed));
             continue;
         };
         if !unchanged {
-            if let Classification::Agent(owner) = &terminal.owner {
-                unavailable_kinds.insert(route.block.clone(), owner.agent.label());
-            }
             unavailable.push(omitted(UnavailableReason::RootChanged));
             continue;
         }
@@ -285,7 +275,6 @@ async fn observe_topology(
     Ok(Topology {
         participants: rows,
         unavailable,
-        unavailable_kinds,
     })
 }
 

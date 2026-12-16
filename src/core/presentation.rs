@@ -182,12 +182,7 @@ pub struct LocalRoster {
     pub(crate) roster: Roster,
     pub(crate) catalog_literals: Option<HashSet<String>>,
     pub(crate) live_shadows: HashSet<String>,
-    pub(crate) unavailable: HashMap<String, UnavailablePane>,
-}
-
-pub(crate) struct UnavailablePane {
-    pub(crate) suffix: Option<String>,
-    pub(crate) kind: Option<&'static str>,
+    pub(crate) unavailable_suffixes: HashMap<String, String>,
 }
 
 pub(crate) fn roster_section(

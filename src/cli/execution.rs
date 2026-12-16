@@ -618,7 +618,7 @@ fn render_roster_section(value: &serde_json::Value, output: &mut String) {
             .iter()
             .map(|pane| {
                 [
-                    escape_metadata(pane["kind"].as_str().unwrap_or("-")),
+                    "-".into(),
                     escape_metadata(
                         pane["display_pane"]
                             .as_str()

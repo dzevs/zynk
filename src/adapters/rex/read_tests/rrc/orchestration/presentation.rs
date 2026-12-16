@@ -130,7 +130,12 @@ impl Pair {
                 receive,
                 self.contexts[1 - from].clone(),
                 deadline,
-                Some(self.display[1 - from].observe()),
+                {
+                    let observed = self.display[1 - from].observe();
+                    |announcement| {
+                        observed.checked_with(announcement.scope(), announcement.carrier(), |_| {})
+                    }
+                },
             )),
         );
         if outcome.is_ok() {

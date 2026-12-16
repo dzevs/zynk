@@ -36,6 +36,45 @@ fn roster(pane: &PanePresentation) -> Roster {
     }
 }
 
+#[test]
+fn v9_g3_only_the_latest_hello_publishes_the_current_binding() {
+    let cache = PresentationCache::default();
+    let mut peer = peer();
+    let mut carrier = carrier();
+    let first = cache.observe().checked(&peer, &carrier).unwrap();
+    assert!(first.reserve_refresh());
+
+    let older = cache.observe();
+    cache
+        .observe()
+        .checked_with(&peer, &carrier, |pending| {
+            assert!(!pending, "the duplicate shares the existing reservation");
+        })
+        .unwrap();
+    assert!(older
+        .checked_with(&peer, &carrier, |_| {
+            panic!("an older action on the same binding must not publish")
+        })
+        .is_some());
+
+    let retired = cache.observe();
+    let old_peer = peer.clone();
+    let old_carrier = carrier.clone();
+    peer.rex_instance_id = "rex-restarted".into();
+    carrier.owner = "client:new".into();
+    cache
+        .observe()
+        .checked_with(&peer, &carrier, |pending| {
+            assert!(pending, "the new binding has its own reservation");
+        })
+        .unwrap();
+    assert!(retired
+        .checked_with(&old_peer, &old_carrier, |_| {
+            panic!("a retired carrier must not publish")
+        })
+        .is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn history_named_h1_capacity_and_exact_expiry() {
     let cache = PresentationCache::default();

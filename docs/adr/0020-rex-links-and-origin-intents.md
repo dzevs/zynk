@@ -404,3 +404,16 @@ instance ID. A Rex-only restart preserves these entries. Full Rex scope
 and carrier still fence the presentation generation and suffix freshness.
 The first complete checked roster prunes missing blocks. A changed host
 ID or Zynk instance ID clears the retained entries.
+
+## 2026-12-17 checked Hello publication and unavailable roster rows
+
+Publish the checked origin announcement when the Hello reply is sent.
+Publication and its maintenance wake share the current scope, carrier
+generation and observation order. Completion of a later request on
+that stream has no publication role. A local qualifier refusal gives
+no evidence of link loss and leaves the checked generation in place.
+
+This supersedes the unavailable-kind display rule above. In human
+`who` and `who --linked`, show a dash for the kind of every unavailable
+row, local and peer. Use the existing pane token and reason. Machine
+rows and peer roster frames keep their existing fields.

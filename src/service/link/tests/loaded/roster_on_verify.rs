@@ -24,7 +24,12 @@ async fn respond(stream: &mut UnixStream, response: Response, limit: usize) {
         .unwrap();
 }
 
-async fn serve_roster(socket: &BoundSocket, role: Role, owner: &str, label: &str) -> bool {
+pub(super) async fn serve_roster(
+    socket: &BoundSocket,
+    role: Role,
+    owner: &str,
+    label: &str,
+) -> bool {
     let (mut stream, _) = socket.listener.accept().await.unwrap();
     let Request::Hello(hello) = receive(&mut stream).await.unwrap() else {
         panic!("the background roster needs a checked Hello");
@@ -67,7 +72,7 @@ async fn serve_roster(socket: &BoundSocket, role: Role, owner: &str, label: &str
     }
 }
 
-fn label_is(runtime: &Runtime, host: &str, label: &str) -> bool {
+pub(super) fn label_is(runtime: &Runtime, host: &str, label: &str) -> bool {
     runtime.presentation(host, |view| {
         view.hint(OTHER_DIAL).and_then(|pane| pane.label.as_deref()) == Some(label)
     }) == Some(true)
@@ -151,16 +156,20 @@ async fn announce(
     runtime: &Runtime,
     engine: &Engine<RexAdapter>,
     destination: &Context,
-) -> Announcement {
+) {
     let deadline = RexAdapter::deadline();
-    let (announcement, ()) = tokio::join!(
+    tokio::join!(
         async {
             let (stream, _) = runtime.accept().await.unwrap();
             let observation = runtime.observe_presentation();
             let (context, socket) = runtime.ingress(stream, deadline).await.unwrap();
-            Box::pin(engine.serve_peer_observed(socket, context, deadline, Some(observation)))
-                .await
-                .unwrap()
+            Box::pin(
+                engine.serve_peer_observed(socket, context, deadline, |announcement| {
+                    runtime.publish_inbound(observation, announcement)
+                }),
+            )
+            .await
+            .unwrap();
         },
         async {
             let mut stream = UnixStream::connect(&topology.paths.dial_target)
@@ -185,7 +194,6 @@ async fn announce(
             ));
         },
     );
-    announcement
 }
 
 #[tokio::test]
@@ -225,15 +233,13 @@ async fn v9_g1_attached_verified_announcement_wakes_warmup_on_start_and_reconnec
             context.carrier.owner = owner.into();
             *topology.carrier.lock().unwrap() = Some(context.carrier.clone());
             let announcements = runtime.inspections.load(Ordering::Relaxed);
-            let seen = announce(&topology, &runtime, &engine, &context).await;
             runtime.probe_presentation(false).await;
-            // On reconnect, the previous announcement names the old carrier.
             assert_eq!(
                 runtime.inspections.load(Ordering::Relaxed),
-                announcements + 1,
-                "a checked inbound Hello needs its matching announcement before reverse dial"
+                announcements,
+                "the attached worker needs a checked Hello before reverse dial"
             );
-            runtime.remember(seen);
+            announce(&topology, &runtime, &engine, &context).await;
             timeout(Duration::from_secs(2), async {
                 assert!(serve_roster(&outbound, Role::Holder, owner, label).await);
                 while !label_is(&runtime, &holder.host_id, label) {
@@ -249,7 +255,7 @@ async fn v9_g1_attached_verified_announcement_wakes_warmup_on_start_and_reconnec
                 announcements + 2
             );
         }
-        runtime.remember(announce(&topology, &runtime, &engine, &context).await);
+        announce(&topology, &runtime, &engine, &context).await;
         assert!(!runtime.attached_refresh_due());
         let inspections = runtime.inspections.load(Ordering::Relaxed);
         runtime.probe_presentation(false).await;
