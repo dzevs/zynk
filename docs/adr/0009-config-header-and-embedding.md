@@ -99,9 +99,14 @@ their existing values.
 
 ## Reply addresses (2026-12-16)
 
+The remote display rule now uses `NAME::block:<uuid>` with the receiving
+host's configured peer name. The sender and optional Reply field share
+that token. An unusable name or an exact local label collision uses the
+canonical `HOST/rex/block:<uuid>` token. The full box preserves the address
+when shortening cwd text and expands its internal width only if a
+canonical address needs the space.
+
 An inbox or thread target also includes `address`, a local block ID or the
-remote address used in headers. Remote addresses use the checked peer's
-display name when it fits and is usable as a qualifier. Otherwise they use
-the canonical host ID. A full header preserves the remote sender address
-when shortening cwd text. The stored pane and other target fields are
-unchanged.
+same remote token used in headers. When the bounded catalog read is
+unavailable, remote targets use the canonical form. The stored pane and
+other target fields retain their existing values.

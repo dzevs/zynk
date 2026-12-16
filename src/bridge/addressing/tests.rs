@@ -82,20 +82,10 @@ fn crosshost_canonical_host_wins_over_another_peers_instance_name() {
         "backend_host_unregistered",
         "a strict canonical lookup cannot select the alias, including for Query"
     );
-    assert_eq!(
-        submission_qualifier(qualifier, false, &routes),
-        Qualifier::CanonicalHost("mac")
-    );
-    let only_alias = submission_qualifier(qualifier, false, &routes[..1]);
-    assert_eq!(only_alias, Qualifier::Name("mac"));
-    assert_eq!(
-        *select_channel(only_alias, false, true, &routes[..1]).unwrap(),
-        "alias"
-    );
 }
 
 #[test]
-fn crosshost_named_rex_addresses_match_double_colon_selectors() {
+fn crosshost_named_selectors_are_distinct_from_canonical_rex_paths() {
     let block = "block:00000000-0000-4000-8000-000000301fae";
     for (local, peer) in [("mac-host", "void"), ("void-host", "macmini")] {
         for selector in ["301fae", block] {
@@ -113,6 +103,7 @@ fn crosshost_named_rex_addresses_match_double_colon_selectors() {
                 panic!("a Rex path is remote");
             };
             assert_eq!(rex_path, path);
+            assert_eq!(qualifier, Qualifier::CanonicalHost(peer));
             let holder_route = Candidate {
                 host_id: "remote-host".into(),
                 registered_label: Some(peer.into()),
@@ -126,8 +117,14 @@ fn crosshost_named_rex_addresses_match_double_colon_selectors() {
                 value: (),
             };
             for (holder, route) in [(true, holder_route), (false, attached_route)] {
-                let selected = submission_qualifier(qualifier, holder, &[route]);
-                assert_eq!(selected, Qualifier::Name(peer));
+                let routes = [route];
+                assert!(select_channel(Qualifier::Name(peer), holder, true, &routes).is_ok());
+                assert_eq!(
+                    select_channel(qualifier, holder, false, &routes)
+                        .unwrap_err()
+                        .code,
+                    "backend_host_unregistered"
+                );
             }
         }
     }
@@ -135,7 +132,7 @@ fn crosshost_named_rex_addresses_match_double_colon_selectors() {
 }
 
 #[test]
-fn crosshost_path_alias_does_not_depend_on_uuid_shape_or_use_reserved_peer() {
+fn crosshost_uuid_named_instance_requires_explicit_qualification() {
     let name = "22222222-2222-4222-8222-222222222222";
     let route = [Candidate {
         host_id: "actual-peer".into(),
@@ -143,14 +140,15 @@ fn crosshost_path_alias_does_not_depend_on_uuid_shape_or_use_reserved_peer() {
         peer_instance: name.into(),
         value: (),
     }];
-    assert_eq!(
-        submission_qualifier(Qualifier::CanonicalHost(name), true, &route),
-        Qualifier::Name(name)
-    );
-    assert_eq!(
-        submission_qualifier(Qualifier::CanonicalHost("peer"), true, &route),
-        Qualifier::CanonicalHost("peer")
-    );
+    assert!(select_channel(Qualifier::Name(name), true, true, &route).is_ok());
+    for canonical in [name, "peer"] {
+        assert_eq!(
+            select_channel(Qualifier::CanonicalHost(canonical), true, false, &route)
+                .unwrap_err()
+                .code,
+            "backend_host_unregistered"
+        );
+    }
 }
 
 #[test]

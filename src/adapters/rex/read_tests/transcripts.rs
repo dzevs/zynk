@@ -247,11 +247,10 @@ async fn crosshost_history_uses_canonical_sender_when_local_label_collides() {
             rex.clone(), Arc::new(HistoryIngress)).await.unwrap();
         daemon.fixture_display_peer(rex, "origin-host").await;
         let daemon = tokio::task::spawn_local(daemon.run());
-        let alias = format!("owned-peer/rex/{LABELLED}");
+        let alias = format!("owned-peer::{LABELLED}");
         let canonical = format!("origin-host/rex/{LABELLED}");
         let start = fixture.requests.lock().unwrap().len();
         let before = json_response(invoke(&locations, &["thread", &linked, "--json"]).await);
-        assert_eq!(message(&before, &linked)["from_target"]["address"], alias);
         assert_single_listing(&fixture.requests.lock().unwrap()[start..]);
         {
             let mut model = fixture.model.lock().unwrap();
@@ -261,7 +260,11 @@ async fn crosshost_history_uses_canonical_sender_when_local_label_collides() {
         let start = fixture.requests.lock().unwrap().len();
         let inbox = json_response(invoke(&locations, &["inbox", "--agent", "pi", "--json"]).await);
         assert_eq!(message(&inbox, &linked)["from_target"]["address"], canonical);
+        assert_eq!(message(&before, &linked)["from_target"]["address"], alias);
         assert_single_listing(&fixture.requests.lock().unwrap()[start..]);
+        *fixture.mode.lock().unwrap() = "bad-json";
+        let unavailable = json_response(invoke(&locations, &["thread", &linked, "--json"]).await);
+        assert_eq!(message(&unavailable, &linked)["from_target"]["address"], canonical);
         invoke(&locations, &["server", "stop"]).await;
         daemon.await.unwrap().unwrap();
         fixture.close().await;

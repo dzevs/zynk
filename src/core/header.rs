@@ -167,7 +167,19 @@ pub(crate) fn render_message_header_with_labels(
                 .join(" | ")
         )
     } else {
-        render_box(&fields, DEFAULT_HEADER_MAX_WIDTH)
+        // An accepted canonical host ID can be wider than the usual box.
+        // Reserve room for that address row so its selector stays copyable.
+        let width = remote
+            .as_deref()
+            .map_or(DEFAULT_HEADER_MAX_WIDTH, |address| {
+                let prefix = if show(HeaderField::Reply) {
+                    "reply: ".len()
+                } else {
+                    2
+                };
+                DEFAULT_HEADER_MAX_WIDTH.max(display_width(&escape_metadata(address)) + prefix + 4)
+            });
+        render_box(&fields, width)
     }
 }
 
@@ -219,18 +231,21 @@ fn party_display(
 
 pub(crate) fn uncontested_reply_name<'a>(
     name: &'a str,
-    local_host: &str,
     block: &str,
     is_free: impl FnOnce(&str) -> bool,
 ) -> Option<&'a str> {
-    (name != local_host && is_free(&format!("{name}/rex/{block}"))).then_some(name)
+    is_free(&named_reply_address(name, block)).then_some(name)
+}
+
+fn named_reply_address(name: &str, block: &str) -> String {
+    format!("{name}::{block}")
 }
 
 pub(crate) fn remote_reply_address(host: &str, block: &str, name: Option<&str>) -> String {
     if let Some(name) =
         name.filter(|name| valid_route_name(name) && !name.eq_ignore_ascii_case("peer"))
     {
-        let address = format!("{name}/rex/{block}");
+        let address = named_reply_address(name, block);
         if fits_header_field(&format!("reply: {address}")) {
             return address;
         }
@@ -1231,24 +1246,33 @@ mod owner_display_tests {
         let mut from = party(REMOTE, BLOCK_A, "codex");
         from.cwd = Some(format!("/work/{}/zynk", "long-directory-".repeat(12)));
         let to = party(LOCAL, BLOCK_B, "agy");
-        let rendered = render_message_header_with_labels(
-            &from,
-            &to,
-            &record(),
-            None,
-            &HeaderConfig::default(),
-            None,
-            HeaderLabels {
-                remote: Some("macmini"),
-                ..HeaderLabels::default()
-            },
-        );
-        assert!(
-            rendered.contains(&format!("from: codex macmini/rex/{BLOCK_A}")),
-            "{rendered}"
-        );
-        assert!(rendered.contains("/work/") && rendered.contains("/zynk"));
-        assert!(rendered.lines().all(|line| display_width(line) <= 100));
+        let mut config = HeaderConfig::default();
+        config.fields.push(HeaderField::Reply);
+        for name in ["macmini", "void"] {
+            let rendered = render_message_header_with_labels(
+                &from,
+                &to,
+                &record(),
+                None,
+                &config,
+                None,
+                HeaderLabels {
+                    remote: Some(name),
+                    ..HeaderLabels::default()
+                },
+            );
+            let address = format!("{name}::{BLOCK_A}");
+            assert!(
+                rendered.contains(&format!("from: codex {address}")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("reply: zynk reply {address} --")),
+                "{rendered}"
+            );
+            assert!(rendered.contains("/work/") && rendered.contains("/zynk"));
+            assert!(rendered.lines().all(|line| display_width(line) <= 100));
+        }
     }
 
     #[test]
@@ -1260,7 +1284,12 @@ mod owner_display_tests {
         config.fields.push(HeaderField::Reply);
         let canonical = format!("{REMOTE}/rex/{BLOCK_A}");
         let long_name = "a".repeat(128);
-        for name in [None, Some("peer"), Some(REMOTE), Some(long_name.as_str())] {
+        for name in [
+            None,
+            Some("peer"),
+            Some("-bad-name"),
+            Some(long_name.as_str()),
+        ] {
             let rendered = render_message_header_with_labels(
                 &from,
                 &to,
@@ -1283,6 +1312,19 @@ mod owner_display_tests {
     }
 
     #[test]
+    fn crosshost_oversize_canonical_reply_address_is_never_elided() {
+        let host = "a".repeat(128);
+        let from = party(&host, BLOCK_A, "pi");
+        let to = party(LOCAL, BLOCK_B, "agy");
+        let mut config = HeaderConfig::default();
+        config.fields.push(HeaderField::Reply);
+        let canonical = format!("{host}/rex/{BLOCK_A}");
+        let rendered = render_message_header(&from, &to, &record(), None, &config, None);
+        assert_eq!(rendered.matches(&canonical).count(), 2, "{rendered}");
+        assert!(rendered.contains(&format!("reply: {canonical}")));
+    }
+
+    #[test]
     fn header_cwd_link_label_is_display_only_with_canonical_fallback() {
         let from = party(REMOTE, BLOCK_A, "pi");
         let to = party(LOCAL, BLOCK_B, "agy");
@@ -1301,7 +1343,7 @@ mod owner_display_tests {
             },
         );
         assert!(
-            rendered.contains(&format!("from: pi macmini/rex/{BLOCK_A}")),
+            rendered.contains(&format!("from: pi macmini::{BLOCK_A}")),
             "{rendered}"
         );
         assert!(rendered.contains("to:   agy helper (444444)"), "{rendered}");

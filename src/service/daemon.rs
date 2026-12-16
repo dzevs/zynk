@@ -976,7 +976,6 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 if &target.host == peer_host {
                     let name = crate::core::header::uncontested_reply_name(
                         name,
-                        host,
                         &target.block,
                         |address| !literal_labels.contains(address),
                     );

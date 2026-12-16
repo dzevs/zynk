@@ -54,7 +54,7 @@ async fn remote_submit_counts(holder_origin: bool, endpoints: usize, check_reply
             .unwrap()
             .to_owned();
         model["pages"][&session]["blocks"][0]["label"] =
-            "owned-peer/rex/block:00000000-0000-0000-0000-000000000010".into();
+            "owned-peer::block:00000000-0000-0000-0000-000000000010".into();
     }
     for (fixture, host) in [(&origin, "destination-host"), (&destination, "origin-host")] {
         fixture.model.lock().unwrap()["peer"]["host_id"] = host.into();

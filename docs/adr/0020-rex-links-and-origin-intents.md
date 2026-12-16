@@ -291,25 +291,18 @@ shape after another restore. Allowing an observed Y to satisfy the precheck
 (option C2) remains deferred: it is a Major custody change requiring a separate
 operator decision.
 
-## Named peer address aliases (2026-12-16)
+## Named peer reply addresses (2026-12-16)
 
 The addressing rule also accepts the configured `peer_instance` as a
 `NAME::SELECTOR` qualifier on either role. The holder still accepts its
 registered label and the attached side still accepts literal `peer::`.
-`NAME/rex/ENDPOINT` resolves like `NAME::ENDPOINT` for a link name.
-Canonical host IDs and exact local host addresses retain precedence. A
-qualified alias still checks for a literal local label collision.
+`HOST/rex/ENDPOINT` is canonical for both UUID and non-UUID host IDs.
+The local host stays local. A remote canonical address selects only a
+checked host with that exact ID. Reconciliation stays bound to the
+recorded canonical host.
 
-## Resolving and displaying reply addresses (2026-12-16)
-
-A Rex path first selects any checked candidate whose host ID equals the
-first component. An exact local host address remains local. With one
-admitted peer and no exact host ID match, a configured name can select that
-peer by alias. For example, `mac/rex/block:X` can name the `actual-peer`
-host when its configured peer instance is `mac`. If a checked host ID is
-`mac`, that canonical route wins regardless of the ID's shape. Explicit
-reconciliation stays on the recorded canonical host.
-
-Headers and history use the canonical address when a named address matches
-a local label in the catalog already read for the operation. History also
-uses the canonical address when the opportunistic catalog read is unavailable.
+Headers and history display a named reply target as `NAME::block:<uuid>`.
+A qualified selector still checks for literal local label collisions.
+The display uses the canonical address when the named token matches a
+local label in the catalog already read for the operation or when the
+catalog is unavailable.

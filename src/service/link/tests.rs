@@ -89,12 +89,16 @@ impl Fixture {
     }
 
     async fn new_role(role: RexLinkRole) -> Self {
+        Self::with_peer_names(role, "fixture-peer", "peer-store").await
+    }
+
+    async fn with_peer_names(role: RexLinkRole, host_id: &str, peer_instance: &str) -> Self {
         let temp = TestTempDir::new();
         let root = temp.path();
         let config = RexLinkConfig {
             role,
             label: (role == RexLinkRole::Holder).then(|| LABEL.into()),
-            peer_instance: "peer-store".into(),
+            peer_instance: peer_instance.into(),
             holder_dir: root.join("hold"),
             attached_dir: root.join("peer"),
         };
@@ -107,7 +111,7 @@ impl Fixture {
                 "transport":"unix","admission":"peer_credentials","primary":true,"addresses":[local_socket]}]});
         let local_caller = json!({"principal":{"kind":"peer","transport":"unix","uid":euid}});
         let peer_status =
-            json!({"host_id":"fixture-peer","instance_id":"peer-run","pid":123,"api_revision":31});
+            json!({"host_id":host_id,"instance_id":"peer-run","pid":123,"api_revision":31});
         let version = json!({"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"});
         let forwards = json!({"forwards":[
             {"session_id":SESSION,"block_id":DIAL,"direction":"local","state":"active","client":OWNER,
@@ -696,16 +700,39 @@ async fn crosshost_non_uuid_canonical_host_reaches_the_checked_route() {
             Some(qualifier),
             RexAdapter::deadline(),
             Inspection::Outbound,
-            true,
         )
         .await;
     fixture.close().await;
     let route = result.unwrap_or_else(|error| panic!("{error:?}"));
-    assert!(!route.path_alias);
     assert_eq!(
         route.context.independently_observed_rex.unwrap().0,
         "fixture-peer"
     );
+}
+
+#[tokio::test]
+async fn crosshost_canonical_path_refuses_a_different_hosts_configured_alias() {
+    use crate::bridge::addressing::{parse, Address};
+    let fixture = Fixture::with_peer_names(RexLinkRole::Holder, "actual-peer", "mac").await;
+    fixture.boot().await;
+    let Address::Remote {
+        qualifier,
+        selector,
+    } = parse("mac/rex/block:X", "fixture-local").unwrap()
+    else {
+        panic!("a remote Rex path");
+    };
+    let result = fixture
+        .runtime
+        .prepare_outbound(
+            qualifier,
+            selector.to_owned(),
+            Instant::now() + Duration::from_secs(12),
+        )
+        .await;
+    fixture.close().await;
+    let refusal = result.err().expect("canonical host mac is absent");
+    assert_eq!(refusal.code, "backend_host_unregistered", "{refusal:?}");
 }
 
 #[tokio::test]

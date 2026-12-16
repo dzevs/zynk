@@ -337,9 +337,10 @@ async fn exercise(origin: Role, fault: Overrun) {
         async {
             let result = preflight(
                 call_deadline,
+                target.address(),
                 async |deadline| {
                     let facts = topology.inspect(&origin_rex, origin, deadline).await?;
-                    Ok((context(&facts, origin), target.address()))
+                    Ok(context(&facts, origin))
                 },
                 async |context: Context, deadline| {
                     hello_started.set(Some(Instant::now()));

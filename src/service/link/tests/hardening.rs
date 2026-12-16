@@ -23,10 +23,9 @@ async fn holder_hello(schedule: Schedule) {
     let fixture = Fixture::new().await;
     Box::pin(fixture.boot()).await;
     let runtime = &fixture.runtime;
-    let route =
-        Box::pin(runtime.inspect_route(None, RexAdapter::deadline(), Inspection::Outbound, false))
-            .await
-            .unwrap();
+    let route = Box::pin(runtime.inspect_route(None, RexAdapter::deadline(), Inspection::Outbound))
+        .await
+        .unwrap();
     let path = PairPaths::from(&runtime.config).dial_listen;
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -119,7 +118,8 @@ async fn holder_hello(schedule: Schedule) {
     let held = runtime.holder.lock().await;
     let mut preparing = Box::pin(tokio::task::unconstrained(preflight(
         Instant::now() + Duration::from_secs(16),
-        async |_| Ok((route, selector)),
+        selector,
+        async |_| Ok(route),
         async |route, deadline| {
             // The native carrier is owned by this fixture. Use the full
             // Hello exchange, then the same holder lock and path verification

@@ -111,28 +111,6 @@ pub struct Candidate<T> {
     pub value: T,
 }
 
-/// Only a new submission can fall back to a configured name. Reconciliation
-/// keeps the recorded canonical host even when its spelling is now an alias.
-pub fn submission_qualifier<'a, T>(
-    qualifier: Qualifier<'a>,
-    holder: bool,
-    live: &[Candidate<T>],
-) -> Qualifier<'a> {
-    if let Qualifier::CanonicalHost(host) = qualifier {
-        if valid_route_name(host)
-            && !host.eq_ignore_ascii_case("peer")
-            && !live.iter().any(|route| route.host_id == host)
-            && live.iter().any(|route| {
-                route.peer_instance == host
-                    || (holder && route.registered_label.as_deref() == Some(host))
-            })
-        {
-            return Qualifier::Name(host);
-        }
-    }
-    qualifier
-}
-
 pub fn select_channel<'a, T>(
     qualifier: Qualifier<'_>,
     holder: bool,

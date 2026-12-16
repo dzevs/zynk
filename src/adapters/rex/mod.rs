@@ -266,7 +266,7 @@ impl RexAdapter {
             let labels = inventory
                 .routes()
                 .iter()
-                .filter(|route| route.label.contains("/rex/"))
+                .filter(|route| route.label.contains("::block:"))
                 .map(|route| route.label.clone())
                 .collect();
             Ok(target.with_catalog_address_labels(labels))

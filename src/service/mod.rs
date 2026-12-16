@@ -360,7 +360,7 @@ impl<A: DeliveryBackend> Engine<A> {
             let remote = self.peer_label.as_deref().and_then(|name| {
                 let target = send.local_target()?;
                 let block = send.from().endpoint.as_deref()?;
-                uncontested_reply_name(name, &target.key().backend_host_id, block, |address| {
+                uncontested_reply_name(name, block, |address| {
                     target.catalog_address_is_free(address)
                 })
             });
