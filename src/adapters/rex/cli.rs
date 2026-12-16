@@ -182,6 +182,7 @@ pub(super) enum LinkRead<'a> {
     Status,
     Version,
     Forwards,
+    Sessions,
     Blocks(&'a str),
     Clients,
     Tunnel(&'a str, &'a str),
@@ -207,6 +208,7 @@ impl LinkRead<'_> {
         Some(match *self {
             Self::Status => Read::Status.request(),
             Self::Version => Read::Version.request(),
+            Self::Sessions => Read::Sessions.request(),
             Self::Blocks(session) => Read::Blocks(session).request(),
             Self::Clients => ("client.list", json!({})),
             Self::Tunnel(session, block) => (
@@ -524,17 +526,9 @@ impl Cli {
                 ("forward ls", None)
             }
             read => {
-                let (method, params) = match read {
-                    LinkRead::Status => Read::Status.request(),
-                    LinkRead::Version => Read::Version.request(),
-                    LinkRead::Blocks(session) => Read::Blocks(session).request(),
-                    LinkRead::Clients => ("client.list", json!({})),
-                    LinkRead::Tunnel(session, block) => (
-                        "com.superlogical.tunnel.info",
-                        json!({"session_id": session, "block_id": block, "args": {}}),
-                    ),
-                    LinkRead::Forwards => return Err(unavailable("invalid Rex link read")),
-                };
+                let (method, params) = read
+                    .request()
+                    .ok_or_else(|| unavailable("invalid Rex link read"))?;
                 args.extend(["api", "call", method, "-"]);
                 (
                     method,

@@ -4,7 +4,7 @@ use crate::{
         rex::{
             link::{
                 CarrierIdentity, CarrierListenerPin, CarrierSocket, HeldForward, LinkSide,
-                PairPaths,
+                PairPaths, Takeover,
             },
             RexAdapter,
         },
@@ -279,7 +279,6 @@ impl Runtime {
             };
             std::mem::replace(&mut *guard, Holder::Refreshing(session))
         };
-        let started = Instant::now();
         let next = match previous {
             Holder::Held(held, _) => self.refresh_owned(held, stop).await,
             Holder::Preserved(error)
@@ -290,22 +289,36 @@ impl Runtime {
             {
                 Holder::Preserved(error)
             }
-            _ => {
-                let result = self
-                    .rex
-                    .start_holder(&self.config, &self.store, RexAdapter::deadline(), stop)
-                    .await;
-                tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
-                match result {
-                    Ok(held) => Holder::Held(Box::new(held), None),
-                    Err(error) if possible_session(&error) => Holder::Preserved(error),
-                    Err(error) => Holder::Away(Some(error)),
-                }
-            }
+            _ => match self.cold_start(None, stop).await {
+                Ok(held) => Holder::Held(Box::new(held), None),
+                Err(error) if possible_session(&error) => Holder::Preserved(error),
+                Err(error) => Holder::Away(Some(error)),
+            },
         };
         let ready = matches!(next, Holder::Held(_, None));
         *self.holder.lock().await = next;
         ready
+    }
+
+    async fn cold_start(
+        &self,
+        expected_peer: Option<&str>,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<HeldForward, SendError> {
+        let started = Instant::now();
+        let result = self
+            .rex
+            .start_holder(
+                &self.config,
+                &self.store,
+                expected_peer,
+                RexAdapter::deadline(),
+                stop,
+            )
+            .await;
+        tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(),
+            elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
+        result
     }
 
     async fn refresh_owned(
@@ -327,10 +340,17 @@ impl Runtime {
         let result = held
             .take_over(&self.rex, &self.store, RexAdapter::deadline(), stop)
             .await;
-        tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), elapsed_ms=started.elapsed().as_millis() as u64,
+        tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(), outcome=?result.as_ref().ok(), elapsed_ms=started.elapsed().as_millis() as u64,
             reason=?result.as_ref().err().map(|error| &error.message), "Rex holder takeover");
         match result {
-            Ok(()) => Holder::Held(held, None),
+            Ok(Takeover::Reattached) => Holder::Held(held, None),
+            Ok(Takeover::SessionGone) => {
+                match self.cold_start(Some(held.peer_host()), stop).await {
+                    Ok(new) => Holder::Held(Box::new(new), None),
+                    Err(error) if possible_session(&error) => Holder::Preserved(error),
+                    Err(error) => Holder::Held(held, Some(error)),
+                }
+            }
             Err(error) => match held.unconfirmed_takeover(&error) {
                 Some(error) => Holder::Preserved(error),
                 None => Holder::Held(held, Some(error)),

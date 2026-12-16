@@ -38,7 +38,7 @@ impl Agent {
     fn skill_dir(self) -> &'static str {
         match self {
             Self::Claude => ".claude/skills",
-            Self::Codex => ".agents/skills",
+            Self::Codex => ".codex/skills",
             Self::Pi => ".pi/agent/skills",
             Self::Agy => ".gemini/config/skills",
         }
@@ -123,10 +123,6 @@ fn current_executable() -> Result<PathBuf, DbError> {
         .map_err(|error| DbError::new("integration_io", format!("current executable: {error}")))
 }
 
-fn invocation() -> Result<String, DbError> {
-    quoted(&current_executable()?)
-}
-
 fn is_executable_file(path: &Path) -> bool {
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return false;
@@ -161,11 +157,11 @@ fn path_resolves_to(current: &Path, path_env: Option<&std::ffi::OsStr>) -> bool 
 
 pub(super) fn guide() -> Result<String, DbError> {
     let current = current_executable()?;
-    let binary = quoted(&current)?;
-    let command_line = if path_resolves_to(&current, std::env::var_os("PATH").as_deref()) {
+    let command = skill_invocation(&current, std::env::var_os("PATH").as_deref())?;
+    let command_line = if command == "zynk" {
         "Use `zynk` directly for the commands below.".to_string()
     } else {
-        format!("Use {binary} wherever `zynk` appears below.")
+        format!("Use {command} wherever `zynk` appears below.")
     };
     Ok(format!(
         "# Zynk v4 message guide ({})\n\n\
@@ -190,6 +186,14 @@ pub(super) fn guide() -> Result<String, DbError> {
          - Use Rex directly for tabs, sessions, or layout moves (`tab`, `workspace`, `pane move`, `pane focus` are not in zynk). This binary cannot reach v3 panes.\n",
         env!("CARGO_PKG_VERSION")
     ))
+}
+
+fn skill_invocation(current: &Path, path: Option<&std::ffi::OsStr>) -> Result<String, DbError> {
+    if path_resolves_to(current, path) {
+        Ok("zynk".into())
+    } else {
+        quoted(current)
+    }
 }
 
 pub(super) struct Assets<'a> {
@@ -222,8 +226,12 @@ impl<'a> Assets<'a> {
                 profiles[agent as usize] = Some(path);
             }
         }
-        let binary = invocation()?;
-        let stub = skill_stub(&binary);
+        let current = current_executable()?;
+        let binary = quoted(&current)?;
+        let stub = skill_stub(&skill_invocation(
+            &current,
+            std::env::var_os("PATH").as_deref(),
+        )?);
         Ok(Self {
             locations,
             home,
@@ -243,10 +251,19 @@ impl<'a> Assets<'a> {
             .join("zynk/SKILL.md")
     }
 
+    fn legacy_codex_skill(&self, agent: Agent) -> Option<PathBuf> {
+        (matches!(agent, Agent::Codex)
+            && self.profiles[agent as usize]
+                .as_ref()
+                .is_none_or(|profile| profile == &self.home.join(".codex")))
+        .then(|| self.home.join(".agents/skills/zynk/SKILL.md"))
+    }
+
     fn skill_state(&self, file: Option<&Image>) -> &'static str {
         match file {
             None => "missing",
             Some(image) if image.bytes == self.stub.as_bytes() => "installed",
+            Some(image) if image.bytes == skill_stub("zynk").as_bytes() => "stale",
             Some(image)
                 if std::str::from_utf8(&image.bytes)
                     .ok()
@@ -266,11 +283,23 @@ impl<'a> Assets<'a> {
     pub(super) fn status(&self, skill_only: bool) -> Value {
         let mut rows = serde_json::Map::new();
         for agent in Agent::ALL {
-            let path = self.skill(agent);
-            let existing = files::read(&path);
-            let skill = existing
-                .as_ref()
-                .map_or("unknown", |image| self.skill_state(image.as_ref()));
+            let mut path = self.skill(agent);
+            let mut existing = files::read(&path);
+            let mut legacy = false;
+            if let Some(old) = self.legacy_codex_skill(agent) {
+                let old_file = files::read(&old);
+                if !matches!(&old_file, Ok(None)) {
+                    path = old;
+                    existing = old_file;
+                    legacy = true;
+                }
+            }
+            let skill = existing.as_ref().map_or("unknown", |image| {
+                match self.skill_state(image.as_ref()) {
+                    "installed" if legacy => "stale",
+                    state => state,
+                }
+            });
             let mut row = json!({"skill":skill,"skill_path":path});
             if let Err(error) = existing {
                 row["skill_error"] = error.message.into();
@@ -310,16 +339,31 @@ impl<'a> Assets<'a> {
                 path.display()
             )));
         }
-        let skill_change = match (install, file.as_ref(), skill) {
-            (true, previous, "missing" | "stale") => {
-                files::write(&path, previous, self.stub.as_bytes())
+        let legacy = if let Some(old) = self.legacy_codex_skill(agent) {
+            let previous = files::read(&old)?;
+            if self.skill_state(previous.as_ref()) == "modified" {
+                return Err(conflict(format!(
+                    "{} has local changes; left alone",
+                    old.display()
+                )));
             }
-            (false, Some(file), _) => {
-                files::remove(&path, file).and_then(|()| files::remove_managed_skill_dir(&path))
-            }
-            _ => Ok(()),
+            previous.map(|image| (old, image))
+        } else {
+            None
         };
-        skill_change?;
+        // Publish the Codex-private copy before taking away its shared copy.
+        // A concurrent legacy edit keeps its bytes and remains visible in status.
+        if install && matches!(skill, "missing" | "stale") {
+            files::write(&path, file.as_ref(), self.stub.as_bytes())?;
+        }
+        if let Some((old, image)) = legacy {
+            files::remove(&old, &image)?;
+            files::remove_managed_skill_dir(&old)?;
+        }
+        if let (false, Some(image)) = (install, file.as_ref()) {
+            files::remove(&path, image)?;
+            files::remove_managed_skill_dir(&path)?;
+        }
         let result = json!({
             "result": "ok", "command": action.command(), "agent": agent.name(),
             "skill": if install {"installed"} else {"missing"}, "skill_path": path,

@@ -4,7 +4,10 @@ use super::{
     ServerStamp, TunnelInfo,
 };
 use crate::{
-    adapters::rex::cli::Cli,
+    adapters::rex::{
+        catalog,
+        cli::{read_context, Cli},
+    },
     authority::{
         native::{self, Snapshot},
         unix_path::{require_absent_leaf, CheckedPath},
@@ -24,6 +27,12 @@ use tokio::{
 };
 
 const CHILD_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+#[derive(Debug)]
+pub(crate) enum Takeover {
+    Reattached,
+    SessionGone,
+}
 
 #[cfg(test)]
 mod tests;
@@ -104,6 +113,7 @@ impl RexAdapter {
         &self,
         config: &RexLinkConfig,
         store: &StoreIdentity,
+        expected_peer: Option<&str>,
         deadline: Instant,
         stop: &watch::Receiver<bool>,
     ) -> Result<HeldForward, SendError> {
@@ -130,6 +140,9 @@ impl RexAdapter {
             return Err(uncertain("the configured holder does not match this store"));
         }
         let (registered, remote) = registered?;
+        if expected_peer.is_some_and(|host| host != remote.host_id) {
+            return Err(uncertain("Rex recovery changed the bound peer host"));
+        }
         if remote.host_id == local.record.epoch.host_id {
             return Err(uncertain("the holder cannot forward to its own Rex host"));
         }
@@ -371,6 +384,10 @@ impl HeldForward {
         self.takeover.is_some()
     }
 
+    pub(crate) fn peer_host(&self) -> &str {
+        &self.peer_host
+    }
+
     pub(crate) fn retirement_conflict(&self) -> Option<SendError> {
         let message = if self.takeover_pending() {
             "replacement exited before checked Hello; its owner transition is not proved"
@@ -404,7 +421,7 @@ impl HeldForward {
         store: &StoreIdentity,
         deadline: Instant,
         stop: &watch::Receiver<bool>,
-    ) -> Result<(), SendError> {
+    ) -> Result<Takeover, SendError> {
         if let Some(conflict) = self.retirement_conflict() {
             return Err(conflict);
         }
@@ -438,6 +455,20 @@ impl HeldForward {
             .read_link(Some(&label), LinkRead::Forwards, deadline)
             .await
             .map_err(route_read_error)?;
+        if inventory.require_cold_pair(&self.paths).is_ok()
+            && !inventory
+                .forwards
+                .iter()
+                .any(|row| row.session_id == self.session)
+            && session_absent(&cli, &label, &before, &self.session, deadline).await?
+        {
+            if !self.exited() {
+                return Err(uncertain("the old Rex forward child has not been reaped"));
+            }
+            require_absent_leaf(&self.paths.dial_listen, local.native.uid)
+                .map_err(|_| uncertain("the retired Rex carrier's outbound path is occupied"))?;
+            return Ok(Takeover::SessionGone);
+        }
         inventory.require_orphan(&self.paths, previous)?;
         let (blocks, clients, dial, listen) = tokio::join!(
             cli.read_link::<Blocks>(Some(&label), LinkRead::Blocks(&self.session), deadline),
@@ -548,7 +579,7 @@ impl HeldForward {
         self.checked = None;
         tracing::debug!(target:"zynk::rex_link", old_pid, pid = native.principal.pid,
             birth = native.principal.start_time, uid = native.uid, session = %self.session, "Rex holder pinned takeover child");
-        Ok(())
+        Ok(Takeover::Reattached)
     }
 
     pub(crate) fn confirm_readback(
@@ -773,6 +804,51 @@ async fn cleanup_session(
     if now.host_id != host {
         return Err(uncertain("refusing cleanup on a different Rex host"));
     }
+    let cleanup = cleanup_present_session(cli, label, session, known, deadline).await;
+    if cleanup.is_err()
+        && session_absent(cli, label, &now, session, deadline)
+            .await
+            .is_ok_and(|absent| absent)
+    {
+        return Ok(());
+    }
+    cleanup
+}
+
+async fn session_absent(
+    cli: &Cli,
+    label: &RegisteredLabel,
+    before: &ServerStamp,
+    session: &str,
+    deadline: Instant,
+) -> Result<bool, SendError> {
+    let page = cli
+        .read_link(Some(label), LinkRead::Sessions, deadline)
+        .await
+        .map_err(route_read_error)?;
+    let after: ServerStamp = cli
+        .read_link(Some(label), LinkRead::Status, deadline)
+        .await
+        .map_err(route_read_error)?;
+    if *before != after {
+        return Err(uncertain(
+            "registered Rex scope changed during session readback",
+        ));
+    }
+    // API31 session IDs are never reused. Unrelated sessions opening or
+    // closing do not invalidate a successful readback of the exact ID.
+    let sessions = catalog::sessions(&page)
+        .map_err(|error| route_read_error(read_context("session.list", Some(label), error)))?;
+    Ok(!sessions.contains_key(session))
+}
+
+async fn cleanup_present_session(
+    cli: &Cli,
+    label: &RegisteredLabel,
+    session: &str,
+    known: Option<&CarrierIds>,
+    deadline: Instant,
+) -> Result<(), SendError> {
     let blocks: Blocks = cli
         .read_link(Some(label), LinkRead::Blocks(session), deadline)
         .await

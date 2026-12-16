@@ -21,7 +21,10 @@ struct Read {
 struct Topology {
     root: TestTempDir,
     paths: PairPaths,
+    carrier: Arc<Mutex<Option<crate::bridge::wire::CarrierIds>>>,
 }
+
+mod carrier_loss;
 
 impl Topology {
     fn new() -> Self {
@@ -33,7 +36,16 @@ impl Topology {
             reverse_listen: endpoint("attached", "peer-out.sock"),
             reverse_target: endpoint("holder", "peer-in.sock"),
         };
-        Self { root, paths }
+        Self {
+            root,
+            paths,
+            carrier: Arc::new(Mutex::new(Some(crate::bridge::wire::CarrierIds {
+                session: SESSION.into(),
+                dial: DIAL.into(),
+                listen: LISTEN.into(),
+                owner: OWNER.into(),
+            }))),
+        }
     }
 
     fn adapter(
@@ -42,6 +54,7 @@ impl Topology {
         costs: (Duration, Duration),
     ) -> (RexAdapter, Arc<Mutex<Vec<Read>>>) {
         let paths = self.paths.clone();
+        let carrier = self.carrier.clone();
         let local = scope(role);
         let remote = scope(other(role));
         let socket = self.root.path().join("rex-server.sock");
@@ -68,6 +81,7 @@ impl Topology {
                 cost,
             });
             let at = if routed { &remote } else { &local };
+            let pair = carrier.lock().unwrap();
             let value = match args {
                 ["api", "call", "server.status", "-"] => json!({
                     "host_id":at.host_id,"instance_id":at.rex_instance_id,"pid":std::process::id(),
@@ -86,29 +100,34 @@ impl Topology {
                 ["hosts", "check", LABEL, "--json"] => {
                     json!({"hosts":[{"label":LABEL,"status":"reachable"}]})
                 }
-                ["forward", "ls", "-A", "--json"] => json!({"forwards":[
-                  {"session_id":SESSION,"block_id":DIAL,"direction":"local","state":"active","client":OWNER,
-                    "listen":paths.dial_listen,"connect":paths.dial_target},
-                  {"session_id":SESSION,"block_id":LISTEN,"direction":"remote","state":"active","client":OWNER,
-                    "listen":paths.reverse_listen,"connect":paths.reverse_target}
-                ]}),
-                ["api", "call", "session.list_blocks", "-"] => json!({"blocks":[
-                  {"block_id":DIAL,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":OWNER},
-                  {"block_id":LISTEN,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":OWNER}
-                ]}),
+                ["forward", "ls", "-A", "--json"] => match pair.as_ref() {
+                    Some(ids) => json!({"forwards":[
+                      {"session_id":ids.session,"block_id":ids.dial,"direction":"local","state":"active","client":ids.owner,
+                        "listen":paths.dial_listen,"connect":paths.dial_target},
+                      {"session_id":ids.session,"block_id":ids.listen,"direction":"remote","state":"active","client":ids.owner,
+                        "listen":paths.reverse_listen,"connect":paths.reverse_target}
+                    ]}),
+                    None => json!({"forwards":[]}),
+                },
+                ["api", "call", "session.list_blocks", "-"] => {
+                    let ids = pair.as_ref().unwrap();
+                    json!({"blocks":[
+                      {"block_id":ids.dial,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.dial","owner":ids.owner},
+                      {"block_id":ids.listen,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":ids.owner}
+                    ]})
+                }
                 ["api", "call", "client.list", "-"] => {
-                    json!({"clients":[{"client_id":OWNER,"connection_state":"connected"}]})
+                    json!({"clients":[{"client_id":pair.as_ref().unwrap().owner,"connection_state":"connected"}]})
                 }
                 ["api", "call", "com.superlogical.tunnel.info", "-"] => {
                     let params: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
-                    match params["block_id"].as_str().unwrap() {
-                        DIAL => {
-                            json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER})
-                        }
-                        LISTEN => {
-                            json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER})
-                        }
-                        id => panic!("unexpected fixture block {id}"),
+                    let ids = pair.as_ref().unwrap();
+                    let id = params["block_id"].as_str().unwrap();
+                    if id == ids.dial {
+                        json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":ids.owner})
+                    } else {
+                        assert_eq!(id, ids.listen);
+                        json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":ids.owner})
                     }
                 }
                 _ => panic!("unexpected Rex read {args:?}"),

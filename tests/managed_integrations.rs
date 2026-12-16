@@ -67,6 +67,73 @@ impl Fixture {
 }
 
 #[test]
+fn carrier_batch_stub_follows_the_running_binary_on_path() {
+    let f = Fixture::new();
+    let matching = f.path("matching");
+    fs::create_dir(&matching).unwrap();
+    symlink(Fixture::binary(), matching.join("zynk")).unwrap();
+    let skill = f.path(".gemini/config/skills/zynk/SKILL.md");
+    let install = |path: &std::path::Path| {
+        let out = f
+            .command()
+            .env("PATH", path)
+            .args(["skill", "install", "agy"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::read_to_string(&skill).unwrap()
+    };
+    let bare = install(&matching);
+    assert!(bare.contains("\nzynk --skill\n"), "{bare}");
+    let shadow = f.path("shadow");
+    f.write("shadow/zynk", b"#!/bin/sh\nexit 0\n");
+    fs::set_permissions(shadow.join("zynk"), fs::Permissions::from_mode(0o755)).unwrap();
+    let absolute = install(&shadow);
+    assert!(
+        absolute.contains("\n'") && absolute.contains("' --skill\n"),
+        "{absolute}"
+    );
+    assert_eq!(install(&matching), bare);
+    f.ok(&["integration", "uninstall", "agy"]);
+    assert!(!skill.exists());
+}
+
+#[test]
+fn carrier_batch_codex_migrates_without_colliding_with_pi_or_owning_it() {
+    for first_removed in ["codex", "pi"] {
+        let f = Fixture::new();
+        let legacy = ".agents/skills/zynk/SKILL.md";
+        f.write(legacy, "---\nname: zynk\ndescription: Send, reply to, and read Zynk v4 messages.\n---\n\nRun the installed binary's guide:\n\n\x60\x60\x60sh\n'/old/zynk' --skill\n\x60\x60\x60\n");
+        f.ok(&["skill", "install", "pi"]);
+        f.ok(&["integration", "install", "codex"]);
+        assert!(
+            !f.path(legacy).exists(),
+            "legacy skill still collides with Pi"
+        );
+        let codex = f.path(".codex/skills/zynk/SKILL.md");
+        let pi = f.path(".pi/agent/skills/zynk/SKILL.md");
+        let installed = f.json(&["integration", "status", "--json"]);
+        for (name, path) in [("codex", &codex), ("pi", &pi)] {
+            assert!(path.is_file());
+            assert_eq!(installed["integrations"][name]["skill"], "installed");
+            assert_eq!(installed["integrations"][name]["skill_path"], json!(path));
+        }
+        let (removed, other, unaffected) = if first_removed == "codex" {
+            (&codex, "pi", &pi)
+        } else {
+            (&pi, "codex", &codex)
+        };
+        let saved = fs::read(unaffected).unwrap();
+        f.ok(&["integration", "uninstall", first_removed]);
+        assert!(!removed.exists());
+        assert_eq!(fs::read(unaffected).unwrap(), saved);
+        let after = f.json(&["integration", "status", "--json"]);
+        assert_eq!(after["integrations"][first_removed]["skill"], "missing");
+        assert_eq!(after["integrations"][other]["skill"], "installed");
+    }
+}
+
+#[test]
 fn pane_identity_integrations_are_skill_only_and_preserve_hooks() {
     let f = Fixture::new();
     let original = b"{\"hooks\": {\"SessionStart\": [\"legacy-v4\"]}, \"zynk\": \"v3\"}\n";
@@ -215,7 +282,7 @@ fn g2_m4_stale_assets_have_a_working_fix_and_user_edits_do_not() {
     let installed = f.json(&["integration", "status", "--json"]);
     assert_eq!(installed["integrations"]["codex"]["skill"], "installed");
     assert_eq!(installed["integrations"]["codex"]["hook"], "not_required");
-    let path = ".agents/skills/zynk/SKILL.md";
+    let path = ".codex/skills/zynk/SKILL.md";
     f.write(path, "user-owned adjustment");
     let changed = f.json(&["integration", "status", "--json"]);
     assert_eq!(changed["integrations"]["codex"]["skill"], "modified");
@@ -287,7 +354,7 @@ fn g2_m11_uninstall_has_no_empty_managed_skill_or_session_start() {
     f.ok(&["integration", "install", "codex"]);
     f.ok(&["integration", "uninstall", "codex"]);
     assert!(
-        !f.path(".agents/skills/zynk").exists(),
+        !f.path(".codex/skills/zynk").exists(),
         "empty managed skill directory was left behind"
     );
     let hooks = f.path(".codex/hooks.json");
@@ -424,13 +491,16 @@ fn g2_delta_n4_invalid_state_path_refuses_before_any_integration_write() {
 #[test]
 fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     let f = Fixture::new();
-    f.write(".codex/skills/zynk/SKILL.md", "legacy path sentinel");
+    f.write(
+        ".agents/skills/unrelated/SKILL.md",
+        "unrelated skill sentinel",
+    );
     let missing = f.ok(&["skill", "status", "--json"]);
     let missing: Value = serde_json::from_str(&missing).unwrap();
     assert_eq!(missing["integrations"]["codex"]["skill"], "missing");
     for (agent, dir) in [
         ("claude", ".claude/skills"),
-        ("codex", ".agents/skills"),
+        ("codex", ".codex/skills"),
         ("pi", ".pi/agent/skills"),
         ("agy", ".gemini/config/skills"),
     ] {
@@ -481,8 +551,8 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     assert!(!f.path(".codex/hooks.json").exists());
     assert!(!f.path("v4/api.sock").exists());
     assert_eq!(
-        fs::read_to_string(f.path(".codex/skills/zynk/SKILL.md")).unwrap(),
-        "legacy path sentinel",
+        fs::read_to_string(f.path(".agents/skills/unrelated/SKILL.md")).unwrap(),
+        "unrelated skill sentinel",
     );
 }
 

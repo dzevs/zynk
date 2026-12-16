@@ -306,3 +306,20 @@ A qualified selector still checks for literal local label collisions.
 The display uses the canonical address when the named token matches a
 local label in the catalog already read for the operation or when the
 catalog is unavailable.
+
+## 2026-12-16 recovery after external session removal
+
+A reaped holder child with a positively absent session can cold-create a
+carrier on the same registered peer host. Verify the absence of the exact
+session ID through a successful catalog read bracketed by stable Rex
+identity. Unrelated session-count changes do not invalidate that proof.
+Require the forward tuple and private outbound path to be free and retain
+the existing stop checks and uncertain-creation custody. For a session
+that remains present, the existing orphan takeover rules and C1 apply.
+
+The link becomes available after a fresh checked Hello on the new carrier.
+The attached daemon can observe that Hello and recover in the same service
+epoch. Remote submissions refuse before dispatch while the link is
+unavailable. Local messaging continues during recovery. The holder can
+also complete cleanup when the exact owned session is already absent,
+with the existing checks on the child and outbound path.

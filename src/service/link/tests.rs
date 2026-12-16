@@ -77,6 +77,7 @@ const OWNER: &str = "client:00000000-0000-0000-0000-000000000001";
 const NEW_OWNER: &str = "client:00000000-0000-0000-0000-000000000002";
 const FRESH_OWNER: &str = "client:00000000-0000-0000-0000-000000000004";
 const LABEL: &str = "owned-peer";
+const NEW_SESSION: &str = "session:00000000-0000-0000-0000-000000000002";
 
 struct Fixture {
     temp: TestTempDir,
@@ -110,8 +111,8 @@ impl Fixture {
             "session_count":1,"api_revision":31,"listeners":[{"endpoint":format!("unix://{}",local_socket.display()),
                 "transport":"unix","admission":"peer_credentials","primary":true,"addresses":[local_socket]}]});
         let local_caller = json!({"principal":{"kind":"peer","transport":"unix","uid":euid}});
-        let peer_status =
-            json!({"host_id":host_id,"instance_id":"peer-run","pid":123,"api_revision":31});
+        let peer_status = json!({"host_id":host_id,"instance_id":"peer-run","pid":123,
+            "api_revision":31,"session_count":1});
         let version = json!({"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"});
         let forwards = json!({"forwards":[
             {"session_id":SESSION,"block_id":DIAL,"direction":"local","state":"active","client":OWNER,
@@ -169,6 +170,7 @@ case "$1 ${{2-}}" in
       : > "$root/active"
     fi
     if [ -f "$root/arm-at-forward" ]; then : > "$root/hold-linked"; fi
+    case " $* " in *' {NEW_SESSION} '*) : > "$root/cold-forward";; esac
     exec /bin/sleep 30;;
 esac
 if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 ${{2-}}" = 'hosts check' ]; }}; }} && /bin/mkdir "$root/claimed" 2>/dev/null; then
@@ -177,7 +179,9 @@ if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 
 fi
 if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
 out() {{
-  if [ -f "$root/replaced" ] && [ -f "$root/replace-blocks" ]; then
+  if [ -f "$root/cold-forward" ]; then
+    printf '%s\n' "$1" | /usr/bin/sed 's/{SESSION}/{NEW_SESSION}/g; s/{OWNER}/{NEW_OWNER}/g'
+  elif [ -f "$root/replaced" ] && [ -f "$root/replace-blocks" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{NEW_OWNER}/g; s/{DIAL}/{OTHER_DIAL}/g'
   elif [ -f "$root/replaced" ] && [ -f "$root/fresh-replacement-owner" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{OWNER}/{FRESH_OWNER}/g'
@@ -197,28 +201,57 @@ case "$scope $*" in
       exit 1
     fi
     : > "$root/registry-seen"
+    if [ -f "$root/cold-wrong-host" ] && [ -f "$root/absence-read" ]; then
+      : > "$root/wrong-host-now"
+    fi
     printf '%s\n' '{registry}';;
   'linked hosts check {LABEL} --json') printf '%s\n' '{reachable}';;
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
   'linked api call server.status -') /bin/cat >/dev/null
-    if [ -f "$root/restarted-rex-again" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-newer-run/g; s/"pid":123/"pid":125/';
+    if [ -f "$root/wrong-host-now" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/"host_id":"[^"]*"/"host_id":"different-peer"/';
+    elif [ -f "$root/change-absence-scope" ] && [ -f "$root/absence-read" ]; then
+      printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-other-run/g'
+    elif [ -f "$root/change-absence-count" ] && [ -f "$root/absence-read" ]; then
+      printf '%s\n' '{peer_status}' | /usr/bin/sed 's/"session_count":1/"session_count":2/'
+    elif [ -f "$root/restarted-rex-again" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-newer-run/g; s/"pid":123/"pid":125/';
     elif [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
     else printf '%s\n' '{peer_status}'; fi;;
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
   *'forward ls -A --json')
     [ "$scope" != local ] || [ ! -f "$root/fail-local-forwards" ]
-    if orphan; then
+    if [ -f "$root/destroyed-outside" ] && [ ! -f "$root/cold-forward" ]; then
+      if [ -f "$root/occupied-tuple" ]; then printf '%s\n' '{forward_half}';
+      else printf '%s\n' '{{"forwards":[]}}'; fi
+    elif orphan; then
       if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
     elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
   'linked api call session.create -') /bin/cat >/dev/null; : > "$root/created"
     if [ -f "$root/hold-create-receipt" ]; then
       while [ ! -f "$root/release-create" ]; do /bin/sleep 0.01; done
     fi
-    printf '%s\n' '{created}'
+    if [ -f "$root/destroyed-outside" ]; then
+      printf '%s\n' '{{"session_id":"{NEW_SESSION}","initial_windows":[]}}'
+    else printf '%s\n' '{created}'; fi
     if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
+  'linked api call session.list -') /bin/cat >/dev/null
+    : > "$root/absence-read"
+    if [ -f "$root/hold-absence" ]; then
+      while [ ! -f "$root/release-absence" ]; do /bin/sleep 0.01; done
+    fi
+    if [ -f "$root/still-listed" ] || [ ! -f "$root/destroyed-outside" ]; then
+      printf '%s\n' '{{"sessions":[{{"session_id":"{SESSION}","label":"old carrier"}}]}}'
+    elif [ -f "$root/cold-forward" ]; then
+      printf '%s\n' '{{"sessions":[{{"session_id":"{NEW_SESSION}","label":"new carrier"}}]}}'
+    elif [ -f "$root/incomplete-catalog" ]; then printf '%s\n' '{{}}'
+    else printf '%s\n' '{{"sessions":[]}}'; fi;;
   'linked api call session.list_blocks -')
-    /bin/cat >/dev/null
+    params="$(/bin/cat)"
+    if [ -f "$root/destroyed-outside" ]; then
+      case "$params" in
+        *'{SESSION}'*) printf '%s\n' 'missing fixture session (status=404 code=session_not_found)' >&2; exit 3;;
+      esac
+    fi
     if [ -f "$root/closed" ] || [ -f "$root/empty-owned" ]; then printf '%s\n' '{{"blocks":[]}}';
     elif orphan; then printf '%s\n' '{orphan_blocks}'; else out '{blocks}'; fi;;
   'linked api call client.list -') /bin/cat >/dev/null
@@ -249,7 +282,8 @@ case "$scope $*" in
   *) exit 2;;
 esac
 "#,
-            root = root.display()
+            root = root.display(),
+            forward_half = json!({"forwards":[forwards["forwards"][0]]})
         );
         let cli = root.join("latency-rex");
         fs::write(&cli, script).unwrap();
@@ -280,6 +314,7 @@ esac
             .start_holder(
                 &runtime.config,
                 &runtime.store,
+                None,
                 RexAdapter::deadline(),
                 &receive,
             )
@@ -499,6 +534,7 @@ async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
         .start_holder(
             &f.runtime.config,
             &f.runtime.store,
+            None,
             RexAdapter::deadline(),
             &receive,
         )

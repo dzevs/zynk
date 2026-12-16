@@ -194,10 +194,12 @@ async fn reaudit_f3_transcripts_keep_original_fields_and_add_live_reply_targets(
         fixture.close().await;
 
         let to = target(SHELL, "000011", Some("shell"), SHELL);
+        let linked_address = format!("origin-host/rex/{LABELLED}");
+        let linked_text = format!("codex {linked_address}→pi 000011");
         let cases = [
             (&labelled, target(LABELLED, "000010", Some("triage"), LABELLED), "codex triage (000010)→pi 000011"),
             (&gone, target(GONE, "000012", None, GONE), "codex 000012→pi 000011"),
-            (&linked, target(LABELLED, "000010", None, &format!("origin-host/rex/{LABELLED}")), "codex 000010→pi 000011"),
+            (&linked, target(LABELLED, "000010", None, &linked_address), &linked_text),
             (&imported, Value::Null, "codex→pi 000011"),
         ];
         assert_eq!(inbox["count"], 4);

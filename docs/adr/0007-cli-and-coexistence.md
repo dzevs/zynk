@@ -251,3 +251,19 @@ captures via `--format vt`. `pane list`/`get` and `wait agent-status` map Rex
 `working`->`working`, `blocked`->`blocked`, `done`/`error`->`done`,
 empty/unknown->`unknown`; any `blocked` record takes precedence over the root
 record).
+
+## 2026-12-16 skill invocation and loader ownership
+
+The installed stub uses the same invocation rule as the guide. It calls
+`zynk --skill` when the first executable `zynk` on PATH resolves to the
+installing binary. Otherwise it uses the shell-quoted absolute path. This
+supersedes the absolute invocation described above. An operator-managed
+approval list may include the exact bare guide command alongside the
+existing narrowly scoped zynk commands.
+
+The default Codex integration uses its user profile's `skills` directory
+under `~/.codex`. Pi keeps its own `~/.pi/agent/skills` directory. Pi also
+loads `~/.agents/skills`, so installation moves an exact managed legacy
+Codex stub out of that shared root after writing the Codex-profile copy.
+Explicit agent profiles continue to use their configured loader roots.
+Installation and removal preserve locally modified skill files.

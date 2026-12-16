@@ -2,6 +2,111 @@ use super::*;
 use crate::core::config::{RexConfig, RexLinkConfig, RexLinkRole};
 use std::os::unix::fs::MetadataExt;
 
+#[tokio::test]
+async fn carrier_loss_local_send_and_reply_work_with_the_holder_down() {
+    use crate::{authority::fixture_sender_from_key, core::endpoint::fixture_key};
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_temp, mut options, locations, backend, ingress) = fixture();
+            let (link, carrier) = Box::pin(link::Runtime::fixture_destroyed_holder()).await;
+            options.identity.backend_host_id = "fixture-local".into();
+            options.identity.zynk_instance_id = "link-fixture".into();
+            options.config.instance = options.identity.zynk_instance_id.clone();
+            std::fs::write(&locations.config, "instance = \"link-fixture\"\n").unwrap();
+            let mut daemon = Daemon::open(options.clone(), backend.clone(), ingress.clone())
+                .await
+                .unwrap();
+            let service = Arc::get_mut(&mut daemon.service).unwrap();
+            service.engine.set_reconciliation_peer(link.clone());
+            service.link = Some(link);
+            let task = tokio::task::spawn_local(daemon.run());
+
+            let local_key = |id| {
+                let mut key = fixture_key(id);
+                key.backend_host_id = options.identity.backend_host_id.clone();
+                key
+            };
+            let local_turn = |from, to| {
+                *ingress.source.lock().unwrap() =
+                    Ok(fixture_sender_from_key(local_key(from), Some("pi")));
+                let target = local_key(to);
+                *backend.resolve_override.lock().unwrap() = Some(
+                    ResolvedTarget::from_backend(target.clone(), target.party(Some("pi".into())))
+                        .map_err(error),
+                );
+            };
+            local_turn("a", "b");
+            let unavailable = value(&cli(&locations, &["status", "--json"]).await);
+            assert_eq!(unavailable["rex_links"][0]["available"], false);
+            let remote =
+                value(&cli(&locations, &["send", "owned-peer::owned", "remote refusal"]).await);
+            assert_eq!(
+                remote["error"]["code"], "backend_host_unreachable",
+                "{remote}"
+            );
+            assert_eq!(
+                remote["error"]["context"]["effect"], "not_submitted",
+                "{remote}"
+            );
+            assert!(backend.writes.lock().unwrap().is_empty());
+            let send = value(
+                &cli(
+                    &locations,
+                    &["send", "fixture-local/rex/b", "local during loss"],
+                )
+                .await,
+            );
+            local_turn("b", "a");
+            let reply = value(
+                &cli(
+                    &locations,
+                    &["reply", "fixture-local/rex/a", "local reply during loss"],
+                )
+                .await,
+            );
+            assert_eq!(send["delivery_status"], "submitted");
+            assert_eq!(reply["delivery_status"], "submitted");
+            assert!(!carrier.path().join("cold-forward").exists());
+            let calls = backend.writes.lock().unwrap().clone();
+            assert_eq!(calls.len(), 2);
+            for (call, from, to, body) in [
+                (&calls[0], "a", "b", "local during loss"),
+                (&calls[1], "b", "a", "local reply during loss"),
+            ] {
+                assert!(call.contains(&format!("from: pi {from}")), "{call}");
+                assert!(call.contains(&format!("to:   pi {to}")), "{call}");
+                assert!(call.ends_with(body), "{call}");
+            }
+            let mut db = crate::store::db::open_query_readonly_at(&options.db)
+                .await
+                .unwrap();
+            let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, body, derived_parent_id FROM messages ORDER BY conversation_seq",
+            )
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, send["message_id"].as_str().unwrap());
+            assert_eq!(rows[0].1, "local during loss");
+            assert_eq!(rows[1].0, reply["message_id"].as_str().unwrap());
+            assert_eq!(rows[1].1, "local reply during loss");
+            assert_eq!(rows[1].2.as_deref(), Some(rows[0].0.as_str()));
+            let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM v4_origin_intents")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(intents, 0);
+            db.close().await.unwrap();
+            assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
+            std::fs::write(carrier.path().join("release-absence"), b"").unwrap();
+            task.await.unwrap().unwrap();
+            assert!(!carrier.path().join("cold-forward").exists());
+        })
+        .await;
+}
+
 async fn stop_with_real_link_writer(role: RexLinkRole) {
     let (temp, mut options, _, backend, ingress) = fixture();
     let holder_dir = temp.path().join("holder");

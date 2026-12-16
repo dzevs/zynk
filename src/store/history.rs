@@ -225,6 +225,9 @@ impl ReplyTarget {
 
     fn display<'a>(agent: &'a str, target: Option<&Self>) -> Cow<'a, str> {
         match target {
+            Some(target) if !target.address.is_empty() && target.address != target.block => {
+                Cow::Owned(escape_metadata(&format!("{agent} {}", target.address)))
+            }
             Some(target) => Cow::Owned(escape_metadata(&format_local_party(
                 agent,
                 &target.short_id,
@@ -765,6 +768,59 @@ impl TraceResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carrier_batch_history_text_keeps_the_routable_remote_party() {
+        use crate::core::header::{remote_reply_address, uncontested_reply_name};
+
+        let local = "block:00000000-0000-0000-0000-000000000321";
+        let remote = "block:00000000-0000-0000-0000-000000000654";
+        for peer_name in ["void", "macmini"] {
+            for collision in [false, true] {
+                let name = uncontested_reply_name(peer_name, remote, |_| !collision);
+                let address = remote_reply_address("peer-host", remote, name);
+                let mut local_target =
+                    ReplyTarget::from_pane(Some(format!("local-host/rex/{local}"))).unwrap();
+                local_target.label = Some("local editor".into());
+                local_target.address = local.into();
+                let mut peer_target =
+                    ReplyTarget::from_pane(Some(format!("peer-host/rex/{remote}"))).unwrap();
+                peer_target.address = address.clone();
+                for incoming in [false, true] {
+                    let (from, to, from_target, to_target) = if incoming {
+                        ("agy", "pi", peer_target.clone(), local_target.clone())
+                    } else {
+                        ("pi", "agy", local_target.clone(), peer_target.clone())
+                    };
+                    let mut row: ThreadMessage = serde_json::from_value(serde_json::json!({
+                        "message_id":"msg_fixture", "conversation_id":"conv_fixture",
+                        "conversation_seq":1, "workspace_id":"", "tab_id":"",
+                        "from":from, "to":to, "created_at":"2026-12-16T00:00:00Z", "body":"owned body"
+                    })).unwrap();
+                    row.targets = Some(ReplyTargets {
+                        from_target: Some(from_target),
+                        to_target: Some(to_target),
+                    });
+                    let thread = ThreadResponse::ok(
+                        "conv_fixture".into(),
+                        "/tmp/owned".into(),
+                        vec![row.clone()],
+                    );
+                    let inbox = InboxResponse::ok("pi".into(), "/tmp/owned".into(), vec![row]);
+                    for rendered in [thread.to_human(), inbox.to_human()] {
+                        let local = "pi local editor (000321)";
+                        let peer = format!("agy {address}");
+                        let parties = if incoming {
+                            format!("{peer}→{local}")
+                        } else {
+                            format!("{local}→{peer}")
+                        };
+                        assert!(rendered.contains(&parties), "{rendered}");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn thread_missing_selector_is_invalid_filter() {
         let resp = ThreadResponse::missing_selector();

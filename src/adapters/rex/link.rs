@@ -16,6 +16,7 @@ use tokio::time::Instant;
 mod holder;
 mod socket;
 pub use holder::HeldForward;
+pub(crate) use holder::Takeover;
 #[cfg(test)]
 pub(crate) use socket::fixture_pair;
 pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};

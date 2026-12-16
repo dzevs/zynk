@@ -70,6 +70,118 @@ impl Fixture {
         let params: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         params["session_id"].as_str().map(str::to_owned)
     }
+
+    async fn lose_owned_session(&self) -> u32 {
+        self.boot().await;
+        self.pin_then_remove_fixture_outbound().await;
+        fs::remove_file(self.temp.path().join("created")).unwrap();
+        self.mark("destroyed-outside");
+        self.kill_and_reap().await
+    }
+}
+
+impl Runtime {
+    pub(in crate::service) async fn fixture_destroyed_holder() -> (Arc<Self>, TestTempDir) {
+        let f = Fixture::new().await;
+        Box::pin(f.lose_owned_session()).await;
+        f.mark("hold-absence");
+        (f.runtime, f.temp)
+    }
+}
+
+#[tokio::test]
+async fn carrier_loss_recreates_after_unrelated_session_count_changes() {
+    let f = Fixture::new().await;
+    let old = Box::pin(f.lose_owned_session()).await;
+    f.mark("change-absence-count");
+    let ready = Box::pin(f.refresh()).await;
+    assert!(ready, "the gone carrier never entered cold creation");
+    assert!(f.wait_file("cold-forward", Duration::from_secs(2)).await);
+    assert_ne!(f.pid(), old);
+    let status = Box::pin(f.runtime.status()).await;
+    assert_eq!(status["session_id"], NEW_SESSION);
+    assert_eq!(
+        status["available"], false,
+        "the new carrier needs its own Hello"
+    );
+    let refusal = Box::pin(f.runtime.prepare_outbound(
+        Qualifier::Name(LABEL),
+        "owned".into(),
+        Instant::now() + Duration::from_secs(10),
+    ))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, "backend_host_unreachable");
+    assert!(f.destroyed_session().is_none());
+    Box::pin(f.close()).await;
+    assert_eq!(f.destroyed_session().as_deref(), Some(NEW_SESSION));
+}
+
+#[tokio::test]
+async fn carrier_loss_keeps_ambiguous_or_occupied_routes_until_they_clear() {
+    for fault in [
+        "still-listed",
+        "incomplete-catalog",
+        "change-absence-scope",
+        "occupied-tuple",
+        "cold-wrong-host",
+        "outbound-left",
+    ] {
+        let f = Fixture::new().await;
+        Box::pin(f.lose_owned_session()).await;
+        f.mark(fault);
+        let inode = if fault == "outbound-left" {
+            f.stale_outbound();
+            Some(fs::symlink_metadata(f.outbound()).unwrap().ino())
+        } else {
+            None
+        };
+        assert!(!Box::pin(f.refresh()).await, "{fault}");
+        assert!(!f.temp.path().join("created").exists(), "{fault}");
+        assert!(f.destroyed_session().is_none(), "{fault}");
+        if let Some(inode) = inode {
+            assert_eq!(fs::symlink_metadata(f.outbound()).unwrap().ino(), inode);
+            fs::remove_file(f.outbound()).unwrap();
+        }
+        fs::remove_file(f.temp.path().join(fault)).unwrap();
+        if fault == "cold-wrong-host" && f.temp.path().join("wrong-host-now").exists() {
+            fs::remove_file(f.temp.path().join("wrong-host-now")).unwrap();
+        }
+        assert!(Box::pin(f.refresh()).await, "never retried after {fault}");
+        assert!(f.wait_file("cold-forward", Duration::from_secs(2)).await);
+        Box::pin(f.inspect()).await.unwrap();
+        Box::pin(f.close()).await;
+    }
+}
+
+#[tokio::test]
+async fn carrier_loss_stop_during_absence_proof_prevents_creation() {
+    let f = Fixture::new().await;
+    Box::pin(f.lose_owned_session()).await;
+    f.mark("hold-absence");
+    let (stop, receive) = watch::channel(false);
+    let runtime = f.runtime.clone();
+    let mut refresh = tokio::spawn(async move { runtime.refresh_holder(&receive).await });
+    let entered = tokio::select! {
+        entered = f.wait_file("absence-read", Duration::from_secs(5)) => entered,
+        result = &mut refresh => panic!("refresh returned before proving absence: {result:?}"),
+    };
+    stop.send(true).unwrap();
+    f.mark("release-absence");
+    assert!(!refresh.await.unwrap());
+    assert!(entered, "recovery did not check exact session absence");
+    assert!(!f.temp.path().join("created").exists());
+    Box::pin(f.close()).await;
+}
+
+#[tokio::test]
+async fn carrier_loss_cleanup_accepts_an_already_destroyed_exact_session() {
+    let f = Fixture::new().await;
+    Box::pin(f.lose_owned_session()).await;
+    Box::pin(f.close()).await;
+    assert!(f.destroyed_session().is_none());
+    assert!(!f.temp.path().join("created").exists());
 }
 
 #[test]
