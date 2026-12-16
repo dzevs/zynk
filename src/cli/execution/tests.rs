@@ -364,8 +364,12 @@ fn cli_execution_instance_mismatch_and_malformed_usage_refuse_before_binding() {
         vec!["query", "alpha", "--fts-syntax", "--exact"],
     ] {
         let output = run_with(&args(&bad), &locations);
-        assert_eq!(output.code, 2, "{bad:?}");
-        assert!(output.stderr.contains("Usage:"), "{bad:?}");
+        assert_eq!(output.code, 1, "{bad:?}");
+        assert!(
+            output.stdout.starts_with("query failed [invalid_filter]: "),
+            "{bad:?}"
+        );
+        assert!(output.stderr.is_empty(), "{bad:?}");
         assert_no_runtime(&locations);
     }
 }

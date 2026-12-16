@@ -130,7 +130,7 @@ fn next_hint_cli_reports_lexical_refusal_before_dial() {
 }
 
 #[test]
-fn next_hint_cli_preserves_since_hint_and_legacy_syntax_exit() {
+fn next_hint_cli_preserves_generic_since_hint() {
     let locations = execution::Locations {
         config: "/unused/config.toml".into(),
         state: "/unused/state".into(),
@@ -148,31 +148,76 @@ fn next_hint_cli_preserves_since_hint_and_legacy_syntax_exit() {
         value["next"],
         "correct the filter value (--since must be RFC3339; --limit a non-negative integer)"
     );
-    for (mode, flags, message) in [
+}
+
+#[test]
+fn h2_cli_vector_and_dual_flag_refusals_use_query_output() {
+    use serde_json::json;
+
+    let locations = execution::Locations {
+        config: "/unused/config.toml".into(),
+        state: "/unused/state".into(),
+        socket: Err("unused socket".into()),
+    };
+    let cases = [
         (
             "vector",
             &["--exact"][..],
             "--exact cannot be combined with --mode vector",
+            json!({"mode":"vector","exact":true}),
+            "use --mode auto or --mode fts with --exact, or drop --exact for vector ranking",
         ),
         (
             "vector",
             &["--fts-syntax"][..],
             "--fts-syntax cannot be combined with --mode vector",
+            json!({"mode":"vector","fts_syntax":true}),
+            "use --mode auto or --mode fts with --fts-syntax, or drop --fts-syntax for vector ranking",
         ),
         (
             "auto",
             &["--exact", "--fts-syntax"][..],
             "--fts-syntax cannot be combined with --exact",
+            json!({"exact":true,"fts_syntax":true}),
+            "use either --exact or --fts-syntax, not both",
         ),
-    ] {
-        let mut input = vec!["query", "alpha", "--mode", mode, "--json"];
+        (
+            "fts",
+            &["--exact", "--fts-syntax"][..],
+            "--fts-syntax cannot be combined with --exact",
+            json!({"exact":true,"fts_syntax":true}),
+            "use either --exact or --fts-syntax, not both",
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (mode, flags, message, context, next) in cases {
+        let mut input = vec!["query", "alpha", "--mode", mode];
         input.extend(flags);
-        let result = execution::run_with(&args(&input), &locations);
-        assert_eq!(result.code, 2, "{input:?}");
-        assert!(result.stdout.is_empty(), "{input:?}");
-        assert_eq!(result.stderr.lines().next(), Some(message), "{input:?}");
-        assert!(result.stderr.contains("Usage:"), "{input:?}");
+        let human = execution::run_with(&args(&input), &locations);
+        input.push("--json");
+        let structured = execution::run_with(&args(&input), &locations);
+        observed.push((
+            human.code,
+            human.stdout,
+            human.stderr.is_empty(),
+            structured.code,
+            serde_json::from_str::<serde_json::Value>(&structured.stdout).ok(),
+            structured.stderr.is_empty(),
+        ));
+        expected.push((
+            1,
+            format!("query failed [invalid_filter]: {message}\n"),
+            true,
+            1,
+            Some(json!({
+                "result":"failed", "command":"zynk query", "code":"invalid_filter",
+                "message":message, "context":context, "next":next
+            })),
+            true,
+        ));
     }
+    assert_eq!(observed, expected);
 }
 
 #[test]

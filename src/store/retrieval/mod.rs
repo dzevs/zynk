@@ -405,7 +405,7 @@ impl Default for QueryFilters {
 
 #[derive(Debug)]
 pub struct LexicalFilterError {
-    pub(crate) message: String,
+    message: String,
     context: serde_json::Value,
     next: String,
 }

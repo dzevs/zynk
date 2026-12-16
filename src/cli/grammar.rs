@@ -358,11 +358,7 @@ fn parse_query(params: &ArgMatches) -> Result<Action, UsageError> {
         ));
     }
     if let Some(error) = filters.validation_error(mode) {
-        return Err(if matches!(mode, QueryMode::Hybrid) {
-            UsageError::LexicalFilter(error)
-        } else {
-            UsageError::Syntax(error.message)
-        });
+        return Err(UsageError::LexicalFilter(error));
     }
     let text = params
         .get_many::<String>("text")
