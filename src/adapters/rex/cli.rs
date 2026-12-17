@@ -437,7 +437,10 @@ impl Cli {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.path);
+        Self::configure_command(Command::new(&self.path), args)
+    }
+
+    fn configure_command(mut command: Command, args: &[&str]) -> Command {
         command
             .args(["--autostart=false", "--timeout", "4s", "--color", "never"])
             .args(args)
@@ -451,6 +454,32 @@ impl Cli {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         command
+    }
+
+    pub(super) fn events(
+        &self,
+        label: LinkLabel<'_>,
+    ) -> std::io::Result<super::link::events::Events> {
+        use super::link::events::{Events, GUARD};
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", GUARD, "zynk-rex-events"]);
+        #[cfg(test)]
+        if self.path.as_os_str().is_empty() && self.timed_reads.is_some() {
+            // A timed in-memory Rex has no executable and emits no events.
+            command
+                .args(["/bin/sleep", "300"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            return Events::spawn(command);
+        }
+        command.arg(&self.path);
+        let mut args = Vec::with_capacity(4);
+        if let Some(label) = label {
+            args.extend(["-S", label.as_str()]);
+        }
+        args.extend(["events", "--json"]);
+        Events::spawn(Self::configure_command(command, &args))
     }
 
     pub(super) async fn read(&self, read: Read<'_>, deadline: Instant) -> Result<Value, SendError> {

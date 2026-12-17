@@ -68,6 +68,10 @@ impl OriginExchange {
         &self.context.carrier
     }
 
+    pub(crate) fn context(&self) -> &Context {
+        &self.context
+    }
+
     pub async fn open(
         mut socket: CarrierSocket,
         context: Context,

@@ -56,11 +56,33 @@ pub struct HeldForward {
 pub(super) struct HolderPair {
     pub(super) ids: CarrierIds,
     peer_rex_instance: String,
+    local_rex: Snapshot,
 }
 
 struct CheckedCustody {
     pair: Arc<HolderPair>,
-    outbound: CheckedPath,
+    outbound: Arc<CheckedPath>,
+}
+
+/// A read-only copy of checked custody for one Hello-only liveness check.
+/// It cannot update custody or be turned into a newly checked route.
+pub(crate) struct PulsePin {
+    custody: CarrierIdentity,
+    outbound: Arc<CheckedPath>,
+}
+
+impl PulsePin {
+    pub(crate) async fn dial(&self, deadline: Instant) -> Result<super::CarrierSocket, SendError> {
+        let (socket, outbound) = self
+            .custody
+            .dial_pinned(deadline)
+            .await
+            .map_err(|_| uncertain("cannot establish a pinned Rex liveness stream"))?;
+        if !self.outbound.same_path(&outbound) {
+            return Err(uncertain("the checked Rex liveness path changed"));
+        }
+        Ok(socket)
+    }
 }
 
 struct PendingTakeover {
@@ -626,7 +648,11 @@ impl HeldForward {
         self.check_custody(facts)?;
         let instance = &facts.tunnel_server.instance_id;
         let pair = match &self.observed {
-            Some(current) if current.ids == facts.ids && &current.peer_rex_instance == instance => {
+            Some(current)
+                if current.ids == facts.ids
+                    && &current.peer_rex_instance == instance
+                    && current.local_rex == facts.local.native =>
+            {
                 // Concurrent inspections of the same scope can all check Hello.
                 Arc::clone(current)
             }
@@ -644,6 +670,7 @@ impl HeldForward {
                 let pair = Arc::new(HolderPair {
                     ids: facts.ids.clone(),
                     peer_rex_instance: instance.clone(),
+                    local_rex: facts.local.native,
                 });
                 self.observed = Some(Arc::clone(&pair));
                 pair
@@ -676,10 +703,54 @@ impl HeldForward {
         };
         self.checked = Some(CheckedCustody {
             pair: Arc::clone(pair),
-            outbound: path_pin,
+            outbound: Arc::new(path_pin),
         });
         self.takeover = None;
         Ok(())
+    }
+
+    pub(crate) fn pulse_pin(
+        &mut self,
+        ids: &CarrierIds,
+        peer_rex_instance: &str,
+    ) -> Option<PulsePin> {
+        let checked = self.checked.as_ref()?;
+        if &checked.pair.ids != ids || checked.pair.peer_rex_instance != peer_rex_instance {
+            return None;
+        }
+        let pin = PulsePin {
+            custody: CarrierIdentity::for_holder(
+                self.native,
+                self.paths.reverse_target.clone(),
+                self.paths.dial_listen.clone(),
+                Arc::clone(&checked.pair),
+            ),
+            outbound: Arc::clone(&checked.outbound),
+        };
+        self.pulse_is_current(&pin).then_some(pin)
+    }
+
+    pub(crate) fn pulse_is_current(&mut self, pin: &PulsePin) -> bool {
+        !self.exited()
+            && self.takeover.is_none()
+            && pin.custody.holder_pair(self.native).is_some_and(|pair| {
+                self.observed
+                    .as_ref()
+                    .is_some_and(|observed| Arc::ptr_eq(observed, pair))
+                    && self.checked.as_ref().is_some_and(|checked| {
+                        Arc::ptr_eq(&checked.pair, pair)
+                            && checked.outbound.same_path(&pin.outbound)
+                    })
+                    && native::snapshot(pair.local_rex.principal.pid) == Some(pair.local_rex)
+                    && pin
+                        .outbound
+                        .verify(&self.paths.dial_listen, self.native.uid)
+                        .is_ok()
+            })
+    }
+
+    pub(crate) fn observed_carrier(&self) -> Option<&CarrierIds> {
+        self.observed.as_ref().map(|pair| &pair.ids)
     }
 
     fn check_custody(&self, facts: &LinkReadback) -> Result<(), SendError> {

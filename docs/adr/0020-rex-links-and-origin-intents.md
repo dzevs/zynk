@@ -417,3 +417,29 @@ This supersedes the unavailable-kind display rule above. In human
 `who` and `who --linked`, show a dash for the kind of every unavailable
 row, local and peer. Use the existing pane token and reason. Machine
 rows and peer roster frames keep their existing fields.
+
+## 2026-12-18 link readiness, pulse and audit
+
+This supersedes “The ready probe retains its three-second cadence” in
+Carrier Lifecycle and the three-second checked-baseline refresh in the
+2026-12-15 known limitation. The holder still checks the owned child
+every three seconds without a Rex call. The holder sends a Hello-only
+pulse every 60 seconds on the checked forward. It checks the pinned
+process, path and exact Hello scope. The attached receiver retains fresh
+ingress checks and sends no idle reverse pulse.
+
+The pulse never advances the takeover baseline. Only a full fresh
+readback and timely checked Hello can do that. A relevant Rex session
+event, lost or reconnected event stream, child or pin change, or failed
+pulse prompts fresh verification. The readers use the default session
+scope without joining sessions. They match the carrier's exact
+session and blocks and give no readiness or custody evidence. Startup,
+carrier recovery and due roster work retain full verification. A
+five-minute full audit covers silent registry drift.
+
+If an event is missed, a remote instance or owner change can take up to
+the next 60-second pulse plus the bounded checks to detect in steady
+conditions. The cadence is not a wall-clock availability guarantee.
+Foreground actions retain their own fresh checks and budgets. The
+existing orphan and cold-create proofs, explicit same-ID reconciliation,
+and roster demand and freshness rules continue to apply.

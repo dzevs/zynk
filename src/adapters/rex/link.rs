@@ -13,6 +13,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
+pub(crate) mod events;
 mod holder;
 mod socket;
 pub use holder::HeldForward;

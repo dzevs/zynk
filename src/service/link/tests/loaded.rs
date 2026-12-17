@@ -292,15 +292,15 @@ async fn history_named_h1_attached_refresh_has_demand_foreground_and_deadline_bo
     assert!(initial.reserve_refresh());
     tokio::time::advance(Duration::from_secs(45)).await;
     let inspections = runtime.inspections.load(Ordering::Relaxed);
-    runtime.probe_presentation(false).await;
+    runtime.probe_presentation(false, false).await;
     assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);
     runtime.demand_presentation();
     runtime.foreground.send_replace(1);
-    runtime.probe_presentation(false).await;
+    runtime.probe_presentation(false, false).await;
     assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections);
     runtime.foreground.send_replace(0);
     let start = Instant::now();
-    tokio::join!(runtime.probe_presentation(false), async {
+    tokio::join!(runtime.probe_presentation(false, false), async {
         let (mut stream, _) = outbound.listener.accept().await.unwrap();
         let hello = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
             .await
@@ -333,7 +333,7 @@ async fn history_named_h1_attached_refresh_has_demand_foreground_and_deadline_bo
         assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
     });
     assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections + 1);
-    runtime.probe_presentation(false).await;
+    runtime.probe_presentation(false, false).await;
     assert_eq!(runtime.inspections.load(Ordering::Relaxed), inspections + 1);
 }
 

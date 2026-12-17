@@ -97,6 +97,12 @@ impl PresentationCache {
             .map(|peer| peer.host_id.clone())
     }
 
+    pub(super) fn refresh_due(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.refresh_due(Instant::now()))
+    }
+
     pub(crate) fn view<T>(&self, host: &str, use_view: impl FnOnce(View<'_>) -> T) -> Option<T> {
         let state = self.state.lock().ok()?;
         if state.peer.as_ref().is_some_and(|peer| peer.host_id == host) {

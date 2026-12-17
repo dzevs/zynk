@@ -199,6 +199,10 @@ orphan() {{
   [ -f "$root/lost" ] && [ ! -f "$root/replaced" ]
 }}
 case "$scope $*" in
+  *' events --json')
+    : > "$root/events-started"
+    if [ -p "$root/events-input" ]; then exec /bin/cat "$root/events-input"; fi
+    exec /bin/sleep 30;;
   'local hosts list --json')
     if [ -f "$root/fail-registry" ]; then
       : > "$root/registry-failed"

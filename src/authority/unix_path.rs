@@ -31,13 +31,7 @@ impl CheckedPath {
 
     pub(crate) fn verify(&self, path: &Path, uid: u32) -> io::Result<()> {
         let current = inspect(path, uid)?;
-        if self.socket != current.socket
-            || !self
-                .directories
-                .iter()
-                .map(|(_, id)| id)
-                .eq(current.directories.iter().map(|(_, id)| id))
-        {
+        if !self.same_path(&current) {
             return Err(invalid(
                 "v4 socket or its directory changed while connecting",
             ));
@@ -50,6 +44,15 @@ impl CheckedPath {
             let _ = tokio::time::advance(cost).now_or_never();
         }
         Ok(())
+    }
+
+    pub(crate) fn same_path(&self, other: &Self) -> bool {
+        self.socket == other.socket
+            && self
+                .directories
+                .iter()
+                .map(|(_, id)| id)
+                .eq(other.directories.iter().map(|(_, id)| id))
     }
 }
 

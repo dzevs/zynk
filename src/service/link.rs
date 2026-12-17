@@ -44,6 +44,7 @@ use tokio::{
 };
 use tracing::Instrument;
 
+mod maintenance;
 #[cfg(test)]
 mod tests;
 
@@ -261,33 +262,11 @@ impl Runtime {
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        let mut failures = 0u32;
-        while !*stop.borrow() {
-            // The bounded lifecycle action owns any created session until it
-            // can publish the new child or a refusal. Do not cancel midway.
-            let ready = !holder || self.refresh_holder(&stop).await;
-            if ready && !*stop.borrow() {
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => break,
-                    _ = Box::pin(self.probe_presentation(holder)) => {}
-                }
-            }
-            let delay = if ready {
-                failures = 0;
-                READINESS_INTERVAL
-            } else {
-                let delay = holder_retry_delay(failures);
-                failures = failures.saturating_add(1);
-                delay
-            };
-            tokio::select! {
-                biased;
-                _ = stop.changed() => break,
-                _ = self.presentation_wake.notified(), if !holder => {}
-                _ = tokio::time::sleep(delay) => {}
-            }
-        }
+        let (invalidated, changes) = watch::channel(());
+        tokio::join!(
+            self.maintain_ready(stop.clone(), changes),
+            self.watch_carrier(stop, invalidated),
+        );
     }
 
     fn attached_refresh_due(&self) -> bool {
@@ -299,27 +278,33 @@ impl Runtime {
         announced && self.history_peer().is_some()
     }
 
-    async fn probe_presentation(&self, holder: bool) {
-        if *self.foreground.borrow() != 0 || (!holder && !self.attached_refresh_due()) {
-            return;
+    async fn probe_presentation(&self, holder: bool, invalidated: bool) -> Option<Context> {
+        if *self.foreground.borrow() != 0 {
+            return None;
         }
-        let deadline = RexAdapter::deadline();
-        let Ok((exchange, Some(checked))) =
-            self.open_observed(None, deadline, Inspection::Probe).await
-        else {
-            return;
-        };
-        if *self.foreground.borrow() != 0
-            || Instant::now() >= deadline
-            || !checked.reserve_refresh()
-        {
-            return;
-        }
-        if let Ok((_, roster)) = exchange.roster(None, deadline).await {
-            if Instant::now() < deadline {
-                checked.roster(&roster);
+        if !holder {
+            let needs_recheck =
+                invalidated && self.announced.lock().is_ok_and(|seen| seen.is_some());
+            if !needs_recheck && !self.attached_refresh_due() {
+                return None;
             }
         }
+        let deadline = RexAdapter::deadline();
+        let (exchange, checked) = self
+            .open_observed(None, deadline, Inspection::Probe)
+            .await
+            .ok()?;
+        let checked = checked?;
+        let context = exchange.context().clone();
+        if *self.foreground.borrow() == 0 && Instant::now() < deadline && checked.reserve_refresh()
+        {
+            if let Ok((_, roster)) = exchange.roster(None, deadline).await {
+                if Instant::now() < deadline {
+                    checked.roster(&roster);
+                }
+            }
+        }
+        Some(context)
     }
 
     async fn refresh_holder(&self, stop: &watch::Receiver<bool>) -> bool {
