@@ -108,8 +108,9 @@ display local parties as `<agent> <label> (<short>)` (or `<agent> <short>` when
 empty or `shell`) from the live Rex catalog while storage, JSON and replies
 keep the canonical pane. Optional type and trace fields remain metadata;
 headers never enter the stored body or body hash.
-A reply carries a trace only with `--trace`, and `--trace inherit` keeps the
-trace of the message being answered.
+A send or reply carries a trace only with `--trace`, and `--trace inherit`
+copies the trace of the latest message `TARGET` sent you in that conversation
+when that message exists and has a trace.
 
 A positive result means submitted, not read or understood. A live blocked
 report refuses without typing unless explicit audited force applies. `--force`

@@ -820,6 +820,7 @@ fn m2_managed_skill_uses_pinned_directories_and_a_versioned_guide() {
     assert!(guide.contains(env!("CARGO_PKG_VERSION")));
     assert!(guide.contains("zynk send"));
     for instruction in [
+        "`zynk send TARGET [--type TYPE] [--trace ID|inherit] [--] TEXT`",
         "`zynk reply TARGET [--type TYPE] [--trace ID|inherit] [--] TEXT`",
         "Put send and reply options before the body.",
         "Unknown leading options are refused.",
