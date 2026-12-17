@@ -62,7 +62,7 @@ impl Fixture {
 
     async fn refresh(&self) -> bool {
         let (_stop, receive) = watch::channel(false);
-        self.runtime.refresh_holder(&receive).await
+        self.runtime.refresh_holder(&receive).await.is_ready()
     }
 
     fn destroyed_session(&self) -> Option<String> {
@@ -252,7 +252,8 @@ async fn carrier_loss_stop_during_absence_proof_prevents_creation() {
     f.mark("hold-absence");
     let (stop, receive) = watch::channel(false);
     let runtime = f.runtime.clone();
-    let mut refresh = tokio::spawn(async move { runtime.refresh_holder(&receive).await });
+    let mut refresh =
+        tokio::spawn(async move { runtime.refresh_holder(&receive).await.is_ready() });
     let entered = tokio::select! {
         entered = f.wait_file("absence-read", Duration::from_secs(5)) => entered,
         result = &mut refresh => panic!("refresh returned before proving absence: {result:?}"),
@@ -327,7 +328,7 @@ async fn m3_a5_c_stop_between_startup_readback_and_launch_prevents_creation() {
     f.mark("hold-hosts-check");
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
-    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await });
+    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
     f.entered().await;
     stop.send(true).unwrap();
     f.mark("release");
@@ -345,7 +346,7 @@ async fn m3_n6_stop_after_create_cleans_exact_session_without_spawning() {
     f.mark("empty-owned");
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
-    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await });
+    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
     assert!(f.wait_file("created", Duration::from_secs(4)).await);
     stop.send(true).unwrap();
     f.mark("release-create");
@@ -413,7 +414,7 @@ async fn m3_a5_cg_refresh_keeps_exact_session_visible_and_honors_stop() {
     f.mark("hold-hosts-check");
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
-    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await });
+    let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
     f.entered().await;
     let status = f.runtime.status().await;
     stop.send(true).unwrap();

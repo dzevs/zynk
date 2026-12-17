@@ -99,6 +99,19 @@ enum Holder {
     Preserved(SendError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HolderReadiness {
+    Unavailable,
+    Ready,
+    Started,
+}
+
+impl HolderReadiness {
+    fn is_ready(self) -> bool {
+        self != Self::Unavailable
+    }
+}
+
 impl Holder {
     fn session(&self) -> Option<&str> {
         match self {
@@ -307,20 +320,22 @@ impl Runtime {
         Some(context)
     }
 
-    async fn refresh_holder(&self, stop: &watch::Receiver<bool>) -> bool {
+    async fn refresh_holder(&self, stop: &watch::Receiver<bool>) -> HolderReadiness {
         let previous = {
             let mut guard = self.holder.lock().await;
             if *stop.borrow() {
-                return false;
+                return HolderReadiness::Unavailable;
             }
             match &mut *guard {
                 Holder::Held(held, _) => {
                     if !held.exited() {
-                        return true;
+                        return HolderReadiness::Ready;
                     }
                 }
-                Holder::Refreshing(_) => return false,
-                Holder::Preserved(error) if !removed_with_preserved_path(error) => return false,
+                Holder::Refreshing(_) => return HolderReadiness::Unavailable,
+                Holder::Preserved(error) if !removed_with_preserved_path(error) => {
+                    return HolderReadiness::Unavailable;
+                }
                 _ => {}
             }
             let session = match &*guard {
@@ -348,7 +363,11 @@ impl Runtime {
         };
         let ready = matches!(next, Holder::Held(_, None));
         *self.holder.lock().await = next;
-        ready
+        if ready {
+            HolderReadiness::Started
+        } else {
+            HolderReadiness::Unavailable
+        }
     }
 
     async fn cold_start(

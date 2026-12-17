@@ -147,7 +147,25 @@ async fn run_holder_fixture_forward(root: &Path) {
                 ("second-hello", "unexpected second roster"),
                 ("third-hello", "restored peer"),
             ] {
-                let (mut socket, _) = outbound.listener.accept().await.unwrap();
+                let mut socket = loop {
+                    let (mut socket, _) = outbound.listener.accept().await.unwrap();
+                    if !root.join("refuse-hello").exists() {
+                        break socket;
+                    }
+                    assert!(matches!(receive(&mut socket).await.unwrap(), Request::Hello(_)));
+                    respond(
+                        &mut socket,
+                        Response::Refused(unreachable_link("fixture peer refused Hello")),
+                        wire::REPLY_LIMIT,
+                    )
+                    .await;
+                    let mut log = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(root.join("hello-refusals"))
+                        .unwrap();
+                    writeln!(log, "refused").unwrap();
+                };
                 let changed = root.join("restarted-rex").exists();
                 if marker == "second-hello" && changed {
                     let Request::Hello(old) = receive(&mut socket).await.unwrap() else {
@@ -301,6 +319,91 @@ async fn idle_link_rechecks_on_exact_carrier_event_before_child_tick() {
     actor.join().await.unwrap();
     assert!(!unrelated, "an unrelated block woke the Rex readback");
     assert!(exact, "the exact carrier event did not wake a Rex readback");
+}
+
+#[tokio::test]
+async fn idle_link_peer_outage_backs_off_but_events_and_foreground_check_immediately() {
+    let fixture = Fixture::new().await;
+    let mut pipe = event_pipe(&fixture);
+    let (worker, stop, actor) = start_idle_holder(&fixture).await;
+    let root = fixture.temp.path();
+    let marker = root.join("registry-seen");
+    let pid = fixture.pid();
+
+    fixture.mark("refuse-hello");
+    elapse_idle(61).await;
+    wait_for_refusals(root, 2).await; // The pulse and its immediate full check.
+    elapse_idle(4).await;
+    wait_for_refusals(root, 3).await; // The first retry follows a three-second backoff.
+    fs::remove_file(&marker).unwrap();
+    elapse_idle(4).await;
+    let early = fixture
+        .wait_file("registry-seen", Duration::from_millis(500))
+        .await;
+
+    // The next backoff is six seconds. A carrier event still wakes a
+    // fresh readback during that wait.
+    let event = json!({
+        "type":"session_event",
+        "payload":{"session_id":SESSION,
+            "event":{"type":"block_owner_changed","payload":{"block_id":DIAL}}}
+    });
+    writeln!(pipe, "{event}").unwrap();
+    let event_readback = fixture
+        .wait_file("registry-seen", Duration::from_millis(500))
+        .await;
+    wait_for_refusals(root, 4).await;
+    fs::remove_file(&marker).unwrap();
+    let status = fixture.runtime.status().await;
+    let foreground_readback = marker.exists();
+
+    // A verified exchange starts a later outage at three seconds again.
+    wait_for_refusals(root, 5).await;
+    fs::remove_file(root.join("refuse-hello")).unwrap();
+    writeln!(pipe, "{event}").unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !label_is(&fixture.runtime, "fixture-peer", "unexpected second roster") {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a full check must restore the live binding");
+    fixture.mark("refuse-hello");
+    elapse_idle(61).await;
+    wait_for_refusals(root, 7).await;
+    elapse_idle(4).await;
+    wait_for_refusals(root, 8).await;
+
+    let same_child = fixture.pid() == pid;
+    stop.send_replace(true);
+    worker.await.unwrap();
+    fixture.close().await;
+    actor.join().await.unwrap();
+
+    assert!(
+        !early,
+        "a normal child tick ran a full readback during the peer outage backoff"
+    );
+    assert!(
+        event_readback,
+        "a carrier event must bypass the peer outage backoff"
+    );
+    assert!(foreground_readback && same_child);
+    assert_eq!(status["message"], "fixture peer refused Hello");
+}
+
+async fn wait_for_refusals(root: &Path, count: usize) {
+    timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(root.join("hello-refusals"))
+            .is_ok_and(|log| log.lines().count() >= count)
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        // Let the origin consume the refusal and arm its next timer.
+        sleep(Duration::from_millis(20)).await;
+    })
+    .await
+    .expect("the expected peer refusal did not arrive");
 }
 
 #[tokio::test]

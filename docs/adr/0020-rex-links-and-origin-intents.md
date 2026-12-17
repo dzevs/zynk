@@ -436,6 +436,7 @@ scope without joining sessions. They match the carrier's exact
 session and blocks and give no readiness or custody evidence. Startup,
 carrier recovery and due roster work retain full verification. A
 five-minute full audit covers silent registry drift.
+With a live child, failed background full checks back off from three seconds to a 60-second cap.
 
 If an event is missed, a remote instance or owner change can take up to
 the next 60-second pulse plus the bounded checks to detect in steady

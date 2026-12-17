@@ -1,4 +1,7 @@
-use super::{holder_retry_delay, unreachable_link, Context, Holder, Runtime, READINESS_INTERVAL};
+use super::{
+    holder_retry_delay, unreachable_link, Context, Holder, HolderReadiness, Runtime,
+    READINESS_INTERVAL,
+};
 use crate::{
     adapters::rex::{link::events::Event, RexAdapter},
     bridge::channel::OriginExchange,
@@ -30,19 +33,45 @@ impl Runtime {
         let mut verified = None;
         let mut invalidated = false;
         let mut failures = 0u32;
+        let mut check_failures = 0u32;
+        let mut retry_check_at: Option<Instant> = None;
         while !*stop.borrow() {
             invalidated |= changes.has_changed().unwrap_or(false);
             changes.borrow_and_update();
             // The bounded lifecycle action owns any created session until it
             // can publish the new child or a refusal. Do not cancel midway.
-            let ready = !holder || self.refresh_holder(&stop).await;
-            if ready && !*stop.borrow() && *self.foreground.borrow() == 0 {
+            let readiness = if holder {
+                self.refresh_holder(&stop).await
+            } else {
+                HolderReadiness::Ready
+            };
+            if readiness != HolderReadiness::Ready
+                || (retry_check_at.is_some() && self.display.live_host().is_some())
+            {
+                // Start fresh on a child transition or after a concurrent
+                // full foreground check verifies the link again.
+                verified = None;
+                retry_check_at = None;
+                check_failures = 0;
+            }
+            let delayed = !invalidated && retry_check_at.is_some_and(|at| Instant::now() < at);
+            let ready = readiness.is_ready();
+            if ready && !delayed && !*stop.borrow() && *self.foreground.borrow() == 0 {
                 tokio::select! {
                     biased;
                     _ = stop.changed() => break,
                     _ = Box::pin(async {
                         if holder {
                             self.maintain_verified(&mut verified, invalidated).await;
+                            if verified.is_some() {
+                                retry_check_at = None;
+                                check_failures = 0;
+                            } else {
+                                let delay = check_retry_delay(check_failures);
+                                retry_check_at = Some(Instant::now() + delay);
+                                check_failures = check_failures.saturating_add(1);
+                                tracing::debug!(target:"zynk::rex_link", delay_s=delay.as_secs(), "Rex background full check backoff");
+                            }
                         } else {
                             self.probe_presentation(false, invalidated).await;
                         }
@@ -52,8 +81,11 @@ impl Runtime {
             }
             let delay = if ready {
                 failures = 0;
-                verified.as_ref().map_or(READINESS_INTERVAL, |seen| {
-                    let next = seen.pulse_at.min(seen.audit_at);
+                let next = verified
+                    .as_ref()
+                    .map(|seen| seen.pulse_at.min(seen.audit_at))
+                    .or(retry_check_at);
+                next.map_or(READINESS_INTERVAL, |next| {
                     let remaining = next.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         // A foreground read may have deferred an overdue check.
@@ -63,7 +95,6 @@ impl Runtime {
                     }
                 })
             } else {
-                verified = None;
                 let delay = holder_retry_delay(failures);
                 failures = failures.saturating_add(1);
                 delay
@@ -230,4 +261,15 @@ impl Runtime {
             })
         }
     }
+}
+
+fn check_retry_delay(failures: u32) -> Duration {
+    (READINESS_INTERVAL * (1 << failures.min(5))).min(PULSE_INTERVAL)
+}
+
+#[cfg(test)]
+#[test]
+fn idle_link_full_check_backoff_doubles_and_caps() {
+    let delays = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|n| check_retry_delay(n).as_secs());
+    assert_eq!(delays, [3, 6, 12, 24, 48, 60, 60, 60]);
 }
