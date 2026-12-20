@@ -254,8 +254,9 @@ supply the required documented methods and runtime result shapes.
 Version, commit and dirty metadata describe the running build.
 
 Check the required methods and fields on the authenticated local and
-registered backend paths before use. Cache a successful result only
-for the verified executable and server epoch or registered scope.
+registered backend paths before use. Cache a success or proven incompatibility
+only for the verified executable and server epoch or registered stamp.
+Transport and deadline failures are never cached.
 Run the same native listener, process, input and carrier custody
 proofs on each operation that requires them. A missing capability
 gives an exact local or peer diagnostic. Mixed Rex builds may coexist

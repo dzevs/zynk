@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{authority::native::Snapshot, core::message::SendError};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 use tokio::{
     sync::Mutex,
     time::{timeout_at, Instant},
@@ -16,6 +16,8 @@ use tokio::{
 pub(super) const HELP: &str = "help.all";
 pub(super) const HELP_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const HELP_OVERFLOW: &str = "Rex help.all exceeds the 4194304-byte response limit";
+const SCHEMA_VISIT_LIMIT: usize = 4096;
+const SCHEMA_DEPTH_LIMIT: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(super) enum LocalProfile {
@@ -310,39 +312,213 @@ impl Method<'_> {
             "output_schema"
         }];
         for &(field, kind) in fields {
-            let Some(schema) = property(root, field) else {
-                return Err(unsupported(&format!(
-                    "Rex method {} lacks {direction} field {field}",
-                    self.name
-                )));
-            };
-            if !kind.is_empty() && !has_type(schema, kind) {
-                return Err(unsupported(&format!(
-                    "Rex method {} has incompatible {direction} field {field}; expected {kind}",
-                    self.name
-                )));
+            let path = field_path(field);
+            let mut remaining = SCHEMA_VISIT_LIMIT;
+            match project(root, root, &path, kind, &mut remaining, SCHEMA_DEPTH_LIMIT) {
+                Projection::Missing => {
+                    return Err(unsupported(&format!(
+                        "Rex method {} lacks {direction} field {field}",
+                        self.name
+                    )))
+                }
+                Projection::Incompatible => {
+                    return Err(unsupported(&format!(
+                        "Rex method {} has incompatible {direction} field {field}; expected {kind}",
+                        self.name
+                    )))
+                }
+                Projection::Indeterminate => {
+                    tracing::debug!(target: "zynk::rex_capabilities", method = self.name,
+                        direction, field, "Rex schema projection left to runtime checks");
+                }
+                Projection::Compatible => {}
             }
         }
         Ok(())
     }
 }
 
-fn property<'a>(mut schema: &'a Value, path: &str) -> Option<&'a Value> {
-    for name in path.split('.') {
-        if let Some(name) = name.strip_suffix("[]") {
-            let array = schema.get("properties")?.get(name)?;
-            schema = array.get("items").filter(|_| has_type(array, "array"))?;
-        } else {
-            schema = schema.get("properties")?.get(name)?;
-        }
-    }
-    Some(schema)
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Property(&'a str),
+    Item,
 }
 
-fn has_type(schema: &Value, expected: &str) -> bool {
-    let kind = &schema["type"];
-    kind == expected
-        || kind
-            .as_array()
-            .is_some_and(|types| types.iter().any(|kind| kind == expected))
+fn field_path(field: &str) -> Vec<Step<'_>> {
+    let mut path = Vec::new();
+    for name in field.split('.') {
+        if let Some(name) = name.strip_suffix("[]") {
+            path.push(Step::Property(name));
+            path.push(Step::Item);
+        } else {
+            path.push(Step::Property(name));
+        }
+    }
+    path
+}
+
+// Admission asks whether any branch can supply a field of the expected kind.
+// An unknown branch takes precedence over a negative result.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Projection {
+    Missing,
+    Incompatible,
+    Indeterminate,
+    Compatible,
+}
+
+fn project(
+    root: &Value,
+    schema: &Value,
+    path: &[Step<'_>],
+    expected: &str,
+    remaining: &mut usize,
+    depth: usize,
+) -> Projection {
+    use Projection::*;
+    if depth == 0 || *remaining == 0 {
+        return Indeterminate;
+    }
+    *remaining -= 1;
+    let mut descend =
+        |node: &Value, rest: &[Step<'_>]| project(root, node, rest, expected, remaining, depth - 1);
+    let direct = match path {
+        [] if expected.is_empty() => return Compatible,
+        [] => schema
+            .get("type")
+            .map(|kind| type_projection(kind, expected)),
+        [Step::Property(name), rest @ ..] => {
+            match schema.get("properties").and_then(Value::as_object) {
+                Some(fields) => Some(
+                    fields
+                        .get(*name)
+                        .map_or(Missing, |node| descend(node, rest)),
+                ),
+                None if excludes_type(schema, "object") => Some(Missing),
+                None => None,
+            }
+        }
+        [Step::Item, rest @ ..] => match schema.get("items") {
+            Some(node) => Some(descend(node, rest)),
+            None if excludes_type(schema, "array") => Some(Missing),
+            None => None,
+        },
+    };
+    if direct == Some(Compatible) {
+        return Compatible;
+    }
+    let mut result = direct;
+    if let Some(reference) = schema.get("$ref") {
+        let target = reference
+            .as_str()
+            .and_then(|name| local_ref(root, name, remaining));
+        let verdict = target.map_or(Indeterminate, |node| {
+            project(root, node, path, expected, remaining, depth - 1)
+        });
+        result = result.max(Some(verdict));
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if result == Some(Compatible) {
+            break;
+        }
+        if let Some(alternatives) = schema.get(key) {
+            match alternatives.as_array().filter(|values| !values.is_empty()) {
+                Some(values) => {
+                    for alternative in values {
+                        if *remaining == 0 {
+                            result = result.max(Some(Indeterminate));
+                            break;
+                        }
+                        let verdict =
+                            project(root, alternative, path, expected, remaining, depth - 1);
+                        result = result.max(Some(verdict));
+                        if verdict == Compatible {
+                            break;
+                        }
+                    }
+                }
+                None => result = result.max(Some(Indeterminate)),
+            }
+        }
+    }
+    result.unwrap_or(Indeterminate)
+}
+
+fn excludes_type(schema: &Value, kind: &str) -> bool {
+    type_projection(&schema["type"], kind) == Projection::Incompatible
+}
+
+fn type_projection(kind: &Value, expected: &str) -> Projection {
+    let compare = |kind: &Value| match kind.as_str() {
+        Some(actual) if actual == expected || (actual == "number" && expected == "integer") => {
+            Projection::Compatible
+        }
+        Some("array" | "object" | "string" | "integer" | "number" | "boolean" | "null") => {
+            Projection::Incompatible
+        }
+        _ => Projection::Indeterminate,
+    };
+    match kind.as_array() {
+        Some(kinds) => kinds
+            .iter()
+            .map(compare)
+            .max()
+            .unwrap_or(Projection::Indeterminate),
+        None => compare(kind),
+    }
+}
+
+fn local_ref<'a>(root: &'a Value, reference: &str, remaining: &mut usize) -> Option<&'a Value> {
+    let fragment = decode_fragment(reference.strip_prefix('#')?)?;
+    if fragment.is_empty() || fragment.starts_with('/') {
+        return root.pointer(&fragment);
+    }
+    let mut pending = vec![root];
+    let mut found = None;
+    while let Some(node) = pending.pop() {
+        *remaining = remaining.checked_sub(1)?;
+        if node["$anchor"].as_str() == Some(&fragment)
+            || node["$id"].as_str().and_then(|id| id.strip_prefix('#')) == Some(&fragment)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(node);
+        }
+        match node {
+            Value::Object(children) => {
+                if pending.len() + children.len() > *remaining {
+                    return None;
+                }
+                pending.extend(children.values());
+            }
+            Value::Array(children) => {
+                if pending.len() + children.len() > *remaining {
+                    return None;
+                }
+                pending.extend(children);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn decode_fragment(fragment: &str) -> Option<Cow<'_, str>> {
+    if !fragment.contains('%') {
+        return Some(Cow::Borrowed(fragment));
+    }
+    let mut input = fragment.bytes();
+    let mut decoded = Vec::with_capacity(fragment.len());
+    while let Some(byte) = input.next() {
+        let byte = if byte == b'%' {
+            let first = char::from(input.next()?).to_digit(16)?;
+            let second = char::from(input.next()?).to_digit(16)?;
+            (first * 16 + second) as u8
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).ok().map(Cow::Owned)
 }

@@ -430,3 +430,96 @@ async fn rex_capability_discards_linked_help_when_the_registered_scope_changes()
     );
     fixture.close().await;
 }
+
+async fn program_status_admission(output: Value) -> Result<(), SendError> {
+    let fixture = Fixture::configured_with(
+        0,
+        "host",
+        false,
+        |model| model["help"]["block_types"][0]["methods"][1]["output_schema"] = output,
+        false,
+    )
+    .await;
+    let result = fixture.adapter.startup().await.map(|_| ());
+    fixture.close().await;
+    result
+}
+
+fn status_with_state(state: Value) -> Value {
+    schema(&[(
+        "records",
+        json!({"type":"array","items":schema(&[("state",state)])}),
+    )])
+}
+
+#[tokio::test]
+async fn rex_capability_schema_accepts_anchored_and_pointer_paths() {
+    let records = json!({
+        "type":"array",
+        "items":{"oneOf":[{"type":"null"},{"$ref":"#record-state"}]}
+    });
+    let output = json!({
+        "allOf":[{"$ref":"#records-output"},{"type":"object","properties":{}}],
+        "$defs":{
+            "output":{"$id":"#records-output","type":"object","properties":{
+                "records":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/records~1array%20shape"}]}
+            }},
+            "records/array shape":records,
+            "status":{"$anchor":"record-state","type":"object","properties":{
+                "state":{"anyOf":[{"type":"string"},{"type":"null"}]}
+            }}
+        }
+    });
+    program_status_admission(output).await.unwrap();
+}
+
+#[tokio::test]
+async fn rex_capability_schema_accepts_nullable_and_indeterminate_types() {
+    let mut failures = Vec::new();
+    let mut many_alternatives = vec![json!({"type":"integer"}); 4096];
+    many_alternatives.push(json!({"type":"string"}));
+    for (name, state) in [
+        (
+            "nullable union",
+            json!({"anyOf":[{"type":"string"},{"type":"null"}]}),
+        ),
+        ("type array", json!({"type":["string","null"]})),
+        ("enum", json!({"enum":["working","idle"]})),
+        ("const", json!({"const":"working"})),
+        ("untyped", json!({})),
+        (
+            "undefined ref",
+            json!({"$ref":"#unavailable-in-this-document"}),
+        ),
+        ("recursive ref", json!({"$id":"#state","$ref":"#state"})),
+        ("bounded traversal", json!({"anyOf":many_alternatives})),
+    ] {
+        if let Err(error) = program_status_admission(status_with_state(state)).await {
+            failures.push((name, error.message));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn rex_capability_schema_refuses_only_definite_missing_and_wrong_types() {
+    let missing = schema(&[(
+        "records",
+        json!({"type":"array","items":{"anyOf":[
+            {"type":"object","properties":{}},
+            {"type":"object","properties":{"other":{"type":"string"}}}
+        ]}}),
+    )]);
+    let wrong = status_with_state(json!({"oneOf":[{"type":"integer"},{"type":"null"}]}));
+    for (output, detail) in [
+        (missing, "lacks output field records[].state"),
+        (
+            wrong,
+            "has incompatible output field records[].state; expected string",
+        ),
+    ] {
+        let error = program_status_admission(output).await.unwrap_err();
+        assert_eq!(error.code, "backend_unsupported");
+        assert!(error.message.ends_with(detail), "{error:?}");
+    }
+}
