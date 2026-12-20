@@ -16,7 +16,9 @@ test('v4 public guides and community entry points exist without retired reposito
 
 test('v4 README keeps current pane identity and operational caveats', () => {
   const text = read('README.md');
-  for (const pattern of [/4\.0\.0-dev\.0/, /Rex 1\.0\.1/, /API31/, /claude/i, /codex/i, /\bpi\b/i,
+  for (const pattern of [/4\.0\.0-dev\.0/, /Rex CLI must report\s+API31 or newer/,
+    /Rex server must support API31 and provide the required\s+methods and fields/,
+    /claude/i, /codex/i, /\bpi\b/i,
     /\bagy\b/, /program_status/, /current PID, birth and UID/, /historical generation continuity/,
     /skill-only/, /hook=not_required/, /codex-session-start/, /--no-daemon/,
     /incompatible feature settings/, /refuses multiline input/, /target_bracketed_paste_required/,

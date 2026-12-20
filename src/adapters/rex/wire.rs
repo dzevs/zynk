@@ -3,9 +3,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub(super) const VERSION: &str = "1.0.1";
 pub(super) const API: u64 = 31;
-const COMMIT: &str = "fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0";
+#[cfg(test)]
+pub(super) const VERSION: &str = "1.0.1";
+pub(super) const SERVER_RANGE: &str = "Rex server API range does not include required revision 31";
 
 pub(super) fn unavailable(why: &str) -> SendError {
     SendError {
@@ -15,36 +16,59 @@ pub(super) fn unavailable(why: &str) -> SendError {
     }
 }
 
-pub(super) fn unsupported() -> SendError {
+pub(super) fn unsupported(why: &str) -> SendError {
     SendError {
         code: "backend_unsupported".into(),
-        message: "the installed Rex CLI/server does not match the pinned Rex 1.0.1 API31 build"
-            .into(),
+        message: why.into(),
         context: None,
     }
 }
 
-pub(in crate::adapters) fn pin_cli_version(output: &[u8]) -> Result<(), SendError> {
-    let version = std::str::from_utf8(output).map_err(|_| unsupported())?;
-    let mut lines = version.lines();
-    if lines.next() != Some("rex 1.0.1")
-        || lines.next().and_then(|line| line.strip_prefix("commit: ")) != Some(COMMIT)
-        || !lines.any(|line| line == "api: revision 31 (supports 0 to 31)")
-    {
-        return Err(unsupported());
+pub(in crate::adapters) fn cli_version(output: &[u8]) -> Result<(), SendError> {
+    let bad = || unsupported("Rex CLI version --json lacks integer field api_revision");
+    let version: Value = serde_json::from_slice(output).map_err(|_| bad())?;
+    let api = version["api_revision"].as_u64().ok_or_else(bad)?;
+    if api < API {
+        return Err(unsupported(
+            "Rex CLI API revision is below required revision 31",
+        ));
     }
     Ok(())
 }
 
-pub(super) fn pin_server_version(value: &Value) -> Result<(), SendError> {
-    if value.get("rex_version").and_then(Value::as_str) != Some(VERSION)
-        || value.get("commit").and_then(Value::as_str) != Some(COMMIT)
-        || value.get("dirty").and_then(Value::as_bool) != Some(false)
-        || value.get("api_revision").and_then(Value::as_u64) != Some(API)
-    {
-        return Err(unsupported());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub(super) struct ApiRange {
+    pub(super) api_revision: u64,
+    #[serde(default)]
+    pub(super) api_min_revision: u64,
+}
+
+impl ApiRange {
+    pub(super) fn require_api31(self) -> Result<Self, SendError> {
+        if self.api_min_revision <= API && self.api_revision >= API {
+            Ok(self)
+        } else {
+            Err(unsupported(SERVER_RANGE))
+        }
     }
-    Ok(())
+}
+
+pub(super) fn server_range(value: &Value, method: &'static str) -> Result<ApiRange, SendError> {
+    let api_revision = value["api_revision"].as_u64().ok_or_else(|| {
+        unsupported(&format!(
+            "Rex method {method} lacks integer output field api_revision"
+        ))
+    })?;
+    let api_min_revision = value.get("api_min_revision").map(|value| {
+        value.as_u64().ok_or_else(|| {
+            unsupported(&format!("Rex method {method} has incompatible output field api_min_revision; expected integer"))
+        })
+    }).transpose()?.unwrap_or_default();
+    ApiRange {
+        api_revision,
+        api_min_revision,
+    }
+    .require_api31()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -74,7 +98,6 @@ struct Status {
     instance_id: String,
     pid: u32,
     session_count: usize,
-    api_revision: u64,
     listeners: Vec<Listener>,
 }
 
@@ -106,6 +129,7 @@ pub(in crate::adapters) fn server(
 }
 
 pub(super) fn control_status(status: &Value) -> Result<Server, SendError> {
+    server_range(status, "server.status")?;
     let error =
         || unavailable("Rex did not report a unique primary peer-authenticated Unix listener");
     let status = Status::deserialize(status).map_err(|_| error())?;
@@ -117,8 +141,7 @@ pub(super) fn control_status(status: &Value) -> Result<Server, SendError> {
         .try_into()
         .map_err(|_| error())?;
     let [address]: [String; 1] = listener.addresses.try_into().map_err(|_| error())?;
-    if status.api_revision != API
-        || status.pid == 0
+    if status.pid == 0
         || !id(&status.host_id)
         || !id(&status.instance_id)
         || listener.transport != "unix"

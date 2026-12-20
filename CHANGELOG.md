@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-V4 is a standalone Apache-2.0 message service using Rex 1.0.1/API31.
+V4 is a standalone Apache-2.0 message service over Rex.
 The source version remains 4.0.0-dev.0 pending a separate release gate.
 
 - Native pane and agent-kind identity for claude, codex, pi and agy on Linux
@@ -15,6 +15,8 @@ The source version remains 4.0.0-dev.0 pending a separate release gate.
   lexical retrieval and optional local embeddings.
 - Bounded direct local Rex reads, local capacity reserves and sanitized
   CLI/control refusal diagnostics.
+- Rex admission checks the required API capabilities. The CLI must report
+  API31 or newer, and native control negotiates API31.
 - Public-tree and v4-history checks for the planned promotion boundary.
 
 V3 and v4 are separate messaging worlds, without a bridge or automatic

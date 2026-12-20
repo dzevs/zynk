@@ -83,11 +83,11 @@ async fn stalled_attachment(input: bool) {
     *fixture.mode.lock().unwrap() = "attach-held";
     let mut opening = Box::pin(async {
         if input {
-            control::Attempt::prepare(cli, live, &source, &target, deadline, &Allowed)
+            control::Attempt::prepare(&cli, live, &source, &target, deadline, &Allowed)
                 .await
                 .map(|_| ())
         } else {
-            control::Control::prove_source(cli, live, &source, deadline).await
+            control::Control::prove_source(&cli, live, &source, deadline).await
         }
     });
     tokio::select! {

@@ -287,3 +287,10 @@ copies and paths whose custody cannot be verified require manual review.
 Paired uninstall checks that the shared and legacy skill files are absent.
 If an edit fails after a legacy removal, the error reports the committed
 removal and the observed state of the shared file.
+
+## 2026-12-20: Rex capability diagnostics
+
+The M2 version-and-API pin is superseded by the Rex capability admission
+addendum in [ADR 0019](0019-local-rex-and-native-authority.md). The local
+`backend_unsupported` and remote `backend_host_unsupported` diagnostics
+identify the missing or incompatible Rex capability.

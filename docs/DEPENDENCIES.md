@@ -12,6 +12,11 @@ Direct sha2 0.10.9 and SQLx's transitive 0.11 family coexist intentionally.
 The lock contains no rsa, and the selected default/fastembed artifacts are
 checked independently; no RustSec ignore is configured.
 
+Rex is an external runtime dependency. The CLI must report API31 or newer.
+Zynk checks the server's required methods and fields and uses API31 on
+direct local control connections. Linked CLI calls use Rex's negotiated
+revision. See [ADR 0019](adr/0019-local-rex-and-native-authority.md).
+
 The advisory audit uses a fresh, separately pinned RustSec DB, with no ignore,
 target exclusion or severity threshold. Record the source, lockfile and advisory
 DB revision for each audit.

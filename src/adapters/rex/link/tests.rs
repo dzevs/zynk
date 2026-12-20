@@ -137,7 +137,10 @@ fn m3_carrier_readback_refuses_rotation_during_observation() {
         host_id: "mac-host".into(),
         instance_id: "rex-run".into(),
         pid: 200,
-        api_revision: 31,
+        api: ApiRange {
+            api_revision: 31,
+            api_min_revision: 0,
+        },
     };
     let raw = inventory();
     let select = |raw: Value| {

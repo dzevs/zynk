@@ -18,18 +18,23 @@ async fn rrc3_cold_cli_discovery_attributes_missing_and_wrong_binaries() {
     const CASE: &str = "ZYNK_RRC3_DISCOVERY_CASE";
     if let Some(case) = std::env::var_os(CASE) {
         let adapter = RexAdapter::new();
-        assert!(adapter.cli.get().is_none());
+        assert!(adapter.cli.try_lock().unwrap().is_none());
         let error = adapter
             .read_scope(RexAdapter::deadline())
             .await
             .err()
             .unwrap();
-        assert!(adapter.cli.get().is_none());
         if case == "missing" {
+            assert!(adapter.cli.try_lock().unwrap().is_none());
             assert_attributed(error, "backend_unavailable", "not found");
         } else {
             assert_eq!(case, "wrong");
-            assert_attributed(error, "backend_unsupported", "does not match");
+            assert!(adapter.cli.try_lock().unwrap().is_some());
+            assert_attributed(
+                error,
+                "backend_unsupported",
+                "Rex CLI API revision is below required revision 31",
+            );
         }
         return;
     }
@@ -43,7 +48,11 @@ async fn rrc3_cold_cli_discovery_attributes_missing_and_wrong_binaries() {
     for case in ["missing", "wrong"] {
         if case == "wrong" {
             let executable = path.path().join("rex");
-            fs::write(&executable, "#!/bin/sh\nprintf 'wrong Rex version\\n'\n").unwrap();
+            fs::write(
+                &executable,
+                "#!/bin/sh\nprintf '{\"api_revision\":30}\\n'\n",
+            )
+            .unwrap();
             fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
@@ -70,23 +79,14 @@ async fn rrc3_cold_cli_discovery_attributes_missing_and_wrong_binaries() {
 #[tokio::test(start_paused = true)]
 async fn rrc3_cold_cli_discovery_wait_timeout_keeps_open_context() {
     let adapter = RexAdapter::new();
-    let mut discovering = Box::pin(
-        adapter
-            .cli
-            .get_or_try_init(std::future::pending::<Result<Cli, SendError>>),
-    );
+    let discovering = adapter.cli.lock().await;
     // Hold initial discovery ownership while the cell is still empty.
-    poll_fn(|cx| {
-        assert!(discovering.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    assert!(adapter.cli.get().is_none());
+    assert!(discovering.is_none());
     let error = adapter
         .read_scope(RexAdapter::deadline())
         .await
         .err()
         .unwrap();
     assert_attributed(error, "backend_unavailable", "discovery deadline elapsed");
-    assert!(adapter.cli.get().is_none());
+    assert!(discovering.is_none());
 }

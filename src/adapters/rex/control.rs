@@ -1,7 +1,11 @@
 //! One authenticated Rex control connection. No reconnection or replay.
 use super::{
-    catalog::Route, cli::Cli, endpoint_key, fence::FencedInput, pin_root, wire, LiveServer,
-    PinnedTerminal,
+    capabilities::{HELP, HELP_BYTES, HELP_OVERFLOW},
+    catalog::Route,
+    cli::Cli,
+    endpoint_key,
+    fence::FencedInput,
+    pin_root, wire, LiveServer, PinnedTerminal,
 };
 #[cfg(test)]
 use crate::authority::fixture_classify as classify;
@@ -33,14 +37,15 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL},
-        protocol::WebSocketConfig,
-        Message,
+        protocol::{frame::coding::CloseCode, WebSocketConfig},
+        Error as WebSocketError, Message,
     },
     WebSocketStream,
 };
 
 const PROTOCOL: &str = "rex.control.v1";
 const EVENTS_PER_REPLY: usize = 256;
+const WELCOME_API: &str = "Rex control welcome did not select API31";
 
 #[cfg(test)]
 mod tests;
@@ -282,6 +287,16 @@ impl Control {
         deadline: Instant,
         probe: Option<tokio::sync::watch::Receiver<usize>>,
     ) -> Result<Self, SendError> {
+        Self::handshake_bounded(live, dialed, deadline, probe, MAX_REQUEST_BYTES).await
+    }
+
+    async fn handshake_bounded(
+        live: LiveServer,
+        dialed: Dialed,
+        deadline: Instant,
+        probe: Option<tokio::sync::watch::Receiver<usize>>,
+        max_read: usize,
+    ) -> Result<Self, SendError> {
         let Dialed {
             stream,
             peer,
@@ -292,9 +307,38 @@ impl Control {
                 "Rex control handshake exceeded the read deadline",
             ));
         }
-        timeout_at(deadline, Self::upgrade(live, stream, peer, deadline, probe))
-            .await
-            .map_err(|_| wire::unavailable("Rex control handshake exceeded the read deadline"))?
+        timeout_at(
+            deadline,
+            Self::upgrade(live, stream, peer, deadline, probe, max_read),
+        )
+        .await
+        .map_err(|_| wire::unavailable("Rex control handshake exceeded the read deadline"))?
+    }
+
+    pub(super) async fn describe(
+        cli: &Cli,
+        live: LiveServer,
+        deadline: Instant,
+    ) -> Result<Value, SendError> {
+        let result = async {
+            // tokio-tungstenite fixes its frame budget at connection setup.
+            // Keep the larger budget off ordinary and effect connections.
+            let dialed = Self::dial(cli, &live, deadline).await?;
+            let mut control =
+                Self::handshake_bounded(live, dialed, deadline, cli.probe_receiver(), HELP_BYTES)
+                    .await?;
+            let result = async {
+                let _permit = cli.read_permit(deadline).await?;
+                let help = control.call(HELP, json!({})).await?;
+                control.check_instance().await?;
+                Ok(help)
+            }
+            .await;
+            control.close().await;
+            result
+        }
+        .await;
+        result.map_err(|error| super::read::read_context(HELP, None, error))
     }
 
     async fn upgrade(
@@ -303,6 +347,7 @@ impl Control {
         peer: native::Snapshot,
         deadline: Instant,
         probe: Option<tokio::sync::watch::Receiver<usize>>,
+        max_read: usize,
     ) -> Result<Self, SendError> {
         // The URL selects the WebSocket resource on the already-connected Unix
         // stream. This build has no WebSocket dialer or TCP fallback.
@@ -319,8 +364,8 @@ impl Control {
             .read_buffer_size(8192)
             .write_buffer_size(0)
             .max_write_buffer_size(MAX_REQUEST_BYTES + 8192)
-            .max_message_size(Some(MAX_REQUEST_BYTES))
-            .max_frame_size(Some(MAX_REQUEST_BYTES));
+            .max_message_size(Some(max_read))
+            .max_frame_size(Some(max_read));
         let (stream, response) = client_async_with_config(
             request,
             Socket {
@@ -362,13 +407,17 @@ impl Control {
         };
         control.probe_yield()?;
         control.write(json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API,"client":{"kind":"cli","name":"zynk"}}), None).await?;
-        let welcome = control.receive().await?;
+        let welcome = control.receive(None).await?;
         if welcome["type"] != "welcome"
             || welcome["protocol"] != PROTOCOL
-            || welcome["api_revision"] != wire::API
             || welcome["client"]["resumed"] == true
         {
-            return Err(wire::unsupported());
+            return Err(wire::unsupported(
+                "Rex control welcome is invalid for a fresh rex.control.v1 connection",
+            ));
+        }
+        if welcome["api_revision"] != wire::API {
+            return Err(wire::unsupported(WELCOME_API));
         }
         control.limit = welcome
             .pointer("/limits/max_message_bytes")
@@ -378,7 +427,7 @@ impl Control {
             .map(|n| n.min(MAX_REQUEST_BYTES))
             .ok_or_else(|| wire::unavailable("Rex control welcome has no usable message limit"))?;
         let version = control.call("server.version", json!({})).await?;
-        wire::pin_server_version(&version)?;
+        wire::server_range(&version, "server.version")?;
         control.version = version;
         control.check_instance().await?;
         Ok(control)
@@ -410,25 +459,46 @@ impl Control {
         result.map_err(|_| wire::unavailable("Rex control write did not complete"))
     }
 
-    async fn receive(&mut self) -> Result<Value, SendError> {
+    async fn receive(&mut self, method: Option<&str>) -> Result<Value, SendError> {
+        let is_help = method == Some(HELP);
+        let max = if is_help {
+            HELP_BYTES
+        } else {
+            MAX_REQUEST_BYTES
+        };
         for _ in 0..EVENTS_PER_REPLY {
             let error =
                 || wire::unavailable("no complete Rex control reply on the pinned connection");
-            let reply = self
-                .stream
-                .next()
-                .await
-                .ok_or_else(error)?
-                .map_err(|_| error())?;
+            let reply =
+                self.stream
+                    .next()
+                    .await
+                    .ok_or_else(error)?
+                    .map_err(|failure| match failure {
+                        WebSocketError::Capacity(_) if is_help => wire::unsupported(HELP_OVERFLOW),
+                        _ => error(),
+                    })?;
             self.check_deadline()?;
             match reply {
                 Message::Text(text) => {
+                    if text.len() > max {
+                        return Err(if is_help {
+                            wire::unsupported(HELP_OVERFLOW)
+                        } else {
+                            error()
+                        });
+                    }
                     let value = serde_json::from_str(text.as_str()).map_err(|_| error())?;
                     self.check_deadline()?;
                     return Ok(value);
                 }
                 Message::Ping(_) => self.stream.flush().await.map_err(|_| error())?,
                 Message::Pong(_) => {}
+                Message::Close(Some(frame))
+                    if method.is_none() && frame.code == CloseCode::Policy =>
+                {
+                    return Err(wire::unsupported(WELCOME_API));
+                }
                 _ => return Err(error()),
             }
         }
@@ -535,7 +605,7 @@ impl Control {
         )
         .await?;
         for _ in 0..EVENTS_PER_REPLY {
-            let mut reply = self.receive().await?;
+            let mut reply = self.receive(Some(method)).await?;
             if reply["type"] == "event" {
                 continue;
             }
@@ -553,6 +623,19 @@ impl Control {
                 "error_response"
             };
             let api = super::diagnostics::ApiError::from_value(&reply["error"]);
+            if method == HELP && reply_kind == "error_response" {
+                match api.code {
+                    Some("method_not_found" | "not_found") => {
+                        return Err(wire::unsupported("Rex method help.all is missing"));
+                    }
+                    Some("too_large") => {
+                        return Err(wire::unsupported(
+                            "Rex server could not return help.all within its message limit",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             tracing::debug!(target: "zynk::rex_control", reply_kind,
                 api_status = api.status, api_code = api.code, "Rex control reply refused");
             let mut error =
@@ -568,7 +651,9 @@ impl Control {
     async fn check_instance(&mut self) -> Result<(), SendError> {
         let value = self.call("server.status", json!({})).await?;
         let server = wire::control_status(&value)?;
-        if server.epoch != self.live.record.epoch
+        if wire::server_range(&value, "server.status")?
+            != wire::server_range(&self.version, "server.version")?
+            || server.epoch != self.live.record.epoch
             || server.pid != self.live.record.pid
             || server.socket != self.live.record.socket
             || !native_peer_unchanged(&self.stream.get_ref().stream, &self.live, self.peer)

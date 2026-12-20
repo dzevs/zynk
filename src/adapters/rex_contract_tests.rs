@@ -1,6 +1,6 @@
 use super::rex::{
     catalog::{blocks, sessions, Catalog},
-    wire::{pin_cli_version, server},
+    wire::{cli_version, server},
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -34,14 +34,16 @@ fn who() -> Value {
 }
 
 #[test]
-fn m2_rex_cli_version_and_local_peer_are_independent_pins() {
-    let exact = b"rex 1.0.1\ncommit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0\nbuilt: 2026-12-03T16:21:45Z\napi: revision 31 (supports 0 to 31)\n";
-    assert!(pin_cli_version(exact).is_ok());
-    assert!(pin_cli_version(b"rex 1.0.1\napi: revision 31\n").is_err());
-    let changed = String::from_utf8(exact.to_vec())
-        .unwrap()
-        .replace("revision 31", "revision 32");
-    assert!(pin_cli_version(changed.as_bytes()).is_err());
+fn rex_capability_cli_floor_and_local_peer_are_independent() {
+    assert!(cli_version(br#"{"rex_version":"1.0.1","api_revision":31}"#).is_ok());
+    assert!(
+        cli_version(br#"{"rex_version":"1.1.0-preview.1","api_revision":57,"dirty":true}"#).is_ok()
+    );
+    assert!(cli_version(br#"{"api_revision":"31"}"#).is_err());
+    assert_eq!(
+        cli_version(br#"{"api_revision":30}"#).unwrap_err().message,
+        "Rex CLI API revision is below required revision 31",
+    );
     assert_eq!(server(&status(), &who(), 501).unwrap().pid, 100);
     assert!(server(&status(), &who(), 1000).is_err());
     let mut remote = who();
@@ -49,6 +51,8 @@ fn m2_rex_cli_version_and_local_peer_are_independent_pins() {
     assert!(server(&status(), &remote, 501).is_err());
     let mut stale = status();
     stale["api_revision"] = json!(32);
+    assert!(server(&stale, &who(), 501).is_ok());
+    stale["api_min_revision"] = json!(32);
     assert!(server(&stale, &who(), 501).is_err());
     let mut endpoint_changed = status();
     endpoint_changed["listeners"][0]["endpoint"] = json!("unix:///elsewhere.sock");

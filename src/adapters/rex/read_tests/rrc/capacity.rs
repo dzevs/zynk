@@ -12,7 +12,7 @@ async fn mixed_link_work_keeps_local_reserve(holder: bool, active_direct: bool) 
             assert!(args.first() == Some(&"-S") || args.starts_with(&["forward", "ls"]));
             (Duration::from_secs(60), json!({}))
         }));
-    fixture.adapter.cli = Arc::new(OnceCell::new_with(Some(cli.clone())));
+    fixture.adapter.cli = Arc::new(AsyncMutex::new(Some(cli.clone())));
     let deadline = Instant::now() + Duration::from_secs(20);
     let linked = cli.for_link(None);
     // Establish all eight scopes BEFORE scheduling their dependent CLI work.

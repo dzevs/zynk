@@ -52,10 +52,12 @@ positive outcome means submitted only. Preserve unknown delivery and use
 explicit same-ID queries without replay. Live blocked status is a refusal
 unless an explicit audited force applies; force never overrides ownership.
 
-Use the pinned Rex 1.0.1/API31 backend. Local reads use request-scoped direct
-control connections; linked reads use the configured Rex route. No cache
-substitutes for live proof. Keep deadlines, admission reserves and input
-fences intact. Diagnostics must not expose backend text or affect outcomes.
+Use a Rex CLI reporting API31 or newer and a server that supports API31 and
+the required methods and fields. Local reads use request-scoped direct
+API31 control connections. Linked reads use the configured Rex route.
+Capability results are scoped to the executable and server epoch, while
+operation proofs use live observations. Keep deadlines, admission reserves
+and input fences intact. Diagnostics use bounded Zynk text.
 
 SQLite uses WAL and synchronous=NORMAL. Only the writer mutates the store;
 historical readers do not create state. Foreign databases fail closed and

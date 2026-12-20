@@ -17,6 +17,7 @@ use std::{
 use tokio::{net::UnixListener, process::Child, sync::oneshot, task::JoinSet};
 use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
 
+mod compatibility;
 mod rrc;
 
 #[test]
@@ -119,6 +120,16 @@ impl Fixture {
     }
 
     async fn configured(n: usize, host: &str, uuid_routes: bool) -> Self {
+        Self::configured_with(n, host, uuid_routes, |_| {}, true).await
+    }
+
+    async fn configured_with(
+        n: usize,
+        host: &str,
+        uuid_routes: bool,
+        configure: impl FnOnce(&mut Value),
+        warm: bool,
+    ) -> Self {
         let temp = TestTempDir::new();
         let path = temp.path().join("rex.sock");
         let mut listener = UnixListener::bind(&path).unwrap();
@@ -163,12 +174,13 @@ impl Fixture {
         let dial = "block:00000000-0000-0000-0000-000000000001";
         let listen = "block:00000000-0000-0000-0000-000000000002";
         let owner = "client:00000000-0000-0000-0000-000000000001";
-        let model = json!({
+        let mut model = json!({
             "status":{"pid":principal.principal.pid,"host_id":host,"instance_id":"instance","session_count":n,"api_revision":wire::API,
                 "listeners":[{"endpoint":format!("unix://{}",path.display()),"transport":"unix","admission":"peer_credentials","primary":true,"addresses":[path]}]},
             "who":{"principal":{"kind":"peer","transport":"unix","uid":principal.uid}},
             "version":{"rex_version":wire::VERSION,"dirty":false,"api_revision":wire::API,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"},
             "sessions":{"sessions":sessions},"pages":pages,"processes":processes,"statuses":statuses,
+            "help":compatibility::help(),
             "peer":{"host_id":"other-host","instance_id":"peer-instance","pid":123,"api_revision":wire::API},
             "link":{"session":session,"dial_id":dial,"listen_id":listen,
                 "forwards":{"forwards":[
@@ -181,6 +193,7 @@ impl Fixture {
                 "dial":{"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":owner},
                 "listen":{"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":owner}}
         });
+        configure(&mut model);
         let cli = temp.path().join("read-rex");
         fs::write(
             temp.path().join("model.json"),
@@ -210,6 +223,13 @@ with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write(
 if op=='server.status':r=m['peer'] if linked else m['status']
 elif op=='server.whoami':r=m['who']
 elif op=='server.version':r=m['version']
+elif op=='help.all':
+ r=m.get('peer_help',m['help']) if linked else m['help']
+ if linked and 'peer_after_help' in m:
+  m['peer'],m['peer_help']=m.pop('peer_after_help')
+  model=os.path.join(os.path.dirname(__file__),'model.json')
+  with open(model+'.next','w') as f:json.dump(m,f)
+  os.replace(model+'.next',model)
 elif op=='session.list':r=m['sessions']
 elif op=='session.list_blocks':r=m['link']['blocks'] if p['session_id']==m['link']['session'] else m['pages'][p['session_id']]
 elif op=='client.list':r=m['link']['clients']
@@ -223,7 +243,7 @@ print(json.dumps(r))
         // Use the production adapter path, rather than the legacy CLI-only
         // fixture constructor. Only discovery's executable is supplied here.
         let mut adapter = RexAdapter::new();
-        adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(cli))));
+        adapter.cli = Arc::new(AsyncMutex::new(Some(Cli::fixture_at(cli))));
         adapter.pins = PinStorage::fixture_without_writer();
         adapter.bind_host(host.into()).unwrap();
         let (stop, mut stopped) = oneshot::channel();
@@ -274,11 +294,15 @@ print(json.dumps(r))
                                 Ok(reply)
                             }).await else { return; };
                             let Some(Ok(hello)) = ws.next().await else { return; };
-                            assert_eq!(serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["type"], "hello");
+                            let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+                            assert_eq!(hello["type"], "hello");
+                            assert_eq!(hello["api_revision"], wire::API);
+                            assert_eq!(hello["api_min_revision"], wire::API);
                             if *mode.lock().unwrap() == "welcome-held" {
                                 entered.send_modify(|n|*n+=1); release.notified().await;
                             }
-                            ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":wire::API,"limits":{"max_message_bytes":1048576}}).to_string().into())).await.unwrap();
+                            let revision = model.lock().unwrap()["welcome_revision"].as_u64().unwrap_or(wire::API);
+                            ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":revision,"limits":{"max_message_bytes":1048576}}).to_string().into())).await.unwrap();
                             let mut session_reads=0;
                             let mut status_reads=0;
                             let mut scoped=false;
@@ -349,6 +373,7 @@ print(json.dumps(r))
                                     "server.status" => model["status"].clone(),
                                     "server.whoami" => model["who"].clone(),
                                     "server.version" => model["version"].clone(),
+                                    "help.all" => model["help"].clone(),
                                     "session.list" => model["sessions"].clone(),
                                     "session.list_blocks" if p["session_id"] == model["link"]["session"] => model["link"]["blocks"].clone(),
                                     "session.list_blocks" => model["pages"][p["session_id"].as_str().unwrap()].clone(),
@@ -371,7 +396,8 @@ print(json.dumps(r))
                                     value["records"][0]["app"]="claude".into();
                                 }
                                 if method=="server.version" && fault=="unsupported" {
-                                    value["commit"]="different".into();
+                                    value["api_min_revision"]=32.into();
+                                    value["api_revision"]=57.into();
                                 }
                                 if method=="server.status" && fault=="opening-status-flap" && status_reads==3 {
                                     value["session_count"]=999.into();
@@ -389,7 +415,9 @@ print(json.dumps(r))
             peers.abort_all();
             while peers.join_next().await.is_some() {}
         });
-        adapter.startup().await.unwrap();
+        if warm {
+            adapter.startup().await.unwrap();
+        }
         fs::write(temp.path().join("cli-reads"), "").unwrap();
         requests.lock().unwrap().clear();
         connections.store(0, Ordering::SeqCst);

@@ -1,5 +1,6 @@
 //! One operation's read connection. No shared stream, cached endpoint facts or replay.
 use super::{
+    capabilities::LocalProfile,
     catalog::{blocks, sessions, Catalog, Route},
     cli::{read_context as cli_context, Cli, LinkRead, Read},
     control::Control,
@@ -71,7 +72,7 @@ pub(crate) struct ReadScope<'a> {
 
 impl RexAdapter {
     pub(crate) async fn read_scope(&self, deadline: Instant) -> Result<ReadScope<'_>, SendError> {
-        self.read_scope_with(self.cli(deadline).await?.clone(), deadline)
+        self.read_scope_with(self.cli(deadline).await?, deadline)
             .await
     }
 
@@ -166,6 +167,13 @@ impl RexAdapter {
             .observe_server(deadline)
             .await
             .map_err(|e| read_context("control.open", None, e))?;
+        if let Err(error) = scope
+            .require_capabilities(&current, LocalProfile::Messaging)
+            .await
+        {
+            scope.close().await;
+            return Err(error);
+        }
         *self
             .locator
             .lock()
@@ -175,6 +183,25 @@ impl RexAdapter {
 }
 
 impl ReadScope<'_> {
+    pub(super) async fn require_capabilities(
+        &self,
+        live: &LiveServer,
+        profile: LocalProfile,
+    ) -> Result<(), SendError> {
+        self.ready()?;
+        #[cfg(test)]
+        if self.cli.legacy_fixture {
+            return Ok(());
+        }
+        Box::pin(
+            self.cli
+                .capabilities
+                .require_local(&self.cli, live, profile, self.deadline),
+        )
+        .await
+        .map_err(|error| read_context(super::capabilities::HELP, None, error))
+    }
+
     fn ready(&self) -> Result<(), SendError> {
         if self.failed {
             return Err(unavailable("Rex read scope already failed"));

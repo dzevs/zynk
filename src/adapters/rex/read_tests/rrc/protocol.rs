@@ -164,9 +164,13 @@ async fn rrc_08_fake_rejects_wrong_attach_scope() {
     let (mut ws, _) = tokio_tungstenite::client_async(request, stream)
         .await
         .unwrap();
-    ws.send(Message::Text(json!({"type":"hello"}).to_string().into()))
-        .await
-        .unwrap();
+    ws.send(Message::Text(
+        json!({"type":"hello","api_revision":wire::API,"api_min_revision":wire::API})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
     ws.next().await.unwrap().unwrap();
     ws.send(Message::Text(json!({"type":"request","id":"1","method":"session.attach_all","payload":{"event_scope":"all"}}).to_string().into())).await.unwrap();
     let reply: Value =

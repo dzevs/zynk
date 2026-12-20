@@ -1,4 +1,5 @@
 //! Local, read-only Rex API31 contract. No hidden fallback or generic RPC entrypoint.
+mod capabilities;
 pub(crate) mod catalog;
 mod cli;
 mod diagnostics;
@@ -27,7 +28,7 @@ mod test_readiness;
 use self::{
     catalog::{Catalog, Route},
     cli::{Cli, Read},
-    wire::{pin_server_version, server, unavailable, Server},
+    wire::{server, server_range, unavailable, Server},
 };
 use super::{
     DeliveryBackend, HistoryPaneLabels, InputPolicy, InputResult, LocalBackend, Topology,
@@ -54,7 +55,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{watch, OnceCell},
+    sync::{watch, Mutex as AsyncMutex},
     time::{timeout_at, Instant},
 };
 
@@ -76,7 +77,7 @@ pub(crate) type TimedRexRead =
 
 #[derive(Clone)]
 pub struct RexAdapter {
-    cli: Arc<OnceCell<Cli>>,
+    cli: Arc<AsyncMutex<Option<Cli>>>,
     bound_host: Arc<OnceLock<String>>,
     pub(crate) pins: PinStorage,
     locator: Arc<Mutex<Option<LiveServer>>>,
@@ -129,7 +130,7 @@ pub(crate) fn endpoint_key(epoch: &wire::Epoch, route: &Route, root: Snapshot) -
 impl RexAdapter {
     pub(crate) fn new() -> Self {
         Self {
-            cli: Arc::new(OnceCell::new()),
+            cli: Arc::new(AsyncMutex::new(None)),
             bound_host: Arc::new(OnceLock::new()),
             pins: PinStorage::default(),
             locator: Arc::new(Mutex::new(None)),
@@ -142,7 +143,9 @@ impl RexAdapter {
     #[cfg(test)]
     pub(crate) fn fixture_cli(path: std::path::PathBuf) -> Self {
         let mut adapter = Self::new();
-        adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_at(path))));
+        let mut cli = Cli::fixture_at(path);
+        cli.legacy_fixture = true;
+        adapter.cli = Arc::new(AsyncMutex::new(Some(cli)));
         adapter.fixture_reads = true;
         adapter
     }
@@ -150,7 +153,9 @@ impl RexAdapter {
     #[cfg(test)]
     pub(crate) fn fixture_timed_reads(read: TimedRexRead) -> Self {
         let mut adapter = Self::new();
-        adapter.cli = Arc::new(OnceCell::new_with(Some(Cli::fixture_timed_reads(read))));
+        let mut cli = Cli::fixture_timed_reads(read);
+        cli.legacy_fixture = true;
+        adapter.cli = Arc::new(AsyncMutex::new(Some(cli)));
         adapter.fixture_reads = true;
         adapter
     }
@@ -168,11 +173,29 @@ impl RexAdapter {
             .map_err(|_| unavailable("Rex host is already bound"))
     }
 
-    async fn cli(&self, deadline: Instant) -> Result<&Cli, SendError> {
-        timeout_at(
-            deadline,
-            self.cli.get_or_try_init(|| Cli::discover(deadline)),
-        )
+    async fn cli(&self, deadline: Instant) -> Result<Cli, SendError> {
+        timeout_at(deadline, async {
+            let mut cached = self.cli.lock().await;
+            if Instant::now() >= deadline {
+                return Err(unavailable("local Rex CLI discovery deadline elapsed"));
+            }
+            #[cfg(test)]
+            if let Some(cli) = cached.as_ref().filter(|cli| cli.fixture_file()) {
+                return Ok(cli.clone());
+            }
+            let (path, identity) = Cli::locate()?;
+            if let Some(cli) = cached
+                .as_ref()
+                .filter(|cli| cli.matches_file(&path, &identity))
+            {
+                cli.require_version()?;
+                return Ok(cli.clone());
+            }
+            let cli = Cli::discover(path, identity, cached.as_ref(), deadline).await?;
+            *cached = Some(cli.clone());
+            cli.require_version()?;
+            Ok(cli)
+        })
         .await
         .unwrap_or_else(|_| Err(unavailable("local Rex CLI discovery deadline elapsed")))
         .map_err(|error| read::read_context("control.open", None, error))
@@ -185,7 +208,7 @@ impl RexAdapter {
     pub(crate) async fn startup(&self) -> Result<LiveServer, SendError> {
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
-        control::Control::open(self.cli(deadline).await?, live.clone(), deadline)
+        control::Control::open(&self.cli(deadline).await?, live.clone(), deadline)
             .await?
             .close()
             .await;
@@ -206,7 +229,12 @@ impl RexAdapter {
     ) -> Result<LiveServer, SendError> {
         let first = cli.read(Read::Status, deadline).await?;
         let who = cli.read(Read::Whoami, deadline).await?;
-        pin_server_version(&cli.read(Read::Version, deadline).await?)?;
+        let range = server_range(&first, "server.status")?;
+        if range != server_range(&cli.read(Read::Version, deadline).await?, "server.version")? {
+            return Err(unavailable(
+                "Rex server API range changed during local authentication",
+            ));
+        }
         let uid = unsafe { libc::geteuid() };
         let record = server(&first, &who, uid)?;
         if self
@@ -224,6 +252,7 @@ impl RexAdapter {
         let last = cli.read(Read::Status, deadline).await?;
         if !record.epoch.matches(&last)
             || server(&last, &who, uid)? != record
+            || server_range(&last, "server.status")? != range
             || native::snapshot(record.pid) != Some(native)
         {
             return Err(unavailable(
@@ -244,12 +273,17 @@ impl RexAdapter {
     }
 
     pub async fn health(&self) -> Result<Value, SendError> {
-        let live = self.startup().await?;
-        Ok(
-            serde_json::json!({"name":"rex", "version":wire::VERSION, "api_revision":wire::API,
+        let deadline = Self::deadline();
+        let mut scope = self.read_scope(deadline).await?;
+        let result = async {
+            let live = scope.observe_server(deadline).await?;
+            let version = scope.read(Read::Version).await?;
+            Ok(serde_json::json!({"name":"rex", "version":version["rex_version"].as_str(), "api_revision":version["api_revision"],
             "host_id":live.record.epoch.host_id, "instance_id":live.record.epoch.instance_id,
-            "available":true}),
-        )
+            "available":true}))
+        }.await;
+        scope.close().await;
+        result
     }
 
     pub async fn local_terminal_count(&self) -> Result<usize, SendError> {
@@ -380,7 +414,7 @@ impl DeliveryBackend for RexAdapter {
         let _foreground = read::ForegroundRead::enter(&self.foreground);
         let deadline = Self::deadline();
         let live = self.observe_server(deadline).await?;
-        control::Control::prove_source(self.cli(deadline).await?, live, source, deadline).await
+        control::Control::prove_source(&self.cli(deadline).await?, live, source, deadline).await
     }
 
     async fn revalidate_target(&self, target: &ResolvedTarget) -> Result<(), SendError> {
@@ -406,7 +440,7 @@ impl DeliveryBackend for RexAdapter {
             match source {
                 Some(source) => {
                     control::Attempt::prepare(
-                        self.cli(deadline).await?,
+                        &self.cli(deadline).await?,
                         live,
                         source,
                         target,
@@ -418,7 +452,7 @@ impl DeliveryBackend for RexAdapter {
                 // None is the already checked destination Work, not a caller proof.
                 None => {
                     control::Attempt::prepare_destination(
-                        self.cli(deadline).await?,
+                        &self.cli(deadline).await?,
                         live,
                         target,
                         self.pins.clone(),

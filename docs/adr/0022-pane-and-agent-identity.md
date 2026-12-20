@@ -114,3 +114,9 @@ P10 records shell, pane-command and npm-shim launch evidence on both hosts.
 It also observes a wrapper surviving its agent and records what Rex
 retains; that informational observation is not a stop. Deterministic
 ingress and pre-input controls pin the retained-label behavior.
+
+## 2026-12-20: Rex compatibility
+
+The Rex version and API pin in the identity decision is superseded by the
+capability admission addendum in [ADR 0019](0019-local-rex-and-native-authority.md).
+The native pane, owner and terminal routing proofs keep their existing contract.

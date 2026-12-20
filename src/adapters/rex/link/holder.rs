@@ -1,12 +1,14 @@
 use super::{
-    route_read_error, uncertain, Blocks, CandidatePair, CarrierIdentity, CarrierIds, Clients,
-    Inventory, LinkRead, LinkReadback, LinkSide, PairPaths, RegisteredLabel, RexAdapter,
-    ServerStamp, TunnelInfo,
+    require_linked_capabilities, route_read_error, uncertain, Blocks, CandidatePair,
+    CarrierIdentity, CarrierIds, Clients, Inventory, LinkRead, LinkReadback, LinkSide, PairPaths,
+    RegisteredLabel, RexAdapter, ServerStamp, TunnelInfo,
 };
 use crate::{
     adapters::rex::{
+        capabilities::{LocalProfile, HELP},
         catalog,
         cli::{read_context, Cli},
+        LiveServer,
     },
     authority::{
         native::{self, Snapshot},
@@ -152,7 +154,7 @@ impl RexAdapter {
         let cli = self.cli(deadline).await?.for_link(None);
         let paths = PairPaths::from(config);
         let (local, registered) = tokio::join!(
-            self.observe_server_with(&cli, deadline),
+            observe_holder_server(self, &cli, deadline),
             check_registered_scope(&cli, label, Some(&paths), deadline),
         );
         let local = local?;
@@ -314,8 +316,8 @@ async fn check_registered_scope(
     );
     reachable.map_err(route_read_error)?.require(&registered)?;
     let first = first.map_err(route_read_error)?;
-    let (version, cold) = tokio::join!(
-        cli.read_link(Some(&registered), LinkRead::Version, deadline),
+    let (capability, cold) = tokio::join!(
+        require_linked_capabilities(cli, &registered, &first, deadline),
         async {
             if let Some(paths) = cold_paths {
                 let inventory: Inventory = cli
@@ -327,23 +329,37 @@ async fn check_registered_scope(
             Ok::<_, SendError>(())
         },
     );
-    super::pin_server_version(&version.map_err(route_read_error)?).map_err(route_read_error)?;
+    capability?;
     let last = cli
         .read_link(Some(&registered), LinkRead::Status, deadline)
         .await
         .map_err(route_read_error)?;
-    if first != last
-        || first.pid == 0
-        || first.api_revision != super::wire::API
-        || !super::wire::id(&first.host_id)
-        || !super::wire::id(&first.instance_id)
-    {
+    if first != last {
         return Err(uncertain(
             "registered Rex scope changed or could not be read",
         ));
     }
     cold?;
     Ok((registered, first))
+}
+
+async fn observe_holder_server(
+    rex: &RexAdapter,
+    cli: &Cli,
+    deadline: Instant,
+) -> Result<LiveServer, SendError> {
+    let live = rex.observe_server_with(cli, deadline).await?;
+    #[cfg(test)]
+    if cli.legacy_fixture {
+        return Ok(live);
+    }
+    Box::pin(
+        cli.capabilities
+            .require_local(cli, &live, LocalProfile::Holder, deadline),
+    )
+    .await
+    .map_err(|error| read_context(HELP, None, error))?;
+    Ok(live)
 }
 
 fn unconfirmed_session(mut cause: SendError, session: &str, cleanup: &str) -> SendError {
@@ -498,7 +514,7 @@ impl HeldForward {
         };
         let cli = rex.cli(deadline).await?.for_link(None);
         let (local, registered) = tokio::join!(
-            rex.observe_server_with(&cli, deadline),
+            observe_holder_server(rex, &cli, deadline),
             check_registered_scope(&cli, &self.label, None, deadline),
         );
         let local = local?;

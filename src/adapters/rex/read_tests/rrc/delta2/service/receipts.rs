@@ -10,7 +10,7 @@ async fn final_reply(tie: bool) {
         .unwrap()
         .clone()
         .fixture_with_read_wakes(observed.clone());
-    fixture.adapter.cli = Arc::new(OnceCell::new_with(Some(cli)));
+    fixture.adapter.cli = Arc::new(AsyncMutex::new(Some(cli)));
     let service = ServiceRun::start(&mut fixture).await;
     let mut slot_deadline = service.deadline.clone();
     *fixture.mode.lock().unwrap() = "final-status-held";

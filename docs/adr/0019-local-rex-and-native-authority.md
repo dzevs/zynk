@@ -241,3 +241,28 @@ state before receiving an RPC, and the trust keys are not a public interface.
 Approval happens in Codex's `/hooks` UI. Only an admitted live SessionStart
 proves that a hook ran for a current session. See ADR 0007 and
 msg_524ac023b939cb3e.
+
+## 2026-12-20: Rex capability admission
+
+This supersedes the exact Rex CLI/server release and commit requirement
+in the decision, and the version-pin checks in the input-generation
+and native-listener sections. Zynk accepts a CLI reporting API31 or
+above and a Rex server whose supported range contains API31 and whose
+required API capabilities are present. Local native control negotiates
+exactly API31. Rex CLI calls use their own negotiated revision and must
+supply the required documented methods and runtime result shapes.
+Version, commit and dirty metadata describe the running build.
+
+Check the required methods and fields on the authenticated local and
+registered backend paths before use. Cache a successful result only
+for the verified executable and server epoch or registered scope.
+Run the same native listener, process, input and carrier custody
+proofs on each operation that requires them. A missing capability
+gives an exact local or peer diagnostic. Mixed Rex builds may coexist
+when each satisfies its own role. Zynk's peer revision and Hello rules
+continue to govern Zynk peers.
+
+The read-only `help.all` response has a 4 MiB bound. Other control
+and CLI responses retain their existing limits. An owned session
+destroy sends only its exact session ID and uses Rex's immediate
+close default.

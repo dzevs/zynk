@@ -1,7 +1,9 @@
 //! Pinned API31 tunnel observations, not native socket authority.
 use super::{
-    cli::LinkRead,
-    wire::{self, pin_server_version},
+    capabilities::{LocalProfile, HELP},
+    cli::{Cli, LinkRead},
+    read::read_context,
+    wire::{self, ApiRange},
     LiveServer, ReadScope, RexAdapter,
 };
 use crate::{
@@ -102,7 +104,47 @@ pub(super) struct ServerStamp {
     host_id: String,
     instance_id: String,
     pid: u32,
-    api_revision: u64,
+    #[serde(flatten)]
+    api: ApiRange,
+}
+
+impl ServerStamp {
+    fn validate(&self) -> Result<(), SendError> {
+        self.api.require_api31()?;
+        if self.pid == 0 || !wire::id(&self.host_id) || !wire::id(&self.instance_id) {
+            return Err(uncertain("registered Rex server identity is incomplete"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_version(&self, value: &serde_json::Value) -> Result<(), SendError> {
+        if wire::server_range(value, "server.version")? != self.api {
+            return Err(uncertain(
+                "registered Rex API range changed during readback",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn require_linked_capabilities(
+    cli: &Cli,
+    label: &RegisteredLabel,
+    stamp: &ServerStamp,
+    deadline: Instant,
+) -> Result<(), SendError> {
+    stamp.validate().map_err(route_read_error)?;
+    #[cfg(test)]
+    if cli.legacy_fixture {
+        let version = cli
+            .read_link(Some(label), LinkRead::Version, deadline)
+            .await
+            .map_err(route_read_error)?;
+        return stamp.confirm_version(&version).map_err(route_read_error);
+    }
+    Box::pin(cli.capabilities.require_linked(cli, label, stamp, deadline))
+        .await
+        .map_err(|error| route_read_error(read_context(HELP, Some(label), error)))
 }
 
 fn confirm_unchanged(
@@ -309,6 +351,11 @@ impl RexAdapter {
         let local = async {
             let mut scope = self.read_scope_with(cli.clone(), deadline).await?;
             let live = scope.observe_server(deadline).await?;
+            let profile = match side {
+                LinkSide::Holder { .. } => LocalProfile::Holder,
+                LinkSide::Attached => LocalProfile::Attached,
+            };
+            scope.require_capabilities(&live, profile).await?;
             Ok::<_, SendError>((scope, live))
         };
         let (mut reads, local, middle) = if matches!(side, LinkSide::Holder { .. }) {
@@ -435,30 +482,19 @@ async fn inspect_pair_middle(
     };
     reachable?;
     let before = first_status.map_err(read_error)?;
-    // Independent reads stay between the first Status and the final
-    // pair/Status check. Interpret the version before using the inventory.
-    let (version, inventory) = if label.is_some() {
-        tokio::join!(
-            cli.read_link(label, LinkRead::Version, deadline),
-            cli.read_link::<Inventory>(label, LinkRead::Forwards, deadline),
-        )
+    // A new scope's capability check is independent of the forward read.
+    let inventory = if let Some(label) = label {
+        let (capability, inventory) = tokio::join!(
+            require_linked_capabilities(cli, label, &before, deadline),
+            cli.read_link::<Inventory>(Some(label), LinkRead::Forwards, deadline),
+        );
+        capability?;
+        inventory
     } else {
-        tokio::join!(
-            local
-                .as_deref_mut()
-                .ok_or_else(|| uncertain("no local Rex read scope"))?
-                .link_read(LinkRead::Version),
-            cli.read_link::<Inventory>(None, LinkRead::Forwards, deadline),
-        )
+        before.validate()?;
+        cli.read_link::<Inventory>(None, LinkRead::Forwards, deadline)
+            .await
     };
-    pin_server_version(&version.map_err(read_error)?).map_err(read_error)?;
-    if !wire::id(&before.host_id)
-        || !wire::id(&before.instance_id)
-        || before.pid == 0
-        || before.api_revision != wire::API
-    {
-        return Err(read_error(wire::unsupported()));
-    }
     let inventory = inventory.map_err(read_error)?;
     if owned_session.is_none() && !inventory.forwards.iter().any(|row| row.touches(paths)) {
         return Err(SendError {

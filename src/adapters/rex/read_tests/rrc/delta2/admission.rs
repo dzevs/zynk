@@ -16,7 +16,7 @@ async fn saturated_open(input: bool) {
     let full = cli.fixture_full_requests();
     let error = if input {
         control::Attempt::prepare(
-            cli,
+            &cli,
             live,
             &source,
             &target,
@@ -26,7 +26,7 @@ async fn saturated_open(input: bool) {
         .await
         .err()
     } else {
-        control::Control::prove_source(cli, live, &source, RexAdapter::deadline())
+        control::Control::prove_source(&cli, live, &source, RexAdapter::deadline())
             .await
             .err()
     };

@@ -160,7 +160,7 @@ async fn rrc_d04_expired_control_after_attach_never_writes_next_rpc() {
         .await
         .unwrap();
     let deadline = RexAdapter::deadline();
-    let mut control = control::Control::open(cli, live, deadline).await.unwrap();
+    let mut control = control::Control::open(&cli, live, deadline).await.unwrap();
     control.read(Read::Blocks("session:s0")).await.unwrap();
     let before = fixture.requests.lock().unwrap().len();
     tokio::time::pause();

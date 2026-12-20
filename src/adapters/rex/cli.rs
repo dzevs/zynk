@@ -1,10 +1,17 @@
 use super::{
+    capabilities::{Cache, HELP, HELP_BYTES, HELP_OVERFLOW},
     diagnostics::{StderrCapture, StderrClass, STDERR_EXIT_GRACE},
-    wire::{pin_cli_version, unavailable},
+    wire::{cli_version, server_range, unavailable, unsupported},
 };
 use crate::core::message::SendError;
 use serde_json::{json, Value};
-use std::{io, os::unix::process::ExitStatusExt, path::PathBuf, process::Stdio, sync::Arc};
+use std::{
+    io,
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+};
 #[cfg(test)]
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
@@ -113,6 +120,9 @@ mod capacity_tests {
 #[derive(Clone)]
 pub(super) struct Cli {
     path: PathBuf,
+    identity: Option<FileIdentity>,
+    version_check: Result<(), SendError>,
+    pub(super) capabilities: Arc<Cache>,
     requests: Arc<Semaphore>,
     link_requests: Arc<Semaphore>,
     link_scope: bool,
@@ -123,6 +133,36 @@ pub(super) struct Cli {
     probe: Option<watch::Receiver<usize>>,
     #[cfg(test)]
     timed_reads: Option<super::TimedRexRead>,
+    #[cfg(test)]
+    pub(super) legacy_fixture: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileIdentity {
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = std::fs::metadata(path)?;
+        if !file.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(Self {
+            dev: file.dev(),
+            ino: file.ino(),
+            size: file.size(),
+            modified: (file.mtime(), file.mtime_nsec()),
+            changed: (file.ctime(), file.ctime_nsec()),
+        })
+    }
 }
 
 pub(super) struct CaptureFailure {
@@ -181,6 +221,7 @@ pub(super) enum Read<'a> {
 pub(super) enum LinkRead<'a> {
     Status,
     Version,
+    Help,
     Forwards,
     Sessions,
     Blocks(&'a str),
@@ -208,6 +249,7 @@ impl LinkRead<'_> {
         Some(match *self {
             Self::Status => Read::Status.request(),
             Self::Version => Read::Version.request(),
+            Self::Help => (HELP, json!({})),
             Self::Sessions => Read::Sessions.request(),
             Self::Blocks(session) => Read::Blocks(session).request(),
             Self::Clients => ("client.list", json!({})),
@@ -341,8 +383,8 @@ impl Cli {
     pub(super) fn is_probe(&self) -> bool {
         self.probe.is_some()
     }
-    pub(super) async fn discover(deadline: Instant) -> Result<Self, SendError> {
-        let path = std::env::var_os("PATH")
+    pub(super) fn locate() -> Result<(PathBuf, FileIdentity), SendError> {
+        std::env::var_os("PATH")
             .into_iter()
             .flat_map(|value| {
                 std::env::split_paths(&value)
@@ -351,24 +393,67 @@ impl Cli {
                     .collect::<Vec<_>>()
             })
             .find_map(|path| {
-                std::fs::canonicalize(path)
-                    .ok()
-                    .filter(|path| path.is_file())
+                let path = std::fs::canonicalize(path).ok()?;
+                let identity = FileIdentity::read(&path).ok()?;
+                Some((path, identity))
             })
             .ok_or_else(|| {
                 unavailable("the pinned Rex executable was not found in the service PATH")
-            })?;
-        let cli = Self::at(path);
+            })
+    }
+
+    pub(super) fn matches_file(&self, path: &Path, identity: &FileIdentity) -> bool {
+        self.path == path && self.identity.as_ref() == Some(identity)
+    }
+
+    pub(super) fn require_version(&self) -> Result<(), SendError> {
+        self.version_check.clone()
+    }
+
+    pub(super) fn check_file(&self) -> Result<(), SendError> {
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|expected| FileIdentity::read(&self.path).as_ref().ok() != Some(expected))
+        {
+            return Err(unavailable(
+                "Rex CLI executable changed during the operation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn discover(
+        path: PathBuf,
+        identity: FileIdentity,
+        previous: Option<&Self>,
+        deadline: Instant,
+    ) -> Result<Self, SendError> {
+        let mut cli = Self::at(path);
+        cli.identity = Some(identity);
+        if let Some(previous) = previous {
+            cli.requests = previous.requests.clone();
+            cli.link_requests = previous.link_requests.clone();
+        }
         let raw = cli
-            .capture(&["version"], None, deadline, "version", None)
+            .capture(&["version", "--json"], None, deadline, "version", None)
             .await?;
-        pin_cli_version(&raw)?;
+        cli.version_check = cli_version(&raw).map_err(|error| read_context("version", None, error));
+        cli.check_file()?;
         Ok(cli)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_file(&self) -> bool {
+        self.identity.is_none()
     }
 
     fn at(path: PathBuf) -> Self {
         Self {
             path,
+            identity: None,
+            version_check: Ok(()),
+            capabilities: Arc::new(Cache::default()),
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
             link_requests: Arc::new(Semaphore::new(MAX_LINK_REQUESTS)),
             link_scope: false,
@@ -379,6 +464,8 @@ impl Cli {
             probe: None,
             #[cfg(test)]
             timed_reads: None,
+            #[cfg(test)]
+            legacy_fixture: false,
         }
     }
 
@@ -460,6 +547,8 @@ impl Cli {
         &self,
         label: LinkLabel<'_>,
     ) -> std::io::Result<super::link::events::Events> {
+        self.check_file()
+            .map_err(|_| io::Error::other("Rex CLI executable changed"))?;
         use super::link::events::{Events, GUARD};
 
         let mut command = Command::new("/bin/sh");
@@ -570,8 +659,14 @@ impl Cli {
         let response = self
             .capture(&args, body, deadline, operation, label)
             .await?;
-        serde_json::from_slice(&response)
-            .map_err(|_| read_context(operation, label, unavailable("invalid response")))
+        let invalid = || read_context(operation, label, unavailable("invalid response"));
+        if operation == "server.status" {
+            let decoded: Value = serde_json::from_slice(&response).map_err(|_| invalid())?;
+            server_range(&decoded, "server.status")
+                .map_err(|error| read_context(operation, label, error))?;
+            return serde_json::from_value(decoded).map_err(|_| invalid());
+        }
+        serde_json::from_slice(&response).map_err(|_| invalid())
     }
 
     pub(super) async fn create_link_session(
@@ -593,7 +688,7 @@ impl Cli {
         self.link_session(
             label,
             "session.destroy",
-            json!({"session_id":session,"undoable":false}),
+            json!({"session_id":session}),
             deadline,
         )
         .await
@@ -639,6 +734,7 @@ impl Cli {
         session: &str,
         paths: &super::link::PairPaths,
     ) -> Result<Child, SendError> {
+        self.check_file()?;
         let forward = format!(
             "{}:{}",
             paths.dial_listen.display(),
@@ -714,7 +810,13 @@ impl Cli {
     ) -> Result<Vec<u8>, CaptureFailure> {
         let started = Instant::now();
         let outcome = self
-            .capture_once(args, body, deadline, self.link_scope || label.is_some())
+            .capture_once(
+                args,
+                body,
+                deadline,
+                self.link_scope || label.is_some(),
+                operation,
+            )
             .await;
         let diagnostic = outcome
             .as_ref()
@@ -728,6 +830,23 @@ impl Cli {
             api_code = stderr.and_then(|s| s.api.code), stderr_bytes = stderr.map(|s| s.bytes),
             stderr_truncated = stderr.map(|s| s.truncated), "Rex subprocess");
         outcome.map_err(|mut failure| {
+            if operation == HELP && failure.error.message == "Rex refused the operation" {
+                match failure
+                    .diagnostic
+                    .as_ref()
+                    .and_then(|row| row.stderr.api.code)
+                {
+                    Some("method_not_found" | "not_found") => {
+                        failure.error = unsupported("Rex method help.all is missing");
+                    }
+                    Some("too_large") => {
+                        failure.error = unsupported(
+                            "Rex server could not return help.all within its message limit",
+                        );
+                    }
+                    _ => {}
+                }
+            }
             failure.error = read_context(operation, label, failure.error);
             if let (Some(diagnostic), Some(Value::Object(context))) =
                 (failure.diagnostic.as_deref(), &mut failure.error.context)
@@ -749,6 +868,7 @@ impl Cli {
         body: Option<Vec<u8>>,
         deadline: Instant,
         link: bool,
+        operation: &str,
     ) -> Result<Vec<u8>, CaptureFailure> {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex read deadline elapsed").into());
@@ -766,14 +886,25 @@ impl Cli {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex read deadline elapsed while acquiring capacity").into());
         }
+        self.check_file()?;
+        let is_help = operation == HELP;
+        let max = if is_help {
+            HELP_BYTES
+        } else {
+            MAX_RECORD_BYTES
+        };
         #[cfg(test)]
         if let Some(fixture) = &self.timed_reads {
             let (cost, reply) = fixture(args, body.as_deref());
             timeout_at(deadline, tokio::time::sleep(cost))
                 .await
                 .map_err(|_| unavailable("Rex read deadline elapsed"))?;
-            return serde_json::to_vec(&reply)
-                .map_err(|_| unavailable("invalid Rex fixture response").into());
+            let bytes = serde_json::to_vec(&reply)
+                .map_err(|_| unavailable("invalid Rex fixture response"))?;
+            if bytes.len() > max {
+                return Err(response_budget(is_help).into());
+            }
+            return Ok(bytes);
         }
         let stdin_mode = if body.is_some() {
             Stdio::piped()
@@ -815,7 +946,7 @@ impl Cli {
                 // deadline and kill_on_drop still bound a hung child.
                 tokio::try_join!(
                     async { Ok::<_, io::Error>(request.await) },
-                    read_bounded(stdout),
+                    read_bounded_to(stdout, max),
                     child.wait()
                 )
             });
@@ -848,7 +979,7 @@ impl Cli {
                 })
             }
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                unavailable("Rex read exceeded the response budget")
+                response_budget(is_help)
             }
             Ok(Err(_)) => unavailable("Rex read was interrupted"),
             Err(_) => unavailable("Rex read deadline elapsed"),
@@ -873,7 +1004,20 @@ impl Cli {
     }
 }
 
-pub(super) async fn read_bounded(mut input: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+fn response_budget(is_help: bool) -> SendError {
+    if is_help {
+        unsupported(HELP_OVERFLOW)
+    } else {
+        unavailable("Rex read exceeded the response budget")
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn read_bounded(input: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    read_bounded_to(input, MAX_RECORD_BYTES).await
+}
+
+async fn read_bounded_to(mut input: impl AsyncRead + Unpin, max: usize) -> io::Result<Vec<u8>> {
     // Keep the chunk off the nested read/inspection futures' debug stacks.
     let mut buffer = vec![0u8; 8192];
     let mut output = Vec::new();
@@ -882,7 +1026,7 @@ pub(super) async fn read_bounded(mut input: impl AsyncRead + Unpin) -> io::Resul
         if n == 0 {
             return Ok(output);
         }
-        if n > MAX_RECORD_BYTES - output.len() {
+        if n > max - output.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Rex record too large",

@@ -7,9 +7,11 @@ installation and release remain separate operator decisions.
 
 ## Build and start
 
-Supported targets are Linux x86_64 and macOS arm64. The backend pin is
-Rex 1.0.1 / API31. Use the Rust toolchain in rust-toolchain.toml and the
-author tools pinned in scripts/ci-tools.mjs. Native Mac evidence uses
+Supported targets are Linux x86_64 and macOS arm64. The Rex CLI must report
+API31 or newer. The Rex server must support API31 and provide the required
+methods and fields. Zynk's direct control connections use API31. Use the
+Rust toolchain in rust-toolchain.toml and the author tools pinned in
+scripts/ci-tools.mjs. Native Mac evidence uses
 SDK 15.5 with MACOSX_DEPLOYMENT_TARGET=15.0 and an explicit SDKROOT.
 
 ```sh

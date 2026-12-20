@@ -34,7 +34,7 @@ async fn rrc_d05_input_opening_instance_mismatch_has_control_open_context() {
         .unwrap();
     let cli = fixture.adapter.cli(RexAdapter::deadline()).await.unwrap();
     *fixture.mode.lock().unwrap() = "opening-instance";
-    let error = control::Control::open(cli, live, RexAdapter::deadline())
+    let error = control::Control::open(&cli, live, RexAdapter::deadline())
         .await
         .err()
         .unwrap();

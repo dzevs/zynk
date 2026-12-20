@@ -25,7 +25,7 @@ mod gate3;
 mod peer_delivery;
 
 #[tokio::test]
-async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
+async fn rex_capability_control_refuses_a_server_range_without_api31_before_input() {
     let temp = TestTempDir::new();
     let path = temp.path().join("rex.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -67,7 +67,7 @@ async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
         let received = ws.next().await.unwrap().unwrap();
         let request: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
         assert_eq!(request["method"], "server.version");
-        ws.send(Message::Text(json!({"type":"response","id":request["id"],"payload":{"rex_version":"1.0.1","dirty":false,"api_revision":31,"commit":"different"}}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"type":"response","id":request["id"],"payload":{"rex_version":"future","api_min_revision":32,"api_revision":57}}).to_string().into())).await.unwrap();
         let extra = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
         assert!(!matches!(extra, Some(Ok(Message::Text(_)))));
     });
@@ -76,6 +76,7 @@ async fn m2_rex_control_rejects_a_wrong_version_before_any_input_request() {
         .err()
         .unwrap();
     assert_eq!(error.code, "backend_unsupported");
+    assert!(error.message.ends_with(wire::SERVER_RANGE));
     server.await.unwrap();
 }
 
