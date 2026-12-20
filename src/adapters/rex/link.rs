@@ -372,6 +372,11 @@ impl RexAdapter {
                 local,
                 inspect_pair_middle(&cli, None, side, paths, deadline),
             );
+            if let Err(error) = &middle {
+                if ScopeError::from(error.clone()).is_changed() {
+                    return Err(error.clone());
+                }
+            }
             let (reads, live) = local?;
             (reads, live, middle?)
         } else {
@@ -406,6 +411,30 @@ impl RexAdapter {
             LinkSide::Attached => None,
         };
         let before = middle.before;
+        // Retain every positive identity change before an unrelated sibling
+        // error. Invalid or unavailable observations are not change proofs.
+        if let Ok(after) = &after {
+            if before.validate().is_ok() && after.validate().is_ok() && after != &before {
+                return Err(ScopeError::changed(uncertain(
+                    "Rex scope changed during link readback",
+                ))
+                .into());
+            }
+        }
+        if let Ok(value) = &local_last {
+            if let Ok(last) = serde_json::from_value::<ServerStamp>(value.clone()) {
+                if last.validate().is_ok()
+                    && (last.host_id != local.record.epoch.host_id
+                        || last.instance_id != local.record.epoch.instance_id
+                        || last.pid != local.record.pid)
+                {
+                    return Err(ScopeError::changed(uncertain(
+                        "local Rex scope changed during link readback",
+                    ))
+                    .into());
+                }
+            }
+        }
         let ids = confirm_unchanged(
             &before,
             &after.map_err(read_error)?,

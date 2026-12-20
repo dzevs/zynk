@@ -2,6 +2,8 @@ use super::*;
 use crate::adapters::rex::read_tests::Fixture;
 use serde_json::{json, Value};
 
+mod join_order;
+
 pub(in crate::adapters::rex::link::holder) fn reject_confirmation_if_requested(
     held: &mut HeldForward,
 ) {
