@@ -1,4 +1,5 @@
 /target/
+/.worktrees/
 /.codex/
 /.pi/
 /.zed/

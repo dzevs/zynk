@@ -24,11 +24,12 @@ decision; it is evidence, not permission to merge.
 
 ## Implement and verify
 
-Use an assigned branch and worktree, an absolute isolated CARGO_TARGET_DIR,
-and a short owned TMPDIR for isolated socket fixtures. Keep installed runtimes, databases, config and
-other projects untouched. Write red controls before changed behavior and
-keep the failed log. Use precise staged paths, signed lowercase conventional
-subjects and the normal hooks; no bypass is allowed.
+Use an assigned branch and a worktree under `.worktrees/<type>/<slug>/` in
+the primary checkout. Keep CARGO_TARGET_DIR absolute and isolated. Use a
+short owned TMPDIR for isolated socket fixtures. Keep installed runtimes, databases,
+config and other projects untouched. Write red controls before changed
+behavior and keep the failed log. Use precise staged paths, signed lowercase
+conventional subjects and the normal hooks; no bypass is allowed.
 
 Run just check and just gate on the final candidate. Gate-1 states any extra
 native, optional-feature, release-audit, fault or performance evidence.
