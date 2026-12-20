@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{authority::native::Snapshot, core::message::SendError};
 use serde_json::Value;
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeSet, path::PathBuf};
 use tokio::{
     sync::Mutex,
     time::{timeout_at, Instant},
@@ -15,9 +15,89 @@ use tokio::{
 
 pub(super) const HELP: &str = "help.all";
 pub(super) const HELP_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const HELP_OVERFLOW: &str = "Rex help.all exceeds the 4194304-byte response limit";
 const SCHEMA_VISIT_LIMIT: usize = 4096;
 const SCHEMA_DEPTH_LIMIT: usize = 64;
+
+pub(super) enum HelpDocument {
+    Inventory(Value),
+    Unusable(&'static str),
+}
+
+pub(super) fn unusable_help(cause: &'static str) -> SendError {
+    SendError {
+        code: "rex_help_unusable".into(),
+        message: cause.into(),
+        context: Some(serde_json::json!({"rex_help_cause":cause})),
+    }
+}
+
+impl HelpDocument {
+    pub(super) fn read(result: Result<Value, SendError>) -> Result<Self, SendError> {
+        match result {
+            Ok(document) => Ok(match validate_inventory(&document) {
+                Ok(()) => Self::Inventory(document),
+                Err(cause) => Self::Unusable(cause),
+            }),
+            Err(error) if error.code == "rex_help_unusable" => {
+                let cause = error
+                    .context
+                    .as_ref()
+                    .and_then(|c| c["rex_help_cause"].as_str());
+                Ok(Self::Unusable(match cause {
+                    Some("missing") => "missing",
+                    Some("too_large") => "too_large",
+                    _ => "malformed",
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn help(&self) -> Option<Help<'_>> {
+        match self {
+            Self::Inventory(document) => Some(Help(document)),
+            Self::Unusable(_) => None,
+        }
+    }
+
+    fn warn_if_unusable(&self, scope: &'static str) {
+        if let Self::Unusable(cause) = self {
+            tracing::warn!(target: "zynk::rex_capabilities", scope,
+                "Rex help.all unusable ({cause}); capability admission left to runtime checks");
+        }
+    }
+}
+
+fn named_rows<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    let rows = value.as_array()?;
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let name = row[key].as_str().filter(|name| !name.is_empty())?;
+        if !seen.insert(name) {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+fn validate_inventory(document: &Value) -> Result<(), &'static str> {
+    let Some(methods) = named_rows(&document["methods"], "name") else {
+        return Err("malformed");
+    };
+    let Some(blocks) = named_rows(&document["block_types"], "creator") else {
+        return Err("malformed");
+    };
+    if !blocks
+        .iter()
+        .all(|row| named_rows(&row["methods"], "name").is_some())
+    {
+        return Err("malformed");
+    }
+    if !methods.iter().any(|row| row["name"] == HELP) {
+        return Err("missing");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum LocalProfile {
@@ -44,7 +124,6 @@ pub(super) struct Cache {
 struct LinkedCapabilities {
     label: String,
     stamp: ServerStamp,
-    verdict: Result<(), SendError>,
 }
 
 struct LocalCapabilities {
@@ -87,15 +166,18 @@ impl Cache {
         if let Some((_, result)) = cache.as_ref().filter(|(previous, _)| previous == &key) {
             return result.require(profile);
         }
-        let document = Control::describe(cli, live.clone(), deadline).await?;
+        // Once admitted, finish this single fetch and its identity bracket.
+        // Foreground arrival must not discard the document a waiter needs.
+        let checking = cli.without_probe();
+        let document = Control::describe(&checking, live.clone(), deadline).await?;
         cli.check_file()?;
-        let help = Help(&document);
+        document.warn_if_unusable("local");
+        let help = document.help();
         let result = LocalCapabilities {
-            messaging: help.messaging(),
-            holder: help.holder(),
-            attached: help.carrier(),
+            messaging: help.as_ref().map_or(Ok(()), Help::messaging),
+            holder: help.as_ref().map_or(Ok(()), Help::holder),
+            attached: help.as_ref().map_or(Ok(()), Help::carrier),
         };
-        cli.probe_yield()?;
         if Instant::now() >= deadline {
             return Err(unavailable("Rex capability check deadline elapsed"));
         }
@@ -120,25 +202,23 @@ impl Cache {
         if Instant::now() >= deadline {
             return Err(unavailable("Rex capability check deadline elapsed"));
         }
-        if let Some(cached) = cache
+        if cache
             .as_ref()
             .filter(|cached| cached.label == label.as_str() && &cached.stamp == before)
+            .is_some()
         {
-            return cached.verdict.clone();
+            return Ok(());
         }
         use super::cli::LinkRead;
+        let checking = cli.without_probe();
         let (version, document) = tokio::join!(
-            cli.read_link(Some(label), LinkRead::Version, deadline),
-            cli.read_link(Some(label), LinkRead::Help, deadline),
+            checking.read_link(Some(label), LinkRead::Version, deadline),
+            checking.read_link(Some(label), LinkRead::Help, deadline),
         );
         before.confirm_version(&version?)?;
-        let help = document.map(|doc: Value| Help(&doc).peer());
-        let result = match help {
-            Ok(result) => result,
-            Err(error) if error.code == "backend_unsupported" => Err(error),
-            Err(error) => return Err(error),
-        };
-        let after: ServerStamp = cli
+        let document = HelpDocument::read(document)?;
+        let result = document.help().map_or(Ok(()), |help| help.peer());
+        let after: ServerStamp = checking
             .read_link(Some(label), LinkRead::Status, deadline)
             .await?;
         if &after != before {
@@ -147,13 +227,15 @@ impl Cache {
             ));
         }
         cli.check_file()?;
+        document.warn_if_unusable("linked");
         tracing::debug!(target: "zynk::rex_capabilities", scope = "linked",
                         supported = result.is_ok(), "Rex help.all checked");
-        *cache = Some(LinkedCapabilities {
-            label: label.as_str().into(),
-            stamp: after,
-            verdict: result.clone(),
-        });
+        if result.is_ok() {
+            *cache = Some(LinkedCapabilities {
+                label: label.as_str().into(),
+                stamp: after,
+            });
+        }
         result
     }
 }
@@ -236,14 +318,17 @@ impl Help<'_> {
             ("method", "string"),
             ("args", ""),
         ])?;
-        self.method("block.event")?.input(&[
+        let input = self.method("block.event")?;
+        input.input(&[
             ("session_id", "string"),
             ("block_id", "string"),
             ("event.type", "string"),
             ("event.payload", ""),
         ])?;
+        input.literal("event.type", "paste")?;
+        input.literal("event.type", "key")?;
         self.block("com.superlogical.terminal.process")?
-            .output(&[("last_exit", "object")])?;
+            .output(&[("last_exit", "")])?;
         self.block("com.superlogical.terminal.program_status")?
             .output(&[("records", "array"), ("records[].state", "string")])?;
         self.block("com.superlogical.terminal.modes")?.output(&[
@@ -294,6 +379,27 @@ struct Method<'a> {
 }
 
 impl Method<'_> {
+    fn literal(&self, field: &str, value: &'static str) -> Result<(), SendError> {
+        let root = &self.schema["input_schema"];
+        let path = field_path(field);
+        let mut remaining = SCHEMA_VISIT_LIMIT;
+        let result = project(
+            root,
+            root,
+            &path,
+            Expected::Literal(value),
+            &mut remaining,
+            SCHEMA_DEPTH_LIMIT,
+        );
+        if result == Projection::Incompatible {
+            return Err(unsupported(&format!(
+                "Rex method {} excludes required input {field} value {value}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     fn input(&self, fields: &[(&str, &str)]) -> Result<(), SendError> {
         self.fields("input", fields)
     }
@@ -314,7 +420,14 @@ impl Method<'_> {
         for &(field, kind) in fields {
             let path = field_path(field);
             let mut remaining = SCHEMA_VISIT_LIMIT;
-            match project(root, root, &path, kind, &mut remaining, SCHEMA_DEPTH_LIMIT) {
+            match project(
+                root,
+                root,
+                &path,
+                Expected::Kind(kind),
+                &mut remaining,
+                SCHEMA_DEPTH_LIMIT,
+            ) {
                 Projection::Missing => {
                     return Err(unsupported(&format!(
                         "Rex method {} lacks {direction} field {field}",
@@ -367,11 +480,17 @@ enum Projection {
     Compatible,
 }
 
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Kind(&'a str),
+    Literal(&'a str),
+}
+
 fn project(
     root: &Value,
     schema: &Value,
     path: &[Step<'_>],
-    expected: &str,
+    expected: Expected<'_>,
     remaining: &mut usize,
     depth: usize,
 ) -> Projection {
@@ -383,28 +502,39 @@ fn project(
     let mut descend =
         |node: &Value, rest: &[Step<'_>]| project(root, node, rest, expected, remaining, depth - 1);
     let direct = match path {
-        [] if expected.is_empty() => return Compatible,
-        [] => schema
-            .get("type")
-            .map(|kind| type_projection(kind, expected)),
+        [] => match expected {
+            Expected::Kind("") => return Compatible,
+            Expected::Kind(kind) => schema.get("type").map(|types| type_projection(types, kind)),
+            Expected::Literal(value) => literal_projection(schema, value),
+        },
         [Step::Property(name), rest @ ..] => {
             match schema.get("properties").and_then(Value::as_object) {
-                Some(fields) => Some(
-                    fields
-                        .get(*name)
-                        .map_or(Missing, |node| descend(node, rest)),
-                ),
-                None if excludes_type(schema, "object") => Some(Missing),
+                Some(fields) => fields
+                    .get(*name)
+                    .map(|node| descend(node, rest))
+                    .or_else(|| {
+                        Some(if closed_object(schema) {
+                            Missing
+                        } else {
+                            Indeterminate
+                        })
+                    }),
+                None if excludes_type(schema, "object") || closed_object(schema) => Some(Missing),
                 None => None,
             }
         }
+        [Step::Item, ..] if schema.get("prefixItems").is_some() => Some(Indeterminate),
         [Step::Item, rest @ ..] => match schema.get("items") {
             Some(node) => Some(descend(node, rest)),
             None if excludes_type(schema, "array") => Some(Missing),
             None => None,
         },
     };
-    if direct == Some(Compatible) {
+    let literal = matches!(expected, Expected::Literal(_));
+    if literal && direct == Some(Incompatible) {
+        return Incompatible;
+    }
+    if !literal && direct == Some(Compatible) {
         return Compatible;
     }
     let mut result = direct;
@@ -415,33 +545,78 @@ fn project(
         let verdict = target.map_or(Indeterminate, |node| {
             project(root, node, path, expected, remaining, depth - 1)
         });
+        if literal && verdict == Incompatible {
+            return Incompatible;
+        }
         result = result.max(Some(verdict));
     }
     for key in ["anyOf", "oneOf", "allOf"] {
-        if result == Some(Compatible) {
+        if !literal && result == Some(Compatible) {
             break;
         }
         if let Some(alternatives) = schema.get(key) {
+            let mut branches = None;
             match alternatives.as_array().filter(|values| !values.is_empty()) {
                 Some(values) => {
                     for alternative in values {
                         if *remaining == 0 {
-                            result = result.max(Some(Indeterminate));
+                            branches = branches.max(Some(Indeterminate));
                             break;
                         }
                         let verdict =
                             project(root, alternative, path, expected, remaining, depth - 1);
-                        result = result.max(Some(verdict));
-                        if verdict == Compatible {
+                        // Every allOf member and a referenced schema must
+                        // accept a required literal. Union branches offer
+                        // alternatives and retain indeterminate outcomes.
+                        if literal && key == "allOf" && verdict == Incompatible {
+                            return Incompatible;
+                        }
+                        branches = branches.max(Some(verdict));
+                        if verdict == Compatible && !(literal && key == "allOf") {
                             break;
                         }
                     }
                 }
-                None => result = result.max(Some(Indeterminate)),
+                None => branches = Some(Indeterminate),
             }
+            if literal && branches == Some(Incompatible) {
+                return Incompatible;
+            }
+            result = result.max(branches);
         }
     }
     result.unwrap_or(Indeterminate)
+}
+
+fn closed_object(schema: &Value) -> bool {
+    schema["additionalProperties"] == false
+        && schema.get("patternProperties").is_none()
+        && schema.get("unevaluatedProperties").is_none()
+}
+
+fn literal_projection(schema: &Value, expected: &str) -> Option<Projection> {
+    if let Some(value) = schema.get("const") {
+        return Some(if value == expected {
+            Projection::Compatible
+        } else {
+            Projection::Incompatible
+        });
+    }
+    if let Some(values) = schema.get("enum") {
+        return Some(
+            match values.as_array().filter(|values| !values.is_empty()) {
+                Some(values) if values.iter().any(|value| value == expected) => {
+                    Projection::Compatible
+                }
+                Some(_) => Projection::Incompatible,
+                None => Projection::Indeterminate,
+            },
+        );
+    }
+    if excludes_type(schema, "string") {
+        return Some(Projection::Incompatible);
+    }
+    None
 }
 
 fn excludes_type(schema: &Value, kind: &str) -> bool {

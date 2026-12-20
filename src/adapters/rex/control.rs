@@ -1,6 +1,6 @@
 //! One authenticated Rex control connection. No reconnection or replay.
 use super::{
-    capabilities::{HELP, HELP_BYTES, HELP_OVERFLOW},
+    capabilities::{unusable_help, HelpDocument, HELP, HELP_BYTES},
     catalog::Route,
     cli::Cli,
     endpoint_key,
@@ -37,7 +37,7 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL},
-        protocol::{frame::coding::CloseCode, WebSocketConfig},
+        protocol::WebSocketConfig,
         Error as WebSocketError, Message,
     },
     WebSocketStream,
@@ -319,18 +319,37 @@ impl Control {
         cli: &Cli,
         live: LiveServer,
         deadline: Instant,
-    ) -> Result<Value, SendError> {
+    ) -> Result<HelpDocument, SendError> {
         let result = async {
             // tokio-tungstenite fixes its frame budget at connection setup.
             // Keep the larger budget off ordinary and effect connections.
             let dialed = Self::dial(cli, &live, deadline).await?;
-            let mut control =
-                Self::handshake_bounded(live, dialed, deadline, cli.probe_receiver(), HELP_BYTES)
-                    .await?;
+            let mut control = Self::handshake_bounded(
+                live.clone(),
+                dialed,
+                deadline,
+                cli.probe_receiver(),
+                HELP_BYTES,
+            )
+            .await?;
             let result = async {
-                let _permit = cli.read_permit(deadline).await?;
-                let help = control.call(HELP, json!({})).await?;
-                control.check_instance().await?;
+                let help = {
+                    let _permit = cli.read_permit(deadline).await?;
+                    HelpDocument::read(control.call(HELP, json!({})).await)?
+                };
+                match &help {
+                    HelpDocument::Inventory(_) => {
+                        let _permit = cli.read_permit(deadline).await?;
+                        control.check_instance().await?;
+                    }
+                    HelpDocument::Unusable(_) => {
+                        // An oversize or malformed reply can leave this stream
+                        // unusable. Authenticate the same epoch again before
+                        // caching the indeterminate admission.
+                        control.close().await;
+                        Self::open(cli, live, deadline).await?.close().await;
+                    }
+                }
                 Ok(help)
             }
             .await;
@@ -475,7 +494,7 @@ impl Control {
                     .await
                     .ok_or_else(error)?
                     .map_err(|failure| match failure {
-                        WebSocketError::Capacity(_) if is_help => wire::unsupported(HELP_OVERFLOW),
+                        WebSocketError::Capacity(_) if is_help => unusable_help("too_large"),
                         _ => error(),
                     })?;
             self.check_deadline()?;
@@ -483,22 +502,23 @@ impl Control {
                 Message::Text(text) => {
                     if text.len() > max {
                         return Err(if is_help {
-                            wire::unsupported(HELP_OVERFLOW)
+                            unusable_help("too_large")
                         } else {
                             error()
                         });
                     }
-                    let value = serde_json::from_str(text.as_str()).map_err(|_| error())?;
+                    let value = serde_json::from_str(text.as_str()).map_err(|_| {
+                        if is_help {
+                            unusable_help("malformed")
+                        } else {
+                            error()
+                        }
+                    })?;
                     self.check_deadline()?;
                     return Ok(value);
                 }
                 Message::Ping(_) => self.stream.flush().await.map_err(|_| error())?,
                 Message::Pong(_) => {}
-                Message::Close(Some(frame))
-                    if method.is_none() && frame.code == CloseCode::Policy =>
-                {
-                    return Err(wire::unsupported(WELCOME_API));
-                }
                 _ => return Err(error()),
             }
         }
@@ -626,12 +646,10 @@ impl Control {
             if method == HELP && reply_kind == "error_response" {
                 match api.code {
                     Some("method_not_found" | "not_found") => {
-                        return Err(wire::unsupported("Rex method help.all is missing"));
+                        return Err(unusable_help("missing"));
                     }
                     Some("too_large") => {
-                        return Err(wire::unsupported(
-                            "Rex server could not return help.all within its message limit",
-                        ));
+                        return Err(unusable_help("too_large"));
                     }
                     _ => {}
                 }

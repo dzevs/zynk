@@ -112,6 +112,79 @@ pub(crate) struct HolderReadback {
     observed: Option<Arc<HolderPair>>,
 }
 
+struct CreatedCarrier<'a> {
+    local: &'a LiveServer,
+    remote: &'a ServerStamp,
+    label: &'a RegisteredLabel,
+    session: &'a str,
+    paths: &'a PairPaths,
+}
+
+impl CreatedCarrier<'_> {
+    async fn current_cli(
+        &self,
+        rex: &RexAdapter,
+        previous: &Cli,
+        launched: bool,
+        deadline: Instant,
+    ) -> Result<Cli, SendError> {
+        if previous.check_file().is_ok() {
+            return Ok(previous.clone());
+        }
+        let cli = rex.cli(deadline).await?.for_link(None);
+        let (local, registered) = tokio::join!(
+            observe_holder_server(rex, &cli, deadline),
+            check_registered_scope(&cli, self.label.as_str(), None, deadline),
+        );
+        let (label, stamp) = registered?;
+        let same_local = |live: &LiveServer| {
+            live.native == self.local.native
+                && live.record.epoch == self.local.record.epoch
+                && live.record.socket == self.local.record.socket
+        };
+        if &stamp != self.remote || !same_local(&local?) {
+            return Err(uncertain(
+                "Rex scope changed while replacing the carrier CLI",
+            ));
+        }
+        if launched {
+            let facts = rex
+                .inspect_link(
+                    LinkSide::Holder {
+                        label: label.as_str(),
+                        owned_session: self.session,
+                    },
+                    self.paths,
+                    deadline,
+                    None,
+                )
+                .await?;
+            if !same_local(&facts.local) || facts.tunnel_server != *self.remote {
+                return Err(uncertain("Rex carrier changed while replacing the CLI"));
+            }
+        } else {
+            require_absent_leaf(&self.paths.dial_listen, self.local.native.uid).map_err(|_| {
+                uncertain("the confirmed empty carrier's outbound path is occupied")
+            })?;
+            let blocks: Blocks = cli
+                .read_link(Some(&label), LinkRead::Blocks(self.session), deadline)
+                .await
+                .map_err(route_read_error)?;
+            let after: ServerStamp = cli
+                .read_link(Some(&label), LinkRead::Status, deadline)
+                .await
+                .map_err(route_read_error)?;
+            if !blocks.blocks.is_empty() || after != *self.remote {
+                return Err(uncertain(
+                    "the confirmed carrier is no longer empty in the same Rex scope",
+                ));
+            }
+        }
+        cli.check_file()?;
+        Ok(cli)
+    }
+}
+
 impl HolderReadback {
     pub(crate) async fn inspect(
         &self,
@@ -151,7 +224,7 @@ impl RexAdapter {
             .as_deref()
             .filter(|_| config.role == RexLinkRole::Holder)
             .ok_or_else(|| uncertain("an attached daemon cannot create a Rex carrier"))?;
-        let cli = self.cli(deadline).await?.for_link(None);
+        let mut cli = self.cli(deadline).await?.for_link(None);
         let paths = PairPaths::from(config);
         let (local, registered) = tokio::join!(
             observe_holder_server(self, &cli, deadline),
@@ -198,6 +271,23 @@ impl RexAdapter {
                 )
             })?
             .to_owned();
+        let created = CreatedCarrier {
+            local: &local,
+            remote: &remote,
+            label: &registered,
+            session: &session,
+            paths: &paths,
+        };
+        cli = created
+            .current_cli(self, &cli, false, deadline)
+            .await
+            .map_err(|error| {
+                unconfirmed_session(
+                    error,
+                    &session,
+                    "CLI replacement custody check failed; session preserved",
+                )
+            })?;
         let child_and_pin = match require_launch(stop) {
             Ok(()) => spawn_pinned(&cli, &registered, &session, &paths, local.native.uid).await,
             Err(error) => Err(error),
@@ -212,16 +302,14 @@ impl RexAdapter {
                         "child shutdown was not confirmed; session preserved",
                     ));
                 }
-                if let Err(cleanup) = cleanup_session(
-                    &cli,
-                    &registered,
-                    &remote.host_id,
-                    &session,
-                    None,
-                    RexAdapter::deadline(),
-                )
-                .await
-                {
+                let cleanup = async {
+                    let deadline = RexAdapter::deadline();
+                    let cli = created.current_cli(self, &cli, false, deadline).await?;
+                    cleanup_session(&cli, &registered, &remote.host_id, &session, None, deadline)
+                        .await
+                }
+                .await;
+                if let Err(cleanup) = cleanup {
                     return Err(unconfirmed_session(
                         error,
                         &session,
@@ -231,19 +319,32 @@ impl RexAdapter {
                 return Err(error);
             }
         };
-        let confirmed = cli
-            .read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
-            .await
-            .map_err(route_read_error)
-            .and_then(|after| {
-                if after == remote && expected_peer.is_none_or(|host| host == after.host_id) {
-                    Ok(())
-                } else {
-                    Err(uncertain(
-                        "registered Rex scope changed after carrier launch",
-                    ))
-                }
-            });
+        let confirmed = async {
+            // A replaced executable must re-prove this exact receipt and
+            // carrier before publication, without creating another session.
+            cli = created.current_cli(self, &cli, true, deadline).await?;
+            let first = cli
+                .read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
+                .await;
+            if cli.check_file().is_err() {
+                cli = created.current_cli(self, &cli, true, deadline).await?;
+                cli.read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
+                    .await
+            } else {
+                first
+            }
+        }
+        .await
+        .map_err(route_read_error)
+        .and_then(|after| {
+            if after == remote && expected_peer.is_none_or(|host| host == after.host_id) {
+                Ok(())
+            } else {
+                Err(uncertain(
+                    "registered Rex scope changed after carrier launch",
+                ))
+            }
+        });
         if let Err(error) = confirmed {
             // The local child handle is ours. The session's remote custody is unproved.
             let stopped = stop_unconfirmed_child(&mut child).await;

@@ -254,16 +254,32 @@ supply the required documented methods and runtime result shapes.
 Version, commit and dirty metadata describe the running build.
 
 Check the required methods and fields on the authenticated local and
-registered backend paths before use. Cache a success or proven incompatibility
-only for the verified executable and server epoch or registered stamp.
-Transport and deadline failures are never cached.
+registered backend paths before use. Cache local admission results only
+for the verified executable and server epoch. Cache linked success or
+indeterminate admission for that executable and registered stamp. A linked
+incompatibility is checked again on the next preflight. Transport and
+deadline failures are never cached.
 Run the same native listener, process, input and carrier custody
 proofs on each operation that requires them. A missing capability
 gives an exact local or peer diagnostic. Mixed Rex builds may coexist
 when each satisfies its own role. Zynk's peer revision and Hello rules
 continue to govern Zynk peers.
 
-The read-only `help.all` response has a 4 MiB bound. Other control
-and CLI responses retain their existing limits. An owned session
-destroy sends only its exact session ID and uses Rex's immediate
+The read-only `help.all` response has a 4 MiB client bound. Rex can impose
+its own smaller response ceiling. A missing, malformed, ambiguous or
+oversize inventory yields a named warning and indeterminate admission
+cached for that scope. The existing runtime proofs then check each
+operation. A well-formed inventory can establish a missing method, a
+definitively absent field in a closed schema, or an explicitly excluded
+required input value. Open or unresolved schemas defer to runtime checks.
+Other control and CLI responses retain their existing limits. An owned
+session destroy sends only its exact session ID and uses Rex's immediate
 close default.
+
+A capability refresh completes its original identity bracket within the
+original deadline after fetching the document. A waiting foreground
+operation shares that result. If the CLI executable changes during a
+confirmed carrier creation, reacquire it and re-prove the exact local
+scope, registered peer and session before launch, cleanup or publication.
+An unproved scope preserves the session and the possible child. An
+uncertain create is never repeated.

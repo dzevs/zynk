@@ -1,9 +1,12 @@
 use super::*;
 use crate::adapters::rex::cli::LinkRead;
 
+mod gate3;
+
 fn schema(fields: &[(&str, Value)]) -> Value {
     json!({
         "type":"object",
+        "additionalProperties":false,
         "properties":fields.iter().map(|(name, value)| (name.to_string(), value.clone()))
             .collect::<serde_json::Map<_, _>>()
     })
@@ -199,7 +202,7 @@ async fn rex_capability_startup_refuses_missing_method_and_required_field() {
 
 #[tokio::test]
 async fn rex_capability_help_has_separate_response_bound() {
-    for (size, supported) in [(2 * 1024 * 1024, true), (4 * 1024 * 1024, false)] {
+    for size in [2 * 1024 * 1024, 4 * 1024 * 1024] {
         let fixture = Fixture::configured_with(
             0,
             "host",
@@ -212,18 +215,7 @@ async fn rex_capability_help_has_separate_response_bound() {
         .await;
         let result = fixture.adapter.startup().await;
         fixture.close().await;
-        if supported {
-            result.unwrap();
-        } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.code, "backend_unsupported");
-            assert!(
-                error
-                    .message
-                    .ends_with("Rex help.all exceeds the 4194304-byte response limit"),
-                "{error:?}"
-            );
-        }
+        result.unwrap();
     }
 }
 
@@ -312,10 +304,10 @@ async fn rex_capability_only_linked_help_gets_the_larger_cli_capture() {
         .await
         .unwrap_err();
     fixture.close().await;
-    assert_eq!(too_large.code, "backend_unsupported");
+    assert_eq!(too_large.code, "rex_help_unusable");
     assert_eq!(
         too_large.message,
-        "help.all on registered Rex host owned-peer: Rex help.all exceeds the 4194304-byte response limit"
+        "help.all on registered Rex host owned-peer: too_large"
     );
 }
 
@@ -359,7 +351,7 @@ async fn rex_capability_incompatible_peer_does_not_block_local_input() {
             .lines()
             .filter(|line| *line == "linked:api:help.all")
             .count(),
-        1
+        2
     );
     let sender = fixture_read_sender(fixture.adapter.clone(), fixture.roots[0])
         .await
@@ -506,8 +498,8 @@ async fn rex_capability_schema_refuses_only_definite_missing_and_wrong_types() {
     let missing = schema(&[(
         "records",
         json!({"type":"array","items":{"anyOf":[
-            {"type":"object","properties":{}},
-            {"type":"object","properties":{"other":{"type":"string"}}}
+            {"type":"object","properties":{},"additionalProperties":false},
+            {"type":"object","properties":{"other":{"type":"string"}},"additionalProperties":false}
         ]}}),
     )]);
     let wrong = status_with_state(json!({"oneOf":[{"type":"integer"},{"type":"null"}]}));

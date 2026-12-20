@@ -1,7 +1,7 @@
 use super::{
-    capabilities::{Cache, HELP, HELP_BYTES, HELP_OVERFLOW},
+    capabilities::{unusable_help, Cache, HELP, HELP_BYTES},
     diagnostics::{StderrCapture, StderrClass, STDERR_EXIT_GRACE},
-    wire::{cli_version, server_range, unavailable, unsupported},
+    wire::{cli_version, server_range, unavailable},
 };
 use crate::core::message::SendError;
 use serde_json::{json, Value};
@@ -289,6 +289,11 @@ pub(super) fn read_context(
         .as_ref()
         .and_then(|context| context.get("rex_api_code"))
         .cloned();
+    let help_cause = error
+        .context
+        .as_ref()
+        .and_then(|context| context.get("rex_help_cause"))
+        .cloned();
     let (scope, target) = match label {
         Some(label) => ("linked", format!("registered Rex host {}", label.as_str())),
         None => ("local", "the local Rex server".into()),
@@ -301,6 +306,9 @@ pub(super) fn read_context(
     }));
     if let (Some(code), Some(Value::Object(context))) = (api_code, &mut error.context) {
         context.insert("rex_api_code".into(), code);
+    }
+    if let (Some(cause), Some(Value::Object(context))) = (help_cause, &mut error.context) {
+        context.insert("rex_help_cause".into(), cause);
     }
     error
 }
@@ -474,6 +482,12 @@ impl Cli {
         scoped.link_scope = true;
         scoped.probe = probe;
         scoped
+    }
+
+    pub(super) fn without_probe(&self) -> Self {
+        let mut checking = self.clone();
+        checking.probe = None;
+        checking
     }
 
     #[cfg(test)]
@@ -666,7 +680,13 @@ impl Cli {
                 .map_err(|error| read_context(operation, label, error))?;
             return serde_json::from_value(decoded).map_err(|_| invalid());
         }
-        serde_json::from_slice(&response).map_err(|_| invalid())
+        serde_json::from_slice(&response).map_err(|_| {
+            if operation == HELP {
+                read_context(operation, label, unusable_help("malformed"))
+            } else {
+                invalid()
+            }
+        })
     }
 
     pub(super) async fn create_link_session(
@@ -837,12 +857,10 @@ impl Cli {
                     .and_then(|row| row.stderr.api.code)
                 {
                     Some("method_not_found" | "not_found") => {
-                        failure.error = unsupported("Rex method help.all is missing");
+                        failure.error = unusable_help("missing");
                     }
                     Some("too_large") => {
-                        failure.error = unsupported(
-                            "Rex server could not return help.all within its message limit",
-                        );
+                        failure.error = unusable_help("too_large");
                     }
                     _ => {}
                 }
@@ -1006,7 +1024,7 @@ impl Cli {
 
 fn response_budget(is_help: bool) -> SendError {
     if is_help {
-        unsupported(HELP_OVERFLOW)
+        unusable_help("too_large")
     } else {
         unavailable("Rex read exceeded the response budget")
     }

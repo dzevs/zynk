@@ -34,7 +34,7 @@ const API_CODES: [(&str, u16); 12] = [
 ];
 
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -48,17 +48,19 @@ impl Write for Logs {
 }
 
 impl Logs {
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+    pub(super) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
         let logs = self.clone();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
-            .with_env_filter("zynk::rex_cli=debug,zynk::rex_control=debug")
+            .with_env_filter(
+                "zynk::rex_cli=debug,zynk::rex_control=debug,zynk::rex_capabilities=warn",
+            )
             .with_writer(move || logs.clone())
             .finish()
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }

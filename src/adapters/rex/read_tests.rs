@@ -224,6 +224,13 @@ if op=='server.status':r=m['peer'] if linked else m['status']
 elif op=='server.whoami':r=m['who']
 elif op=='server.version':r=m['version']
 elif op=='help.all':
+ if m.get('help_error'):
+  code=m['help_error']
+  print('(status=413 code='+code+')' if code=='too_large' else '(status=404 code='+code+')',file=sys.stderr)
+  sys.exit(3)
+ if m.get('help_delay_ms'):
+  import time
+  time.sleep(m['help_delay_ms']/1000)
  r=m.get('peer_help',m['help']) if linked else m['help']
  if linked and 'peer_after_help' in m:
   m['peer'],m['peer_help']=m.pop('peer_after_help')
@@ -301,6 +308,13 @@ print(json.dumps(r))
                             if *mode.lock().unwrap() == "welcome-held" {
                                 entered.send_modify(|n|*n+=1); release.notified().await;
                             }
+                            if model.lock().unwrap()["welcome_policy"] == true {
+                                ws.send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code:tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                    reason:"event backlog".into(),
+                                }))).await.unwrap();
+                                return;
+                            }
                             let revision = model.lock().unwrap()["welcome_revision"].as_u64().unwrap_or(wire::API);
                             ws.send(Message::Text(json!({"type":"welcome","protocol":"rex.control.v1","api_revision":revision,"limits":{"max_message_bytes":1048576}}).to_string().into())).await.unwrap();
                             let mut session_reads=0;
@@ -315,6 +329,20 @@ print(json.dumps(r))
                                 let p = &frame["payload"];
                                 let method=frame["method"].as_str().unwrap();
                                 requests.lock().unwrap().push(method.to_owned());
+                                if method=="help.all" {
+                                    let delay=model.lock().unwrap()["help_delay_ms"].as_u64();
+                                    if let Some(delay)=delay {
+                                        entered.send_modify(|n| *n += 1);
+                                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    }
+                                    let error=model.lock().unwrap()["help_error"].as_str().map(str::to_owned);
+                                    if let Some(code)=error {
+                                        ws.send(Message::Text(json!({"type":"response","id":frame["id"],
+                                            "error":{"code":code,"status":if code=="too_large" {413} else {404},
+                                                "message":"private help failure"}}).to_string().into())).await.unwrap();
+                                        continue;
+                                    }
+                                }
                                 if method=="session.attach_all" {
                                     if p != &json!({"event_scope":"session"}) {
                                         ws.send(Message::Text(json!({"type":"response","id":frame["id"],"error":{"code":"conflict","message":"event_scope must be session"}}).to_string().into())).await.unwrap();
