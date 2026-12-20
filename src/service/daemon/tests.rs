@@ -23,6 +23,62 @@ mod peer_wire;
 mod rex_link;
 
 #[test]
+fn rex_capability_g3d2_diagnostic_child() {
+    let Ok(mode) = std::env::var("ZYNK_TEST_DIAGNOSTIC_MODE") else {
+        return;
+    };
+    init_foreground_diagnostics();
+    let warn = tracing::event_enabled!(target: "zynk::rex_capabilities", tracing::Level::WARN);
+    let debug = tracing::event_enabled!(target: "zynk::rex_cli", tracing::Level::DEBUG);
+    assert_eq!(warn, mode != "off");
+    assert_eq!(debug, mode == "debug");
+    assert!(!tracing::event_enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG));
+    if mode == "fallback" {
+        assert!(!tracing::event_enabled!(target: "tungstenite::protocol", tracing::Level::WARN));
+    }
+    tracing::warn!(target: "zynk::rex_capabilities", scope="local",
+        "Rex help.all unusable (ambiguous); capability admission left to runtime checks");
+    tracing::debug!(target: "tungstenite::protocol", "private dependency payload");
+}
+
+#[test]
+fn rex_capability_g3d2_default_warning_sink_and_explicit_filters() {
+    for (setting, mode) in [
+        (None, "fallback"),
+        (Some("[invalid"), "fallback"),
+        (Some("off"), "off"),
+        (Some("unrelated=info"), "off"),
+        (Some("trace,zynk::rex_cli=debug"), "debug"),
+    ] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "service::daemon::tests::rex_capability_g3d2_diagnostic_child",
+                "--nocapture",
+            ])
+            .env("ZYNK_TEST_DIAGNOSTIC_MODE", mode)
+            .env_remove("RUST_LOG");
+        if let Some(setting) = setting {
+            command.env("RUST_LOG", setting);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{setting:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("Rex help.all unusable (ambiguous)"),
+            mode != "off"
+        );
+        assert!(!stderr.contains("private dependency payload"));
+    }
+}
+
+#[test]
 fn m3_g2_e3_dependency_trace_cannot_dump_peer_or_paste_frames() {
     let filter =
         tracing_subscriber::EnvFilter::new("trace,tungstenite::protocol=trace,zynk::rex_cli=debug");

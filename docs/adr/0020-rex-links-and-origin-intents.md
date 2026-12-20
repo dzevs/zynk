@@ -444,3 +444,22 @@ conditions. The cadence is not a wall-clock availability guarantee.
 Foreground actions retain their own fresh checks and budgets. The
 existing orphan and cold-create proofs, explicit same-ID reconciliation,
 and roster demand and freshness rules continue to apply.
+
+## 2026-12-21: pending custody after executable replacement
+
+A confirmed exact creation receipt may outlive a transient failure to
+re-prove custody after a CLI replacement. Retain that receipt, the original
+local and registered server scopes, and the owned child or no-child facts
+in a pending state. Sends refuse and availability stays false while pending.
+Retry only the bounded read-only custody proof on the existing holder
+maintenance backoff. Healthy carriers gain no periodic work.
+
+Before a first launch, prove the same exact session empty and its outbound
+path absent, and close both server identity brackets. An explicit null or
+empty blocks array can prove emptiness; a missing or malformed field cannot.
+After launch, prove the same owned child and full carrier before publication.
+Only a successful proof permits launch, publication or exact owned cleanup.
+A scope change preserves the session and never adopts it into a new scope.
+An uncertain create is never replayed, and pending recovery never creates
+another session. The existing input fence, Hello and operation deadlines
+continue to apply.

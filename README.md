@@ -27,6 +27,10 @@ service with `zynk server run`; `--instance NAME` asserts the configured
 instance rather than selecting a new store. `zynk status --json` and
 `zynk db status --json` report readiness and store state.
 
+`zynk status --json` also reports Rex capability admission per backend scope:
+verified, indeterminate with its cause, or unsupported. The daemon emits
+Zynk warnings by default; a valid `RUST_LOG` explicitly selects diagnostics.
+
 The defaults are `$XDG_CONFIG_HOME/zynk/config.toml` (or
 `~/.config/zynk/config.toml`) and `$XDG_STATE_HOME/zynk` (or
 `~/.local/state/zynk`). The socket is `$XDG_RUNTIME_DIR/zynk/api.sock` on

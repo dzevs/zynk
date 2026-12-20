@@ -27,7 +27,7 @@ fn main() {
             eprintln!("arguments must be UTF-8; use zynk --help");
             std::process::exit(2);
         });
-    // Opt-in timing and refusal diagnostics belong to the foreground daemon,
+    // Bounded warnings and opt-in timing diagnostics belong to the foreground daemon,
     // never the CLI response or the fail-open integration hook.
     if matches!(args.as_slice(), [server, run, ..] if server == "server" && run == "run") {
         zynk::service::daemon::init_foreground_diagnostics();

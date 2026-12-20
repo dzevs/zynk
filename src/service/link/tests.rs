@@ -340,7 +340,7 @@ esac
                 &receive,
             )
             .await;
-        *runtime.holder.lock().await = Holder::Held(Box::new(held.unwrap()), None);
+        *runtime.holder.lock().await = holder_started(held);
         // Spawning the child can return before the shell publishes its state.
         assert!(self.wait_file("active", Duration::from_secs(5)).await);
     }
@@ -549,7 +549,7 @@ async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
     let f = Fixture::new().await;
     f.mark("break-after-create");
     let (_stop, receive) = watch::channel(false);
-    let error = f
+    let started = f
         .runtime
         .rex
         .start_holder(
@@ -559,10 +559,14 @@ async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
             RexAdapter::deadline(),
             &receive,
         )
-        .await
-        .err()
-        .expect("launch and cleanup should fail");
-    *f.runtime.holder.lock().await = Holder::Preserved(error.clone());
+        .await;
+    let holder = holder_started(started);
+    assert!(
+        matches!(holder, Holder::Pending(_, _) | Holder::Preserved(_)),
+        "unproved cleanup must retain custody"
+    );
+    let error = holder.unavailable();
+    *f.runtime.holder.lock().await = holder;
     let close = f.runtime.close(RexAdapter::deadline()).await;
     assert!(error.message.contains(SESSION), "{}", error.message);
     assert!(

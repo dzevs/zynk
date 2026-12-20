@@ -84,7 +84,8 @@ async fn rex_capability_g3_explicit_event_exclusion_refuses_before_paste() {
         json!({"anyOf":[{"type":"string","enum":["paste"]},{"type":"null"}]}),
         json!({"allOf":[{"type":"string","enum":["paste","key"]},{"enum":["paste"]}]}),
         json!({"type":"string","enum":["paste","key"],"allOf":[{"const":"paste"}]}),
-        json!({"type":"string","enum":["paste","key"],"$ref":"#only-paste",
+        json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
+            "type":"string","enum":["paste","key"],"$ref":"#only-paste",
             "$defs":{"only-paste":{"$anchor":"only-paste","enum":["paste"]}}}),
     ] {
         let fixture = Fixture::configured_with(
@@ -188,6 +189,8 @@ async fn rex_capability_g3_unusable_inventory_is_cached_for_both_scopes() {
     cases.push(oversized);
     for linked in [false, true] {
         for document in &cases {
+            let uncorrelated_capacity =
+                !linked && serde_json::to_vec(document).unwrap().len() > 4 * 1024 * 1024;
             let fixture = Fixture::configured_with(
                 1,
                 "host",
@@ -198,6 +201,27 @@ async fn rex_capability_g3_unusable_inventory_is_cached_for_both_scopes() {
                 linked,
             )
             .await;
+            if uncorrelated_capacity {
+                assert_eq!(
+                    fixture.adapter.startup().await.unwrap_err().code,
+                    "backend_unavailable"
+                );
+                fixture.model.lock().unwrap()["help"] = help();
+                fixture.publish_model();
+                fixture.adapter.startup().await.unwrap();
+                assert_eq!(
+                    fixture
+                        .requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s.as_str() == "help.all")
+                        .count(),
+                    2
+                );
+                fixture.close().await;
+                continue;
+            }
             if linked {
                 fixture
                     .adapter

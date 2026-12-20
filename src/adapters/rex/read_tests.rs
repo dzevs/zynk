@@ -220,7 +220,12 @@ assert a[:2]==['api','call'],a
 op=a[2]
 p=json.load(sys.stdin)
 with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write(('linked:' if linked else 'local:')+'api:'+op+'\n')
-if op=='server.status':r=m['peer'] if linked else m['status']
+if op=='server.status':
+ if linked and os.path.exists(os.path.join(os.path.dirname(__file__),'.linked-help-seen')) and m.get('closing_status_delay_ms'):
+  open(os.path.join(os.path.dirname(__file__),'.linked-status-held'),'w').close()
+  import time
+  time.sleep(m['closing_status_delay_ms']/1000)
+ r=m['peer'] if linked else m['status']
 elif op=='server.whoami':r=m['who']
 elif op=='server.version':r=m['version']
 elif op=='help.all':
@@ -231,6 +236,10 @@ elif op=='help.all':
  if m.get('help_delay_ms'):
   import time
   time.sleep(m['help_delay_ms']/1000)
+ raw=m.get('peer_raw_help' if linked else 'raw_help')
+ if raw is not None:
+  print(raw);sys.exit()
+ if linked:open(os.path.join(os.path.dirname(__file__),'.linked-help-seen'),'w').close()
  r=m.get('peer_help',m['help']) if linked else m['help']
  if linked and 'peer_after_help' in m:
   m['peer'],m['peer_help']=m.pop('peer_after_help')
@@ -323,6 +332,7 @@ print(json.dumps(r))
                             let mut pasted=false;
                             let mut enter_edges=0;
                             let mut missing_process_reads=0;
+                            let mut help_seen=false;
                             while let Some(Ok(Message::Text(text))) = ws.next().await {
                                 let frame: Value = serde_json::from_str(&text).unwrap();
                                 frames.lock().unwrap().push(frame.clone());
@@ -330,6 +340,13 @@ print(json.dumps(r))
                                 let method=frame["method"].as_str().unwrap();
                                 requests.lock().unwrap().push(method.to_owned());
                                 if method=="help.all" {
+                                    help_seen=true;
+                                    let raw=model.lock().unwrap()["raw_help"].as_str().map(str::to_owned);
+                                    let raw_frame=model.lock().unwrap()["raw_help_frame"].as_str().map(str::to_owned);
+                                    if let Some(raw)=raw_frame.or_else(|| raw.map(|value| format!("{{\"type\":\"response\",\"id\":{},\"payload\":{value}}}",frame["id"]))) {
+                                        if ws.send(Message::Text(raw.replace("$ID",&frame["id"].to_string()).into())).await.is_err() {break;}
+                                        continue;
+                                    }
                                     let delay=model.lock().unwrap()["help_delay_ms"].as_u64();
                                     if let Some(delay)=delay {
                                         entered.send_modify(|n| *n += 1);
@@ -377,7 +394,16 @@ print(json.dumps(r))
                                     && ((fault=="final-status-held" && enter_edges==2)
                                     || (fault=="pre-enter-status-held" && enter_edges==0))));
                                 if held_status {entered.send_modify(|n|*n+=1);release.notified().await;}
-                                if method=="server.status" { status_reads+=1; }
+                                if method=="server.status" {
+                                    status_reads+=1;
+                                    if help_seen {
+                                        let delay=model.lock().unwrap()["closing_status_delay_ms"].as_u64();
+                                        if let Some(delay)=delay {
+                                            entered.send_modify(|n| *n += 1);
+                                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                                        }
+                                    }
+                                }
                                 if (method=="server.version" && fault=="version-held") || (method=="session.attach_all" && fault=="attach-held") {
                                     entered.send_modify(|n|*n+=1); release.notified().await;
                                 }

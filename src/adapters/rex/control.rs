@@ -478,8 +478,8 @@ impl Control {
         result.map_err(|_| wire::unavailable("Rex control write did not complete"))
     }
 
-    async fn receive(&mut self, method: Option<&str>) -> Result<Value, SendError> {
-        let is_help = method == Some(HELP);
+    async fn receive(&mut self, request: Option<(&str, &str)>) -> Result<Value, SendError> {
+        let is_help = request.is_some_and(|(method, _)| method == HELP);
         let max = if is_help {
             HELP_BYTES
         } else {
@@ -494,26 +494,33 @@ impl Control {
                     .await
                     .ok_or_else(error)?
                     .map_err(|failure| match failure {
-                        WebSocketError::Capacity(_) if is_help => unusable_help("too_large"),
+                        // A capacity failure exposes no response ID. It proves no help result.
+                        WebSocketError::Capacity(_) => error(),
                         _ => error(),
                     })?;
             self.check_deadline()?;
             match reply {
                 Message::Text(text) => {
                     if text.len() > max {
-                        return Err(if is_help {
-                            unusable_help("too_large")
-                        } else {
-                            error()
-                        });
+                        return Err(error());
                     }
-                    let value = serde_json::from_str(text.as_str()).map_err(|_| {
-                        if is_help {
-                            unusable_help("malformed")
-                        } else {
-                            error()
+                    let value = if is_help {
+                        let parsed = super::capabilities::HelpJson::parse(text.as_bytes())
+                            .map_err(|_| error())?;
+                        if parsed.ambiguous {
+                            let correlated = !parsed.ambiguous_identity
+                                && parsed.value["type"] == "response"
+                                && request.is_some_and(|(_, id)| parsed.value["id"] == id);
+                            return Err(if correlated {
+                                unusable_help("ambiguous")
+                            } else {
+                                error()
+                            });
                         }
-                    })?;
+                        parsed.value
+                    } else {
+                        serde_json::from_str(text.as_str()).map_err(|_| error())?
+                    };
                     self.check_deadline()?;
                     return Ok(value);
                 }
@@ -625,7 +632,7 @@ impl Control {
         )
         .await?;
         for _ in 0..EVENTS_PER_REPLY {
-            let mut reply = self.receive(Some(method)).await?;
+            let mut reply = self.receive(Some((method, &id))).await?;
             if reply["type"] == "event" {
                 continue;
             }

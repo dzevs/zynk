@@ -274,16 +274,33 @@ impl RexAdapter {
 
     pub async fn health(&self) -> Result<Value, SendError> {
         let deadline = Self::deadline();
-        let mut scope = self.read_scope(deadline).await?;
-        let result = async {
-            let live = scope.observe_server(deadline).await?;
-            let version = scope.read(Read::Version).await?;
-            Ok(serde_json::json!({"name":"rex", "version":version["rex_version"].as_str(), "api_revision":version["api_revision"],
-            "host_id":live.record.epoch.host_id, "instance_id":live.record.epoch.instance_id,
-            "available":true}))
+        let cli = self.cli(deadline).await?;
+        let result: Result<Value, SendError> = async {
+            let mut scope = self.read_scope_with(cli.clone(), deadline).await?;
+            let result: Result<Value, SendError> = async {
+                let live = scope.observe_server(deadline).await?;
+                let version = scope.read(Read::Version).await?;
+                Ok(serde_json::json!({"name":"rex", "version":version["rex_version"].as_str(), "api_revision":version["api_revision"],
+                "host_id":live.record.epoch.host_id, "instance_id":live.record.epoch.instance_id,
+                "available":true}))
+            }.await;
+            scope.close().await;
+            result
         }.await;
-        scope.close().await;
-        result
+        let capabilities = cli.capabilities.status();
+        match result {
+            Ok(mut health) => {
+                health["capabilities"] = capabilities;
+                Ok(health)
+            }
+            Err(mut error) => {
+                let context = error.context.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(context) = context.as_object_mut() {
+                    context.insert("rex_capabilities".into(), capabilities);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn local_terminal_count(&self) -> Result<usize, SendError> {

@@ -2,6 +2,7 @@ use super::*;
 use crate::adapters::rex::cli::LinkRead;
 
 mod gate3;
+mod gate3_delta;
 
 fn schema(fields: &[(&str, Value)]) -> Value {
     json!({
@@ -215,7 +216,13 @@ async fn rex_capability_help_has_separate_response_bound() {
         .await;
         let result = fixture.adapter.startup().await;
         fixture.close().await;
-        result.unwrap();
+        if size < 4 * 1024 * 1024 {
+            result.unwrap();
+        } else {
+            // The transport rejects the oversized frame before it can prove
+            // the response ID. C-D2 keeps that an availability error.
+            assert_eq!(result.unwrap_err().code, "backend_unavailable");
+        }
     }
 }
 

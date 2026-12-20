@@ -6,12 +6,14 @@ use super::{
     LiveServer,
 };
 use crate::{authority::native::Snapshot, core::message::SendError};
+use attempt::{Access, Attempts};
 use serde_json::Value;
 use std::{borrow::Cow, collections::BTreeSet, path::PathBuf};
-use tokio::{
-    sync::Mutex,
-    time::{timeout_at, Instant},
-};
+use tokio::time::Instant;
+mod attempt;
+
+mod help_json;
+pub(super) use help_json::HelpJson;
 
 pub(super) const HELP: &str = "help.all";
 pub(super) const HELP_BYTES: usize = 4 * 1024 * 1024;
@@ -46,6 +48,7 @@ impl HelpDocument {
                 Ok(Self::Unusable(match cause {
                     Some("missing") => "missing",
                     Some("too_large") => "too_large",
+                    Some("ambiguous") => "ambiguous",
                     _ => "malformed",
                 }))
             }
@@ -106,7 +109,7 @@ pub(super) enum LocalProfile {
     Attached,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct LocalKey {
     epoch: Epoch,
     native: Snapshot,
@@ -117,19 +120,61 @@ struct LocalKey {
 pub(super) struct Cache {
     // Each cache belongs to one executable identity. Only the current local
     // and registered backend scopes occupy memory.
-    local: Mutex<Option<(LocalKey, LocalCapabilities)>>,
-    linked: Mutex<Option<LinkedCapabilities>>,
+    local: Attempts<LocalKey, LocalCapabilities>,
+    linked: Attempts<LinkedKey, Admission>,
 }
 
-struct LinkedCapabilities {
+#[derive(Clone, PartialEq, Eq)]
+struct LinkedKey {
     label: String,
     stamp: ServerStamp,
 }
 
+#[derive(Clone)]
 struct LocalCapabilities {
+    admission: Admission,
     messaging: Result<(), SendError>,
     holder: Result<(), SendError>,
     attached: Result<(), SendError>,
+}
+
+#[derive(Clone)]
+enum Admission {
+    Verified,
+    Indeterminate(&'static str),
+}
+
+impl Admission {
+    fn from_document(document: &HelpDocument) -> Self {
+        match document {
+            HelpDocument::Inventory(_) => Self::Verified,
+            HelpDocument::Unusable(cause) => Self::Indeterminate(cause),
+        }
+    }
+
+    fn status(&self) -> Value {
+        match self {
+            Self::Verified => serde_json::json!({"state":"verified"}),
+            Self::Indeterminate(cause) => {
+                serde_json::json!({"state":"indeterminate","cause":cause})
+            }
+        }
+    }
+
+    fn result_status(&self, result: &Result<(), SendError>) -> Value {
+        match result {
+            Ok(()) => self.status(),
+            Err(error) => unsupported_status(error),
+        }
+    }
+}
+
+fn unsupported_status(error: &SendError) -> Value {
+    if error.code == "backend_unsupported" {
+        serde_json::json!({"state":"unsupported","code":error.code,"message":error.message})
+    } else {
+        Value::Null
+    }
 }
 
 impl LocalCapabilities {
@@ -156,16 +201,27 @@ impl Cache {
             native: live.native,
             socket: live.record.socket.clone(),
         };
-        let mut cache = timeout_at(deadline, self.local.lock())
-            .await
-            .map_err(|_| unavailable("Rex capability check deadline elapsed"))?;
         cli.probe_yield()?;
         if Instant::now() >= deadline {
             return Err(unavailable("Rex capability check deadline elapsed"));
         }
-        if let Some((_, result)) = cache.as_ref().filter(|(previous, _)| previous == &key) {
-            return result.require(profile);
-        }
+        let leader = match self.local.enter(key)? {
+            Access::Known(result) => return result.require(profile),
+            Access::Waiting(flight) => {
+                return attempt::wait(flight, deadline).await?.require(profile)
+            }
+            Access::Leading(leader) => leader,
+        };
+        let result = self.check_local(cli, live, deadline).await;
+        leader.finish(result, true)?.require(profile)
+    }
+
+    async fn check_local(
+        &self,
+        cli: &Cli,
+        live: &LiveServer,
+        deadline: Instant,
+    ) -> Result<LocalCapabilities, SendError> {
         // Once admitted, finish this single fetch and its identity bracket.
         // Foreground arrival must not discard the document a waiter needs.
         let checking = cli.without_probe();
@@ -174,6 +230,7 @@ impl Cache {
         document.warn_if_unusable("local");
         let help = document.help();
         let result = LocalCapabilities {
+            admission: Admission::from_document(&document),
             messaging: help.as_ref().map_or(Ok(()), Help::messaging),
             holder: help.as_ref().map_or(Ok(()), Help::holder),
             attached: help.as_ref().map_or(Ok(()), Help::carrier),
@@ -183,9 +240,7 @@ impl Cache {
         }
         tracing::debug!(target: "zynk::rex_capabilities", scope = "local",
                         supported = result.messaging.is_ok(), "Rex help.all checked");
-        let verdict = result.require(profile);
-        *cache = Some((key, result));
-        verdict
+        Ok(result)
     }
 
     pub(super) async fn require_linked(
@@ -195,20 +250,31 @@ impl Cache {
         before: &ServerStamp,
         deadline: Instant,
     ) -> Result<(), SendError> {
-        let mut cache = timeout_at(deadline, self.linked.lock())
-            .await
-            .map_err(|_| unavailable("Rex capability check deadline elapsed"))?;
         cli.probe_yield()?;
         if Instant::now() >= deadline {
             return Err(unavailable("Rex capability check deadline elapsed"));
         }
-        if cache
-            .as_ref()
-            .filter(|cached| cached.label == label.as_str() && &cached.stamp == before)
-            .is_some()
-        {
-            return Ok(());
-        }
+        let key = LinkedKey {
+            label: label.as_str().into(),
+            stamp: before.clone(),
+        };
+        let leader = match self.linked.enter(key)? {
+            Access::Known(_) => return Ok(()),
+            Access::Waiting(flight) => return attempt::wait(flight, deadline).await.map(|_| ()),
+            Access::Leading(leader) => leader,
+        };
+        let result = self.check_linked(cli, label, before, deadline).await;
+        let cache = result.is_ok();
+        leader.finish(result, cache).map(|_| ())
+    }
+
+    async fn check_linked(
+        &self,
+        cli: &Cli,
+        label: &RegisteredLabel,
+        before: &ServerStamp,
+        deadline: Instant,
+    ) -> Result<Admission, SendError> {
         use super::cli::LinkRead;
         let checking = cli.without_probe();
         let (version, document) = tokio::join!(
@@ -230,13 +296,43 @@ impl Cache {
         document.warn_if_unusable("linked");
         tracing::debug!(target: "zynk::rex_capabilities", scope = "linked",
                         supported = result.is_ok(), "Rex help.all checked");
-        if result.is_ok() {
-            *cache = Some(LinkedCapabilities {
-                label: label.as_str().into(),
-                stamp: after,
-            });
-        }
-        result
+        result?;
+        Ok(Admission::from_document(&document))
+    }
+
+    pub(super) fn status(&self) -> Value {
+        let local = self.local.last().map(|(key, result)| {
+            let mut status = match result {
+                Ok(result) => {
+                    let mut status = result.admission.result_status(&result.messaging);
+                    status["profiles"] = serde_json::json!({
+                        "messaging":result.admission.result_status(&result.messaging),
+                        "holder":result.admission.result_status(&result.holder),
+                        "attached":result.admission.result_status(&result.attached),
+                    });
+                    status
+                }
+                Err(error) => unsupported_status(&error),
+            };
+            if status.is_object() {
+                status["host_id"] = key.epoch.host_id.into();
+                status["instance_id"] = key.epoch.instance_id.into();
+            }
+            status
+        });
+        let linked = self.linked.last().map(|(key, result)| {
+            let mut status = match result {
+                Ok(admission) => admission.status(),
+                Err(error) => unsupported_status(&error),
+            };
+            if status.is_object() {
+                status["registered_label"] = key.label.into();
+                status["host_id"] = key.stamp.host_id.into();
+                status["instance_id"] = key.stamp.instance_id.into();
+            }
+            status
+        });
+        serde_json::json!({"local":local,"linked":linked})
     }
 }
 
@@ -384,7 +480,7 @@ impl Method<'_> {
         let path = field_path(field);
         let mut remaining = SCHEMA_VISIT_LIMIT;
         let result = project(
-            root,
+            SchemaScope::root(root),
             root,
             &path,
             Expected::Literal(value),
@@ -421,7 +517,7 @@ impl Method<'_> {
             let path = field_path(field);
             let mut remaining = SCHEMA_VISIT_LIMIT;
             match project(
-                root,
+                SchemaScope::root(root),
                 root,
                 &path,
                 Expected::Kind(kind),
@@ -486,9 +582,80 @@ enum Expected<'a> {
     Literal(&'a str),
 }
 
-fn project(
-    root: &Value,
-    schema: &Value,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Unspecified,
+    Legacy,
+    Applied,
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+struct SchemaScope<'a> {
+    resource: &'a Value,
+    dialect: Dialect,
+}
+
+impl<'a> SchemaScope<'a> {
+    fn root(resource: &'a Value) -> Self {
+        Self {
+            resource,
+            dialect: Dialect::Unspecified,
+        }
+        .at(resource)
+    }
+
+    fn at(mut self, schema: &'a Value) -> Self {
+        if schema["$id"]
+            .as_str()
+            .is_some_and(|id| !id.starts_with('#'))
+        {
+            self.resource = schema;
+        }
+        if let Some(dialect) = schema.get("$schema") {
+            self.dialect = match dialect.as_str().map(|s| s.trim_end_matches('#')) {
+                Some(
+                    "https://json-schema.org/draft/2020-12/schema"
+                    | "https://json-schema.org/draft/2019-09/schema",
+                ) => Dialect::Applied,
+                Some(
+                    "http://json-schema.org/draft-07/schema"
+                    | "https://json-schema.org/draft-07/schema",
+                ) => Dialect::Legacy,
+                _ => Dialect::Unsupported,
+            };
+        }
+        self
+    }
+}
+
+fn ref_has_siblings(schema: &Value) -> bool {
+    schema.as_object().is_some_and(|fields| {
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "$ref"
+                    | "$id"
+                    | "$schema"
+                    | "$anchor"
+                    | "$defs"
+                    | "definitions"
+                    | "$comment"
+                    | "title"
+                    | "description"
+                    | "examples"
+                    | "default"
+                    | "deprecated"
+                    | "readOnly"
+                    | "writeOnly"
+            )
+        })
+    })
+}
+
+fn project<'a>(
+    scope: SchemaScope<'a>,
+    schema: &'a Value,
     path: &[Step<'_>],
     expected: Expected<'_>,
     remaining: &mut usize,
@@ -499,8 +666,22 @@ fn project(
         return Indeterminate;
     }
     *remaining -= 1;
+    let scope = scope.at(schema);
+    if scope.dialect == Dialect::Unsupported
+        || schema.get("enum").is_some_and(|values| !values.is_array())
+        || schema.get("$dynamicRef").is_some()
+        || schema.get("$recursiveRef").is_some()
+        || schema.get("$ref").is_some_and(|reference| {
+            !reference
+                .as_str()
+                .is_some_and(|reference| reference.starts_with('#'))
+                || (ref_has_siblings(schema) && scope.dialect != Dialect::Applied)
+        })
+    {
+        return Indeterminate;
+    }
     let mut descend =
-        |node: &Value, rest: &[Step<'_>]| project(root, node, rest, expected, remaining, depth - 1);
+        |node, rest: &[Step<'_>]| project(scope, node, rest, expected, remaining, depth - 1);
     let direct = match path {
         [] => match expected {
             Expected::Kind("") => return Compatible,
@@ -541,9 +722,9 @@ fn project(
     if let Some(reference) = schema.get("$ref") {
         let target = reference
             .as_str()
-            .and_then(|name| local_ref(root, name, remaining));
-        let verdict = target.map_or(Indeterminate, |node| {
-            project(root, node, path, expected, remaining, depth - 1)
+            .and_then(|name| local_ref(scope, name, remaining));
+        let verdict = target.map_or(Indeterminate, |(scope, node)| {
+            project(scope, node, path, expected, remaining, depth - 1)
         });
         if literal && verdict == Incompatible {
             return Incompatible;
@@ -564,7 +745,7 @@ fn project(
                             break;
                         }
                         let verdict =
-                            project(root, alternative, path, expected, remaining, depth - 1);
+                            project(scope, alternative, path, expected, remaining, depth - 1);
                         // Every allOf member and a referenced schema must
                         // accept a required literal. Union branches offer
                         // alternatives and retain indeterminate outcomes.
@@ -603,15 +784,11 @@ fn literal_projection(schema: &Value, expected: &str) -> Option<Projection> {
         });
     }
     if let Some(values) = schema.get("enum") {
-        return Some(
-            match values.as_array().filter(|values| !values.is_empty()) {
-                Some(values) if values.iter().any(|value| value == expected) => {
-                    Projection::Compatible
-                }
-                Some(_) => Projection::Incompatible,
-                None => Projection::Indeterminate,
-            },
-        );
+        return Some(match values.as_array() {
+            Some(values) if values.iter().any(|value| value == expected) => Projection::Compatible,
+            Some(_) => Projection::Incompatible,
+            None => Projection::Indeterminate,
+        });
     }
     if excludes_type(schema, "string") {
         return Some(Projection::Incompatible);
@@ -643,35 +820,57 @@ fn type_projection(kind: &Value, expected: &str) -> Projection {
     }
 }
 
-fn local_ref<'a>(root: &'a Value, reference: &str, remaining: &mut usize) -> Option<&'a Value> {
+fn local_ref<'a>(
+    scope: SchemaScope<'a>,
+    reference: &str,
+    remaining: &mut usize,
+) -> Option<(SchemaScope<'a>, &'a Value)> {
     let fragment = decode_fragment(reference.strip_prefix('#')?)?;
-    if fragment.is_empty() || fragment.starts_with('/') {
-        return root.pointer(&fragment);
+    if fragment.is_empty() {
+        return Some((scope, scope.resource));
     }
-    let mut pending = vec![root];
+    if let Some(pointer) = fragment.strip_prefix('/') {
+        let mut target_scope = scope;
+        let mut target = scope.resource;
+        let mut prefix = String::new();
+        for token in pointer.split('/') {
+            *remaining = remaining.checked_sub(1)?;
+            prefix.push('/');
+            prefix.push_str(token);
+            target = scope.resource.pointer(&prefix)?;
+            target_scope = target_scope.at(target);
+        }
+        return Some((target_scope, target));
+    }
+    let mut pending = vec![(scope, scope.resource)];
     let mut found = None;
-    while let Some(node) = pending.pop() {
+    while let Some((parent, node)) = pending.pop() {
         *remaining = remaining.checked_sub(1)?;
+        let current = parent.at(node);
+        // Anchors belong to this resource; an embedded resource owns its own.
+        if !std::ptr::eq(current.resource, scope.resource) {
+            continue;
+        }
         if node["$anchor"].as_str() == Some(&fragment)
             || node["$id"].as_str().and_then(|id| id.strip_prefix('#')) == Some(&fragment)
         {
             if found.is_some() {
                 return None;
             }
-            found = Some(node);
+            found = Some((current, node));
         }
         match node {
             Value::Object(children) => {
                 if pending.len() + children.len() > *remaining {
                     return None;
                 }
-                pending.extend(children.values());
+                pending.extend(children.values().map(|child| (current, child)));
             }
             Value::Array(children) => {
                 if pending.len() + children.len() > *remaining {
                     return None;
                 }
-                pending.extend(children);
+                pending.extend(children.iter().map(|child| (current, child)));
             }
             _ => {}
         }

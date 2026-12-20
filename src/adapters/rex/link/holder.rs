@@ -131,10 +131,25 @@ impl CreatedCarrier<'_> {
         if previous.check_file().is_ok() {
             return Ok(previous.clone());
         }
+        self.reprove(rex, launched, deadline).await
+    }
+
+    async fn reprove(
+        &self,
+        rex: &RexAdapter,
+        launched: bool,
+        deadline: Instant,
+    ) -> Result<Cli, SendError> {
         let cli = rex.cli(deadline).await?.for_link(None);
         let (local, registered) = tokio::join!(
             observe_holder_server(rex, &cli, deadline),
-            check_registered_scope(&cli, self.label.as_str(), None, deadline),
+            check_registered_scope_expected(
+                &cli,
+                self.label.as_str(),
+                None,
+                Some(self.remote),
+                deadline
+            ),
         );
         let (label, stamp) = registered?;
         let same_local = |live: &LiveServer| {
@@ -143,7 +158,7 @@ impl CreatedCarrier<'_> {
                 && live.record.socket == self.local.record.socket
         };
         if &stamp != self.remote || !same_local(&local?) {
-            return Err(uncertain(
+            return Err(scope_changed(
                 "Rex scope changed while replacing the carrier CLI",
             ));
         }
@@ -160,25 +175,44 @@ impl CreatedCarrier<'_> {
                 )
                 .await?;
             if !same_local(&facts.local) || facts.tunnel_server != *self.remote {
-                return Err(uncertain("Rex carrier changed while replacing the CLI"));
+                return Err(scope_changed("Rex carrier changed while replacing the CLI"));
             }
         } else {
             require_absent_leaf(&self.paths.dial_listen, self.local.native.uid).map_err(|_| {
                 uncertain("the confirmed empty carrier's outbound path is occupied")
             })?;
-            let blocks: Blocks = cli
+            let blocks: serde_json::Value = cli
                 .read_link(Some(&label), LinkRead::Blocks(self.session), deadline)
                 .await
                 .map_err(route_read_error)?;
+            let empty = match blocks.get("blocks") {
+                Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::Array(blocks)) => blocks.is_empty(),
+                _ => {
+                    return Err(uncertain(
+                        "the confirmed carrier's block list is missing or malformed",
+                    ))
+                }
+            };
             let after: ServerStamp = cli
                 .read_link(Some(&label), LinkRead::Status, deadline)
                 .await
                 .map_err(route_read_error)?;
-            if !blocks.blocks.is_empty() || after != *self.remote {
-                return Err(uncertain(
-                    "the confirmed carrier is no longer empty in the same Rex scope",
-                ));
+            if !empty || after != *self.remote {
+                return Err(if after != *self.remote {
+                    scope_changed("registered Rex scope changed during carrier re-proof")
+                } else {
+                    uncertain("the confirmed carrier is no longer empty in the same Rex scope")
+                });
             }
+        }
+        // Close the local bracket after the remote session proof as well.
+        // A local restart must not move a confirmed receipt into a new scope.
+        let closing = observe_holder_server(rex, &cli, deadline).await?;
+        if !same_local(&closing) {
+            return Err(scope_changed(
+                "local Rex scope changed during carrier re-proof",
+            ));
         }
         cli.check_file()?;
         Ok(cli)
@@ -206,14 +240,14 @@ impl HolderReadback {
 }
 
 impl RexAdapter {
-    pub async fn start_holder(
+    pub(crate) async fn start_holder(
         &self,
         config: &RexLinkConfig,
         store: &StoreIdentity,
         expected_peer: Option<&str>,
         deadline: Instant,
         stop: &watch::Receiver<bool>,
-    ) -> Result<HeldForward, SendError> {
+    ) -> Result<HolderStart, SendError> {
         config.validate().map_err(|error| SendError {
             code: error.code.into(),
             message: error.message,
@@ -224,7 +258,7 @@ impl RexAdapter {
             .as_deref()
             .filter(|_| config.role == RexLinkRole::Holder)
             .ok_or_else(|| uncertain("an attached daemon cannot create a Rex carrier"))?;
-        let mut cli = self.cli(deadline).await?.for_link(None);
+        let cli = self.cli(deadline).await?.for_link(None);
         let paths = PairPaths::from(config);
         let (local, registered) = tokio::join!(
             observe_holder_server(self, &cli, deadline),
@@ -271,108 +305,338 @@ impl RexAdapter {
                 )
             })?
             .to_owned();
-        let created = CreatedCarrier {
-            local: &local,
-            remote: &remote,
-            label: &registered,
-            session: &session,
-            paths: &paths,
+        Box::new(PendingCarrier {
+            local,
+            remote,
+            registered,
+            session,
+            paths,
+            cli,
+            child: None,
+            cleanup: None,
+        })
+        .advance(self, deadline, stop, false)
+        .await
+    }
+}
+
+pub(crate) enum HolderStart {
+    Held(Box<HeldForward>),
+    Pending(Box<PendingCarrier>, SendError),
+}
+
+/// A confirmed receipt fenced to the original scopes. This state may retry
+/// reads, but cannot issue session.create or adopt a session by its label.
+pub(crate) struct PendingCarrier {
+    local: LiveServer,
+    remote: ServerStamp,
+    registered: RegisteredLabel,
+    session: String,
+    paths: PairPaths,
+    cli: Cli,
+    child: Option<(Child, Snapshot)>,
+    cleanup: Option<SendError>,
+}
+
+impl PendingCarrier {
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+
+    fn proof(&self) -> CreatedCarrier<'_> {
+        CreatedCarrier {
+            local: &self.local,
+            remote: &self.remote,
+            label: &self.registered,
+            session: &self.session,
+            paths: &self.paths,
+        }
+    }
+
+    fn pending(self: Box<Self>, error: SendError) -> HolderStart {
+        let error = with_custody_context(
+            error,
+            serde_json::json!({
+                "possible_owned_child":self.child.is_some(), "outbound_path":self.paths.dial_listen,
+            }),
+        );
+        let error = unconfirmed_session(
+            error,
+            &self.session,
+            if self.cleanup.is_some() {
+                "cleanup custody re-proof pending; exact session preserved"
+            } else {
+                "custody re-proof pending; exact session preserved"
+            },
+        );
+        HolderStart::Pending(self, error)
+    }
+
+    async fn failed(mut self: Box<Self>, error: SendError) -> Result<HolderStart, SendError> {
+        if !error
+            .context
+            .as_ref()
+            .is_some_and(|ctx| ctx["carrier_scope_changed"] == true)
+        {
+            return Ok(self.pending(error));
+        }
+        let stopped = match self.child.as_mut() {
+            Some((child, _)) => stop_unconfirmed_child(child).await,
+            None => true,
         };
-        cli = created
-            .current_cli(self, &cli, false, deadline)
+        Err(unconfirmed_session(
+            with_custody_context(
+                error,
+                serde_json::json!({
+                    "possible_owned_child":!stopped,"outbound_path":self.paths.dial_listen,
+                }),
+            ),
+            &self.session,
+            "scope changed; exact session preserved without retry",
+        ))
+    }
+
+    pub(crate) async fn resume(
+        self: Box<Self>,
+        rex: &RexAdapter,
+        deadline: Instant,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<HolderStart, SendError> {
+        self.advance(rex, deadline, stop, true).await
+    }
+
+    async fn advance(
+        mut self: Box<Self>,
+        rex: &RexAdapter,
+        deadline: Instant,
+        stop: &watch::Receiver<bool>,
+        retry: bool,
+    ) -> Result<HolderStart, SendError> {
+        if let Some((child, pin)) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    return Err(unconfirmed_session(
+                        with_custody_context(
+                            uncertain(
+                                "the pending carrier's owned child exited before publication",
+                            ),
+                            serde_json::json!({"possible_owned_child":false,"outbound_path":self.paths.dial_listen}),
+                        ),
+                        &self.session,
+                        "session preserved; no checked custody for takeover",
+                    ));
+                }
+                Err(_) => {
+                    return Ok(
+                        self.pending(uncertain("the pending carrier child status is unproved"))
+                    )
+                }
+                Ok(None) => {}
+            }
+            if child.id() != Some(pin.principal.pid)
+                || native::snapshot(pin.principal.pid) != Some(*pin)
+            {
+                return Ok(self.pending(uncertain(
+                    "the pending carrier's pinned child is no longer live",
+                )));
+            }
+        }
+        let proof = self.proof();
+        let current = if retry {
+            proof.reprove(rex, self.child.is_some(), deadline).await
+        } else {
+            proof.current_cli(rex, &self.cli, false, deadline).await
+        };
+        self.cli = match current {
+            Ok(cli) => cli,
+            Err(error) => return self.failed(error).await,
+        };
+        if *stop.borrow() && self.child.is_none() && self.cleanup.is_none() {
+            self.cleanup = Some(uncertain("daemon stopped before carrier launch"));
+        }
+        if let Some(cause) = self.cleanup.as_ref() {
+            let cleanup = cleanup_session(
+                &self.cli,
+                &self.registered,
+                &self.remote.host_id,
+                &self.session,
+                None,
+                deadline,
+            )
+            .await;
+            return match cleanup {
+                Ok(()) => Err(cause.clone()),
+                Err(error) => {
+                    let mut cause = cause.clone();
+                    cause.message = format!("{}; cleanup failed: {}", cause.message, error.message);
+                    Err(unconfirmed_session(
+                        cause,
+                        &self.session,
+                        "exact session preserved after cleanup failure",
+                    ))
+                }
+            };
+        }
+        if self.child.is_none() {
+            if let Err(error) = require_launch(stop) {
+                self.cleanup = Some(error.clone());
+                return Ok(self.pending(error));
+            }
+            if Instant::now() >= deadline {
+                return Ok(
+                    self.pending(uncertain("carrier re-proof deadline elapsed before launch"))
+                );
+            }
+            match spawn_pinned(
+                &self.cli,
+                &self.registered,
+                &self.session,
+                &self.paths,
+                self.local.native.uid,
+            )
             .await
-            .map_err(|error| {
-                unconfirmed_session(
-                    error,
-                    &session,
-                    "CLI replacement custody check failed; session preserved",
-                )
-            })?;
-        let child_and_pin = match require_launch(stop) {
-            Ok(()) => spawn_pinned(&cli, &registered, &session, &paths, local.native.uid).await,
-            Err(error) => Err(error),
-        };
-        let (mut child, native) = match child_and_pin {
-            Ok(owned) => owned,
-            Err(error) => {
-                if possible_child(&error) {
+            {
+                Ok(owned) => self.child = Some(owned),
+                Err(error) if possible_child(&error) => {
                     return Err(unconfirmed_session(
                         error,
-                        &session,
+                        &self.session,
                         "child shutdown was not confirmed; session preserved",
                     ));
                 }
-                let cleanup = async {
-                    let deadline = RexAdapter::deadline();
-                    let cli = created.current_cli(self, &cli, false, deadline).await?;
-                    cleanup_session(&cli, &registered, &remote.host_id, &session, None, deadline)
-                        .await
+                Err(error) => {
+                    // No child was left. The exact receipt stays pending until
+                    // a read-only proof permits cleanup; creation is never replayed.
+                    self.cleanup = Some(error.clone());
+                    return Ok(self.pending(error));
                 }
-                .await;
-                if let Err(cleanup) = cleanup {
-                    return Err(unconfirmed_session(
-                        error,
-                        &session,
-                        &format!("cleanup failed: {}", cleanup.message),
-                    ));
-                }
-                return Err(error);
             }
-        };
-        let confirmed = async {
-            // A replaced executable must re-prove this exact receipt and
-            // carrier before publication, without creating another session.
-            cli = created.current_cli(self, &cli, true, deadline).await?;
-            let first = cli
-                .read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
+        }
+        let confirmation = async {
+            let current = self
+                .proof()
+                .current_cli(rex, &self.cli, true, deadline)
+                .await?;
+            self.cli = current;
+            let first = self
+                .cli
+                .read_link::<ServerStamp>(Some(&self.registered), LinkRead::Status, deadline)
                 .await;
-            if cli.check_file().is_err() {
-                cli = created.current_cli(self, &cli, true, deadline).await?;
-                cli.read_link::<ServerStamp>(Some(&registered), LinkRead::Status, deadline)
+            let after = if self.cli.check_file().is_err() {
+                self.cli = self.proof().reprove(rex, true, deadline).await?;
+                self.cli
+                    .read_link::<ServerStamp>(Some(&self.registered), LinkRead::Status, deadline)
                     .await
             } else {
                 first
             }
-        }
-        .await
-        .map_err(route_read_error)
-        .and_then(|after| {
-            if after == remote && expected_peer.is_none_or(|host| host == after.host_id) {
-                Ok(())
-            } else {
-                Err(uncertain(
+            .map_err(route_read_error)?;
+            if after != self.remote {
+                return Err(scope_changed(
                     "registered Rex scope changed after carrier launch",
-                ))
+                ));
             }
-        });
-        if let Err(error) = confirmed {
-            // The local child handle is ours. The session's remote custody is unproved.
-            let stopped = stop_unconfirmed_child(&mut child).await;
-            let cleanup = if stopped {
-                "local forward child stopped and session preserved"
-            } else {
-                "child shutdown was not confirmed and session preserved"
-            };
-            let error = with_custody_context(
-                error,
-                serde_json::json!({
-                    "outbound_path": paths.dial_listen,
-                    "possible_owned_child": !stopped
-                }),
-            );
-            return Err(unconfirmed_session(error, &session, cleanup));
+            Ok(())
         }
-        Ok(HeldForward {
-            label: label.into(),
-            session,
-            peer_host: remote.host_id,
-            paths,
+        .await;
+        if let Err(error) = confirmation {
+            return self.failed(error).await;
+        }
+        let Some((child, native)) = self.child.take() else {
+            return Err(unconfirmed_session(
+                uncertain("carrier publication has no owned child"),
+                &self.session,
+                "exact session preserved",
+            ));
+        };
+        Ok(HolderStart::Held(Box::new(HeldForward {
+            label: self.registered.as_str().into(),
+            session: self.session.clone(),
+            peer_host: self.remote.host_id.clone(),
+            paths: self.paths.clone(),
             child,
             native,
             observed: None,
             checked: None,
             takeover: None,
-        })
+        })))
+    }
+
+    pub(crate) async fn close(
+        mut self: Box<Self>,
+        rex: &RexAdapter,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        if self.child.is_none() {
+            let cli = self
+                .proof()
+                .reprove(rex, false, deadline)
+                .await
+                .map_err(|error| {
+                    unconfirmed_session(error, &self.session, "session preserved on stop")
+                })?;
+            return cleanup_session(
+                &cli,
+                &self.registered,
+                &self.remote.host_id,
+                &self.session,
+                None,
+                deadline,
+            )
+            .await;
+        }
+        // Re-prove the exact running child and its pair before treating its
+        // block IDs as owned cleanup authority. A failed proof preserves them.
+        let proof = async {
+            self.proof().reprove(rex, true, deadline).await?;
+            rex.inspect_link(
+                LinkSide::Holder {
+                    label: self.registered.as_str(),
+                    owned_session: &self.session,
+                },
+                &self.paths,
+                deadline,
+                None,
+            )
+            .await
+        }
+        .await;
+        let Some((mut child, native)) = self.child.take() else {
+            return Err(unconfirmed_session(
+                uncertain("pending cleanup has no confirmed child"),
+                &self.session,
+                "exact session preserved",
+            ));
+        };
+        match proof {
+            Ok(facts) => {
+                let mut held = HeldForward {
+                    label: self.registered.as_str().into(),
+                    session: self.session.clone(),
+                    peer_host: self.remote.host_id.clone(),
+                    paths: self.paths.clone(),
+                    child,
+                    native,
+                    observed: None,
+                    checked: None,
+                    takeover: None,
+                };
+                let readback = held.readback();
+                held.confirm_readback(&readback, &facts)?;
+                held.close(rex, deadline).await
+            }
+            Err(error) => {
+                let stopped = stop_unconfirmed_child(&mut child).await;
+                Err(unconfirmed_session(
+                    with_custody_context(
+                        error,
+                        serde_json::json!({"possible_owned_child":!stopped}),
+                    ),
+                    &self.session,
+                    "unproved session preserved on stop",
+                ))
+            }
+        }
     }
 }
 
@@ -410,6 +674,16 @@ async fn check_registered_scope(
     cold_paths: Option<&PairPaths>,
     deadline: Instant,
 ) -> Result<(RegisteredLabel, ServerStamp), SendError> {
+    check_registered_scope_expected(cli, label, cold_paths, None, deadline).await
+}
+
+async fn check_registered_scope_expected(
+    cli: &Cli,
+    label: &str,
+    cold_paths: Option<&PairPaths>,
+    expected: Option<&ServerStamp>,
+    deadline: Instant,
+) -> Result<(RegisteredLabel, ServerStamp), SendError> {
     let registered = cli.registry(deadline).await?.exact(label)?;
     let (reachable, first) = tokio::join!(
         cli.check_label(&registered, deadline),
@@ -417,6 +691,11 @@ async fn check_registered_scope(
     );
     reachable.map_err(route_read_error)?.require(&registered)?;
     let first = first.map_err(route_read_error)?;
+    if expected.is_some_and(|expected| expected != &first) {
+        return Err(scope_changed(
+            "registered Rex scope changed during carrier re-proof",
+        ));
+    }
     let (capability, cold) = tokio::join!(
         require_linked_capabilities(cli, &registered, &first, deadline),
         async {
@@ -436,7 +715,7 @@ async fn check_registered_scope(
         .await
         .map_err(route_read_error)?;
     if first != last {
-        return Err(uncertain(
+        return Err(scope_changed(
             "registered Rex scope changed or could not be read",
         ));
     }
@@ -461,6 +740,13 @@ async fn observe_holder_server(
     .await
     .map_err(|error| read_context(HELP, None, error))?;
     Ok(live)
+}
+
+fn scope_changed(message: &'static str) -> SendError {
+    with_custody_context(
+        uncertain(message),
+        serde_json::json!({"carrier_scope_changed":true}),
+    )
 }
 
 fn unconfirmed_session(mut cause: SendError, session: &str, cleanup: &str) -> SendError {
@@ -1023,7 +1309,7 @@ async fn cleanup_session(
         .await
         .map_err(route_read_error)?;
     if now.host_id != host {
-        return Err(uncertain("refusing cleanup on a different Rex host"));
+        return Err(scope_changed("refusing cleanup on a different Rex host"));
     }
     let cleanup = cleanup_present_session(cli, label, session, known, deadline).await;
     if cleanup.is_err()

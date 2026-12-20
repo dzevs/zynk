@@ -680,13 +680,17 @@ impl Cli {
                 .map_err(|error| read_context(operation, label, error))?;
             return serde_json::from_value(decoded).map_err(|_| invalid());
         }
-        serde_json::from_slice(&response).map_err(|_| {
-            if operation == HELP {
-                read_context(operation, label, unusable_help("malformed"))
-            } else {
-                invalid()
+        if operation == HELP {
+            let parsed = super::capabilities::HelpJson::parse(&response)
+                .map_err(|_| read_context(operation, label, unusable_help("malformed")))?;
+            if parsed.ambiguous {
+                return Err(read_context(operation, label, unusable_help("ambiguous")));
             }
-        })
+            serde_json::from_value(parsed.value)
+                .map_err(|_| read_context(operation, label, unusable_help("malformed")))
+        } else {
+            serde_json::from_slice(&response).map_err(|_| invalid())
+        }
     }
 
     pub(super) async fn create_link_session(

@@ -283,3 +283,28 @@ confirmed carrier creation, reacquire it and re-prove the exact local
 scope, registered peer and session before launch, cleanup or publication.
 An unproved scope preserves the session and the possible child. An
 uncertain create is never repeated.
+
+## 2026-12-21: ambiguous discovery and shared attempts
+
+This qualifies the help-inventory and foreground-sharing rules above.
+Schema references use the nearest enclosing non-fragment schema resource.
+Unsupported reference or dialect semantics remain indeterminate. Duplicate
+JSON members make the help inventory ambiguous before conversion to a value.
+A valid empty enum definitively excludes its required input literal.
+
+An unusable native help response must first be correlated to its request.
+An invalid frame or a transport capacity error with no proved response ID is
+an uncached availability error. A correlated ambiguous inventory, a Rex
+`too_large` response, or a bounded CLI help result follows indeterminate
+admission and its scoped warning. The original response limits still apply.
+
+Callers already joined to a capability attempt share its result, including
+failure. A later independent call may retry a transient failure. The attempt
+and all waiters retain their original deadlines. Status exposes capability
+state for each observed scope: verified, indeterminate with its cause, or
+unsupported. This presentation never grants authority.
+
+With absent or invalid `RUST_LOG`, the foreground daemon writes Zynk-owned
+warnings to stderr, which the service journal captures. It enables no debug
+or dependency payloads. A valid explicit filter retains its operator meaning;
+dependency debug and trace payloads remain excluded.

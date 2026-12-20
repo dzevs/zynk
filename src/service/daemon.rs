@@ -35,9 +35,11 @@ mod presentation;
 
 #[doc(hidden)]
 pub fn init_foreground_diagnostics() {
-    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        let _ = tracing::subscriber::set_global_default(diagnostic_subscriber(filter));
-    }
+    // A valid explicit filter is the operator's choice. Missing or invalid
+    // input still exposes bounded Zynk warnings to the service's stderr sink.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off,zynk=warn"));
+    let _ = tracing::subscriber::set_global_default(diagnostic_subscriber(filter));
 }
 
 fn diagnostic_subscriber(
@@ -1064,7 +1066,15 @@ impl<A: LocalBackend, I: LocalIngress> Service<A, I> {
                 let adapter = match self.backend.health().await {
                     Ok(value) => value,
                     Err(error) => {
-                        serde_json::json!({"available":false,"code":error.code,"message":error.message})
+                        let mut health = serde_json::json!({"available":false,"code":error.code,"message":error.message});
+                        if let Some(state) = error
+                            .context
+                            .as_ref()
+                            .and_then(|ctx| ctx.get("rex_capabilities"))
+                        {
+                            health["capabilities"] = state.clone();
+                        }
+                        health
                     }
                 };
                 let ready = store_ready && adapter["available"] != false;

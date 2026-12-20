@@ -19,7 +19,7 @@ pub(crate) mod events;
 mod holder;
 mod socket;
 pub use holder::HeldForward;
-pub(crate) use holder::Takeover;
+pub(crate) use holder::{HolderStart, PendingCarrier, Takeover};
 #[cfg(test)]
 pub(crate) use socket::fixture_pair;
 pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};
@@ -101,8 +101,8 @@ pub struct CandidatePair {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(super) struct ServerStamp {
-    host_id: String,
-    instance_id: String,
+    pub(super) host_id: String,
+    pub(super) instance_id: String,
     pid: u32,
     #[serde(flatten)]
     api: ApiRange,

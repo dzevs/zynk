@@ -4,8 +4,8 @@ use crate::{
     adapters::{
         rex::{
             link::{
-                CarrierIdentity, CarrierListenerPin, CarrierSocket, HeldForward, LinkSide,
-                PairPaths, Takeover,
+                CarrierIdentity, CarrierListenerPin, CarrierSocket, HeldForward, HolderStart,
+                LinkSide, PairPaths, PendingCarrier, Takeover,
             },
             RexAdapter,
         },
@@ -96,6 +96,7 @@ enum Holder {
     Away(Option<SendError>),
     Refreshing(Option<String>),
     Held(Box<HeldForward>, Option<SendError>),
+    Pending(Box<PendingCarrier>, SendError),
     Preserved(SendError),
 }
 
@@ -116,6 +117,7 @@ impl Holder {
     fn session(&self) -> Option<&str> {
         match self {
             Self::Held(forward, _) => Some(forward.session()),
+            Self::Pending(pending, _) => Some(pending.session()),
             Self::Refreshing(session) => session.as_deref(),
             Self::Away(Some(error)) | Self::Preserved(error) => {
                 let context = error.context.as_ref()?;
@@ -131,7 +133,7 @@ impl Holder {
 
     fn state(&mut self) -> &'static str {
         match self {
-            Self::Refreshing(Some(_)) => "takeover_pending",
+            Self::Refreshing(Some(_)) | Self::Pending(_, _) => "takeover_pending",
             Self::Held(forward, _) => {
                 if forward.exited() {
                     "orphaned"
@@ -147,9 +149,10 @@ impl Holder {
 
     fn unavailable(&self) -> SendError {
         match self {
-            Self::Away(Some(error)) | Self::Preserved(error) | Self::Held(_, Some(error)) => {
-                error.clone()
-            }
+            Self::Away(Some(error))
+            | Self::Preserved(error)
+            | Self::Held(_, Some(error))
+            | Self::Pending(_, error) => error.clone(),
             Self::Held(forward, None) => forward.retirement_conflict().unwrap_or_else(|| {
                 unreachable_link("the owned Rex child exited; exact orphan custody is pending")
             }),
@@ -340,6 +343,7 @@ impl Runtime {
             }
             let session = match &*guard {
                 Holder::Held(held, _) => Some(held.session().into()),
+                Holder::Pending(pending, _) => Some(pending.session().into()),
                 _ => None,
             };
             self.display.retire();
@@ -347,6 +351,11 @@ impl Runtime {
         };
         let next = match previous {
             Holder::Held(held, _) => self.refresh_owned(held, stop).await,
+            Holder::Pending(pending, _) => holder_started(
+                pending
+                    .resume(&self.rex, RexAdapter::deadline(), stop)
+                    .await,
+            ),
             Holder::Preserved(error)
                 if require_absent_leaf(&PairPaths::from(&self.config).dial_listen, unsafe {
                     libc::geteuid()
@@ -355,11 +364,7 @@ impl Runtime {
             {
                 Holder::Preserved(error)
             }
-            _ => match self.cold_start(None, stop).await {
-                Ok(held) => Holder::Held(Box::new(held), None),
-                Err(error) if possible_session(&error) => Holder::Preserved(error),
-                Err(error) => Holder::Away(Some(error)),
-            },
+            _ => holder_started(self.cold_start(None, stop).await),
         };
         let ready = matches!(next, Holder::Held(_, None));
         *self.holder.lock().await = next;
@@ -374,7 +379,7 @@ impl Runtime {
         &self,
         expected_peer: Option<&str>,
         stop: &watch::Receiver<bool>,
-    ) -> Result<HeldForward, SendError> {
+    ) -> Result<HolderStart, SendError> {
         let started = Instant::now();
         let result = self
             .rex
@@ -416,7 +421,7 @@ impl Runtime {
             Ok(Takeover::Reattached) => Holder::Held(held, None),
             Ok(Takeover::SessionGone) => {
                 match self.cold_start(Some(held.peer_host()), stop).await {
-                    Ok(new) => Holder::Held(Box::new(new), None),
+                    Ok(started) => holder_started(Ok(started)),
                     Err(error) if possible_session(&error) => Holder::Preserved(error),
                     Err(error) => Holder::Held(held, Some(error)),
                 }
@@ -857,9 +862,19 @@ impl Runtime {
         };
         match owned {
             Holder::Held(held, _) => held.close(&self.rex, deadline).await,
+            Holder::Pending(pending, _) => pending.close(&self.rex, deadline).await,
             Holder::Preserved(error) => Err(error),
             _ => Ok(()),
         }
+    }
+}
+
+fn holder_started(result: Result<HolderStart, SendError>) -> Holder {
+    match result {
+        Ok(HolderStart::Held(held)) => Holder::Held(held, None),
+        Ok(HolderStart::Pending(pending, error)) => Holder::Pending(pending, error),
+        Err(error) if possible_session(&error) => Holder::Preserved(error),
+        Err(error) => Holder::Away(Some(error)),
     }
 }
 
