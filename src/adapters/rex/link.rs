@@ -3,6 +3,7 @@ use super::{
     capabilities::{LocalProfile, HELP},
     cli::{Cli, LinkRead},
     read::read_context,
+    scope::ScopeError,
     wire::{self, ApiRange},
     LiveServer, ReadScope, RexAdapter,
 };
@@ -109,7 +110,7 @@ pub(super) struct ServerStamp {
 }
 
 impl ServerStamp {
-    fn validate(&self) -> Result<(), SendError> {
+    pub(super) fn validate(&self) -> Result<(), SendError> {
         self.api.require_api31()?;
         if self.pid == 0 || !wire::id(&self.host_id) || !wire::id(&self.instance_id) {
             return Err(uncertain("registered Rex server identity is incomplete"));
@@ -132,7 +133,7 @@ async fn require_linked_capabilities(
     label: &RegisteredLabel,
     stamp: &ServerStamp,
     deadline: Instant,
-) -> Result<(), SendError> {
+) -> Result<(), ScopeError> {
     stamp.validate().map_err(route_read_error)?;
     #[cfg(test)]
     if cli.legacy_fixture {
@@ -140,11 +141,16 @@ async fn require_linked_capabilities(
             .read_link(Some(label), LinkRead::Version, deadline)
             .await
             .map_err(route_read_error)?;
-        return stamp.confirm_version(&version).map_err(route_read_error);
+        return stamp
+            .confirm_version(&version)
+            .map_err(route_read_error)
+            .map_err(ScopeError::from);
     }
     Box::pin(cli.capabilities.require_linked(cli, label, stamp, deadline))
         .await
-        .map_err(|error| route_read_error(read_context(HELP, Some(label), error)))
+        .map_err(|error| {
+            error.map(|cause| route_read_error(read_context(HELP, Some(label), cause)))
+        })
 }
 
 fn confirm_unchanged(
@@ -153,10 +159,13 @@ fn confirm_unchanged(
     ids: CarrierIds,
     repeated_pair: &CandidatePair,
 ) -> Result<CarrierIds, SendError> {
+    before.validate()?;
+    after.validate()?;
     if before != after || &ids != repeated_pair.ids() {
-        return Err(uncertain(
+        return Err(ScopeError::changed(uncertain(
             "Rex scope or carrier changed during link readback",
-        ));
+        ))
+        .into());
     }
     Ok(ids)
 }

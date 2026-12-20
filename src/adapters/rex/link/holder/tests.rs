@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod pending_lifecycle;
 use crate::test_support::TestTempDir;
 use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
 use tokio::{

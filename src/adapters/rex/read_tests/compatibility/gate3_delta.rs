@@ -69,6 +69,37 @@ async fn rex_capability_g3d2_nested_resource_and_dialect_keep_live_delivery() {
 }
 
 #[tokio::test]
+async fn rex_capability_wd2_reversed_nested_resource_refuses_before_events() {
+    let fixture = Fixture::configured_with(
+        1,
+        "host",
+        false,
+        |model| {
+            let root = event_schema(model);
+            root["$schema"] = "https://json-schema.org/draft/2020-12/schema".into();
+            let mut event = root["properties"]["event"].clone();
+            event["$id"] = "https://schema.invalid/restricted-event".into();
+            event["properties"]["type"] = json!({"$ref":"#/$defs/field"});
+            event["$defs"] = json!({"field":{"type":"string","enum":["paste"]}});
+            root["$defs"] = json!({"field":{"type":"string","enum":["paste","key"]},"event":event});
+            root["properties"]["event"] = json!({"$ref":"#/$defs/event"});
+        },
+        false,
+    )
+    .await;
+    let error = fixture.adapter.startup().await.unwrap_err();
+    assert_eq!(error.code, "backend_unsupported");
+    assert!(error.message.contains("event.type value key"), "{error:?}");
+    assert!(!fixture
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|frame| frame["method"] == "block.event"));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn rex_capability_g3d2_unsupported_reference_semantics_are_indeterminate() {
     let cases = [
         json!({"$ref":"https://schema.invalid/type","enum":["paste"]}),
@@ -497,7 +528,9 @@ async fn failed_linked_leader(closing: bool) {
             .count(),
         1
     );
-    assert_eq!(follower.unwrap_err().code, first.code);
+    let follower: SendError = follower.unwrap_err().into();
+    let first: SendError = first.into();
+    assert_eq!(follower.code, first.code);
     cli.capabilities
         .require_linked(&cli, &label, &before, RexAdapter::deadline())
         .await

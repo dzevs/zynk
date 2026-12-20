@@ -3,6 +3,7 @@ mod capabilities;
 pub(crate) mod catalog;
 mod cli;
 mod diagnostics;
+mod scope;
 
 // The daemon has one lifetime writer and one serialized model worker. Every
 // native scan holds an admitted request slot, so those workers cannot consume

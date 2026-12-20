@@ -2,6 +2,7 @@ use super::{
     cli::Cli,
     control::Control,
     link::{RegisteredLabel, ServerStamp},
+    scope::ScopeError,
     wire::{unavailable, unsupported, Epoch},
     LiveServer,
 };
@@ -249,10 +250,10 @@ impl Cache {
         label: &RegisteredLabel,
         before: &ServerStamp,
         deadline: Instant,
-    ) -> Result<(), SendError> {
+    ) -> Result<(), ScopeError> {
         cli.probe_yield()?;
         if Instant::now() >= deadline {
-            return Err(unavailable("Rex capability check deadline elapsed"));
+            return Err(unavailable("Rex capability check deadline elapsed").into());
         }
         let key = LinkedKey {
             label: label.as_str().into(),
@@ -260,12 +261,20 @@ impl Cache {
         };
         let leader = match self.linked.enter(key)? {
             Access::Known(_) => return Ok(()),
-            Access::Waiting(flight) => return attempt::wait(flight, deadline).await.map(|_| ()),
+            Access::Waiting(flight) => {
+                return attempt::wait(flight, deadline)
+                    .await
+                    .map(|_| ())
+                    .map_err(ScopeError::from)
+            }
             Access::Leading(leader) => leader,
         };
         let result = self.check_linked(cli, label, before, deadline).await;
         let cache = result.is_ok();
-        leader.finish(result, cache).map(|_| ())
+        leader
+            .finish(result.map_err(SendError::from), cache)
+            .map(|_| ())
+            .map_err(ScopeError::from)
     }
 
     async fn check_linked(
@@ -274,8 +283,9 @@ impl Cache {
         label: &RegisteredLabel,
         before: &ServerStamp,
         deadline: Instant,
-    ) -> Result<Admission, SendError> {
+    ) -> Result<Admission, ScopeError> {
         use super::cli::LinkRead;
+        before.validate()?;
         let checking = cli.without_probe();
         let (version, document) = tokio::join!(
             checking.read_link(Some(label), LinkRead::Version, deadline),
@@ -287,10 +297,11 @@ impl Cache {
         let after: ServerStamp = checking
             .read_link(Some(label), LinkRead::Status, deadline)
             .await?;
+        after.validate()?;
         if &after != before {
-            return Err(unavailable(
+            return Err(ScopeError::changed(unavailable(
                 "registered Rex scope changed during the capability check",
-            ));
+            )));
         }
         cli.check_file()?;
         document.warn_if_unusable("linked");

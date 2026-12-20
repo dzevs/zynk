@@ -98,6 +98,11 @@ impl Drop for ActivePeer {
 }
 
 impl Fixture {
+    pub(crate) fn update_pending_model(&self, edit: impl FnOnce(&mut Value)) {
+        edit(&mut self.model.lock().unwrap());
+        self.publish_model();
+    }
+
     pub(crate) async fn with_address_literals(host: &str, labels: &[&str], live: bool) -> Self {
         let fixture = Self::configured(labels.len() + 1, host, true).await;
         {
@@ -211,6 +216,8 @@ if a[:2]==['hosts','list']:
  with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write('registry\n')
  print(json.dumps({'warnings':[], 'hosts':[{'host':{'label':'owned-peer'},'held':False}]}));sys.exit()
 if a[:2]==['hosts','check']:
+ if m.get('pending_reach_error'):
+  print('(status=504 code=timeout)',file=sys.stderr);sys.exit(3)
  with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write('hosts check\n')
  print(json.dumps({'hosts':[{'label':'owned-peer','status':'reachable'}]}));sys.exit()
 if a[:2]==['forward','ls']:
@@ -221,6 +228,8 @@ op=a[2]
 p=json.load(sys.stdin)
 with open(os.path.join(os.path.dirname(__file__),'cli-reads'),'a') as f:f.write(('linked:' if linked else 'local:')+'api:'+op+'\n')
 if op=='server.status':
+ if linked and m.get('pending_status_error'):
+  print('(status=504 code=timeout)',file=sys.stderr);sys.exit(3)
  if linked and os.path.exists(os.path.join(os.path.dirname(__file__),'.linked-help-seen')) and m.get('closing_status_delay_ms'):
   open(os.path.join(os.path.dirname(__file__),'.linked-status-held'),'w').close()
   import time
@@ -247,7 +256,22 @@ elif op=='help.all':
   with open(model+'.next','w') as f:json.dump(m,f)
   os.replace(model+'.next',model)
 elif op=='session.list':r=m['sessions']
-elif op=='session.list_blocks':r=m['link']['blocks'] if p['session_id']==m['link']['session'] else m['pages'][p['session_id']]
+elif op=='session.list_blocks':
+ if linked and 'pending_cleanup_blocks' in m:
+  replies=m['pending_cleanup_blocks'];r=replies.pop(0) if len(replies)>1 else replies[0]
+  model=os.path.join(os.path.dirname(__file__),'model.json')
+  with open(model+'.next','w') as f:json.dump(m,f)
+  os.replace(model+'.next',model)
+  if r=='unavailable':
+   print('(status=504 code=timeout)',file=sys.stderr);sys.exit(3)
+ else:r=m['link']['blocks'] if p['session_id']==m['link']['session'] else m['pages'][p['session_id']]
+elif op=='session.destroy':
+ with open(os.path.join(os.path.dirname(__file__),'pending-destroy.json'),'w') as f:json.dump(p,f)
+ m['sessions']['sessions']=[row for row in m['sessions']['sessions'] if row['session_id']!=p['session_id']]
+ model=os.path.join(os.path.dirname(__file__),'model.json')
+ with open(model+'.next','w') as f:json.dump(m,f)
+ os.replace(model+'.next',model)
+ r={} 
 elif op=='client.list':r=m['link']['clients']
 elif op=='com.superlogical.tunnel.info':r=m['link']['dial' if p['block_id']==m['link']['dial_id'] else 'listen']
 elif op=='block.method':
