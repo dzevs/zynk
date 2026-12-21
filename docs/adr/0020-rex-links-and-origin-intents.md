@@ -541,3 +541,12 @@ keeps its original bound. Local messaging, status and roster reads retain
 their normal foreground budgets. Remote sends during recovery refuse
 explicitly rather than waiting for its phases. Phase budgets are bounds on
 individual attempts, not a wall-clock availability guarantee.
+
+## 2026-12-21: linked header layout
+
+For layout only, this supersedes the earlier clauses “the hosts line uses
+the routing and local instance names” and “Local headers … keep their
+existing forms”. The new local and cross-host layouts are specified in the
+[2026-12-21 addendum to ADR 0009](0009-config-header-and-embedding.md#2026-12-21-message-header-layout).
+Party forms, named and canonical tokens, collision rules and routing stay
+unchanged.

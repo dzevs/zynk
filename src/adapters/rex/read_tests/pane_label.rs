@@ -373,12 +373,12 @@ async fn pane_label_header_formats_label_short_id_and_shell_fallback() {
 
             assert_eq!(pastes.len(), 3);
             assert!(
-                pastes[0].contains("from: pi sysadmin (301fae)  cwd: /owned/source"),
+                pastes[0].contains("from:  pi sysadmin (301fae)  cwd: /owned/source"),
                 "{}",
                 pastes[0]
             );
             assert!(
-                pastes[0].contains("to:   pi abcdef  cwd: /owned/target1"),
+                pastes[0].contains("to:    pi abcdef  cwd: /owned/target1"),
                 "{}",
                 pastes[0]
             );
@@ -387,12 +387,12 @@ async fn pane_label_header_formats_label_short_id_and_shell_fallback() {
             assert!(!pastes[0].contains("host/rex/"), "{}", pastes[0]);
 
             assert!(
-                pastes[1].contains("to:   pi fedcba  cwd: /owned/target2"),
+                pastes[1].contains("to:    pi fedcba  cwd: /owned/target2"),
                 "{}",
                 pastes[1]
             );
             assert!(
-                pastes[2].contains("to:   pi worker (fedcba)  cwd: /owned/target2"),
+                pastes[2].contains("to:    pi worker (fedcba)  cwd: /owned/target2"),
                 "{}",
                 pastes[2]
             );
@@ -694,9 +694,9 @@ async fn pane_label_rename_after_send_keeps_history_and_reply_by_id() {
             );
 
             assert_eq!(pastes.len(), 3);
-            assert!(pastes[0].contains("to:   pi beta (abcdef)"), "{}", pastes[0]);
-            assert!(pastes[1].contains("to:   pi gamma (abcdef)"), "{}", pastes[1]);
-            assert!(pastes[2].contains("to:   pi gamma (abcdef)"), "{}", pastes[2]);
+            assert!(pastes[0].contains("to:    pi beta (abcdef)"), "{}", pastes[0]);
+            assert!(pastes[1].contains("to:    pi gamma (abcdef)"), "{}", pastes[1]);
+            assert!(pastes[2].contains("to:    pi gamma (abcdef)"), "{}", pastes[2]);
         })
         .await;
 }

@@ -112,8 +112,11 @@ least 6 characters across all local sessions; ambiguous matches refuse before
 input with candidates, and session names are never selectors. Wire headers
 display local parties as `<agent> <label> (<short>)` (or `<agent> <short>` when
 empty or `shell`) from the live Rex catalog while storage, JSON and replies
-keep the canonical pane. Optional type and trace fields remain metadata;
-headers never enter the stored body or body hash.
+keep the canonical pane. Compact headers put the type, when present, up
+front and the message ID last. Full headers use a content-sized box with
+the selected type in the title. A cross-host hop follows the parties in
+compact headers and appears in the title of full headers. The stored body,
+body hash and FTS use the original text.
 A send or reply carries a trace only with `--trace`, and `--trace inherit`
 copies the trace of the latest message `TARGET` sent you in that conversation
 when that message exists and has a trace.

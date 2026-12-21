@@ -370,13 +370,13 @@ async fn presentation_d5_e2_both_roles_submit_tokens_from_the_roster_and_reply_h
         let paste = pair.pastes(to).pop().unwrap();
         let short = format!("{}::000010", NAMES[from]);
         let party = format!("pi {} ({short})", LABELS[from]);
-        assert!(paste.contains(&format!("from: {party}")), "{paste}");
+        assert!(paste.contains(&format!("from:  {party}")), "{paste}");
         assert!(
-            paste.contains(&format!("to:   pi {} (000010)", LABELS[to])),
+            paste.contains(&format!("to:    pi {} (000010)", LABELS[to])),
             "{paste}"
         );
         assert!(
-            paste.contains(&format!("hosts: {} -> {}", NAMES[from], NAMES[to])),
+            paste.starts_with(&format!("╭─ zynk · {} → {} ─", NAMES[from], NAMES[to])),
             "{paste}"
         );
         assert!(paste.ends_with(&body));
@@ -402,7 +402,7 @@ async fn presentation_d5_e2_both_roles_submit_tokens_from_the_roster_and_reply_h
             .await;
         let paste = pair.pastes(1 - from).pop().unwrap();
         assert!(
-            paste.contains(&format!("from: pi {}::000010", NAMES[from])),
+            paste.contains(&format!("from:  pi {}::000010", NAMES[from])),
             "{paste}"
         );
     }

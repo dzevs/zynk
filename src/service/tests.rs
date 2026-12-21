@@ -270,7 +270,9 @@ async fn engine_proven_non_agent_sender_keeps_its_sparse_party_and_visible_marke
     assert!(result["from"].get("identity_tier").is_none());
     assert!(result["from"].get("agent").is_none());
     assert!(result["from"].get("agent_session").is_none());
-    assert!(adapter.writes.lock().unwrap()[0].contains("from: non-agent shell"));
+    assert!(
+        adapter.writes.lock().unwrap()[0].starts_with("── zynk · review │ non-agent shell · id: ")
+    );
     assert_eq!(result["from"]["pane"], "host/rex/shell");
     drop(engine);
     task.join().await.unwrap();
@@ -484,17 +486,90 @@ async fn engine_caller_disconnect_does_not_cancel_the_original_outcome_or_replay
 
 #[tokio::test]
 async fn engine_records_before_input_and_uses_the_receiving_header_config() {
-    let (_temp, engine, adapter, task) = fixture().await;
-    let input = send(&engine);
+    use crate::{
+        core::{embedding::EmbeddingProvider, header_config::HeaderField, message::TraceSpec},
+        store::retrieval::{query, QueryFilters, QueryMode},
+    };
+
+    let (_temp, mut engine, adapter, task) = fixture().await;
+    Arc::get_mut(&mut engine)
+        .unwrap()
+        .header
+        .fields
+        .push(HeaderField::Trace);
+    let trace = "headerpuritysentinel";
+    let body = "pure zynk body café\nline two";
+    let mut input = send(&engine);
+    input.input.body = body.into();
+    input.input.trace = Some(TraceSpec::Explicit(trace.into()));
     let result = engine.submit(input.clone()).await.unwrap();
     assert_eq!(result["delivery_status"], "submitted");
+    let message_id = result["message_id"].as_str().unwrap();
+    let expected_hash = crate::core::message::body_hash(body);
+    assert_eq!(result["body_hash"], expected_hash);
+
     let writes = adapter.writes.lock().unwrap().clone();
-    assert_eq!(writes.len(), 1);
-    assert!(writes[0].starts_with("[Zynk message | from: pi a"));
-    assert!(writes[0].ends_with(&format!("\n\n{}", input.input.body)));
+    let header = format!("── zynk · review │ pi a · trace: {trace} · id: {message_id}");
+    assert_eq!(writes, [format!("{header}\n\n{body}")]);
     let replay = engine.submit(input).await.unwrap();
     assert_eq!(replay, result);
     assert_eq!(adapter.writes.lock().unwrap().len(), 1);
+
+    let mut reader = crate::store::db::open_query_readonly_at(&adapter.path)
+        .await
+        .unwrap();
+    let stored: (String, String) = sqlx::query_as("SELECT body,body_hash FROM messages WHERE id=?")
+        .bind(message_id)
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+    assert_eq!(stored, (body.into(), expected_hash));
+    let history = crate::store::history::thread(&mut reader, "ns", message_id)
+        .await
+        .unwrap()
+        .messages
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].body, body);
+    assert_eq!(history[0].trace_id.as_deref(), Some(trace));
+
+    for (term, expected) in [("body café", Some(message_id)), (trace, None)] {
+        let hits = query(
+            &mut reader,
+            term,
+            QueryFilters::default(),
+            QueryMode::Fts,
+            EmbeddingProvider::Off,
+            None,
+        )
+        .await
+        .results
+        .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.message_id.as_str())
+                .collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+
+    let mut control = send(&engine);
+    control.input.body = trace.into();
+    let indexed = engine.submit(control).await.unwrap();
+    let hits = query(
+        &mut reader,
+        trace,
+        QueryFilters::default(),
+        QueryMode::Fts,
+        EmbeddingProvider::Off,
+        None,
+    )
+    .await
+    .results
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].message_id, indexed["message_id"]);
+    reader.close().await.unwrap();
     drop(engine);
     task.join().await.unwrap();
 }

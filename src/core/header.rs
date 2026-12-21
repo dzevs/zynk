@@ -3,12 +3,15 @@ use crate::core::endpoint::valid_route_name;
 #[cfg(test)]
 use crate::core::header_config::HeaderOptions;
 use crate::core::header_config::{
-    HeaderConfig, HeaderField, HeaderStyle, DEFAULT_HEADER_MAX_WIDTH,
+    HeaderConfig, HeaderField, HeaderStyle, DEFAULT_HEADER_MAX_WIDTH, MIN_HEADER_MAX_WIDTH,
 };
 use crate::core::message::Party;
 use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+#[cfg(test)]
+mod redesign_tests;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HeaderLabels<'a> {
@@ -47,15 +50,51 @@ pub(crate) fn render_message_header_with_labels(
     home: Option<&str>,
     labels: HeaderLabels<'_>,
 ) -> String {
-    let compact = config.style == HeaderStyle::Compact;
-    let show = |field| config.fields.contains(&field);
-    let sender = from
-        .agent
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .unwrap_or("non-agent");
-    let remote =
-        from.host
+    let header = HeaderText::new(from, to, record, message_type, config, home, labels);
+    match config.style {
+        HeaderStyle::Compact => header.compact(),
+        HeaderStyle::Full => header.full(DEFAULT_HEADER_MAX_WIDTH),
+    }
+}
+
+struct HeaderText<'a> {
+    config: &'a HeaderConfig,
+    record: &'a PersistedSend,
+    sender: String,
+    target: Option<String>,
+    from_cwd: Option<String>,
+    to_cwd: Option<String>,
+    kind: Option<String>,
+    hosts: Option<(String, String)>,
+    reply_address: String,
+    remote: Option<RemoteWrap>,
+}
+
+struct RemoteWrap {
+    heading: String,
+    continuation: String,
+}
+
+const INLINE_CWD: &str = "  cwd: ";
+const HEADER_NOTE: &str = "header is for agent awareness; not receipt proof";
+
+impl<'a> HeaderText<'a> {
+    fn new(
+        from: &Party,
+        to: &Party,
+        record: &'a PersistedSend,
+        message_type: Option<&str>,
+        config: &'a HeaderConfig,
+        home: Option<&str>,
+        labels: HeaderLabels<'_>,
+    ) -> Self {
+        let agent = from
+            .agent
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("non-agent");
+        let remote_address = from
+            .host
             .as_deref()
             .zip(from.endpoint.as_deref())
             .filter(|(host, _)| {
@@ -66,133 +105,234 @@ pub(crate) fn render_message_header_with_labels(
                     Cow::Owned(crate::core::presentation::canonical(host, block))
                 })
             });
-    let preserve_address = remote.is_some() && !compact;
-    let mut fields = Vec::new();
-    let mut from_line = if let Some(address) = &remote {
-        let line = format!("from: {}", format_local_party(sender, address, labels.from));
-        if preserve_address && !fits_header_field(&line) {
-            if let Some(label) = display_label(labels.from) {
-                fields.push(Field::middle(format!("from: {sender} {label}")));
-                format!("  ({address})")
-            } else {
-                fields.push(Field::plain(format!("from: {sender}")));
-                format!("  {address}")
-            }
-        } else {
-            line
+        let sender = escape_metadata(&match &remote_address {
+            Some(address) => format_local_party(agent, address, labels.from),
+            None => party_display(agent, from, to.host.as_deref(), labels.from),
+        });
+        let target = config.fields.contains(&HeaderField::To).then(|| {
+            escape_metadata(&party_display(
+                or_dash(to.agent.as_deref()),
+                to,
+                to.host.as_deref(),
+                labels.to,
+            ))
+        });
+        let reply_address = escape_metadata(
+            remote_address
+                .as_deref()
+                .unwrap_or_else(|| reply_pane(from)),
+        );
+        let remote = remote_address.map(|_| match display_label(labels.from) {
+            Some(label) => RemoteWrap {
+                heading: format!("from:  {}", escape_metadata(&format!("{agent} {label}"))),
+                continuation: format!("  ({reply_address})"),
+            },
+            None => RemoteWrap {
+                heading: format!("from:  {}", escape_metadata(agent)),
+                continuation: format!("  {reply_address}"),
+            },
+        });
+        let hosts = from
+            .host
+            .as_deref()
+            .zip(to.host.as_deref())
+            .filter(|(source, destination)| source != destination)
+            .map(|pair| {
+                let (source, destination) = labels.hosts.unwrap_or(pair);
+                (escape_metadata(source), escape_metadata(destination))
+            });
+        let show_cwd = config.fields.contains(&HeaderField::Cwd);
+        Self {
+            config,
+            record,
+            sender,
+            target,
+            from_cwd: show_cwd
+                .then(|| cwd_display(from.cwd.as_deref(), home))
+                .flatten(),
+            to_cwd: show_cwd
+                .then(|| cwd_display(to.cwd.as_deref(), home))
+                .flatten(),
+            kind: message_type
+                .filter(|kind| !matches!(*kind, "" | "-"))
+                .map(escape_metadata),
+            hosts,
+            reply_address,
+            remote,
         }
-    } else {
-        format!(
-            "from: {}",
-            party_display(sender, from, to.host.as_deref(), labels.from)
-        )
-    };
-    if show(HeaderField::Cwd) {
-        let cwd = cwd_display(from.cwd.as_deref(), home);
-        let line = format!("{from_line}  cwd: {cwd}");
-        from_line = if preserve_address && !fits_header_field(&line) {
-            fields.push(Field::plain(from_line));
-            format!("cwd from: {cwd}")
-        } else {
-            line
-        };
     }
-    fields.push(Field::middle(from_line));
-    for field in &config.fields {
-        match field {
-            HeaderField::To => fields.push(Field::middle(format!(
-                "to:   {}{}",
-                party_display(
-                    or_dash(to.agent.as_deref()),
-                    to,
-                    to.host.as_deref(),
-                    labels.to
-                ),
-                if show(HeaderField::Cwd) {
-                    format!("  cwd: {}", cwd_display(to.cwd.as_deref(), home))
-                } else {
-                    String::new()
-                },
-            ))),
-            HeaderField::Cwd if !show(HeaderField::To) => fields.push(Field::middle(format!(
-                "cwd to: {}",
-                cwd_display(to.cwd.as_deref(), home)
-            ))),
-            HeaderField::Type if !compact => {
-                if let Some(t) = message_type {
-                    fields.push(Field::tail(format!("type: {t}")));
+
+    fn compact(&self) -> String {
+        let mut head = HEADER_TITLE.to_owned();
+        if let Some(kind) = &self.kind {
+            head.push_str(" · ");
+            head.push_str(kind);
+        }
+        let parties = match &self.target {
+            Some(target) => format!("{} → {target}", self.sender),
+            None => self.sender.clone(),
+        };
+        let mut meta = Vec::new();
+        if let Some((source, destination)) = &self.hosts {
+            meta.push(format!("{source} → {destination}"));
+        }
+        let separator = if self.hosts.is_some() {
+            " │ "
+        } else {
+            " · "
+        };
+        for field in &self.config.fields {
+            let segment = match field {
+                HeaderField::Cwd => self.compact_cwd(),
+                HeaderField::Conversation => Some(format!("conv: {}", self.conversation())),
+                HeaderField::Trace => self.trace(),
+                HeaderField::Reply => Some(self.reply_command()),
+                HeaderField::Note => Some(format!("note: {HEADER_NOTE}")),
+                HeaderField::To | HeaderField::Type | HeaderField::Id => None,
+            };
+            meta.extend(segment);
+        }
+        meta.push(format!("id: {}", escape_metadata(&self.record.message_id)));
+        format!("── {head} │ {parties}{separator}{}", meta.join(" · "))
+    }
+
+    fn compact_cwd(&self) -> Option<String> {
+        let source = self.from_cwd.as_deref();
+        let destination = self.to_cwd.as_deref();
+        if self.target.is_none() {
+            return source.map(|path| format!("cwd: {path}"));
+        }
+        if source.is_none() && destination.is_none() {
+            return None;
+        }
+        Some(format!(
+            "cwd: {} → {}",
+            or_dash(source),
+            or_dash(destination)
+        ))
+    }
+
+    fn full(&self, max_width: usize) -> String {
+        let max_width = max_width.max(MIN_HEADER_MAX_WIDTH);
+        let budget = max_width - 4;
+        let mut cap = max_width;
+        let mut fields = Vec::new();
+        let mut from = format!("from:  {}", self.sender);
+        if let Some(remote) = self
+            .remote
+            .as_ref()
+            .filter(|_| display_width(&from) > budget)
+        {
+            fields.push(Field::middle(remote.heading.clone()));
+            from = remote.continuation.clone();
+            cap = cap.max(display_width(&from) + 4);
+        }
+        // Keep the address copyable even when the sender's cwd needs its own row.
+        match &self.from_cwd {
+            Some(path)
+                if self.remote.is_some()
+                    && display_width(&from) + INLINE_CWD.len() + display_width(path) > budget =>
+            {
+                fields.push(Field::plain(from));
+                fields.push(Field::cwd("cwd:   from ".into(), path.clone()));
+            }
+            path => fields.push(Field::party(from, path.as_deref())),
+        }
+
+        for field in &self.config.fields {
+            match field {
+                HeaderField::To => {
+                    if let Some(target) = &self.target {
+                        fields.push(Field::party(
+                            format!("to:    {target}"),
+                            self.to_cwd.as_deref(),
+                        ));
+                    }
                 }
-            }
-            HeaderField::Id if !compact => {
-                fields.push(Field::tail(format!("id:   {}", record.message_id)))
-            }
-            HeaderField::Conversation => fields.push(Field::tail(format!(
-                "conv: {}#{}",
-                record.conversation_id, record.conversation_seq
-            ))),
-            HeaderField::Trace => {
-                if let Some(trace) = &record.trace_id {
-                    fields.push(Field::tail(format!("trace: {trace}")));
+                HeaderField::Cwd if self.target.is_none() => {
+                    if let Some(path) = &self.to_cwd {
+                        fields.push(Field::cwd("cwd:   to ".into(), path.clone()));
+                    }
                 }
-            }
-            HeaderField::Reply => {
-                let address = remote.as_deref().unwrap_or_else(|| reply_pane(from));
-                let command = format!("reply: zynk reply {address} -- \"<your response>\"");
-                fields.push(Field::plain(
-                    if preserve_address && !fits_header_field(&command) {
-                        format!("reply: {address}")
+                HeaderField::Id => fields.push(Field::tail(format!(
+                    "id:    {}",
+                    escape_metadata(&self.record.message_id)
+                ))),
+                HeaderField::Conversation => {
+                    fields.push(Field::tail(format!("conv:  {}", self.conversation())));
+                }
+                HeaderField::Trace => fields.extend(self.trace().map(Field::tail)),
+                HeaderField::Reply => {
+                    let command = self.reply_command();
+                    let row = if self.remote.is_some() && display_width(&command) > budget {
+                        let row = format!("reply: {}", self.reply_address);
+                        cap = cap.max(display_width(&row) + 4);
+                        row
                     } else {
                         command
-                    },
-                ));
+                    };
+                    fields.push(Field::plain(row));
+                }
+                HeaderField::Note => fields.push(Field::plain(format!("note:  {HEADER_NOTE}"))),
+                HeaderField::Cwd | HeaderField::Type => {}
             }
-            HeaderField::Note => fields.push(Field::plain(
-                "note: header is for agent awareness; not receipt proof".into(),
-            )),
-            _ => {}
         }
+        render_box(&self.full_title(cap - 6), &fields, cap)
     }
-    if compact {
-        fields.push(Field::tail(format!(
-            "type: {}",
-            message_type.unwrap_or("-")
-        )));
-        fields.push(Field::tail(format!("id: {}", record.message_id)));
-    }
-    if let (Some(origin), Some(destination)) = (from.host.as_deref(), to.host.as_deref()) {
-        if origin != destination {
-            let (origin, destination) = labels.hosts.unwrap_or((origin, destination));
-            fields.push(Field::middle(format!("hosts: {origin} -> {destination}")));
-        }
-    }
-    for field in &mut fields {
-        field.text = escape_metadata(&field.text);
-    }
-    if compact {
-        format!(
-            "[{HEADER_TITLE} | {}]",
-            fields
-                .iter()
-                .map(|f| f.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
-    } else {
-        // An accepted canonical host ID can be wider than the usual box.
-        // Reserve room for that address row so its selector stays copyable.
-        let width = remote
+
+    fn full_title(&self, limit: usize) -> String {
+        let kind = self
+            .kind
             .as_deref()
-            .map_or(DEFAULT_HEADER_MAX_WIDTH, |address| {
-                let prefix = if show(HeaderField::Reply) {
-                    "reply: ".len()
-                } else if display_label(labels.from).is_some() {
-                    4
-                } else {
-                    2
-                };
-                DEFAULT_HEADER_MAX_WIDTH.max(display_width(&escape_metadata(address)) + prefix + 4)
-            });
-        render_box(&fields, width)
+            .filter(|_| self.config.fields.contains(&HeaderField::Type));
+        let mut title = HEADER_TITLE.to_owned();
+        let hop = self.hosts.as_ref().map(|(source, destination)| {
+            // Reserve the host separator and arrow, and one type column when selected.
+            let room = limit - display_width(HEADER_TITLE) - 6 - 4 * usize::from(kind.is_some());
+            let source_width = display_width(source);
+            let source_share = source_width.min(room.div_ceil(2));
+            let destination_share = display_width(destination).min(room - source_share);
+            let source_share = source_width.min(room - destination_share);
+            format!(
+                "{} → {}",
+                truncate_middle(source, source_share),
+                truncate_middle(destination, destination_share)
+            )
+        });
+        if let Some(kind) = kind {
+            let hop_width = hop.as_ref().map_or(0, |hop| 3 + display_width(hop));
+            let room = limit - display_width(HEADER_TITLE) - 3 - hop_width;
+            title.push_str(" · ");
+            title.push_str(&truncate_tail(kind, room));
+        }
+        if let Some(hop) = hop {
+            title.push_str(" · ");
+            title.push_str(&hop);
+        }
+        title
+    }
+
+    fn conversation(&self) -> String {
+        format!(
+            "{}#{}",
+            escape_metadata(&self.record.conversation_id),
+            self.record.conversation_seq
+        )
+    }
+
+    fn trace(&self) -> Option<String> {
+        self.record
+            .trace_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("trace: {}", escape_metadata(id)))
+    }
+
+    fn reply_command(&self) -> String {
+        format!(
+            "reply: zynk reply {} -- \"<your response>\"",
+            self.reply_address
+        )
     }
 }
 
@@ -326,8 +466,8 @@ fn reply_pane(from: &Party) -> &str {
     or_dash(from.pane.as_deref())
 }
 
-/// The fixed box title that opens the top border row (Feature #107 IM3, Q4 closed box).
-const HEADER_TITLE: &str = "Zynk message";
+/// The fixed opening label in both awareness header styles.
+const HEADER_TITLE: &str = "zynk";
 
 /// The DISPLAY width (terminal columns, unicode-aware) of `s`. Used for every width
 /// computation in the box so wide (CJK/emoji) glyphs and the right border line up by
@@ -401,21 +541,18 @@ fn truncate_tail(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
-/// A single interior field line: a fixed label and its value, plus the truncation policy
-/// (`Middle` for paths, `Tail` for ids). The value is truncated to fit the inner box
-/// width by DISPLAY columns at draw time, never before — so the box width is computed
-/// from un-truncated content first.
+/// An interior row with its own truncation policy. The renderer measures the uncut row
+/// before deciding how much space to give it.
 struct Field {
     text: String,
     ellipsis: Ellipsis,
 }
 
-#[derive(Clone, Copy)]
 enum Ellipsis {
     Middle,
     Tail,
-    /// No truncation policy needed (the label-only or always-fits lines); falls back to
-    /// `Tail` if it somehow exceeds the inner width (defensive, never expected).
+    Cwd(String),
+    /// A row which fits by construction, with a defensive tail clip.
     None,
 }
 
@@ -469,33 +606,48 @@ pub(crate) fn display_home() -> Option<String> {
     Some(home)
 }
 
-/// The header cwd cell: the absolute `Party.cwd` compacted to `~`/`~/…` for display, or `-`
-/// when the party has no cwd. Display-only; `Party.cwd` itself is never mutated.
-fn cwd_display<'a>(cwd: Option<&'a str>, home: Option<&str>) -> Cow<'a, str> {
-    match cwd {
-        Some(path) => compact_home(path, home),
-        None => Cow::Borrowed("-"),
-    }
+/// Compact a known cwd against HOME before escaping it for display.
+fn cwd_display(cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+    cwd.filter(|path| !path.is_empty())
+        .map(|path| escape_metadata(&compact_home(path, home)))
 }
 
-/// The agent-VISIBLE wire HEADER box (Feature #107 IM3 — closed content-width box).
-/// PREPENDED before the pure body via [`prepend_header`]. Missing optional fields
-/// (cwd/agent/pane unknown) render as "-"; the `type` line is OMITTED when there is no
-/// message type; the `trace:` line is present ONLY when `record.trace_id` is `Some`.
-/// `body_hash` is intentionally NOT shown — the header is awareness, not machine-parse.
-///
-/// By default the `reply:` and `note:` lines are HIDDEN (Q1). `options.verbose` re-adds
-/// them (the `[header] verbose=true` config / `ZYNK_HEADER_VERBOSE=1` escape hatch).
-///
-/// The box is drawn at a single inner width = `min(widest field, options.max_width - 4)`
-/// computed by DISPLAY columns (unicode-aware), so the title row, every interior line,
-/// and both borders all reach the SAME total display width — the right border aligns by
-/// COLUMNS, never byte length. Over-wide fields are truncated (never wrapped): cwd/paths
-/// use a middle ellipsis, ids/trace/conv use a tail ellipsis.
-///
-/// `from`/`to` supply the agent/pane/cwd display; `record` supplies the ids + conv seq.
-/// `home` (when `Some`) compacts `$HOME`-prefixed cwds to `~`/`~/…` for DISPLAY only — the
-/// stored/serialized `Party.cwd` is never changed. Never panics on a sparse party.
+fn truncate_cwd(path: &str, max: usize) -> String {
+    if display_width(path) <= max {
+        return path.to_owned();
+    }
+    let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
+        return truncate_middle(path, max);
+    };
+    // Find the final nonempty components without changing the supplied separators.
+    let leaf = parent.len();
+    let two = parent.trim_end_matches('/').rfind('/');
+    let start = two
+        .filter(|&start| display_width(&path[start..]) < max)
+        .unwrap_or(leaf);
+    let suffix = &path[start..];
+    let suffix_width = display_width(suffix);
+    if suffix_width >= max {
+        return truncate_middle(path, max);
+    }
+
+    let left_budget = max - 1 - suffix_width;
+    let mut left_width = 0;
+    let mut result = String::new();
+    for ch in path[..start].chars() {
+        let width = ch.width().unwrap_or(0);
+        if left_width + width > left_budget {
+            break;
+        }
+        result.push(ch);
+        left_width += width;
+    }
+    result.push('…');
+    result.push_str(suffix);
+    result
+}
+
+/// Exercise the configured full renderer with the retained test width and verbose options.
 #[cfg(test)]
 fn render_header(
     from: &Party,
@@ -505,80 +657,33 @@ fn render_header(
     options: HeaderOptions,
     home: Option<&str>,
 ) -> String {
-    let mut fields: Vec<Field> = vec![
-        Field::middle(format!(
-            "from: {} {}  cwd: {}",
-            or_dash(from.agent.as_deref()),
-            or_dash(from.pane.as_deref()),
-            cwd_display(from.cwd.as_deref(), home),
-        )),
-        Field::middle(format!(
-            "to:   {} {}  cwd: {}",
-            or_dash(to.agent.as_deref()),
-            or_dash(to.pane.as_deref()),
-            cwd_display(to.cwd.as_deref(), home),
-        )),
-    ];
-    if let Some(t) = message_type {
-        fields.push(Field::tail(format!("type: {t}")));
-    }
-    fields.push(Field::tail(format!("id:   {}", record.message_id)));
-    fields.push(Field::tail(format!(
-        "conv: {}#{}",
-        record.conversation_id, record.conversation_seq
-    )));
-    // Feature #107 (IM3): the `trace:` line rides the wire ONLY when this message carries
-    // a trace id. It is awareness-only and (like the whole header) NEVER persisted in
-    // `messages.body`/`body_hash`/FTS — body purity is unchanged.
-    if let Some(trace) = record.trace_id.as_deref() {
-        fields.push(Field::tail(format!("trace: {trace}")));
-    }
+    let mut config = HeaderConfig::default();
     if options.verbose {
-        // Q1 escape hatch: the old compat lines, appended at the end before the bottom
-        // border (HIDDEN by default; shown only in verbose mode).
-        fields.push(Field::plain(format!(
-            "reply: zynk reply {} -- \"<your response>\"",
-            reply_pane(from)
-        )));
-        fields.push(Field::plain(
-            "note: header is for agent awareness; not receipt proof".to_string(),
-        ));
+        config
+            .fields
+            .extend([HeaderField::Reply, HeaderField::Note]);
     }
-
-    render_box(&fields, options.max_width)
+    HeaderText::new(
+        from,
+        to,
+        record,
+        message_type,
+        &config,
+        home,
+        HeaderLabels::default(),
+    )
+    .full(options.max_width)
 }
 
-fn render_box(fields: &[Field], max_width: usize) -> String {
-    // Top border prefix: "╭─ Zynk message " (its leading "╭" is the corner; the rest of
-    // the prefix sits inside the `inner + 2` dashed span).
-    let title_prefix = format!("╭─ {HEADER_TITLE} ");
-    // Columns of the dashed span the prefix already fills (everything past the corner).
-    let title_consumed = display_width(&title_prefix) - 1;
-
-    // The drawn box reserves 4 columns of chrome per interior line: "│ " (2) + " │" (2).
-    // The inner content width is the widest field, never wider than the budget, and never
-    // so narrow that the box title cannot fit (so the top border stays aligned).
-    let budget = max_width.saturating_sub(4).max(1);
-    let widest = fields
-        .iter()
-        .map(|f| display_width(&f.text))
-        .max()
-        .unwrap_or(0);
-    // `inner + 2` is the dashed span; it must leave >= 1 trailing dash after the title,
-    // i.e. `inner + 2 >= title_consumed + 1`, hence this lower bound. The budget is the
-    // hard upper bound (the width cap) and wins only when it is itself >= the floor.
-    let title_floor = (title_consumed + 1).saturating_sub(2);
-    let lower = title_floor.max(1);
-    let inner = widest.clamp(lower, budget.max(lower));
-
+fn render_box(title: &str, fields: &[Field], cap: usize) -> String {
+    // Four columns are reserved for the row borders and their surrounding spaces.
+    // The title needs a space and at least one dash before the right corner.
+    let title_width = display_width(title);
+    let widest = fields.iter().map(Field::width).max().unwrap_or(0);
+    let inner = widest.clamp(title_width + 2, cap - 4);
+    let title_dashes = inner - title_width - 1;
     let mut lines = Vec::with_capacity(fields.len() + 2);
-
-    // The interior rows span `inner + 2` dashed columns between the corners ("│ " +
-    // content padded to inner + " │" => 1 + 1 + inner + 1 + 1; the dashed span is
-    // inner + 2). The bottom border matches it exactly.
-    let total_dashes = inner + 2;
-    let title_dashes = total_dashes - title_consumed;
-    lines.push(format!("{title_prefix}{}╮", "─".repeat(title_dashes)));
+    lines.push(format!("╭─ {title} {}╮", "─".repeat(title_dashes)));
 
     for field in fields {
         let content = field.fit(inner);
@@ -586,7 +691,7 @@ fn render_box(fields: &[Field], max_width: usize) -> String {
         lines.push(format!("│ {content}{} │", " ".repeat(pad)));
     }
 
-    lines.push(format!("╰{}╯", "─".repeat(total_dashes)));
+    lines.push(format!("╰{}╯", "─".repeat(inner + 2)));
     lines.join("\n")
 }
 
@@ -627,14 +732,40 @@ impl Field {
         }
     }
 
-    /// The field text fit to `inner` DISPLAY columns per its truncation policy.
-    fn fit(&self, inner: usize) -> String {
-        if display_width(&self.text) <= inner {
-            return self.text.clone();
+    fn party(text: String, cwd: Option<&str>) -> Self {
+        match cwd {
+            Some(path) => Self::cwd(format!("{text}{INLINE_CWD}"), path.to_owned()),
+            None => Self::middle(text),
         }
-        match self.ellipsis {
+    }
+
+    fn cwd(prefix: String, path: String) -> Self {
+        Self {
+            text: prefix,
+            ellipsis: Ellipsis::Cwd(path),
+        }
+    }
+
+    fn width(&self) -> usize {
+        let path_width = match &self.ellipsis {
+            Ellipsis::Cwd(path) => display_width(path),
+            _ => 0,
+        };
+        display_width(&self.text) + path_width
+    }
+
+    /// Fit the field to the inner display width.
+    fn fit(&self, inner: usize) -> String {
+        match &self.ellipsis {
             Ellipsis::Middle => truncate_middle(&self.text, inner),
             Ellipsis::Tail | Ellipsis::None => truncate_tail(&self.text, inner),
+            Ellipsis::Cwd(path) => {
+                let available = inner.saturating_sub(display_width(&self.text));
+                if available < 2 && self.width() > inner {
+                    return truncate_middle(&format!("{}{path}", self.text), inner);
+                }
+                format!("{}{}", self.text, truncate_cwd(path, available))
+            }
         }
     }
 }
@@ -661,11 +792,17 @@ mod tests {
             fields: vec![],
         };
         let result = render_message_header(&from, &to, &rec(), Some("request"), &config, None);
-        assert_eq!(result, "[Zynk message | from: non-agent void/rex/a | type: request | id: msg_x | hosts: void -> mac]");
+        assert_eq!(
+            result,
+            "── zynk · request │ non-agent void/rex/a │ void → mac · id: msg_x"
+        );
         assert!(!result.contains("conv:"));
         assert!(!result.contains("cwd:"));
         let no_type = render_message_header(&from, &to, &rec(), None, &config, None);
-        assert!(no_type.contains("type: -"));
+        assert_eq!(
+            no_type,
+            "── zynk │ non-agent void/rex/a │ void → mac · id: msg_x"
+        );
     }
 
     #[test]
@@ -681,7 +818,7 @@ mod tests {
             fields: vec![HeaderField::Reply, HeaderField::Note],
         };
         let result = render_message_header(&from, &to, &rec(), Some("review"), &config, None);
-        assert!(result.contains("from: pi void/rex/a"));
+        assert!(result.contains("from:  pi void/rex/a"));
         assert!(result.contains("reply: zynk reply void/rex/a"));
         assert!(result.contains("note:"));
         for name in ["to:", "type:", "id:", "conv:", "cwd:"] {
@@ -835,7 +972,7 @@ mod tests {
         assert!(lines.len() >= 3, "box has a top, body, and bottom: {h}");
         let first = lines.first().unwrap();
         let last = lines.last().unwrap();
-        assert!(first.starts_with("╭─ Zynk message"), "title row: {h}");
+        assert!(first.starts_with("╭─ zynk "), "title row: {h}");
         assert!(first.ends_with('╮'), "top-right corner: {h}");
         assert!(last.starts_with('╰'), "bottom-left corner: {h}");
         assert!(last.ends_with('╯'), "bottom-right corner: {h}");
@@ -860,16 +997,16 @@ mod tests {
         let h = render_header(&from, &to, &rec(), Some("review"), opts(), None);
         assert_closed_box(&h);
         assert!(
-            h.contains("│ from: claude w1-2  cwd: /home/user/a"),
+            h.contains("│ from:  claude w1-2  cwd: /home/user/a"),
             "from line: {h}"
         );
         assert!(
-            h.contains("│ to:   codex w1-1  cwd: /home/user/b"),
+            h.contains("│ to:    codex w1-1  cwd: /home/user/b"),
             "to line: {h}"
         );
-        assert!(h.contains("type: review"), "type line: {h}");
-        assert!(h.contains("id:   msg_x"), "id line: {h}");
-        assert!(h.contains("conv: conv_y#7"), "conv line: {h}");
+        assert!(h.starts_with("╭─ zynk · review ─"), "title: {h}");
+        assert!(h.contains("id:    msg_x"), "id line: {h}");
+        assert!(h.contains("conv:  conv_y#7"), "conv line: {h}");
         // body_hash is NOT shown in the header (awareness, not machine-parse).
         assert!(!h.contains("abc123"), "body_hash must not appear: {h}");
     }
@@ -887,11 +1024,11 @@ mod tests {
             Some("/home/user"),
         );
         assert!(
-            h.contains("from: claude w1-2  cwd: ~/workspace/projectx"),
+            h.contains("from:  claude w1-2  cwd: ~/workspace/projectx"),
             "from cwd compacted to ~: {h}"
         );
         assert!(
-            h.contains("to:   codex w1-1  cwd: ~"),
+            h.contains("to:    codex w1-1  cwd: ~"),
             "to cwd equal to home renders bare ~: {h}"
         );
         assert_closed_box(&h);
@@ -969,7 +1106,7 @@ mod tests {
             "verbose reply line points at the sender's pane: {h}"
         );
         assert!(
-            h.contains("note: header is for agent awareness; not receipt proof"),
+            h.contains("note:  header is for agent awareness; not receipt proof"),
             "verbose awareness note: {h}"
         );
         assert_closed_box(&h);
@@ -998,27 +1135,25 @@ mod tests {
         let from = full_party("claude", "w1-2", "/a");
         let to = full_party("codex", "w1-1", "/b");
         let h = render_header(&from, &to, &rec(), None, opts(), None);
-        assert!(!h.contains("type:"), "type line omitted when None: {h}");
+        assert!(h.starts_with("╭─ zynk ─"), "untyped title: {h}");
         // The other lines are still present.
-        assert!(h.contains("id:   msg_x"), "id still present: {h}");
-        assert!(h.contains("conv: conv_y#7"), "conv still present: {h}");
+        assert!(h.contains("id:    msg_x"), "id still present: {h}");
+        assert!(h.contains("conv:  conv_y#7"), "conv still present: {h}");
         assert_closed_box(&h);
     }
 
     #[test]
     fn render_header_renders_dash_for_missing_fields_no_panic() {
-        // A sparse `from` (no agent/pane/cwd) must render "-" for each, never panic.
+        // Show the sender fallback with the unknown pane and omit both unknown paths.
         let from = Party::default();
         let to = Party {
             agent: Some("pi".into()),
             ..Party::default()
         };
         let h = render_header(&from, &to, &rec(), None, opts(), None);
-        assert!(
-            h.contains("│ from: - -  cwd: -"),
-            "missing from → dashes: {h}"
-        );
+        assert!(h.contains("│ from:  non-agent -"), "sparse sender: {h}");
         assert_closed_box(&h);
+        assert!(!h.contains("cwd:"));
         // And the verbose reply line is a dash when the sender pane is unknown.
         let v = render_header(&from, &to, &rec(), None, opts_verbose(), None);
         assert!(
@@ -1076,7 +1211,7 @@ mod tests {
         }
         let id_line = h.lines().find(|l| l.contains("id:")).expect("an id line");
         // TAIL ellipsis: the head is kept, the line ends with the ellipsis (then border).
-        assert!(id_line.contains("id:   msg_aaa"), "head kept: {id_line:?}");
+        assert!(id_line.contains("id:    msg_aaa"), "head kept: {id_line:?}");
         assert!(id_line.contains('…'), "ellipsis present: {id_line:?}");
         let trace_line = h
             .lines()
@@ -1128,7 +1263,7 @@ mod tests {
         // trace line. We model the persisted body as the pure body string.
         let from = full_party("claude", "w1-2", "/a");
         let to = full_party("codex", "w1-1", "/b");
-        let body = "pure body sentinel";
+        let body = "pure zynk body sentinel";
         let header = render_header(
             &from,
             &to,
@@ -1142,15 +1277,8 @@ mod tests {
             header.contains("trace: trace_secret"),
             "trace on wire: {header}"
         );
-        assert!(!body.contains("trace_secret"), "trace NOT in body");
-        assert!(!body.contains("Zynk message"), "header box NOT in body");
-        // prepend_header is the only join; the body remains the suffix, untouched.
         let wire = prepend_header(&header, body);
-        assert!(
-            wire.ends_with(body),
-            "body rides unchanged as the suffix: {wire}"
-        );
-        assert_ne!(wire, body, "wire differs from the pure body");
+        assert_eq!(wire.split_once("\n\n"), Some((header.as_str(), body)));
     }
 
     #[test]
@@ -1243,11 +1371,11 @@ mod owner_display_tests {
             },
         );
         assert!(
-            rendered.contains("from: pi sysadmin (333333)  cwd: /work/zynk"),
+            rendered.contains("from:  pi sysadmin (333333)  cwd: /work/zynk"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("to:   claude 444444  cwd: /work/zynk"),
+            rendered.contains("to:    claude 444444  cwd: /work/zynk"),
             "{rendered}"
         );
         assert!(!rendered.contains(LOCAL));
@@ -1257,19 +1385,22 @@ mod owner_display_tests {
     }
 
     #[test]
-    fn presentation_d4_local_headers_match_the_parent_bytes() {
+    fn local_header_goldens_preserve_party_and_reply_forms() {
         let from = party(LOCAL, BLOCK_A, "pi");
         let to = party(LOCAL, BLOCK_B, "claude");
-        // Captured from 2adec709 with the same local parties and record.
         for (style, expected) in [
             (
                 HeaderStyle::Full,
-                "76a8417aa5d7349d47c255933d0582e1aa2b41318a220482e9f59a2a9c9c394e",
+                concat!(
+                    "╭─ zynk ───────────────────────────────────────────────────────────────────────────────────────────╮\n",
+                    "│ from:  pi sysadmin (333333)  cwd: /work/zynk                                                     │\n",
+                    "│ to:    claude reviewer (444444)  cwd: /work/zynk                                                 │\n",
+                    "│ conv:  conv_one#1                                                                                │\n",
+                    "│ reply: zynk reply 11111111-1111-4111-8111-111111111111/rex/block:33333333-3333-4333-8333-333333… │\n",
+                    "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯",
+                ),
             ),
-            (
-                HeaderStyle::Compact,
-                "43962c2936108c100449de9c17bf37ffd21c7dc87a00392fb36dececa9b24b57",
-            ),
+            (HeaderStyle::Compact, "── zynk · review │ pi sysadmin (333333) → claude reviewer (444444) · cwd: /work/zynk → /work/zynk · conv: conv_one#1 · reply: zynk reply 11111111-1111-4111-8111-111111111111/rex/block:33333333-3333-4333-8333-333333333333 -- \"<your response>\" · id: msg_one"),
         ] {
             let config = HeaderConfig {
                 style,
@@ -1293,11 +1424,7 @@ mod owner_display_tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(
-                crate::core::message::lowercase_hex_sha256(header.as_bytes()),
-                expected,
-                "{style:?}"
-            );
+            assert_eq!(header, expected, "{style:?}");
         }
     }
 
@@ -1323,7 +1450,7 @@ mod owner_display_tests {
                 },
             );
             assert!(
-                rendered.contains(&format!("from: codex {address}")),
+                rendered.contains(&format!("from:  codex {address}")),
                 "{rendered}"
             );
             assert!(
@@ -1404,8 +1531,11 @@ mod owner_display_tests {
                 ..HeaderLabels::default()
             },
         );
-        assert!(rendered.contains("from: pi macmini::333333"), "{rendered}");
-        assert!(rendered.contains("to:   agy helper (444444)"), "{rendered}");
+        assert!(rendered.contains("from:  pi macmini::333333"), "{rendered}");
+        assert!(
+            rendered.contains("to:    agy helper (444444)"),
+            "{rendered}"
+        );
         assert!(rendered.lines().all(|line| display_width(line) <= 100));
         let compact = HeaderConfig {
             style: HeaderStyle::Compact,
@@ -1420,7 +1550,10 @@ mod owner_display_tests {
             None,
             HeaderLabels::default(),
         );
-        assert!(fallback.contains(&format!("from: pi {REMOTE}/rex/{BLOCK_A}")));
+        assert_eq!(
+            fallback,
+            format!("── zynk │ pi {REMOTE}/rex/{BLOCK_A} │ {REMOTE} → {LOCAL} · id: msg_one")
+        );
         assert_eq!(from.pane, Some(format!("{REMOTE}/rex/{BLOCK_A}")));
     }
 }

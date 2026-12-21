@@ -110,3 +110,101 @@ An inbox or thread target also includes `address`, a local block ID or the
 same remote token used in headers. When the bounded catalog read is
 unavailable, remote targets use the canonical form. The stored pane and
 other target fields retain their existing values.
+
+## 2026-12-21: message header layout
+
+Operator authority for the layout and its amendments
+`msg_21193baed95c595f`, `msg_4ef6a7cc72a404ff`, `msg_22cbf468c08c4655` and
+`msg_81790669568bee88`. The operator confirmed the mid-word path fill at
+21:38:03 WIB in `msg_bb806e43d5e376ed`. This supersedes the earlier header
+layout and the compact type rule for messages with no type.
+
+The receiving host renders a lowercase `zynk` header using its existing
+`header.style` and `header.fields` selection. The sender and both cross-host
+hosts are mandatory. Party forms, named and canonical reply tokens and
+collision rules follow ADR 0020. Dynamic values are escaped before any
+measurement or rendering. The store, body hash and FTS use the original body.
+
+### Compact
+
+```text
+── zynk · {type} │ {from} → {to} · trace: {trace} · id: {id}
+── zynk · {type} │ {from} → {to} │ {src_host} → {dst_host} · trace: {trace} · id: {id}
+```
+
+Join `zynk` and any present type with ` · `, then add ` │ ` and the parties.
+When To is unselected, show the sender alone. Use ` │ ` before a cross-host
+hop and ` · ` before local metadata. A hop uses `{src_host} → {dst_host}`
+and appears only between different hosts. Additional segments follow the
+hop, if present, separated by ` · `.
+
+Order the selected cwd, conversation, trace, Reply and Note segments by
+`header.fields`. Their labels are `cwd:`, `conv:`, `trace:`, `reply:` and
+`note:`. Conversation retains `ID#sequence`. The `id:` segment is always
+last, independently of field selection. Include a present type independently
+of field selection. Missing, empty and `-` types omit the full type segment
+and its separator. Omit a missing or empty trace and its separator.
+
+For cwd, omit the segment when neither visible party has a working
+directory. With To selected and just one cwd known, show `-` on the unknown
+side of `{from_cwd} → {to_cwd}`. With To unselected, show only the known
+sender cwd. The whole header is one line with no width cap.
+
+### Full
+
+```text
+╭─ zynk · {type} ──────────────────────────────────────╮
+│ from:  {from}  cwd: {from_cwd}                       │
+│ to:    {to}  cwd: {to_cwd}                           │
+│ id:    {id}                                          │
+│ conv:  {conv}                                        │
+│ trace: {trace}                                       │
+╰──────────────────────────────────────────────────────╯
+╭─ zynk · {type} · {src_host} → {dst_host} ────────────╮
+```
+
+The title includes a present type only when selected. A missing, empty or
+`-` type omits the entire type segment. Cross-host titles always include
+the hop using routing and local instance names or canonical host IDs.
+After the sender and its continuation rows, emit selected rows in
+configuration order. Labels take seven columns, including `reply: ` and
+`note:  `. Omit a missing or empty trace row.
+
+Append a known cwd with `  cwd: PATH`. An empty or missing cwd omits the
+entire segment. When To is unselected and Cwd is selected, put any known
+target cwd at the Cwd slot as `cwd:   to PATH`. Wrap an overwide remote
+address into a separate row with a two-space hanging indent. Use
+`(ADDRESS)` with a pane label and `ADDRESS` otherwise. Put a known sender
+cwd that would overflow a protected row on its own `cwd:   from PATH` row.
+The Reply field uses `zynk reply ADDRESS -- "<your response>"`, with its
+existing address-only fallback for an overwide remote Reply row. Keep the
+remote sender and Reply addresses whole. Measure after escaping, including
+the continuation indent and parentheses or the Reply label. Only an
+oversized kept canonical token increases the ordinary 100-column cap.
+
+Size the box to its widest uncut row, clamped between the fitted title
+width plus two columns and the effective cap minus four. Fit the title
+to the cap minus six columns so it leaves at least one trailing rule
+glyph. When space is tight, the type gives up space first and uses a
+tail ellipsis. If the two hosts still exceed the host budget, clip each
+in the middle, with balanced shares, the extra column on the source side
+and any unused share available to the other host. Each host remains visible.
+
+Compact HOME to `~` before escaping full cwd values. Measure the escaped
+path separately from its row prefix. Keep a fitting path whole. Otherwise
+reserve space for an ellipsis and the final two slash-delimited path
+components where possible, or the final component when only that fits.
+Keep the original separators. Fill the rest from the left of the path,
+cutting only at character boundaries. This can cut mid-word. The operator
+confirmed the examples, including the `~/worksp…` fill. If the last component
+and ellipsis exceed the available columns, or the path has no slash
+suffix, use ordinary middle truncation on the path. An overwide unprotected
+row with fewer than two path columns falls back to whole-row middle
+truncation. The sender's protected address is split from cwd before fitting.
+Other fields retain their existing character-based middle or tail clips.
+
+| Available columns | Synthetic path | Display |
+| --- | --- | --- |
+| 54 | `~/workspace/project/.worktrees/fix/742-logout-push-subscription` | `~/workspace/project/…/fix/742-logout-push-subscription` |
+| 30 | `~/workspace/project/.worktrees/fix/742-logout-push-subscription` | `…/742-logout-push-subscription` |
+| 30 | `~/workspace/project/.worktrees/fix/514-api-timeouts` | `~/worksp…/fix/514-api-timeouts` |

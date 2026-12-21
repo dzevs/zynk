@@ -1,0 +1,662 @@
+use super::*;
+
+const BLOCK_LOCAL: &str = "block:00000000-0000-0000-0000-000000301fae";
+const BLOCK_REMOTE: &str = "block:00000000-0000-0000-0000-000000afe7cc";
+const MESSAGE_ID: &str = "msg_1234567890abcdef";
+const TRACE: &str = "ZYNK_HEADER_TEST_20261221";
+const HOME: &str = "/home/user";
+const COMPACT_FIELDS: &[HeaderField] = &[
+    HeaderField::To,
+    HeaderField::Type,
+    HeaderField::Id,
+    HeaderField::Trace,
+];
+
+fn record(trace: Option<&str>) -> PersistedSend {
+    PersistedSend {
+        message_id: MESSAGE_ID.into(),
+        conversation_id: "conv_1234567890abcd".into(),
+        conversation_seq: 7,
+        body_hash: "hash".into(),
+        runtime_session_id: "instance".into(),
+        socket_namespace: "fixture".into(),
+        trace_id: trace.map(str::to_owned),
+    }
+}
+
+fn rex_party(host: &str, block: &str, cwd: Option<&str>) -> Party {
+    Party {
+        agent: Some("claude".into()),
+        pane: Some(format!("{host}/rex/{block}")),
+        host: Some(host.into()),
+        backend: Some("rex".into()),
+        endpoint: Some(block.into()),
+        cwd: cwd.map(str::to_owned),
+        ..Party::default()
+    }
+}
+
+struct Parties {
+    from: Party,
+    to: Party,
+    labels: HeaderLabels<'static>,
+}
+
+impl Parties {
+    fn local() -> Self {
+        Self {
+            from: rex_party("host-local", BLOCK_LOCAL, Some("/home/user/project")),
+            to: rex_party("host-local", BLOCK_LOCAL, Some("/owned/target")),
+            labels: HeaderLabels {
+                from: Some("sysadmin"),
+                to: Some("sysadmin"),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn linked() -> Self {
+        let mut pair = Self::local();
+        pair.from = rex_party("host-peer", BLOCK_REMOTE, Some("/home/user/project"));
+        pair.labels.from = Some("reviewer");
+        pair.labels.hosts = Some(("macmini", "void"));
+        pair.labels.remote_address = Some("macmini::afe7cc");
+        pair
+    }
+
+    fn render(&self, config: &HeaderConfig, kind: Option<&str>, trace: Option<&str>) -> String {
+        render_message_header_with_labels(
+            &self.from,
+            &self.to,
+            &record(trace),
+            kind,
+            config,
+            Some(HOME),
+            self.labels,
+        )
+    }
+
+    fn compact(&self, fields: &[HeaderField], kind: Option<&str>, trace: Option<&str>) -> String {
+        self.render(
+            &HeaderConfig {
+                style: HeaderStyle::Compact,
+                fields: fields.to_vec(),
+            },
+            kind,
+            trace,
+        )
+    }
+}
+
+fn interior(line: &str) -> &str {
+    line.strip_prefix("│ ")
+        .and_then(|line| line.strip_suffix(" │"))
+        .expect("closed interior row")
+        .trim_end_matches(' ')
+}
+
+fn assert_box(header: &str, width: usize) {
+    let mut lines = header.lines();
+    let title = lines.next().unwrap();
+    assert!(
+        title.starts_with("╭─ zynk ") && title.ends_with("─╮"),
+        "{title}"
+    );
+    assert_eq!(display_width(title), width, "{header}");
+    let bottom = lines.next_back().unwrap();
+    assert_eq!(bottom, format!("╰{}╯", "─".repeat(width - 2)));
+    for row in lines {
+        interior(row);
+        assert_eq!(display_width(row), width, "{header}");
+    }
+}
+
+#[test]
+fn compact_local_and_cross_host_goldens() {
+    assert_eq!(
+        Parties::local().compact(COMPACT_FIELDS, Some("status"), Some(TRACE)),
+        "── zynk · status │ claude sysadmin (301fae) → claude sysadmin (301fae) · trace: ZYNK_HEADER_TEST_20261221 · id: msg_1234567890abcdef"
+    );
+    assert_eq!(
+        Parties::linked().compact(COMPACT_FIELDS, Some("request"), Some(TRACE)),
+        "── zynk · request │ claude reviewer (macmini::afe7cc) → claude sysadmin (301fae) │ macmini → void · trace: ZYNK_HEADER_TEST_20261221 · id: msg_1234567890abcdef"
+    );
+}
+
+#[test]
+fn compact_absent_type_goldens() {
+    for kind in [None, Some(""), Some("-")] {
+        assert_eq!(
+            Parties::local().compact(COMPACT_FIELDS, kind, Some(TRACE)),
+            "── zynk │ claude sysadmin (301fae) → claude sysadmin (301fae) · trace: ZYNK_HEADER_TEST_20261221 · id: msg_1234567890abcdef"
+        );
+        assert_eq!(
+            Parties::linked().compact(COMPACT_FIELDS, kind, Some(TRACE)),
+            "── zynk │ claude reviewer (macmini::afe7cc) → claude sysadmin (301fae) │ macmini → void · trace: ZYNK_HEADER_TEST_20261221 · id: msg_1234567890abcdef"
+        );
+        assert_eq!(
+            Parties::local().compact(COMPACT_FIELDS, kind, None),
+            "── zynk │ claude sysadmin (301fae) → claude sysadmin (301fae) · id: msg_1234567890abcdef"
+        );
+    }
+}
+
+#[test]
+fn compact_optional_order_prefix_and_reserved_id() {
+    let fields = [
+        HeaderField::Note,
+        HeaderField::Id,
+        HeaderField::Trace,
+        HeaderField::Cwd,
+        HeaderField::To,
+        HeaderField::Reply,
+        HeaderField::Conversation,
+    ];
+    assert_eq!(
+        Parties::linked().compact(&fields, Some("review"), Some(TRACE)),
+        concat!(
+            "── zynk · review │ claude reviewer (macmini::afe7cc) → claude sysadmin (301fae)",
+            " │ macmini → void · note: header is for agent awareness; not receipt proof",
+            " · trace: ZYNK_HEADER_TEST_20261221 · cwd: ~/project → /owned/target",
+            " · reply: zynk reply macmini::afe7cc -- \"<your response>\"",
+            " · conv: conv_1234567890abcd#7 · id: msg_1234567890abcdef",
+        )
+    );
+}
+
+#[test]
+fn compact_omission_matrix_keeps_one_line() {
+    for linked in [false, true] {
+        let mut pair = if linked {
+            Parties::linked()
+        } else {
+            Parties::local()
+        };
+        pair.from.agent = None;
+        for kind in [None, Some("status")] {
+            for trace in [None, Some(TRACE)] {
+                for to_selected in [false, true] {
+                    let mut fields = vec![HeaderField::Trace];
+                    if to_selected {
+                        fields.push(HeaderField::To);
+                    }
+                    let line = pair.compact(&fields, kind, trace);
+                    let (head, rest) = line
+                        .split_once(" │ ")
+                        .unwrap_or_else(|| panic!("missing compact separator: {line}"));
+                    assert_eq!(
+                        head,
+                        if kind.is_some() {
+                            "── zynk · status"
+                        } else {
+                            "── zynk"
+                        }
+                    );
+                    assert!(rest.starts_with("non-agent "), "{line}");
+                    assert_eq!(
+                        rest.contains(" → claude sysadmin (301fae)"),
+                        to_selected,
+                        "{line}"
+                    );
+                    assert_eq!(rest.contains(" │ macmini → void"), linked, "{line}");
+                    assert_eq!(rest.contains(" · trace: "), trace.is_some(), "{line}");
+                    assert!(rest.ends_with(" · id: msg_1234567890abcdef"), "{line}");
+                    assert_eq!(line.lines().count(), 1, "{line}");
+                    assert!(!line.contains("· ·") && !line.contains("│ │"), "{line}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_cwd_pair_uses_only_visible_parties() {
+    for (source, target, to_selected, cwd) in [
+        (Some("/s"), Some("/d"), true, " · cwd: /s → /d"),
+        (None, Some("/d"), true, " · cwd: - → /d"),
+        (Some("/s"), None, true, " · cwd: /s → -"),
+        (None, Some(""), true, ""),
+        (Some("/s"), Some("/d"), false, " · cwd: /s"),
+        (Some(""), Some("/d"), false, ""),
+    ] {
+        let mut pair = Parties::local();
+        pair.from.cwd = source.map(str::to_owned);
+        pair.to.cwd = target.map(str::to_owned);
+        let mut fields = vec![HeaderField::Cwd];
+        let parties = if to_selected {
+            fields.push(HeaderField::To);
+            "claude sysadmin (301fae) → claude sysadmin (301fae)"
+        } else {
+            "claude sysadmin (301fae)"
+        };
+        assert_eq!(
+            pair.compact(&fields, None, None),
+            format!("── zynk │ {parties}{cwd} · id: {MESSAGE_ID}")
+        );
+    }
+}
+
+#[test]
+fn full_local_and_cross_host_goldens() {
+    let config = HeaderConfig::default();
+    assert_eq!(
+        Parties::local().render(&config, Some("status"), Some(TRACE)),
+        concat!(
+            "╭─ zynk · status ─────────────────────────────────────╮\n",
+            "│ from:  claude sysadmin (301fae)  cwd: ~/project     │\n",
+            "│ to:    claude sysadmin (301fae)  cwd: /owned/target │\n",
+            "│ id:    msg_1234567890abcdef                         │\n",
+            "│ conv:  conv_1234567890abcd#7                        │\n",
+            "│ trace: ZYNK_HEADER_TEST_20261221                    │\n",
+            "╰─────────────────────────────────────────────────────╯",
+        )
+    );
+    assert_eq!(
+        Parties::linked().render(&config, Some("request"), Some(TRACE)),
+        concat!(
+            "╭─ zynk · request · macmini → void ────────────────────────╮\n",
+            "│ from:  claude reviewer (macmini::afe7cc)  cwd: ~/project │\n",
+            "│ to:    claude sysadmin (301fae)  cwd: /owned/target      │\n",
+            "│ id:    msg_1234567890abcdef                              │\n",
+            "│ conv:  conv_1234567890abcd#7                             │\n",
+            "│ trace: ZYNK_HEADER_TEST_20261221                         │\n",
+            "╰──────────────────────────────────────────────────────────╯",
+        )
+    );
+}
+
+#[test]
+fn full_missing_type_and_trace_and_configured_rows() {
+    let config = HeaderConfig {
+        style: HeaderStyle::Full,
+        fields: vec![
+            HeaderField::Trace,
+            HeaderField::Id,
+            HeaderField::Reply,
+            HeaderField::Cwd,
+            HeaderField::Type,
+            HeaderField::Conversation,
+            HeaderField::Note,
+        ],
+    };
+    let expected_rows = [
+        "from:  claude reviewer (macmini::afe7cc)",
+        "id:    msg_1234567890abcdef",
+        "reply: zynk reply macmini::afe7cc -- \"<your response>\"",
+        "cwd:   to /owned/target",
+        "conv:  conv_1234567890abcd#7",
+        "note:  header is for agent awareness; not receipt proof",
+    ];
+    let mut pair = Parties::linked();
+    pair.from.cwd = Some(String::new());
+    for kind in [None, Some(""), Some("-")] {
+        let full = pair.render(&config, kind, None);
+        assert!(full.starts_with("╭─ zynk · macmini → void ─"), "{full}");
+        assert_eq!(
+            full.lines()
+                .skip(1)
+                .take(expected_rows.len())
+                .map(interior)
+                .collect::<Vec<_>>(),
+            expected_rows
+        );
+        assert_eq!(full.lines().count(), expected_rows.len() + 2);
+    }
+    pair.to.cwd = None;
+    assert!(!pair.render(&config, None, None).contains("cwd:"));
+    let local = Parties::local();
+    assert!(local.render(&config, None, None).starts_with("╭─ zynk ─"));
+    let mut without_type = config;
+    without_type
+        .fields
+        .retain(|field| *field != HeaderField::Type);
+    assert!(pair
+        .render(&without_type, Some("review"), None)
+        .starts_with("╭─ zynk · macmini → void ─"));
+}
+
+fn cwd_samples() -> (Party, Party) {
+    (
+        Party {
+            agent: Some("claude".into()),
+            pane: Some("implementer (7cbef4)".into()),
+            ..Default::default()
+        },
+        Party {
+            agent: Some("agy".into()),
+            pane: Some("c742-swarm-fold (aae05c)".into()),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn full_absent_cwd_shrinks_to_39_columns() {
+    let (mut from, mut to) = cwd_samples();
+    to.cwd = Some(String::new());
+    let fixture = PersistedSend {
+        message_id: "msg_1111222233334444".into(),
+        conversation_id: "conv_11112222333344".into(),
+        conversation_seq: 1,
+        ..record(Some("PROJECT_742_IMPL_20261217"))
+    };
+    let expected = concat!(
+        "╭─ zynk · request ────────────────────╮\n",
+        "│ from:  claude implementer (7cbef4)  │\n",
+        "│ to:    agy c742-swarm-fold (aae05c) │\n",
+        "│ id:    msg_1111222233334444         │\n",
+        "│ conv:  conv_11112222333344#1        │\n",
+        "│ trace: PROJECT_742_IMPL_20261217    │\n",
+        "╰─────────────────────────────────────╯",
+    );
+    for _ in 0..2 {
+        let header = render_message_header(
+            &from,
+            &to,
+            &fixture,
+            Some("request"),
+            &HeaderConfig::default(),
+            None,
+        );
+        assert_eq!(header, expected);
+        assert_box(&header, 39);
+        std::mem::swap(&mut from.cwd, &mut to.cwd);
+    }
+}
+
+#[test]
+fn full_cwd_preview_at_76_columns() {
+    let (mut from, mut to) = cwd_samples();
+    from.cwd = Some("/home/user/workspace/project".into());
+    to.cwd = Some("/home/user/workspace/project/.worktrees/fix/514-api-timeouts".into());
+    let config = HeaderConfig {
+        style: HeaderStyle::Full,
+        fields: vec![HeaderField::To, HeaderField::Cwd, HeaderField::Type],
+    };
+    let header = HeaderText::new(
+        &from,
+        &to,
+        &record(None),
+        Some("request"),
+        &config,
+        Some(HOME),
+        HeaderLabels::default(),
+    )
+    .full(76);
+    assert_eq!(
+        header,
+        concat!(
+            "╭─ zynk · request ─────────────────────────────────────────────────────────╮\n",
+            "│ from:  claude implementer (7cbef4)  cwd: ~/workspace/project             │\n",
+            "│ to:    agy c742-swarm-fold (aae05c)  cwd: ~/worksp…/fix/514-api-timeouts │\n",
+            "╰──────────────────────────────────────────────────────────────────────────╯",
+        )
+    );
+    assert_box(&header, 76);
+}
+
+fn target_cwd_at(path: &str, available: usize) -> String {
+    let (from, mut to) = cwd_samples();
+    to.cwd = Some(path.into());
+    render_header(
+        &from,
+        &to,
+        &record(None),
+        Some("request"),
+        HeaderOptions {
+            max_width: 42 + available + 4,
+            verbose: false,
+        },
+        None,
+    )
+}
+
+fn target_row(box_text: &str) -> &str {
+    interior(
+        box_text
+            .lines()
+            .find(|line| line.starts_with("│ to:"))
+            .unwrap(),
+    )
+}
+
+#[test]
+fn full_cwd_fits_the_three_operator_shapes() {
+    let long = "~/workspace/project/.worktrees/fix/742-logout-push-subscription";
+    for (path, available, expected) in [
+        (
+            long,
+            54,
+            "~/workspace/project/…/fix/742-logout-push-subscription",
+        ),
+        (long, 30, "…/742-logout-push-subscription"),
+        (
+            "~/workspace/project/.worktrees/fix/514-api-timeouts",
+            30,
+            "~/worksp…/fix/514-api-timeouts",
+        ),
+        ("/root/abcdefghijklmno", 10, "/root…lmno"),
+    ] {
+        let header = target_cwd_at(path, available);
+        assert_eq!(
+            target_row(&header),
+            format!("to:    agy c742-swarm-fold (aae05c)  cwd: {expected}")
+        );
+        assert_box(&header, 42 + available + 4);
+    }
+    let fits = target_cwd_at("/root/leaf", 20);
+    assert_eq!(
+        target_row(&fits),
+        "to:    agy c742-swarm-fold (aae05c)  cwd: /root/leaf"
+    );
+    assert_box(&fits, 42 + 10 + 4);
+}
+
+#[test]
+fn full_cjk_cwd_respects_the_column_boundary() {
+    let header = target_cwd_at("/ab界界xy/p/end", 13);
+    assert_eq!(
+        target_row(&header),
+        "to:    agy c742-swarm-fold (aae05c)  cwd: /ab界…/p/end"
+    );
+    assert_box(&header, 59);
+}
+
+#[test]
+fn full_cwd_keeps_a_multibyte_character_whole_at_the_boundary() {
+    let header = target_cwd_at("/abééyyyy/p/end", 11);
+    assert_eq!(
+        target_row(&header),
+        "to:    agy c742-swarm-fold (aae05c)  cwd: /abé…/p/end"
+    );
+    assert_box(&header, 57);
+}
+
+#[test]
+fn full_cwd_zero_and_one_available_columns_fit_the_whole_row() {
+    for (available, expected) in [
+        (0, "to:    agy c742-swarm…d: /an/overlong/leaf"),
+        (1, "to:    agy c742-swarm…wd: /an/overlong/leaf"),
+    ] {
+        let header = target_cwd_at("/an/overlong/leaf", available);
+        assert_eq!(target_row(&header), expected);
+        assert_box(&header, 42 + available + 4);
+    }
+}
+
+#[test]
+fn full_remote_wrap_keeps_the_address_and_fits_the_split_cwd() {
+    let host = "a".repeat(128);
+    let address = format!("{host}/rex/{BLOCK_REMOTE}");
+    let mut pair = Parties::linked();
+    pair.from = rex_party(
+        &host,
+        BLOCK_REMOTE,
+        Some(&format!("/owned/{}/fix/leaf", "x".repeat(250))),
+    );
+    pair.labels.hosts = None;
+    pair.labels.remote_address = None;
+    for label in [Some("reviewer"), None] {
+        pair.labels.from = label;
+        for reply in [false, true] {
+            let mut fields = vec![HeaderField::Cwd, HeaderField::To];
+            if reply {
+                fields.push(HeaderField::Reply);
+            }
+            let header = pair.render(
+                &HeaderConfig {
+                    style: HeaderStyle::Full,
+                    fields,
+                },
+                None,
+                None,
+            );
+            let continuation = if label.is_some() {
+                format!("  ({address})")
+            } else {
+                format!("  {address}")
+            };
+            let width = 4
+                + address.len()
+                + if reply {
+                    7
+                } else if label.is_some() {
+                    4
+                } else {
+                    2
+                };
+            let rows: Vec<_> = header
+                .lines()
+                .skip(1)
+                .take_while(|line| line.starts_with('│'))
+                .map(interior)
+                .collect();
+            assert_eq!(rows[1], continuation);
+            assert!(rows[0].starts_with("from:  claude"), "{rows:?}");
+            assert!(
+                rows[2].starts_with("cwd:   from /owned/") && rows[2].ends_with("…/fix/leaf"),
+                "{rows:?}"
+            );
+            assert_eq!(header.matches(&address).count(), if reply { 2 } else { 1 });
+            if reply {
+                assert_eq!(rows.last().unwrap(), &format!("reply: {address}"));
+            }
+            assert_box(&header, width);
+        }
+    }
+}
+
+#[test]
+fn full_named_address_at_reply_limit_does_not_widen_box() {
+    let pair = Parties::linked();
+    let name = "n".repeat(81);
+    let address = checked_named_reply_address(&name, "afe7cc").unwrap();
+    let continuation = format!("  ({address})");
+    let mut config = HeaderConfig::default();
+    config.fields.push(HeaderField::Reply);
+    let header = render_message_header_with_labels(
+        &pair.from,
+        &pair.to,
+        &record(None),
+        None,
+        &config,
+        None,
+        HeaderLabels {
+            remote_address: Some(&address),
+            ..pair.labels
+        },
+    );
+    assert!(header
+        .lines()
+        .filter(|line| line.starts_with('│'))
+        .map(interior)
+        .any(|row| row == continuation));
+    assert_eq!(header.matches(&address).count(), 2);
+    assert_box(&header, 100);
+}
+
+#[test]
+fn full_long_type_clips_before_the_hosts() {
+    let config = HeaderConfig::default();
+    let kind = "review".repeat(80);
+    for (pair, tail) in [
+        (Parties::local(), "… ─╮"),
+        (Parties::linked(), "… · macmini → void ─╮"),
+    ] {
+        let header = pair.render(&config, Some(&kind), None);
+        let top = header.lines().next().unwrap();
+        assert!(
+            top.starts_with("╭─ zynk · review") && top.ends_with(tail),
+            "{top}"
+        );
+        assert_box(&header, 100);
+    }
+}
+
+#[test]
+fn full_title_clips_each_long_canonical_host_within_the_address_cap() {
+    let source = format!("source-{}-last", "a".repeat(116));
+    let target = format!("target-{}-last", "b".repeat(116));
+    let mut pair = Parties::linked();
+    pair.from = rex_party(&source, BLOCK_REMOTE, None);
+    pair.to = rex_party(&target, BLOCK_LOCAL, None);
+    pair.labels.hosts = None;
+    pair.labels.remote_address = None;
+    let kind = "type".repeat(130);
+    let header = pair.render(&HeaderConfig::default(), Some(&kind), None);
+    let top = header.lines().next().unwrap();
+    assert!(top.starts_with("╭─ zynk · … · source-"), "{top}");
+    assert!(
+        top.contains("-last → target-") && top.ends_with("-last ─╮"),
+        "{top}"
+    );
+    assert_eq!(top.matches('…').count(), 3);
+    let address = format!("{source}/rex/{BLOCK_REMOTE}");
+    assert_eq!(header.matches(&address).count(), 1);
+    assert_box(&header, address.len() + 4 + 4);
+}
+
+#[test]
+fn full_title_fits_the_short_host_whole_beside_a_long_host() {
+    let long = format!("source-{}-last", "a".repeat(116));
+    let pair = Parties::linked();
+    let header = render_message_header_with_labels(
+        &pair.from,
+        &pair.to,
+        &record(None),
+        Some("review"),
+        &HeaderConfig::default(),
+        None,
+        HeaderLabels {
+            hosts: Some((&long, "void")),
+            ..pair.labels
+        },
+    );
+    let top = header.lines().next().unwrap();
+    assert!(
+        top.starts_with("╭─ zynk · … · source-") && top.ends_with("-last → void ─╮"),
+        "{top}"
+    );
+    assert_box(&header, 100);
+}
+
+#[test]
+fn full_title_floor_and_metadata_escaping_use_display_columns() {
+    let pair = Parties {
+        from: Party {
+            agent: Some("pi".into()),
+            ..Default::default()
+        },
+        to: Party::default(),
+        labels: HeaderLabels::default(),
+    };
+    let config = HeaderConfig {
+        style: HeaderStyle::Full,
+        fields: vec![HeaderField::Type],
+    };
+    let header = pair.render(&config, Some("wide界\u{202e}\n"), None);
+    let title = r"zynk · wide界\u{202e}\n";
+    assert_eq!(header.lines().next().unwrap(), format!("╭─ {title} ─╮"));
+    assert_eq!(header.lines().count(), 3);
+    assert_box(&header, display_width(title) + 6);
+}

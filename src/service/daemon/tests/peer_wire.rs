@@ -104,12 +104,16 @@ async fn presentation_d1_carried_label_reaches_the_destination_header() {
     let calls = backend.writes.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(
-        calls[0].contains("from: claude reviewer (macmini::afe7cc)"),
+        calls[0].contains("from:  claude reviewer (macmini::afe7cc)"),
         "{}",
         calls[0]
     );
     assert!(
-        calls[0].contains("hosts: macmini -> default"),
+        calls[0]
+            .lines()
+            .next()
+            .unwrap()
+            .contains(" · macmini → default ─"),
         "{}",
         calls[0]
     );

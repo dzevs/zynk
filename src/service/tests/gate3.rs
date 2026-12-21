@@ -105,11 +105,11 @@ async fn gate3_10_agent_headers_keep_mandatory_identity_on_local_and_fake_peer_p
     {
         let writes = adapter.writes.lock().unwrap();
         assert_eq!(writes.len(), 2);
-        assert!(writes[0].contains("from: non-agent shell"));
-        assert!(writes[1].contains(&format!("from: non-agent {remote_label}/rex/source-shell")));
-        assert!(writes[1].contains(&format!("hosts: {remote_label} -> host")));
+        assert!(writes[0].starts_with("── zynk · review │ non-agent shell · id: "));
+        assert!(writes[1].starts_with(&format!(
+            "── zynk · review │ non-agent {remote_label}/rex/source-shell │ {remote_label} → host · id: "
+        )));
         for (text, result) in writes.iter().zip([local, peer]) {
-            assert!(text.contains("type: review"));
             assert!(text.contains(&format!("id: {}", result["message_id"].as_str().unwrap())));
         }
     }

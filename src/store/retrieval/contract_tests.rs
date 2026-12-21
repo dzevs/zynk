@@ -254,7 +254,8 @@ async fn gate3_n03_human_query_names_off_provider_actual_bm25_and_index_state() 
 #[tokio::test]
 async fn retrieval_off_uses_only_real_fts_reports_provider_and_keeps_body_trace_pure() {
     let (temp, writer, task) = fixture().await;
-    let wanted = seed(&writer, "alpha beta café", Some("trace-A")).await;
+    let header_trace = "headerpuritysentinel";
+    let wanted = seed(&writer, "alpha beta café", Some(header_trace)).await;
     let wrong = seed(&writer, "alpha only", Some("trace-B")).await;
     let mut reader = crate::store::db::open_query_readonly_at(&temp.path().join("messages.db"))
         .await
@@ -264,7 +265,7 @@ async fn retrieval_off_uses_only_real_fts_reports_provider_and_keeps_body_trace_
         "alpha beta",
         QueryFilters {
             exact: true,
-            trace_id: Some("trace-A".into()),
+            trace_id: Some(header_trace.into()),
             ..QueryFilters::default()
         },
         QueryMode::Auto,
@@ -286,7 +287,7 @@ async fn retrieval_off_uses_only_real_fts_reports_provider_and_keeps_body_trace_
     assert!(!value["next"].as_str().unwrap().contains("still landing"));
     let header_only = query(
         &mut reader,
-        "\"Zynk message\"",
+        header_trace,
         QueryFilters::default(),
         QueryMode::Fts,
         EmbeddingModel::Off,

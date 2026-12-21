@@ -308,15 +308,16 @@ async fn assert_cwd_roundtrip(
                     .unwrap_or_else(|| cwd.to_owned())
             };
             assert!(
-                paste[0].contains(&format!("from: {agent} b0 (block:b0)  cwd: {}", display_cwd(source_cwd))),
+                paste[0].contains(&format!("from:  {agent} b0 (block:b0)  cwd: {}", display_cwd(source_cwd))),
                 "{}",
                 paste[0]
             );
-            assert!(
-                paste[0].contains(&format!("to:   {agent} b1 (block:b1)  cwd: {}", display_cwd(target_cwd.unwrap_or("-")))),
-                "{}",
-                paste[0]
-            );
+            let to_row = paste[0].lines().find(|line| line.starts_with("│ to:")).unwrap();
+            let mut expected = format!("│ to:    {agent} b1 (block:b1)");
+            if let Some(cwd) = target_cwd {
+                expected.push_str(&format!("  cwd: {}", display_cwd(cwd)));
+            }
+            assert_eq!(to_row.strip_suffix(" │").unwrap().trim_end(), expected);
             assert!(paste[0].ends_with("\n\nheader-cwd exact body"));
         })
         .await;

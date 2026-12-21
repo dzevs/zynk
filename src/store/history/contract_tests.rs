@@ -238,7 +238,7 @@ async fn history_thread_trace_keep_order_pure_body_namespace_and_legacy_envelope
     assert_eq!(messages[1].message_id, second);
     assert_eq!(messages[0].body, "alpha café\nbody");
     assert_eq!(messages[0].trace_id.as_deref(), Some("trace-H"));
-    assert!(!messages[0].body.contains("Zynk message"));
+    assert!(!messages[0].body.contains("trace-H"));
     assert!(response.to_human().contains("#1"));
     let value = serde_json::to_value(&response).unwrap();
     assert_eq!(value["result"], "ok");

@@ -508,7 +508,7 @@ async fn daemon_two_worlds_and_non_agent_shell_script_contracts_never_downgrade_
                     .iter()
                     .zip(["shell", "shell", "human-script", "human-script"])
             {
-                assert!(text.contains(&format!("from: non-agent {endpoint}")));
+                assert!(text.contains(&format!("from:  non-agent {endpoint}")));
             }
             assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
             tokio::time::timeout(crate::core::TARGET_SLOT_LIMIT, task)

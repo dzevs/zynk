@@ -767,8 +767,8 @@ async fn local_work_during_carrier_loss(slow_recovery: bool) {
                 (&calls[0], "a", "b", "local during loss"),
                 (&calls[1], "b", "a", "local reply during loss"),
             ] {
-                assert!(call.contains(&format!("from: pi {from}")), "{call}");
-                assert!(call.contains(&format!("to:   pi {to}")), "{call}");
+                assert!(call.contains(&format!("from:  pi {from}")), "{call}");
+                assert!(call.contains(&format!("to:    pi {to}")), "{call}");
                 assert!(call.ends_with(body), "{call}");
             }
             let mut db = crate::store::db::open_query_readonly_at(&options.db)

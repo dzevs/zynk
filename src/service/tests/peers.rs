@@ -999,7 +999,7 @@ async fn peer_engine_force_keeps_the_receiving_status_audit_and_header_configura
     let written = db.writes.lock().unwrap().clone();
     assert_eq!(written.len(), 1);
     assert!(
-        written[0].starts_with('\u{256d}'),
+        written[0].starts_with("╭─ zynk "),
         "receiving host full header, not origin compact config"
     );
     drop(origin);
