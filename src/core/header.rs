@@ -8,7 +8,7 @@ use crate::core::header_config::{
 use crate::core::message::Party;
 use crate::store::persistence::PersistedSend;
 use std::borrow::Cow;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 #[cfg(test)]
 mod redesign_tests;
@@ -288,7 +288,8 @@ impl<'a> HeaderText<'a> {
         let mut title = HEADER_TITLE.to_owned();
         let hop = self.hosts.as_ref().map(|(source, destination)| {
             // Reserve the host separator and arrow, and one type column when selected.
-            let room = limit - display_width(HEADER_TITLE) - 6 - 4 * usize::from(kind.is_some());
+            let fixed = display_width(HEADER_TITLE) + 6 + 4 * usize::from(kind.is_some());
+            let room = limit.saturating_sub(fixed);
             let source_width = display_width(source);
             let source_share = source_width.min(room.div_ceil(2));
             let destination_share = display_width(destination).min(room - source_share);
@@ -301,7 +302,7 @@ impl<'a> HeaderText<'a> {
         });
         if let Some(kind) = kind {
             let hop_width = hop.as_ref().map_or(0, |hop| 3 + display_width(hop));
-            let room = limit - display_width(HEADER_TITLE) - 3 - hop_width;
+            let room = limit.saturating_sub(display_width(HEADER_TITLE) + 3 + hop_width);
             title.push_str(" · ");
             title.push_str(&truncate_tail(kind, room));
         }
@@ -309,7 +310,11 @@ impl<'a> HeaderText<'a> {
             title.push_str(" · ");
             title.push_str(&hop);
         }
-        title
+        if display_width(&title) > limit {
+            truncate_tail(&title, limit)
+        } else {
+            title
+        }
     }
 
     fn conversation(&self) -> String {
@@ -476,68 +481,59 @@ fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// Truncate `s` to at most `max` DISPLAY columns, inserting an ellipsis (`…`) in the
-/// MIDDLE — for cwd/path-like values, where both the root and the leaf carry meaning
-/// (e.g. `/home/z…/zynk`). When `s` already fits, it is returned unchanged. `max` is in
-/// columns; the ellipsis itself costs one column. Never splits a multi-byte glyph.
+/// Search byte counts for a fitting character boundary. Contextual widths can be
+/// nonmonotonic. Every retained cut has passed the supplied whole-string check,
+/// with the empty edge as the starting fit.
+fn fitting_edge(text: &str, from_end: bool, fits: impl Fn(&str) -> bool) -> &str {
+    let edge = |bytes| {
+        if from_end {
+            &text[text.ceil_char_boundary(text.len() - bytes)..]
+        } else {
+            &text[..text.floor_char_boundary(bytes)]
+        }
+    };
+    let mut within = 0;
+    let mut upper = text.len();
+    while within < upper {
+        let bytes = within + (upper - within).div_ceil(2);
+        if fits(edge(bytes)) {
+            within = bytes;
+        } else {
+            upper = bytes - 1;
+        }
+    }
+    edge(within)
+}
+
+/// Clip in the middle at character boundaries, giving the extra column to the left.
 fn truncate_middle(s: &str, max: usize) -> String {
     if display_width(s) <= max {
-        return s.to_string();
+        return s.to_owned();
     }
     if max <= 1 {
-        return "…".to_string();
+        return "…".repeat(max);
     }
-    // Reserve one column for the ellipsis; split the rest left/right (left favored).
     let budget = max - 1;
     let right_budget = budget / 2;
     let left_budget = budget - right_budget;
-
-    let mut left = String::new();
-    let mut left_w = 0usize;
-    for ch in s.chars() {
-        let cw = display_width(&ch.to_string());
-        if left_w + cw > left_budget {
-            break;
-        }
-        left.push(ch);
-        left_w += cw;
-    }
-
-    let mut right_rev = String::new();
-    let mut right_w = 0usize;
-    for ch in s.chars().rev() {
-        let cw = display_width(&ch.to_string());
-        if right_w + cw > right_budget {
-            break;
-        }
-        right_rev.push(ch);
-        right_w += cw;
-    }
-    let right: String = right_rev.chars().rev().collect();
+    let right = fitting_edge(s, true, |right| {
+        display_width(right) <= right_budget && display_width(&format!("…{right}")) <= max
+    });
+    let left = fitting_edge(&s[..s.len() - right.len()], false, |left| {
+        display_width(left) <= left_budget && display_width(&format!("{left}…{right}")) <= max
+    });
     format!("{left}…{right}")
 }
 
-/// Truncate `s` to at most `max` DISPLAY columns, keeping the HEAD and dropping the tail
-/// with a trailing ellipsis — for ids/trace/conv, where the prefix is the meaningful,
-/// stable part (e.g. `msg_abc…`). When `s` already fits, it is returned unchanged.
+/// Keep the head and fit a trailing ellipsis inside the column budget.
 fn truncate_tail(s: &str, max: usize) -> String {
     if display_width(s) <= max {
-        return s.to_string();
+        return s.to_owned();
     }
     if max <= 1 {
-        return "…".to_string();
+        return "…".repeat(max);
     }
-    let budget = max - 1;
-    let mut head = String::new();
-    let mut head_w = 0usize;
-    for ch in s.chars() {
-        let cw = display_width(&ch.to_string());
-        if head_w + cw > budget {
-            break;
-        }
-        head.push(ch);
-        head_w += cw;
-    }
+    let head = fitting_edge(s, false, |head| display_width(&format!("{head}…")) <= max);
     format!("{head}…")
 }
 
@@ -622,29 +618,18 @@ fn truncate_cwd(path: &str, max: usize) -> String {
     // Find the final nonempty components without changing the supplied separators.
     let leaf = parent.len();
     let two = parent.trim_end_matches('/').rfind('/');
-    let start = two
-        .filter(|&start| display_width(&path[start..]) < max)
-        .unwrap_or(leaf);
-    let suffix = &path[start..];
-    let suffix_width = display_width(suffix);
-    if suffix_width >= max {
+    let fits_suffix = |start| display_width(&format!("…{}", &path[start..])) <= max;
+    let Some(start) = two
+        .filter(|&start| fits_suffix(start))
+        .or_else(|| fits_suffix(leaf).then_some(leaf))
+    else {
         return truncate_middle(path, max);
-    }
-
-    let left_budget = max - 1 - suffix_width;
-    let mut left_width = 0;
-    let mut result = String::new();
-    for ch in path[..start].chars() {
-        let width = ch.width().unwrap_or(0);
-        if left_width + width > left_budget {
-            break;
-        }
-        result.push(ch);
-        left_width += width;
-    }
-    result.push('…');
-    result.push_str(suffix);
-    result
+    };
+    let suffix = &path[start..];
+    let left = fitting_edge(&path[..start], false, |left| {
+        display_width(&format!("{left}…{suffix}")) <= max
+    });
+    format!("{left}…{suffix}")
 }
 
 /// Exercise the configured full renderer with the retained test width and verbose options.
@@ -676,11 +661,14 @@ fn render_header(
 }
 
 fn render_box(title: &str, fields: &[Field], cap: usize) -> String {
-    // Four columns are reserved for the row borders and their surrounding spaces.
-    // The title needs a space and at least one dash before the right corner.
-    let title_width = display_width(title);
+    // The borders, their spaces, and the two top rule glyphs need six columns.
+    let Some(title_budget) = cap.checked_sub(6) else {
+        return String::new();
+    };
+    let title = truncate_tail(title, title_budget);
+    let title_width = display_width(&title);
     let widest = fields.iter().map(Field::width).max().unwrap_or(0);
-    let inner = widest.clamp(title_width + 2, cap - 4);
+    let inner = widest.max(title_width + 2).min(cap - 4);
     let title_dashes = inner - title_width - 1;
     let mut lines = Vec::with_capacity(fields.len() + 2);
     lines.push(format!("╭─ {title} {}╮", "─".repeat(title_dashes)));
@@ -747,11 +735,10 @@ impl Field {
     }
 
     fn width(&self) -> usize {
-        let path_width = match &self.ellipsis {
-            Ellipsis::Cwd(path) => display_width(path),
-            _ => 0,
-        };
-        display_width(&self.text) + path_width
+        match &self.ellipsis {
+            Ellipsis::Cwd(path) => display_width(&format!("{}{path}", self.text)),
+            _ => display_width(&self.text),
+        }
     }
 
     /// Fit the field to the inner display width.
@@ -760,11 +747,19 @@ impl Field {
             Ellipsis::Middle => truncate_middle(&self.text, inner),
             Ellipsis::Tail | Ellipsis::None => truncate_tail(&self.text, inner),
             Ellipsis::Cwd(path) => {
-                let available = inner.saturating_sub(display_width(&self.text));
-                if available < 2 && self.width() > inner {
+                let mut available = inner.saturating_sub(display_width(&self.text));
+                if available < 2 {
                     return truncate_middle(&format!("{}{path}", self.text), inner);
                 }
-                format!("{}{}", self.text, truncate_cwd(path, available))
+                while available > 0 {
+                    let fitted = format!("{}{}", self.text, truncate_cwd(path, available));
+                    let width = display_width(&fitted);
+                    if width <= inner {
+                        return fitted;
+                    }
+                    available = available.saturating_sub(width - inner);
+                }
+                self.text.clone()
             }
         }
     }

@@ -660,3 +660,287 @@ fn full_title_floor_and_metadata_escaping_use_display_columns() {
     assert_eq!(header.lines().count(), 3);
     assert_box(&header, display_width(title) + 6);
 }
+
+const VS16: &str = "©\u{fe0f}";
+const FAMILY: &str = "👨\u{200d}👩\u{200d}👧";
+const KEYCAP: &str = "1\u{fe0f}\u{20e3}";
+
+fn assert_bounded_box(header: &str, cap: usize) {
+    let widths: Vec<_> = header.lines().map(display_width).collect();
+    let width = widths[0];
+    assert!(
+        width <= cap && widths.iter().all(|row| *row == width),
+        "box row widths {widths:?} exceed the cap {cap} or differ"
+    );
+    let title = header
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("╭─ ")
+        .unwrap()
+        .strip_suffix('╮')
+        .unwrap()
+        .trim_end_matches('─')
+        .strip_suffix(' ')
+        .unwrap();
+    assert!(display_width(title) <= cap - 6, "{title}");
+    assert_box(header, width);
+}
+
+#[test]
+fn unicode_full_long_type_fits_default_title() {
+    let kind = VS16.repeat(60);
+    assert_eq!(display_width(VS16), 2);
+    let header = Parties::local().render(&HeaderConfig::default(), Some(&kind), None);
+    assert_bounded_box(&header, DEFAULT_HEADER_MAX_WIDTH);
+}
+
+#[test]
+fn unicode_full_cross_host_fits_both_host_shares_and_type() {
+    let cap = DEFAULT_HEADER_MAX_WIDTH;
+    let config = HeaderConfig::default();
+    let pair = Parties::linked();
+    for token in [VS16, FAMILY, KEYCAP] {
+        let repeated = token.repeat(60);
+        let source = format!("source-{repeated}-last");
+        let destination = format!("target-{repeated}-last");
+        let stored = record(None);
+        let header = HeaderText::new(
+            &pair.from,
+            &pair.to,
+            &stored,
+            Some(&repeated),
+            &config,
+            None,
+            HeaderLabels {
+                hosts: Some((&source, &destination)),
+                ..pair.labels
+            },
+        );
+        let title = header.full_title(cap - 6);
+        assert!(display_width(&title) <= cap - 6, "{title}");
+        let (kind, hop) = title
+            .strip_prefix("zynk · ")
+            .unwrap()
+            .split_once(" · ")
+            .unwrap();
+        let (source, destination) = hop.split_once(" → ").unwrap();
+        assert!(
+            source.starts_with("source-") && destination.starts_with("target-"),
+            "{title}"
+        );
+        assert!(
+            source.ends_with("-last") && destination.ends_with("-last"),
+            "{title}"
+        );
+        assert!(
+            display_width(source) <= 40 && display_width(destination) <= 40,
+            "{title}"
+        );
+        assert!(
+            display_width(kind) <= cap - 6 - 10 - display_width(hop),
+            "{title}"
+        );
+        assert_bounded_box(&header.full(cap), cap);
+    }
+}
+
+fn assert_vs16_cwd_rows(pair: &mut Parties, prefix: &str) {
+    let cap = DEFAULT_HEADER_MAX_WIDTH;
+    let available = cap - 4 - display_width(prefix);
+    let exact = format!("/aaaaaaa❤\u{fe0f}{}/fix/leaf", "x".repeat(140));
+    let suffix = "/fix/❤\u{fe0f}leaf";
+    let boundary = format!(
+        "/{}❤\u{fe0f}{}{suffix}",
+        "a".repeat(available - display_width(suffix) - 3),
+        "x".repeat(140)
+    );
+    for (path, kept) in [(exact, "/fix/leaf"), (boundary, suffix)] {
+        pair.from.cwd = Some(path);
+        let header = pair.render(&HeaderConfig::default(), Some("request"), None);
+        assert_bounded_box(&header, cap);
+        let row = header
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .map(interior)
+            .find(|row| row.starts_with(prefix))
+            .unwrap();
+        assert!(row.ends_with(kept), "{row}");
+        assert!(row.contains('…'), "{row}");
+        assert!(display_width(row) <= cap - 4, "{row}");
+    }
+}
+
+#[test]
+fn unicode_full_cwd_inline_keeps_equal_row_widths() {
+    assert_vs16_cwd_rows(
+        &mut Parties::local(),
+        "from:  claude sysadmin (301fae)  cwd: ",
+    );
+}
+
+#[test]
+fn unicode_full_cwd_split_keeps_equal_row_widths() {
+    assert_vs16_cwd_rows(&mut Parties::linked(), "cwd:   from ");
+}
+
+#[test]
+fn unicode_full_vs16_party_labels_fit_with_a_canonical_address() {
+    let label = format!("reviewer-{}-last", VS16.repeat(100));
+    let host = "a".repeat(128);
+    let address = format!("{host}/rex/{BLOCK_REMOTE}");
+    let mut config = HeaderConfig::default();
+    config.fields.push(HeaderField::Reply);
+    let mut local = Parties::local();
+    local.from.cwd = None;
+    let mut linked = Parties::linked();
+    linked.from = rex_party(&host, BLOCK_REMOTE, None);
+    for (pair, remote_address, cap) in [
+        (local, None, DEFAULT_HEADER_MAX_WIDTH),
+        (linked, Some(address.as_str()), display_width(&address) + 11),
+    ] {
+        let full = render_message_header_with_labels(
+            &pair.from,
+            &pair.to,
+            &record(None),
+            None,
+            &config,
+            None,
+            HeaderLabels {
+                from: Some(&label),
+                remote_address,
+                ..pair.labels
+            },
+        );
+        assert_bounded_box(&full, cap);
+        if let Some(address) = remote_address {
+            for row in [format!("  ({address})"), format!("reply: {address}")] {
+                assert!(full
+                    .lines()
+                    .filter(|line| line.starts_with('│'))
+                    .map(interior)
+                    .any(|actual| actual == row));
+            }
+            assert_eq!(full.matches(address).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn unicode_clips_fit_every_composed_width() {
+    let path = format!("/aaaaaaa❤\u{fe0f}{}/fix/❤\u{fe0f}leaf", "x".repeat(140));
+    let suffix = "/fix/❤\u{fe0f}leaf";
+    let suffix_budget = display_width(suffix) + 1;
+    assert_eq!(truncate_cwd(&path, suffix_budget), format!("…{suffix}"));
+    assert!(truncate_cwd(&path, suffix_budget - 1).ends_with("/❤\u{fe0f}leaf"));
+
+    for budget in [54, 30, 2, 1, 0] {
+        let sequence = VS16.repeat(80);
+        for (clip, value) in [
+            ("tail", truncate_tail(&sequence, budget)),
+            ("middle", truncate_middle(&sequence, budget)),
+            ("cwd", truncate_cwd(&path, budget)),
+        ] {
+            assert!(
+                display_width(&value) <= budget,
+                "{clip} exceeds {budget} columns: {value:?} has width {}",
+                display_width(&value)
+            );
+        }
+    }
+}
+
+#[test]
+fn unicode_all_field_policies_fit_the_inner_width() {
+    let value = VS16.repeat(80);
+    let path = format!("/{value}/fix/❤\u{fe0f}leaf");
+    for (policy, field) in [
+        ("middle", Field::middle(value.clone())),
+        ("tail", Field::tail(value.clone())),
+        ("plain", Field::plain(value)),
+        ("cwd", Field::cwd("cwd:   from ".into(), path)),
+    ] {
+        for inner in [54, 30, 2, 1, 0] {
+            let fitted = field.fit(inner);
+            assert!(
+                display_width(&fitted) <= inner,
+                "{policy} exceeds {inner} columns: {fitted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unicode_render_box_fits_an_overwide_title_defensively() {
+    let title = format!("zynk · {}", VS16.repeat(60));
+    let rows = [Field::tail("id:    msg_fixture".into())];
+    for cap in [MIN_HEADER_MAX_WIDTH, DEFAULT_HEADER_MAX_WIDTH] {
+        assert_bounded_box(&render_box(&title, &rows, cap), cap);
+    }
+}
+
+#[test]
+fn unicode_full_render_corpus_stays_closed_at_each_cap() {
+    let config = HeaderConfig::default();
+    for token in ["abc", "界", VS16, FAMILY, KEYCAP, "e\u{301}"] {
+        let repeated = token.repeat(64);
+        let source = format!("source-{repeated}");
+        let destination = format!("{repeated}-target");
+        let path = format!("/{repeated}/fix/{token}leaf");
+        for mut pair in [Parties::local(), Parties::linked()] {
+            let linked = pair.labels.hosts.is_some();
+            pair.from.cwd = Some(path.clone());
+            pair.to.cwd = Some(path.clone());
+            let stored = record(Some(&repeated));
+            let header = HeaderText::new(
+                &pair.from,
+                &pair.to,
+                &stored,
+                Some(&repeated),
+                &config,
+                None,
+                HeaderLabels {
+                    hosts: linked.then_some((source.as_str(), destination.as_str())),
+                    remote_address: linked.then_some("m::afe7cc"),
+                    ..pair.labels
+                },
+            );
+            for cap in [MIN_HEADER_MAX_WIDTH, 40, 76, DEFAULT_HEADER_MAX_WIDTH] {
+                assert_bounded_box(&header.full(cap), cap);
+            }
+        }
+    }
+}
+
+#[test]
+fn unicode_compact_preserves_unclipped_type_hosts_and_cwd() {
+    let mut pair = Parties::linked();
+    let sequence = format!("{VS16}{FAMILY}{KEYCAP}").repeat(24);
+    let from_cwd = format!("/owned/{sequence}");
+    pair.from.cwd = Some(from_cwd.clone());
+    let config = HeaderConfig {
+        style: HeaderStyle::Compact,
+        fields: vec![HeaderField::To, HeaderField::Cwd],
+    };
+    let stored = record(None);
+    let source = format!("source-{sequence}");
+    let destination = format!("target-{sequence}");
+    let header = render_message_header_with_labels(
+        &pair.from,
+        &pair.to,
+        &stored,
+        Some(&sequence),
+        &config,
+        None,
+        HeaderLabels {
+            hosts: Some((&source, &destination)),
+            ..pair.labels
+        },
+    );
+    assert_eq!(
+        header,
+        format!(
+            "── zynk · {sequence} │ claude reviewer (macmini::afe7cc) → claude sysadmin (301fae) │ {source} → {destination} · cwd: {from_cwd} → /owned/target · id: {MESSAGE_ID}"
+        )
+    );
+}
