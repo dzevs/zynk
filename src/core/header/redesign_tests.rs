@@ -944,3 +944,196 @@ fn unicode_compact_preserves_unclipped_type_hosts_and_cwd() {
         )
     );
 }
+
+const ARIES_TEXT: &str = "♈\u{fe0e}";
+const LIGHTNING_TEXT: &str = "⚡\u{fe0e}";
+
+#[test]
+fn maximal_cwd_warden_preserves_the_14_column_fill() {
+    let mut pair = Parties::local();
+    pair.from.agent = Some("pi".into());
+    pair.from.cwd = Some(format!("/{VS16}{ARIES_TEXT}xx/fix/leaf"));
+    let label = "a".repeat(56);
+    let header = render_message_header_with_labels(
+        &pair.from,
+        &pair.to,
+        &record(None),
+        None,
+        &HeaderConfig::default(),
+        None,
+        HeaderLabels {
+            from: Some(&label),
+            ..pair.labels
+        },
+    );
+    let row = interior(
+        header
+            .lines()
+            .find(|line| line.starts_with("│ from:"))
+            .unwrap(),
+    );
+    let (prefix, shown) = row.split_once(INLINE_CWD).unwrap();
+    assert_eq!(display_width(prefix) + INLINE_CWD.len(), 82);
+    assert_eq!(shown, format!("/{VS16}{ARIES_TEXT}…/fix/leaf"));
+    assert_eq!(display_width(shown), 14);
+    assert_box(&header, 100);
+}
+
+#[test]
+fn maximal_cwd_architect_fills_all_54_columns() {
+    let stem = "a".repeat(42);
+    let path = format!("/{stem}{LIGHTNING_TEXT}{}/fix/leaf", "x".repeat(140));
+    let header = target_cwd_at(&path, 54);
+    let (_, shown) = target_row(&header).split_once(INLINE_CWD).unwrap();
+    assert_eq!(shown, format!("/{stem}{LIGHTNING_TEXT}…/fix/leaf"));
+    assert_eq!(display_width(shown), 54);
+    assert_box(&header, 100);
+}
+
+// A reference search that measures every cut, with no ordering assumption.
+fn exhaustive_edge(text: &str, suffix: bool, fits: impl Fn(&str) -> bool) -> &str {
+    text.char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .map(|index| {
+            if suffix {
+                &text[index..]
+            } else {
+                &text[..index]
+            }
+        })
+        .filter(|edge| fits(edge))
+        .max_by_key(|edge| edge.len())
+        .unwrap()
+}
+
+fn maximal_fill_corpus() -> Vec<String> {
+    let mut corpus = [
+        "abcdef",
+        "界abc",
+        VS16,
+        FAMILY,
+        KEYCAP,
+        "e\u{301}",
+        ARIES_TEXT,
+        LIGHTNING_TEXT,
+    ]
+    .map(|token| token.repeat(9))
+    .to_vec();
+    corpus.extend([
+        format!("{VS16}{ARIES_TEXT}xx"),
+        format!("a{LIGHTNING_TEXT}b{KEYCAP}{ARIES_TEXT}c{FAMILY}{VS16}def"),
+        format!("{}x", "\u{a4f8}\u{a4fc}".repeat(10)),
+    ]);
+    corpus
+}
+
+#[test]
+fn maximal_tail_matches_exhaustive_widths() {
+    for text in maximal_fill_corpus() {
+        for budget in [2, 3, 4, 5, 6, 7, 8, 11, 14, 24] {
+            let expected = if display_width(&text) <= budget {
+                text.clone()
+            } else {
+                let edge = exhaustive_edge(&text, false, |edge| {
+                    display_width(&format!("{edge}…")) <= budget
+                });
+                format!("{edge}…")
+            };
+            assert_eq!(
+                truncate_tail(&text, budget),
+                expected,
+                "tail of {text:?} at {budget}"
+            );
+        }
+    }
+}
+
+#[test]
+fn maximal_middle_matches_exhaustive_left_and_right_widths() {
+    for text in maximal_fill_corpus() {
+        for budget in [2, 3, 4, 5, 6, 7, 8, 11, 14, 24] {
+            let expected = if display_width(&text) <= budget {
+                text.clone()
+            } else {
+                let right_share = (budget - 1) / 2;
+                let left_share = budget - 1 - right_share;
+                let right = exhaustive_edge(&text, true, |right| {
+                    display_width(right) <= right_share
+                        && display_width(&format!("…{right}")) <= budget
+                });
+                let left = exhaustive_edge(&text[..text.len() - right.len()], false, |left| {
+                    display_width(left) <= left_share
+                        && display_width(&format!("{left}…{right}")) <= budget
+                });
+                format!("{left}…{right}")
+            };
+            assert_eq!(
+                truncate_middle(&text, budget),
+                expected,
+                "middle of {text:?} at {budget}"
+            );
+        }
+    }
+}
+
+#[test]
+fn maximal_cwd_left_matches_exhaustive_widths() {
+    for text in maximal_fill_corpus() {
+        let stem = format!("/{text}{}", "x".repeat(12));
+        let path = format!("{stem}/fix/leaf");
+        for budget in [10, 11, 13, 14, 15, 17, 28, 54] {
+            let expected = if display_width(&path) <= budget {
+                path.clone()
+            } else {
+                let edge = exhaustive_edge(&stem, false, |edge| {
+                    display_width(&format!("{edge}…/fix/leaf")) <= budget
+                });
+                format!("{edge}…/fix/leaf")
+            };
+            assert_eq!(
+                truncate_cwd(&path, budget),
+                expected,
+                "cwd of {path:?} at {budget}"
+            );
+        }
+    }
+}
+
+#[test]
+fn maximal_full_render_large_inputs_has_bounded_cost() {
+    use std::time::{Duration, Instant};
+
+    let bytes_of = |pattern: &str, size: usize| {
+        let mut value = pattern.repeat(size / pattern.len());
+        value.push_str(&"x".repeat(size - value.len()));
+        value
+    };
+    let config = HeaderConfig::default();
+    let suffix = "/fix/leaf";
+    let start = Instant::now();
+    for pattern in [
+        "a".to_owned(),
+        format!("{}a", "\u{301}\u{200d}".repeat(100)),
+        format!("{VS16}{ARIES_TEXT}{KEYCAP}{LIGHTNING_TEXT}{FAMILY}"),
+    ] {
+        let mut pair = Parties::local();
+        pair.from.cwd = Some(format!(
+            "/{}{suffix}",
+            bytes_of(&pattern, 4096 - 1 - suffix.len())
+        ));
+        let kind = bytes_of(&pattern, 64 * 1024);
+        assert_eq!(pair.from.cwd.as_ref().unwrap().len(), 4096);
+        assert_eq!(kind.len(), 64 * 1024);
+        assert_bounded_box(
+            &pair.render(&config, Some(&kind), None),
+            DEFAULT_HEADER_MAX_WIDTH,
+        );
+    }
+    let elapsed = start.elapsed();
+    eprintln!("three 4096-byte cwd and 64-KiB type renders in {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "large Unicode headers took {elapsed:?}"
+    );
+}

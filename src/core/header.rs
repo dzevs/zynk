@@ -481,10 +481,15 @@ fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// Search byte counts for a fitting character boundary. Contextual widths can be
-/// nonmonotonic. Every retained cut has passed the supplied whole-string check,
-/// with the empty edge as the starting fit.
-fn fitting_edge(text: &str, from_end: bool, fits: impl Fn(&str) -> bool) -> &str {
+/// Return the longest fitting edge within the exhaustive search bound.
+/// A descending scan measures O(n²) bytes through the bound, which covers a
+/// 4096-byte cwd even after escaping. Longer edges use O(log n) whole-string
+/// probes for a measured fit, then examine at most 64 more bytes of cuts
+/// above it. All accepted cuts use the composed-width predicate.
+fn fitting_edge(text: &str, from_end: bool, columns: usize, fits: impl Fn(&str) -> bool) -> &str {
+    const EXACT_BYTES: usize = 3 * 4096;
+    const LOOKAHEAD_BYTES: usize = 64;
+
     let edge = |bytes| {
         if from_end {
             &text[text.ceil_char_boundary(text.len() - bytes)..]
@@ -492,17 +497,46 @@ fn fitting_edge(text: &str, from_end: bool, fits: impl Fn(&str) -> bool) -> &str
             &text[..text.floor_char_boundary(bytes)]
         }
     };
-    let mut within = 0;
-    let mut upper = text.len();
-    while within < upper {
-        let bytes = within + (upper - within).div_ceil(2);
-        if fits(edge(bytes)) {
-            within = bytes;
-        } else {
-            upper = bytes - 1;
+
+    // ASCII letters each occupy a column and break Unicode width context.
+    // The first over-budget letter gives an upper bound for either edge.
+    let mut letters = text.match_indices(|ch: char| ch.is_ascii_alphabetic());
+    let upper = if from_end {
+        letters
+            .nth_back(columns)
+            .map_or(text.len(), |(index, _)| text.len() - index - 1)
+    } else {
+        letters.nth(columns).map_or(text.len(), |(index, _)| index)
+    };
+    let mut candidate = edge(upper);
+    if candidate.len() > EXACT_BYTES {
+        if fits(candidate) {
+            return candidate;
         }
+        // A short probe supplies a known fit. The descending scan decides
+        // which of the nearby boundaries to keep even when widths decrease.
+        let mut within = 0;
+        let mut limit = upper;
+        while within < limit {
+            let bytes = within + (limit - within).div_ceil(2);
+            if fits(edge(bytes)) {
+                within = bytes;
+            } else {
+                limit = bytes - 1;
+            }
+        }
+        let fitted_bytes = edge(within).len();
+        candidate = edge(fitted_bytes.saturating_add(LOOKAHEAD_BYTES).min(upper));
     }
-    edge(within)
+
+    while !candidate.is_empty() && !fits(candidate) {
+        candidate = if from_end {
+            &candidate[candidate.ceil_char_boundary(1)..]
+        } else {
+            &candidate[..candidate.floor_char_boundary(candidate.len() - 1)]
+        };
+    }
+    candidate
 }
 
 /// Clip in the middle at character boundaries, giving the extra column to the left.
@@ -516,10 +550,10 @@ fn truncate_middle(s: &str, max: usize) -> String {
     let budget = max - 1;
     let right_budget = budget / 2;
     let left_budget = budget - right_budget;
-    let right = fitting_edge(s, true, |right| {
+    let right = fitting_edge(s, true, right_budget, |right| {
         display_width(right) <= right_budget && display_width(&format!("…{right}")) <= max
     });
-    let left = fitting_edge(&s[..s.len() - right.len()], false, |left| {
+    let left = fitting_edge(&s[..s.len() - right.len()], false, left_budget, |left| {
         display_width(left) <= left_budget && display_width(&format!("{left}…{right}")) <= max
     });
     format!("{left}…{right}")
@@ -533,7 +567,9 @@ fn truncate_tail(s: &str, max: usize) -> String {
     if max <= 1 {
         return "…".repeat(max);
     }
-    let head = fitting_edge(s, false, |head| display_width(&format!("{head}…")) <= max);
+    let head = fitting_edge(s, false, max, |head| {
+        display_width(&format!("{head}…")) <= max
+    });
     format!("{head}…")
 }
 
@@ -626,7 +662,7 @@ fn truncate_cwd(path: &str, max: usize) -> String {
         return truncate_middle(path, max);
     };
     let suffix = &path[start..];
-    let left = fitting_edge(&path[..start], false, |left| {
+    let left = fitting_edge(&path[..start], false, max, |left| {
         display_width(&format!("{left}…{suffix}")) <= max
     });
     format!("{left}…{suffix}")
