@@ -267,6 +267,7 @@ pub fn run_with(args: &[String], locations: &Locations) -> Output {
                         socket,
                         locations.state.join("messages.db"),
                         config,
+                        locations.state.clone(),
                     ) {
                         Ok(()) => text(0, String::new()),
                         Err(error) => read_failure(command, error),

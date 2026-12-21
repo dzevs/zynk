@@ -16,6 +16,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
+pub(crate) mod custody;
 pub(crate) mod events;
 mod holder;
 mod socket;
@@ -25,7 +26,7 @@ pub(crate) use holder::{HolderStart, PendingCarrier, Takeover};
 pub(crate) use socket::fixture_pair;
 pub use socket::{CarrierIdentity, CarrierListenerPin, CarrierSocket};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct PairPaths {
     pub dial_listen: PathBuf,
     pub dial_target: PathBuf,
@@ -92,6 +93,7 @@ pub struct TunnelInfo {
     client_address: Option<PathBuf>,
     client_target: Option<PathBuf>,
     last_owner: Option<String>,
+    connections: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -100,7 +102,7 @@ pub struct CandidatePair {
     paths: PairPaths,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub(super) struct ServerStamp {
     pub(super) host_id: String,
     pub(super) instance_id: String,
@@ -573,9 +575,10 @@ async fn inspect_pair_middle(
 impl Inventory {
     pub fn require_cold_pair(&self, paths: &PairPaths) -> Result<(), SendError> {
         if self.forwards.iter().any(|row| row.touches(paths)) {
-            Err(uncertain(
-                "an existing Rex forward occupies the configured carrier paths",
-            ))
+            let mut error =
+                uncertain("an existing Rex forward occupies the configured carrier paths");
+            error.context = Some(serde_json::json!({"carrier_paths_occupied":true}));
+            Err(error)
         } else {
             Ok(())
         }

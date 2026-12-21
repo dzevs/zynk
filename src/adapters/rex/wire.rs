@@ -36,7 +36,7 @@ pub(in crate::adapters) fn cli_version(output: &[u8]) -> Result<(), SendError> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub(super) struct ApiRange {
     pub(super) api_revision: u64,
     #[serde(default)]

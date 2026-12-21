@@ -95,7 +95,11 @@ impl Runtime {
                     }
                 })
             } else {
-                let delay = holder_retry_delay(failures);
+                let delay = if readiness == HolderReadiness::RecoveryPending {
+                    check_retry_delay(failures)
+                } else {
+                    holder_retry_delay(failures)
+                };
                 failures = failures.saturating_add(1);
                 delay
             };

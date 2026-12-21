@@ -30,6 +30,9 @@ use tokio::{
 };
 
 const CHILD_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+mod recovery;
+mod stale;
+pub(crate) use stale::StaleSocket;
 
 #[derive(Debug)]
 pub(crate) enum Takeover {
@@ -52,6 +55,12 @@ pub struct HeldForward {
     observed: Option<Arc<HolderPair>>,
     checked: Option<CheckedCustody>,
     takeover: Option<PendingTakeover>,
+    creation: Option<Creation>,
+}
+
+struct Creation {
+    display: String,
+    peer: ServerStamp,
 }
 
 /// The peer and carrier from one verified holder readback. Routes share its
@@ -119,6 +128,7 @@ struct CreatedCarrier<'a> {
     label: &'a RegisteredLabel,
     session: &'a str,
     paths: &'a PairPaths,
+    stale: Option<&'a StaleSocket>,
 }
 
 impl CreatedCarrier<'_> {
@@ -196,9 +206,11 @@ impl CreatedCarrier<'_> {
                 return Err(scope_changed("Rex carrier changed while replacing the CLI").into());
             }
         } else {
-            require_absent_leaf(&self.paths.dial_listen, self.local.native.uid).map_err(|_| {
-                uncertain("the confirmed empty carrier's outbound path is occupied")
-            })?;
+            stale::require_free_or_proved_stale(
+                &self.paths.dial_listen,
+                self.local.native.uid,
+                self.stale,
+            )?;
             let blocks: serde_json::Value = cli
                 .read_link(Some(&label), LinkRead::Blocks(self.session), deadline)
                 .await
@@ -266,6 +278,7 @@ impl RexAdapter {
         expected_peer: Option<&str>,
         deadline: Instant,
         stop: &watch::Receiver<bool>,
+        stale: Option<StaleSocket>,
     ) -> Result<HolderStart, SendError> {
         config.validate().map_err(|error| SendError {
             code: error.code.into(),
@@ -296,8 +309,7 @@ impl RexAdapter {
         if remote.host_id == local.record.epoch.host_id {
             return Err(uncertain("the holder cannot forward to its own Rex host"));
         }
-        crate::authority::unix_path::require_absent_leaf(&paths.dial_listen, local.native.uid)
-            .map_err(|_| uncertain("the local outbound Rex socket path is not free and private"))?;
+        stale::require_free_or_proved_stale(&paths.dial_listen, local.native.uid, stale.as_ref())?;
 
         let display = format!(
             "zynk-link-{}-{}-{}",
@@ -333,6 +345,8 @@ impl RexAdapter {
             cli,
             child: None,
             cleanup: None,
+            display,
+            stale,
         })
         .advance(self, deadline, stop, false)
         .await
@@ -355,6 +369,8 @@ pub(crate) struct PendingCarrier {
     cli: Cli,
     child: Option<(Child, Snapshot)>,
     cleanup: Option<SendError>,
+    display: String,
+    stale: Option<StaleSocket>,
 }
 
 impl PendingCarrier {
@@ -369,6 +385,7 @@ impl PendingCarrier {
             label: &self.registered,
             session: &self.session,
             paths: &self.paths,
+            stale: self.stale.as_ref(),
         }
     }
 
@@ -392,7 +409,7 @@ impl PendingCarrier {
     }
 
     async fn failed(mut self: Box<Self>, error: ScopeError) -> Result<HolderStart, SendError> {
-        if !error.is_changed() {
+        if !error.is_changed() && !super::custody::terminal(&SendError::from(error.clone())) {
             return Ok(self.pending(error.into()));
         }
         let error: SendError = error.into();
@@ -471,7 +488,7 @@ impl PendingCarrier {
             self.cleanup = Some(uncertain("daemon stopped before carrier launch"));
         }
         if let Some(cause) = self.cleanup.as_ref() {
-            let cleanup = self.cleanup_empty(&self.cli, deadline).await;
+            let cleanup = self.cleanup_empty(rex, &self.cli, deadline).await;
             return match cleanup {
                 Ok(()) => Err(with_custody_context(
                     cause.clone(),
@@ -500,6 +517,13 @@ impl PendingCarrier {
                 return Ok(
                     self.pending(uncertain("carrier re-proof deadline elapsed before launch"))
                 );
+            }
+            if let Err(error) = stale::require_free_or_proved_stale(
+                &self.paths.dial_listen,
+                self.local.native.uid,
+                self.stale.as_ref(),
+            ) {
+                return self.failed(error.into()).await;
             }
             match spawn_pinned(
                 &self.cli,
@@ -574,6 +598,10 @@ impl PendingCarrier {
             observed: None,
             checked: None,
             takeover: None,
+            creation: Some(Creation {
+                display: self.display,
+                peer: self.remote,
+            }),
         })))
     }
 
@@ -597,7 +625,12 @@ impl PendingCarrier {
         unconfirmed_session(with_custody_context(error, fields), &self.session, reason)
     }
 
-    async fn cleanup_empty(&self, cli: &Cli, deadline: Instant) -> Result<(), SendError> {
+    async fn cleanup_empty(
+        &self,
+        rex: &RexAdapter,
+        cli: &Cli,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
         let before: ServerStamp = cli
             .read_link(Some(&self.registered), LinkRead::Status, deadline)
             .await
@@ -628,11 +661,20 @@ impl PendingCarrier {
                     )),
                 }
             }
+            close_identity_bracket(rex, cli, &self.registered, &self.local, &before, deadline)
+                .await?;
             cli.destroy_link_session(&self.registered, &self.session, deadline)
                 .await
                 .map_err(route_read_error)
         }
         .await;
+        if cleanup
+            .as_ref()
+            .err()
+            .is_some_and(|error| ScopeError::from(error.clone()).is_changed())
+        {
+            return cleanup;
+        }
         if cleanup.is_err()
             && session_absent(cli, &self.registered, &before, &self.session, deadline)
                 .await
@@ -657,7 +699,7 @@ impl PendingCarrier {
                     .reprove(rex, false, deadline)
                     .await
                     .map_err(SendError::from)?;
-                self.cleanup_empty(&cli, deadline).await
+                self.cleanup_empty(rex, &cli, deadline).await
             }
             .await;
             return result
@@ -699,6 +741,7 @@ impl PendingCarrier {
                     observed: None,
                     checked: None,
                     takeover: None,
+                    creation: None,
                 };
                 let readback = held.readback();
                 #[cfg(test)]
@@ -904,6 +947,47 @@ async fn stop_unconfirmed_child(child: &mut Child) -> bool {
 }
 
 impl HeldForward {
+    pub(crate) fn persist_receipt(
+        &mut self,
+        file: &super::custody::ReceiptFile,
+        store: &StoreIdentity,
+        facts: &LinkReadback,
+    ) -> Result<(), SendError> {
+        let Some(creation) = &self.creation else {
+            return Ok(());
+        };
+        if creation.peer != facts.tunnel_server {
+            return Err(scope_changed(
+                "registered Rex scope changed before recording carrier custody",
+            ));
+        }
+        let receipt = super::custody::Receipt {
+            format_version: 1,
+            holder: super::custody::HolderIdentity {
+                host_id: store.backend_host_id.clone(),
+                zynk_instance_id: store.zynk_instance_id.clone(),
+            },
+            registered_label: self.label.clone(),
+            peer_stamp: creation.peer.clone(),
+            session_id: self.session.clone(),
+            dial_block_id: facts.ids.dial.clone(),
+            listen_block_id: facts.ids.listen.clone(),
+            paths: self.paths.clone(),
+            display_label: creation.display.clone(),
+        };
+        file.save(&receipt).map_err(|error| {
+            with_custody_context(
+                error,
+                serde_json::json!({
+                    "session_id":self.session,"outbound_path":self.paths.dial_listen,
+                    "possible_owned_child":true,"session_removed":false,
+                }),
+            )
+        })?;
+        self.creation = None;
+        Ok(())
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -1287,12 +1371,27 @@ impl HeldForward {
             async {
                 let deadline = RexAdapter::deadline();
                 let cli = rex.cli(deadline).await?.for_link(None);
-                let (label, _) = check_registered_scope(&cli, &self.label, None, deadline).await?;
+                let (local, registered) = tokio::join!(
+                    observe_holder_server(rex, &cli, deadline),
+                    check_registered_scope(&cli, &self.label, None, deadline),
+                );
+                let local = local?;
+                let (label, remote) = registered?;
+                if remote.host_id != self.peer_host {
+                    return Err(scope_changed("refusing cleanup on a different Rex host"));
+                }
+                let scope = CreatedCarrier {
+                    local: &local,
+                    remote: &remote,
+                    label: &label,
+                    session: &self.session,
+                    paths: &self.paths,
+                    stale: None,
+                };
                 cleanup_session(
+                    rex,
                     &cli,
-                    &label,
-                    &self.peer_host,
-                    &self.session,
+                    &scope,
                     self.observed.as_ref().map(|pair| &pair.ids),
                     deadline,
                 )
@@ -1385,23 +1484,30 @@ impl HeldForward {
 }
 
 async fn cleanup_session(
+    rex: &RexAdapter,
     cli: &Cli,
-    label: &RegisteredLabel,
-    host: &str,
-    session: &str,
+    scope: &CreatedCarrier<'_>,
     known: Option<&CarrierIds>,
     deadline: Instant,
 ) -> Result<(), SendError> {
     let now: ServerStamp = cli
-        .read_link(Some(label), LinkRead::Status, deadline)
+        .read_link(Some(scope.label), LinkRead::Status, deadline)
         .await
         .map_err(route_read_error)?;
-    if now.host_id != host {
-        return Err(scope_changed("refusing cleanup on a different Rex host"));
+    now.validate()?;
+    if now != *scope.remote {
+        return Err(scope_changed("registered Rex scope changed before cleanup"));
     }
-    let cleanup = cleanup_present_session(cli, label, session, known, deadline).await;
+    let cleanup = cleanup_present_session(rex, cli, scope, known, deadline).await;
+    if cleanup
+        .as_ref()
+        .err()
+        .is_some_and(|error| ScopeError::from(error.clone()).is_changed())
+    {
+        return cleanup;
+    }
     if cleanup.is_err()
-        && session_absent(cli, label, &now, session, deadline)
+        && session_absent(cli, scope.label, &now, scope.session, deadline)
             .await
             .is_ok_and(|absent| absent)
     {
@@ -1438,16 +1544,17 @@ async fn session_absent(
 }
 
 async fn cleanup_present_session(
+    rex: &RexAdapter,
     cli: &Cli,
-    label: &RegisteredLabel,
-    session: &str,
+    scope: &CreatedCarrier<'_>,
     known: Option<&CarrierIds>,
     deadline: Instant,
 ) -> Result<(), SendError> {
-    let blocks: Blocks = cli
-        .read_link(Some(label), LinkRead::Blocks(session), deadline)
+    let blocks: serde_json::Value = cli
+        .read_link(Some(scope.label), LinkRead::Blocks(scope.session), deadline)
         .await
         .map_err(route_read_error)?;
+    let blocks = recovery::blocks(blocks)?;
     let mut owned = Vec::new();
     for block in &blocks.blocks {
         if block.creator_name != "com.superlogical.tunnel"
@@ -1463,19 +1570,74 @@ async fn cleanup_present_session(
         }
         owned.push(block.block_id.as_str());
     }
-    cli.close_link_blocks(label, session, &owned, deadline)
+    close_identity_bracket(rex, cli, scope.label, scope.local, scope.remote, deadline).await?;
+    cli.close_link_blocks(scope.label, scope.session, &owned, deadline)
         .await
         .map_err(route_read_error)?;
-    let left: Blocks = cli
-        .read_link(Some(label), LinkRead::Blocks(session), deadline)
+    let left: serde_json::Value = cli
+        .read_link(Some(scope.label), LinkRead::Blocks(scope.session), deadline)
         .await
         .map_err(route_read_error)?;
-    if !left.blocks.is_empty() {
+    if !recovery::blocks(left)?.blocks.is_empty() {
         return Err(uncertain(
             "the dedicated Rex session is no longer empty; not removed",
         ));
     }
-    cli.destroy_link_session(label, session, deadline)
+    close_identity_bracket(rex, cli, scope.label, scope.local, scope.remote, deadline).await?;
+    cli.destroy_link_session(scope.label, scope.session, deadline)
         .await
         .map_err(route_read_error)
+}
+
+async fn close_identity_bracket(
+    _rex: &RexAdapter,
+    cli: &Cli,
+    label: &RegisteredLabel,
+    local: &LiveServer,
+    peer: &ServerStamp,
+    deadline: Instant,
+) -> Result<(), SendError> {
+    let (registry, last, local_last) = tokio::join!(
+        cli.registry(deadline),
+        cli.read_link::<ServerStamp>(Some(label), LinkRead::Status, deadline),
+        cli.read(super::super::Read::Status, deadline),
+    );
+    // Compare every valid identity before allowing sibling errors to hide it.
+    if last
+        .as_ref()
+        .is_ok_and(|last| last.validate().is_ok() && last != peer)
+    {
+        return Err(scope_changed(
+            "registered Rex scope changed before exact carrier cleanup",
+        ));
+    }
+    if let Ok(value) = &local_last {
+        if let Ok(current) = super::super::wire::control_status(value) {
+            if current.epoch != local.record.epoch
+                || current.pid != local.record.pid
+                || current.socket != local.record.socket
+            {
+                return Err(scope_changed(
+                    "local Rex scope changed before exact carrier cleanup",
+                ));
+            }
+        }
+    }
+    registry?.exact(label.as_str())?;
+    let last = last.map_err(route_read_error)?;
+    last.validate()?;
+    let closing = super::super::wire::control_status(&local_last?)?;
+    if closing.epoch != local.record.epoch
+        || closing.pid != local.record.pid
+        || native::snapshot(local.record.pid) != Some(local.native)
+    {
+        return Err(scope_changed(
+            "local Rex identity changed before exact carrier cleanup",
+        ));
+    }
+    cli.check_file()?;
+    if Instant::now() >= deadline {
+        return Err(uncertain("carrier cleanup identity proof expired"));
+    }
+    Ok(())
 }

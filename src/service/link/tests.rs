@@ -4,6 +4,7 @@ use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::time::{sleep, timeout};
 
+mod auto_recovery;
 mod hardening;
 mod loaded;
 mod recovery;
@@ -125,8 +126,8 @@ impl Fixture {
             {"block_id":LISTEN,"creator_name":"com.superlogical.tunnel","flavor":"com.superlogical.tunnel.listen","owner":OWNER},
         ]});
         let clients = json!({"clients":[{"client_id":OWNER,"connection_state":"connected"}]});
-        let dial = json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER});
-        let listen = json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER});
+        let dial = json!({"flavor":"dial","target":paths.dial_target,"client_address":paths.dial_listen,"last_owner":OWNER,"connections":0});
+        let listen = json!({"flavor":"listen","address":paths.reverse_listen,"client_target":paths.reverse_target,"last_owner":OWNER,"connections":0});
         let without_last_owner = |mut tunnel: serde_json::Value| {
             tunnel.as_object_mut().unwrap().remove("last_owner");
             tunnel
@@ -169,7 +170,7 @@ case "$1 ${{2-}}" in
     else
       : > "$root/active"
     fi
-    case " $* " in *' {NEW_SESSION} '*) : > "$root/cold-forward";; esac
+    case " $* " in *' {NEW_SESSION} '*) : > "$root/cold-forward"; /bin/rm -f "$root/closed";; esac
     if [ -f "$root/wrong-host-now" ]; then : > "$root/remapped-forward"; fi
     if [ -f "$root/roster-forward-exe" ]; then
       export ZYNK_TEST_ROSTER_FORWARD="$root"
@@ -208,6 +209,7 @@ case "$scope $*" in
       : > "$root/registry-failed"
       exit 1
     fi
+    if [ -f "$root/auto-registry-after-catalog" ] && [ -f "$root/absence-read" ]; then exit 1; fi
     : > "$root/registry-seen"
     if [ -f "$root/cold-wrong-host" ] && [ -f "$root/absence-read" ]; then
       : > "$root/wrong-host-now"
@@ -237,30 +239,37 @@ case "$scope $*" in
   *'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{version}';;
   *'forward ls -A --json')
     [ "$scope" != local ] || [ ! -f "$root/fail-local-forwards" ]
-    if [ -f "$root/destroyed-outside" ] && [ ! -f "$root/cold-forward" ]; then
+    if [ -f "$root/auto-recovery" ] && [ -f "$root/destroy-params" ] && [ ! -f "$root/cold-forward" ]; then
+      printf '%s\n' '{{"forwards":[]}}'
+    elif [ -f "$root/destroyed-outside" ] && [ ! -f "$root/cold-forward" ]; then
       if [ -f "$root/occupied-tuple" ]; then printf '%s\n' '{forward_half}';
       else printf '%s\n' '{{"forwards":[]}}'; fi
     elif orphan; then
       if [ -f "$root/changed-pair" ]; then printf '%s\n' '{changed}'; else printf '%s\n' '{orphaned}'; fi
     elif [ -f "$root/active" ]; then out '{forwards}'; else printf '%s\n' '{{"forwards":[]}}'; fi;;
   'linked api call session.create -') /bin/cat >/dev/null
+    printf '%s\n' create >> "$root/create-history"
     if [ -f "$root/remap-before-create" ]; then : > "$root/wrong-host-now"; fi
     if [ -f "$root/wrong-host-now" ]; then : > "$root/remapped-create"; fi
     : > "$root/created"
     if [ -f "$root/hold-create-receipt" ]; then
       while [ ! -f "$root/release-create" ]; do /bin/sleep 0.01; done
     fi
-    if [ -f "$root/destroyed-outside" ]; then
+    if [ -f "$root/destroyed-outside" ] || {{ [ -f "$root/auto-recovery" ] && [ -f "$root/destroy-params" ]; }}; then
       printf '%s\n' '{{"session_id":"{NEW_SESSION}","initial_windows":[]}}'
     else printf '%s\n' '{created}'; fi
     if [ -f "$root/remap-before-forward" ]; then : > "$root/wrong-host-now"; fi
     if [ -f "$root/break-after-create" ]; then /bin/chmod 600 "$0"; fi;;
   'linked api call session.list -') /bin/cat >/dev/null
+    [ ! -f "$root/auto-cleanup-unreachable" ] || exit 3
     : > "$root/absence-read"
     if [ -f "$root/hold-absence" ]; then
       while [ ! -f "$root/release-absence" ]; do /bin/sleep 0.01; done
     fi
-    if [ -f "$root/still-listed" ] || [ ! -f "$root/destroyed-outside" ]; then
+    if [ -f "$root/auto-recovery" ] && [ -f "$root/destroy-params" ]; then
+      if [ -f "$root/cold-forward" ]; then printf '%s\n' '{{"sessions":[{{"session_id":"{NEW_SESSION}","label":"new carrier"}}]}}';
+      else printf '%s\n' '{{"sessions":[]}}'; fi
+    elif [ -f "$root/still-listed" ] || [ ! -f "$root/destroyed-outside" ]; then
       printf '%s\n' '{{"sessions":[{{"session_id":"{SESSION}","label":"old carrier"}}]}}'
     elif [ -f "$root/cold-forward" ]; then
       printf '%s\n' '{{"sessions":[{{"session_id":"{NEW_SESSION}","label":"new carrier"}}]}}'
@@ -268,6 +277,12 @@ case "$scope $*" in
     else printf '%s\n' '{{"sessions":[]}}'; fi;;
   'linked api call session.list_blocks -')
     params="$(/bin/cat)"
+    [ ! -f "$root/auto-cleanup-unreachable" ] || exit 3
+    if [ -f "$root/auto-extra-block" ]; then printf '%s\n' '{extra_blocks}'; exit 0; fi
+    if [ -f "$root/auto-blocks-null" ]; then printf '%s\n' '{{"blocks":null}}'; exit 0; fi
+    if [ -f "$root/auto-blocks-empty" ]; then printf '%s\n' '{{"blocks":[]}}'; exit 0; fi
+    if [ -f "$root/auto-blocks-missing" ]; then printf '%s\n' '{{}}'; exit 0; fi
+    if [ -f "$root/auto-cleanup-restart" ] && [ -f "$root/closed" ]; then : > "$root/restarted-rex"; fi
     if [ -f "$root/destroyed-outside" ]; then
       case "$params" in
         *'{SESSION}'*) printf '%s\n' 'missing fixture session (status=404 code=session_not_found)' >&2; exit 3;;
@@ -276,6 +291,8 @@ case "$scope $*" in
     if [ -f "$root/closed" ] || [ -f "$root/empty-owned" ]; then printf '%s\n' '{{"blocks":[]}}';
     elif orphan; then printf '%s\n' '{orphan_blocks}'; else out '{blocks}'; fi;;
   'linked api call client.list -') /bin/cat >/dev/null
+    if [ -f "$root/auto-unknown-client" ]; then printf '%s\n' '{{"clients":[{{"client_id":"{OWNER}"}}]}}'; exit 0; fi
+    if [ -f "$root/connected-observed-owner" ]; then : > "$root/auto-owner-checked"; fi
     if orphan && [ ! -f "$root/connected-observed-owner" ]; then
       printf '%s\n' '{{"clients":[]}}'
     else
@@ -287,6 +304,7 @@ case "$scope $*" in
       *'{LISTEN}'*) info='{listen}'; unowned='{listen_unowned}';;
       *) exit 2;;
     esac
+    if [ -f "$root/auto-connections" ]; then printf '%s\n' "$info" | /usr/bin/sed 's/"connections":0/"connections":1/'; exit 0; fi
     if {{ orphan && [ -f "$root/orphan-no-last-owner" ]; }} ||
        {{ [ -f "$root/replaced" ] && [ -f "$root/replacement-no-last-owner" ]; }}; then
       printf '%s\n' "$unowned"
@@ -304,6 +322,9 @@ case "$scope $*" in
 esac
 "#,
             root = root.display(),
+            extra_blocks = json!({"blocks":[orphan_blocks["blocks"][0],orphan_blocks["blocks"][1],{
+                "block_id":OTHER_DIAL,"creator_name":"com.superlogical.terminal","flavor":"shell","owner":null
+            }]}),
             forward_half = json!({"forwards":[forwards["forwards"][0]]})
         );
         let cli = root.join("latency-rex");
@@ -318,6 +339,7 @@ esac
             Arc::new(RexAdapter::fixture_cli(cli)),
             &root.join("cli.sock"),
             &root.join("ledger.db"),
+            &root.join("state"),
         )
         .await
         .unwrap();
@@ -338,6 +360,7 @@ esac
                 None,
                 RexAdapter::deadline(),
                 &receive,
+                None,
             )
             .await;
         *runtime.holder.lock().await = holder_started(held);
@@ -558,6 +581,7 @@ async fn m3_g2_l6_unconfirmed_owned_startup_cleanup_is_reported_at_close() {
             None,
             RexAdapter::deadline(),
             &receive,
+            None,
         )
         .await;
     let holder = holder_started(started);

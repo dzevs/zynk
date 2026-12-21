@@ -19,7 +19,13 @@ use crate::{
     },
 };
 use sqlx::Connection;
-use std::{future::Future, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::UnixStream,
     sync::{watch, Semaphore},
@@ -203,7 +209,17 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
         self.service.link.as_ref().unwrap().clone()
     }
 
+    #[cfg(test)]
     async fn attach_rex_link(&mut self, rex: Arc<RexAdapter>) -> Result<(), DbError> {
+        let state = self.service.options.db.parent().unwrap().join("state");
+        self.attach_rex_link_at(rex, &state).await
+    }
+
+    async fn attach_rex_link_at(
+        &mut self,
+        rex: Arc<RexAdapter>,
+        state: &Path,
+    ) -> Result<(), DbError> {
         let service = Arc::get_mut(&mut self.service).ok_or_else(|| {
             DbError::new(
                 "daemon_unavailable",
@@ -219,6 +235,7 @@ impl<A: LocalBackend, I: LocalIngress> Daemon<A, I> {
             rex,
             &service.options.socket,
             &service.options.db,
+            state,
         )
         .await?;
         let runtime = Arc::new(runtime);
@@ -554,6 +571,7 @@ pub(crate) fn run_rex_foreground(
     socket: PathBuf,
     db: PathBuf,
     config: Config,
+    state: PathBuf,
 ) -> Result<(), DbError> {
     run_open_daemon(async {
         let backend = Arc::new(RexAdapter::new());
@@ -615,7 +633,7 @@ pub(crate) fn run_rex_foreground(
             .service
             .ingress
             .attach_writer(daemon.service.engine.writer.clone())?;
-        daemon.attach_rex_link(backend).await?;
+        daemon.attach_rex_link_at(backend, &state).await?;
         #[cfg(target_os = "macos")]
         let daemon = {
             let mut daemon = daemon;

@@ -53,6 +53,7 @@ impl Topology {
             Arc::new(rex),
             &self.root.path().join("api.sock"),
             &self.root.path().join("store.db"),
+            &self.root.path().join("state"),
         )
         .await
         .unwrap();

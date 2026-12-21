@@ -769,6 +769,9 @@ async fn m3_fix_f1_old_hello_cannot_refresh_custody() {
 async fn m3_fix_f1_old_readback_cannot_reopen_a_previous_custody_scope() {
     let f = Fixture::new().await;
     Box::pin(f.boot()).await;
+    // New carriers establish durable creation provenance before becoming
+    // live; the old-readback control starts from that established scope.
+    Box::pin(f.inspect()).await.unwrap();
     let old = {
         let mut holder = f.runtime.holder.lock().await;
         let Holder::Held(held, _) = &mut *holder else {

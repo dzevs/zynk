@@ -20,11 +20,23 @@ async fn stop_with_endpoint(leave_endpoint: bool, ignores_term: bool, fails_clea
     } else {
         "printf '%s\\n' '{}'"
     };
+    let local_socket = temp.path().join("local-rex.sock");
+    let local_status = serde_json::json!({
+        "host_id":"local-host","instance_id":"local-instance","pid":std::process::id(),
+        "api_revision":31,"session_count":0,"listeners":[{
+            "endpoint":format!("unix://{}",local_socket.display()),"transport":"unix",
+            "admission":"peer_credentials","primary":true,"addresses":[local_socket],
+        }]
+    });
+    let local_caller = serde_json::json!({"principal":{"kind":"peer","transport":"unix","uid":unsafe {libc::geteuid()}}});
     fs::write(&helper, format!(r#"#!/bin/sh
 shift 5
 case "$*" in
   'hosts list --json') printf '%s\n' '{{"hosts":[{{"host":{{"label":"peer"}},"held":false}}],"warnings":[]}}' ;;
   'hosts check peer --json') printf '%s\n' '{{"hosts":[{{"label":"peer","status":"reachable"}}]}}' ;;
+  'api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
+  'api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
+  'api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}}';;
   '-S peer api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{{"host_id":"peer-host","instance_id":"peer-instance","pid":62,"api_revision":31}}' ;;
   '-S peer api call server.version -') /bin/cat >/dev/null; printf '%s\n' '{{"rex_version":"1.0.1","api_revision":31,"dirty":false,"commit":"fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"}}' ;;
   '-S peer api call session.list_blocks -') /bin/cat >/dev/null; printf '%s\n' '{{"blocks":[]}}' ;;
@@ -88,6 +100,7 @@ read -r stop
         observed: None,
         checked: None,
         takeover: None,
+        creation: None,
     };
     let deadline = if ignores_term {
         Instant::now() + Duration::from_millis(200)

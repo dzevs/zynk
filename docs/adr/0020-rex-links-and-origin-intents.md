@@ -463,3 +463,58 @@ A scope change preserves the session and never adopts it into a new scope.
 An uncertain create is never replayed, and pending recovery never creates
 another session. The existing input fence, Hello and operation deadlines
 continue to apply.
+
+## 2026-12-21: durable creation receipts and orphan recovery
+
+A holder saves private creation provenance at
+`<state>/rex-link/holder-custody.json`: format version, holder host and zynk
+instance, exact registered peer stamp, session and dial/listen block IDs,
+configured pair paths and display label. The directory is owned and mode
+0700; the record is an owned regular file, mode 0600. Sync a same-directory
+temporary file, rename atomically and sync the parent before publishing live
+availability. Save failure reports the exact resources and blocks publication.
+Keep the prior receipt until its replacement is confirmed and durable;
+failed shutdown cleanup keeps it. Healthy operation adds no receipt I/O.
+The receipt is provenance, never live custody or authority to adopt by name.
+
+This supersedes the manual-only recovery rule for a recorded carrier only.
+After holder restart or confirmed child loss, require fresh proof of the
+same registered peer scope, exactly its complete recorded pair and paths,
+no live owner or connected last-owner client, and zero tunnel connections.
+Close registry, local and peer identity brackets before removal. Delete
+only that exact session; require positive absence and a free tuple before
+ordinary new creation. Replace the receipt only after confirming the new
+pair, and require a fresh checked Hello before availability. The attached
+daemon can recover in its current epoch. Local messaging continues while
+remote sends refuse explicitly; no input is queued or replayed.
+
+An absent private outbound leaf remains the ordinary startup requirement.
+The sole exception is receipt-backed recovery with no live owned child and
+the full orphan proof above. The local path must equal the recorded and
+configured dial-listen path, in the holder's non-symlink, owned 0700 carrier
+directory. Require an owned, non-symlink socket and identical device/inode
+and directory pins before, between and after two connects 25 ms apart.
+Both connects must return ECONNREFUSED. A successful connect, another error,
+timeout or path race preserves the node. Recheck its pin immediately before
+the new forward launch. Rex performs the replacement; zynk never unlinks a
+socket. [Rex forward documentation](https://www.superlogical.com/rex/docs/reference/cli#rex-forward-new)
+and native probes of 1.0.1 and 1.1.0-preview confirm stale-node replacement
+and live-listener refusal. This supersedes operator-only handling of a
+retained socket solely for this proved case, never for an unrecorded carrier,
+another path or the peer's reverse-listen socket.
+
+Live, unknown-owner, connected, unavailable or expired evidence remains
+retryable on the unhealthy 3/6/12/24/48/60-second backoff. Definitive receipt,
+block, path or scope mismatches preserve terminally with exact diagnostics.
+Explicit null and empty block lists are empty, not the recorded two-block
+pair; missing or malformed lists give no empty-session authority. Pending
+and owned cleanup also close registry/local/peer identity brackets before
+block closure and session destruction; a proved change is not hidden by a
+sibling read failure. Individual deadlines and the availability caveat stay.
+
+On first upgrade there is no receipt for an older carrier. Graceful old-holder
+cleanup permits normal creation and recording. If it fails and leaves an
+occupied tuple without a receipt, preserve it with `missing custody record`;
+an operator must authorize exact manual recovery. Never invent a receipt
+from a catalog or label. Existing checked-custody and deferred C2 rules
+otherwise remain unchanged. No SQLite, peer wire, Hello or input change.

@@ -63,6 +63,8 @@ async fn fixture() -> (Fixture, Box<PendingCarrier>) {
         cli,
         child: None,
         cleanup: None,
+        display: "zynk-link-fixture-owned".into(),
+        stale: None,
     });
     (fixture, pending)
 }
@@ -113,6 +115,34 @@ async fn close_empty(shape: Value) {
     );
     assert!(!calls.contains("session.create"));
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn auto_recovery_pending_cleanup_closes_peer_identity_before_destroy() {
+    let (fixture, pending) = fixture().await;
+    let session = pending.session.clone();
+    let dir = root(&pending);
+    let executable = dir.join("read-rex");
+    let script = fs::read_to_string(&executable).unwrap().replace(
+        "replies=m['pending_cleanup_blocks'];r=replies.pop(0) if len(replies)>1 else replies[0]",
+        "replies=m['pending_cleanup_blocks'];r=replies.pop(0) if len(replies)>1 else replies[0]\n  m['cleanup_count']=m.get('cleanup_count',0)+1\n  if m['cleanup_count']==3:m['peer']['instance_id']='restarted-in-cleanup';m['peer']['pid']=124",
+    );
+    fs::write(executable, script).unwrap();
+    write_model(&pending, |m| {
+        m["pending_cleanup_blocks"] = json!([{"blocks":[]},{"blocks":[]},{"blocks":[]}]);
+        m["sessions"]["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"session_id":session,"label":"owned"}));
+    });
+    let result = pending
+        .close(&fixture.adapter, RexAdapter::deadline())
+        .await;
+    let destroyed = dir.join("pending-destroy.json").exists();
+    fixture.close().await;
+    let error = result.expect_err("empty-session cleanup ignored a same-ID peer restart");
+    assert!(!destroyed, "destroy ran without a closing identity bracket");
+    assert_eq!(error.context.unwrap()["session_id"], session);
 }
 
 #[tokio::test]

@@ -90,6 +90,7 @@ pub(super) struct Runtime {
     display: PresentationCache,
     presentation_wake: Notify,
     inspections: AtomicU64,
+    custody: Option<crate::adapters::rex::link::custody::ReceiptFile>,
 }
 
 enum Holder {
@@ -105,11 +106,12 @@ enum HolderReadiness {
     Unavailable,
     Ready,
     Started,
+    RecoveryPending,
 }
 
 impl HolderReadiness {
     fn is_ready(self) -> bool {
-        self != Self::Unavailable
+        matches!(self, Self::Ready | Self::Started)
     }
 }
 
@@ -219,6 +221,7 @@ impl Runtime {
         rex: Arc<RexAdapter>,
         cli: &Path,
         db: &Path,
+        state: &Path,
     ) -> Result<Self, DbError> {
         let (inbound, _) = local_paths(&config, cli, db)?;
         let socket = BoundSocket::bind(&inbound).await?;
@@ -229,6 +232,8 @@ impl Runtime {
             )
         })?;
         let foreground = rex.foreground.clone();
+        let custody = (config.role == RexLinkRole::Holder)
+            .then(|| crate::adapters::rex::link::custody::ReceiptFile::new(state));
         Ok(Self {
             config,
             store,
@@ -242,6 +247,7 @@ impl Runtime {
             display: PresentationCache::default(),
             presentation_wake: Notify::new(),
             inspections: AtomicU64::new(1),
+            custody,
         })
     }
 
@@ -341,11 +347,7 @@ impl Runtime {
                 }
                 _ => {}
             }
-            let session = match &*guard {
-                Holder::Held(held, _) => Some(held.session().into()),
-                Holder::Pending(pending, _) => Some(pending.session().into()),
-                _ => None,
-            };
+            let session = guard.session().map(str::to_owned);
             self.display.retire();
             std::mem::replace(&mut *guard, Holder::Refreshing(session))
         };
@@ -367,9 +369,12 @@ impl Runtime {
             _ => holder_started(self.cold_start(None, stop).await),
         };
         let ready = matches!(next, Holder::Held(_, None));
+        let retrying = matches!(&next, Holder::Away(Some(error)) if crate::adapters::rex::link::custody::retrying(error));
         *self.holder.lock().await = next;
         if ready {
             HolderReadiness::Started
+        } else if retrying {
+            HolderReadiness::RecoveryPending
         } else {
             HolderReadiness::Unavailable
         }
@@ -381,16 +386,56 @@ impl Runtime {
         stop: &watch::Receiver<bool>,
     ) -> Result<HolderStart, SendError> {
         let started = Instant::now();
+        let receipt = match &self.custody {
+            Some(file) => file.load()?,
+            None => None,
+        };
+        let stale = if let Some(receipt) = &receipt {
+            receipt.validate(&self.config, &self.store)?;
+            {
+                let mut holder = self.holder.lock().await;
+                if let Holder::Refreshing(session) = &mut *holder {
+                    *session = Some(receipt.session().to_owned());
+                }
+            }
+            self.rex
+                .recover_recorded_holder(
+                    &self.config,
+                    &self.store,
+                    receipt,
+                    RexAdapter::deadline(),
+                    stop,
+                )
+                .await?
+        } else {
+            None
+        };
         let result = self
             .rex
             .start_holder(
                 &self.config,
                 &self.store,
-                expected_peer,
+                receipt.as_ref().map(|r| r.peer_host()).or(expected_peer),
                 RexAdapter::deadline(),
                 stop,
+                stale,
             )
             .await;
+        let result = result.map_err(|error| {
+            if receipt.is_none()
+                && error
+                    .context
+                    .as_ref()
+                    .is_some_and(|c| c["carrier_paths_occupied"] == true)
+            {
+                crate::adapters::rex::link::custody::record_error(
+                    "missing custody record for occupied carrier paths; preserved",
+                    true,
+                )
+            } else {
+                error
+            }
+        });
         tracing::debug!(target:"zynk::rex_link", ok=result.is_ok(),
             elapsed_ms=started.elapsed().as_millis() as u64, "Rex holder startup");
         result
@@ -510,6 +555,9 @@ impl Runtime {
                     return Err(holder.unavailable());
                 };
                 let custody = held.confirm_readback(&readback, &facts)?;
+                if let Some(file) = &self.custody {
+                    held.persist_receipt(file, &self.store, &facts)?;
+                }
                 (facts, custody)
             }
         };
@@ -860,12 +908,21 @@ impl Runtime {
             }
             std::mem::replace(&mut *holder, Holder::Away(None))
         };
-        match owned {
+        let session = owned.session().map(str::to_owned);
+        let result = match owned {
             Holder::Held(held, _) => held.close(&self.rex, deadline).await,
             Holder::Pending(pending, _) => pending.close(&self.rex, deadline).await,
             Holder::Preserved(error) => Err(error),
             _ => Ok(()),
+        };
+        result?;
+        if let (Some(file), Some(session)) = (&self.custody, session) {
+            file.clear(&session).map_err(|mut error| {
+                error.context = Some(serde_json::json!({"session_id":session,"session_removed":true,"child_stopped":true,"custody_record_cleanup_unconfirmed":true}));
+                error
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -873,6 +930,12 @@ fn holder_started(result: Result<HolderStart, SendError>) -> Holder {
     match result {
         Ok(HolderStart::Held(held)) => Holder::Held(held, None),
         Ok(HolderStart::Pending(pending, error)) => Holder::Pending(pending, error),
+        Err(error) if crate::adapters::rex::link::custody::retrying(&error) => {
+            Holder::Away(Some(error))
+        }
+        Err(error) if crate::adapters::rex::link::custody::terminal(&error) => {
+            Holder::Preserved(error)
+        }
         Err(error) if possible_session(&error) => Holder::Preserved(error),
         Err(error) => Holder::Away(Some(error)),
     }
