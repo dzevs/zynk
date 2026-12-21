@@ -2,9 +2,9 @@ use super::*;
 
 async fn automatic_recovery(f: &Fixture, old: Holder) {
     let (stop, task, actor) = f.maintain_job().await;
-    let launched = f.wait_file("cold-forward", Duration::from_secs(16)).await;
+    let launched = f.wait_file("cold-forward", recovery_wait()).await;
     if launched {
-        timeout(Duration::from_secs(3), async {
+        timeout(background_wait(1), async {
             loop {
                 if matches!(&*f.runtime.holder.lock().await, Holder::Held(_, None)) {
                     break;

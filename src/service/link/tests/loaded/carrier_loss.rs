@@ -85,7 +85,7 @@ async fn hello(
     };
     assert_eq!(reply.carrier, carrier);
     drop(inbound);
-    timeout(Duration::from_secs(4), async {
+    timeout(background_wait(1), async {
         loop {
             let status = call(options, Method::Status).await;
             if status["rex_links"][0]["available"] == true {

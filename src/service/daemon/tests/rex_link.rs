@@ -701,7 +701,7 @@ async fn local_work_during_carrier_loss(slow_recovery: bool) {
                 );
             };
             if slow_recovery {
-                timeout(Duration::from_secs(4), async {
+                timeout(link::Runtime::fixture_background_wait(1), async {
                     while !carrier.path().join("budget-read-entered").exists() {
                         sleep(Duration::from_millis(5)).await;
                     }

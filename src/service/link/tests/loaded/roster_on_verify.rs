@@ -101,13 +101,13 @@ async fn v9_g1_holder_first_verified_hello_warms_once_without_demand() {
     let runtime = &fixture.runtime;
     assert!(runtime.last_presentation_peer().is_none());
     let started = fixture
-        .wait_file("fixture-hello-listening", Duration::from_secs(3))
+        .wait_file("fixture-hello-listening", background_wait(1))
         .await;
     let mut results = Vec::new();
     if started {
         for marker in ["first-hello", "second-hello"] {
             runtime.probe_presentation(true, false).await;
-            if fixture.wait_file(marker, Duration::from_secs(2)).await {
+            if fixture.wait_file(marker, background_wait(1)).await {
                 results.push(fs::read_to_string(fixture.temp.path().join(marker)).unwrap());
             }
         }
@@ -225,9 +225,7 @@ async fn idle_link_minute_pulse_uses_only_the_pinned_forward() {
     let marker = fixture.temp.path().join("registry-seen");
     fs::remove_file(&marker).unwrap();
     elapse_idle(61).await;
-    let hello = fixture
-        .wait_file("second-hello", Duration::from_secs(2))
-        .await;
+    let hello = fixture.wait_file("second-hello", background_wait(1)).await;
     let reopened = marker.exists();
     let roster = fs::read_to_string(fixture.temp.path().join("second-hello")).ok();
     stop.send_replace(true);
@@ -250,9 +248,7 @@ async fn idle_link_missed_event_failed_pulse_checks_the_new_binding() {
     fs::remove_file(fixture.temp.path().join("registry-seen")).unwrap();
     fixture.mark("restarted-rex");
     elapse_idle(61).await;
-    let fresh = fixture
-        .wait_file("third-hello", Duration::from_secs(4))
-        .await;
+    let fresh = fixture.wait_file("third-hello", background_wait(1)).await;
     let reopened = fixture.temp.path().join("registry-seen").exists();
     let old_result = fs::read_to_string(fixture.temp.path().join("second-hello")).ok();
     let roster = fs::read_to_string(fixture.temp.path().join("third-hello")).ok();
@@ -274,12 +270,8 @@ async fn idle_link_five_minute_audit_runs_a_full_readback() {
     let (worker, stop, actor) = start_idle_holder(&fixture).await;
     fs::remove_file(fixture.temp.path().join("registry-seen")).unwrap();
     elapse_idle(301).await;
-    let readback = fixture
-        .wait_file("registry-seen", Duration::from_secs(2))
-        .await;
-    let verified = fixture
-        .wait_file("second-hello", Duration::from_secs(4))
-        .await;
+    let readback = fixture.wait_file("registry-seen", background_wait(1)).await;
+    let verified = fixture.wait_file("second-hello", background_wait(1)).await;
     stop.send_replace(true);
     worker.await.unwrap();
     fixture.close().await;
@@ -361,7 +353,7 @@ async fn idle_link_peer_outage_backs_off_but_events_and_foreground_check_immedia
     wait_for_refusals(root, 5).await;
     fs::remove_file(root.join("refuse-hello")).unwrap();
     writeln!(pipe, "{event}").unwrap();
-    timeout(Duration::from_secs(4), async {
+    timeout(background_wait(1), async {
         while !label_is(&fixture.runtime, "fixture-peer", "unexpected second roster") {
             sleep(Duration::from_millis(10)).await;
         }
@@ -393,7 +385,7 @@ async fn idle_link_peer_outage_backs_off_but_events_and_foreground_check_immedia
 }
 
 async fn wait_for_refusals(root: &Path, count: usize) {
-    timeout(Duration::from_secs(5), async {
+    timeout(background_wait(1), async {
         while !fs::read_to_string(root.join("hello-refusals"))
             .is_ok_and(|log| log.lines().count() >= count)
         {
@@ -413,16 +405,12 @@ async fn idle_link_reader_exit_and_reconnect_both_recheck() {
     let (worker, stop, actor) = start_idle_holder(&fixture).await;
     assert!(
         fixture
-            .wait_file("events-started", Duration::from_secs(2))
+            .wait_file("events-started", background_wait(1))
             .await
     );
     drop(pipe);
-    let first = fixture
-        .wait_file("second-hello", Duration::from_secs(4))
-        .await;
-    let reconnect = fixture
-        .wait_file("third-hello", Duration::from_secs(5))
-        .await;
+    let first = fixture.wait_file("second-hello", background_wait(1)).await;
+    let reconnect = fixture.wait_file("third-hello", background_wait(1)).await;
     stop.send_replace(true);
     worker.await.unwrap();
     fixture.close().await;
@@ -465,7 +453,7 @@ async fn start_idle_holder(
     fixture.boot().await;
     assert!(
         fixture
-            .wait_file("fixture-hello-listening", Duration::from_secs(3))
+            .wait_file("fixture-hello-listening", background_wait(1))
             .await
     );
     let runtime = fixture.runtime.clone();
@@ -478,12 +466,8 @@ async fn start_idle_holder(
     .unwrap();
     let (stop, receiver) = watch::channel(false);
     let worker = tokio::spawn(async move { runtime.maintain(writer, receiver).await });
-    assert!(
-        fixture
-            .wait_file("first-hello", Duration::from_secs(3))
-            .await
-    );
-    timeout(Duration::from_secs(1), async {
+    assert!(fixture.wait_file("first-hello", background_wait(1)).await);
+    timeout(background_wait(1), async {
         while !label_is(&fixture.runtime, "fixture-peer", "attached reviewer") {
             sleep(Duration::from_millis(1)).await;
         }

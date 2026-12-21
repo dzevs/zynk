@@ -42,6 +42,13 @@ pub(super) fn blocks(mut value: serde_json::Value) -> Result<Blocks, SendError> 
 }
 
 impl RexAdapter {
+    #[cfg(test)]
+    pub(crate) fn fixture_background_phase_budget() -> std::time::Duration {
+        // Query the actual budget without emitting a fake phase timing event.
+        let phase = std::mem::ManuallyDrop::new(Phase::new("fixture-budget"));
+        phase.deadline.duration_since(phase.started)
+    }
+
     /// A receipt is provenance, never live custody. Each background phase
     /// closes its own identity bracket before transferring exact authority.
     pub(crate) async fn recover_recorded_holder(

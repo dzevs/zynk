@@ -214,7 +214,7 @@ async fn auto_recovery_upgrade_without_receipt_cleans_then_saves_new_pair() {
     f.mark("auto-recovery");
     f.close().await;
     let recovered = refresh(&f).await;
-    assert!(f.wait_file("cold-forward", Duration::from_secs(2)).await);
+    assert!(f.wait_file("cold-forward", background_wait(1)).await);
     let state = f.runtime.status().await;
     let saved = fs::read(receipt(&f)).ok();
     if recovered {
@@ -431,16 +431,13 @@ async fn auto_recovery_maintenance_recovers_after_owner_remains_connected() {
     let old = forget_holder(&f).await;
     f.mark("connected-observed-owner");
     let (stop, maintenance, actor) = f.maintain_job().await;
-    assert!(
-        f.wait_file("auto-owner-checked", Duration::from_secs(5))
-            .await
-    );
+    assert!(f.wait_file("auto-owner-checked", background_wait(1)).await);
     sleep(Duration::from_secs(1)).await;
     let early = f.temp.path().join("destroy-params").exists();
     fs::remove_file(f.temp.path().join("connected-observed-owner")).unwrap();
-    let recovered = f.wait_file("cold-forward", Duration::from_secs(14)).await;
+    let recovered = f.wait_file("cold-forward", background_wait(5)).await;
     if recovered {
-        timeout(Duration::from_secs(3), async {
+        timeout(background_wait(1), async {
             loop {
                 if matches!(&*f.runtime.holder.lock().await, Holder::Held(_, None)) {
                     break;

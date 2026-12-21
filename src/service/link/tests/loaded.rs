@@ -206,7 +206,7 @@ async fn history_named_g3_attached_refresh_survives_explicit_foreign_adoption() 
 
     let before_refresh = runtime.inspections.load(Ordering::Relaxed);
     tokio::join!(maintenance.as_mut(), async {
-        timeout_at(Instant::now() + Duration::from_secs(12), async {
+        timeout_at(Instant::now() + background_wait(1), async {
             let (mut stream, _) = outbound.listener.accept().await.unwrap();
             let body = read_frame_async(&mut stream, wire::REQUEST_LIMIT)
                 .await

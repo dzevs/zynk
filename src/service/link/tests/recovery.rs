@@ -35,7 +35,7 @@ impl Fixture {
     }
 
     async fn kill_and_reap(&self) -> u32 {
-        assert!(self.wait_file("forward-pid", Duration::from_secs(2)).await);
+        assert!(self.wait_file("forward-pid", background_wait(1)).await);
         let pid = self.pid();
         assert_eq!(native::snapshot(pid).unwrap().parent, std::process::id());
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
@@ -100,7 +100,7 @@ async fn carrier_loss_recreates_after_unrelated_session_count_changes() {
     f.mark("change-absence-count");
     let ready = Box::pin(f.refresh()).await;
     assert!(ready, "the gone carrier never entered cold creation");
-    assert!(f.wait_file("cold-forward", Duration::from_secs(2)).await);
+    assert!(f.wait_file("cold-forward", background_wait(1)).await);
     assert_ne!(f.pid(), old);
     let status = Box::pin(f.runtime.status()).await;
     assert_eq!(status["session_id"], NEW_SESSION);
@@ -242,7 +242,7 @@ async fn carrier_loss_keeps_ambiguous_or_occupied_routes_until_they_clear() {
             fs::remove_file(f.temp.path().join("wrong-host-now")).unwrap();
         }
         assert!(Box::pin(f.refresh()).await, "never retried after {fault}");
-        assert!(f.wait_file("cold-forward", Duration::from_secs(2)).await);
+        assert!(f.wait_file("cold-forward", background_wait(1)).await);
         Box::pin(f.inspect()).await.unwrap();
         Box::pin(f.close()).await;
     }
@@ -258,7 +258,7 @@ async fn carrier_loss_stop_during_absence_proof_prevents_creation() {
     let mut refresh =
         tokio::spawn(async move { runtime.refresh_holder(&receive).await.is_ready() });
     let entered = tokio::select! {
-        entered = f.wait_file("absence-read", Duration::from_secs(5)) => entered,
+        entered = f.wait_file("absence-read", background_wait(4)) => entered,
         result = &mut refresh => panic!("refresh returned before proving absence: {result:?}"),
     };
     stop.send(true).unwrap();
@@ -306,7 +306,7 @@ async fn m3_a5_a_only_the_remembered_stale_inode_can_start_a_replacement() {
             None
         };
         if ready {
-            assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+            assert!(f.wait_file("replaced", background_wait(1)).await);
             assert_ne!(f.pid(), old);
         }
         let cleanup = f.runtime.close(RexAdapter::deadline()).await;
@@ -332,10 +332,10 @@ async fn m3_a5_c_stop_between_startup_readback_and_launch_prevents_creation() {
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
     let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
-    f.entered().await;
+    f.entered(background_wait(1)).await;
     stop.send(true).unwrap();
     f.mark("release");
-    let ready = timeout(Duration::from_secs(7), job).await.unwrap().unwrap();
+    let ready = timeout(background_wait(2), job).await.unwrap().unwrap();
     f.close().await;
     assert!(!ready);
     assert!(!f.temp.path().join("created").exists());
@@ -350,10 +350,10 @@ async fn m3_n6_stop_after_create_cleans_exact_session_without_spawning() {
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
     let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
-    assert!(f.wait_file("created", Duration::from_secs(4)).await);
+    assert!(f.wait_file("created", background_wait(1)).await);
     stop.send(true).unwrap();
     f.mark("release-create");
-    let ready = timeout(Duration::from_secs(7), job).await.unwrap().unwrap();
+    let ready = timeout(background_wait(2), job).await.unwrap().unwrap();
     let spawned = f.temp.path().join("active").is_file();
     f.close().await;
     assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
@@ -385,7 +385,7 @@ async fn m3_n3_removed_session_retries_only_after_operator_clears_owned_path() {
     fs::remove_file(f.temp.path().join("forward-pid")).unwrap();
     let ready = Box::pin(f.refresh()).await;
     let replacement = if ready {
-        assert!(f.wait_file("forward-pid", Duration::from_secs(2)).await);
+        assert!(f.wait_file("forward-pid", background_wait(1)).await);
         Some(f.pid())
     } else {
         None
@@ -418,11 +418,11 @@ async fn m3_a5_cg_refresh_keeps_exact_session_visible_and_honors_stop() {
     let (stop, receive) = watch::channel(false);
     let rt = f.runtime.clone();
     let job = tokio::spawn(async move { rt.refresh_holder(&receive).await.is_ready() });
-    f.entered().await;
+    f.entered(background_wait(1)).await;
     let status = f.runtime.status().await;
     stop.send(true).unwrap();
     f.mark("release");
-    let ready = timeout(Duration::from_secs(7), job).await.unwrap().unwrap();
+    let ready = timeout(background_wait(2), job).await.unwrap().unwrap();
     f.close().await;
     assert_eq!(f.destroyed_session().as_deref(), Some(SESSION));
     assert_eq!(status["state"], "takeover_pending");
@@ -447,7 +447,7 @@ async fn retire_unproved(before_readback: bool, replacement: bool, reason: &str)
     let inode = fs::symlink_metadata(f.outbound()).unwrap().ino();
     if replacement {
         assert!(Box::pin(f.refresh()).await);
-        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+        assert!(f.wait_file("replaced", background_wait(1)).await);
         assert_ne!(f.kill_and_reap().await, original);
     }
     let ready = Box::pin(f.refresh()).await;
@@ -493,7 +493,7 @@ async fn m3_a5_e_takeover_requires_new_owner_and_same_block_ids() {
         f.kill_and_reap().await;
         f.mark(flag);
         assert!(f.refresh().await);
-        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+        assert!(f.wait_file("replaced", background_wait(1)).await);
         let status = f.runtime.status().await;
         let cleanup = f.runtime.close(RexAdapter::deadline()).await;
         assert_eq!(cleanup.is_err(), flag == "replace-blocks");
@@ -546,7 +546,7 @@ async fn take_over_without_last_owner(peer: PeerBeforeLoss, omit_on_replacement:
     }
     let ready = Box::pin(f.refresh()).await;
     if ready {
-        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+        assert!(f.wait_file("replaced", background_wait(1)).await);
         assert_ne!(f.pid(), previous);
     }
     let launched = f.temp.path().join("replaced").exists();
@@ -666,7 +666,7 @@ async fn m3_fix_f1_connected_observed_owner_refuses_before_spawn() {
     f.mark("connected-observed-owner");
     let ready = Box::pin(f.refresh()).await;
     if ready {
-        assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+        assert!(f.wait_file("replaced", background_wait(1)).await);
     }
     let refusal = f.runtime.holder.lock().await.unavailable();
     Box::pin(f.close()).await;
@@ -689,7 +689,7 @@ async fn m3_fix_f1_connected_observed_owner_refuses_before_spawn() {
 async fn m3_fix_f1_observed_owner_cannot_confirm_takeover() {
     let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
     assert!(Box::pin(f.refresh()).await);
-    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert!(f.wait_file("replaced", background_wait(1)).await);
     assert_ne!(f.pid(), original);
     let readback = Box::pin(f.inspect()).await;
     let pending = matches!(&*f.runtime.holder.lock().await,
@@ -710,7 +710,7 @@ async fn m3_fix_f1_fresh_owner_confirms_after_observed_owner_changes() {
     let (f, original) = Box::pin(lose_child_after_reading_restored_owner()).await;
     f.mark("fresh-replacement-owner");
     assert!(Box::pin(f.refresh()).await);
-    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert!(f.wait_file("replaced", background_wait(1)).await);
     assert_ne!(f.pid(), original);
     let (seen, _) = Box::pin(
         f.runtime
@@ -841,7 +841,7 @@ async fn m3_f1_confirmed_takeover_pins_the_new_instance_for_the_next_loss() {
         Box::pin(f.close()).await;
         panic!("the restored pair never started a takeover child");
     }
-    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert!(f.wait_file("replaced", background_wait(1)).await);
     Box::pin(f.pin_then_remove_fixture_outbound()).await;
     f.kill_and_reap().await;
     fs::remove_file(f.temp.path().join("replaced")).unwrap();
@@ -869,7 +869,7 @@ async fn m3_g2_f1_01_changed_instance_refuses_pending_takeover() {
     f.mark("restarted-rex");
     f.mark("orphan-no-last-owner");
     assert!(Box::pin(f.refresh()).await);
-    assert!(f.wait_file("replaced", Duration::from_secs(2)).await);
+    assert!(f.wait_file("replaced", background_wait(1)).await);
     let replacement = f.pid();
     assert_ne!(original, replacement);
 

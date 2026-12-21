@@ -9,6 +9,23 @@ mod hardening;
 mod loaded;
 mod recovery;
 
+static BACKGROUND_PHASE_BUDGET: std::sync::LazyLock<Duration> =
+    std::sync::LazyLock::new(RexAdapter::fixture_background_phase_budget);
+
+fn background_wait(phases: u32) -> Duration {
+    *BACKGROUND_PHASE_BUDGET * phases + READINESS_INTERVAL
+}
+
+fn recovery_wait() -> Duration {
+    background_wait(4)
+}
+
+impl Runtime {
+    pub(in crate::service) fn fixture_background_wait(phases: u32) -> Duration {
+        background_wait(phases)
+    }
+}
+
 #[tokio::test]
 async fn rex_read_cost_future_size_of_prepare_outbound_is_bounded() {
     let fixture = Fixture::new().await;
@@ -374,15 +391,15 @@ esac
             .await;
         *runtime.holder.lock().await = holder_started(held);
         // Spawning the child can return before the shell publishes its state.
-        assert!(self.wait_file("active", Duration::from_secs(5)).await);
+        assert!(self.wait_file("active", background_wait(1)).await);
     }
 
     fn mark(&self, name: &str) {
         fs::write(self.temp.path().join(name), b"").unwrap();
     }
 
-    async fn entered(&self) {
-        timeout(Duration::from_secs(3), async {
+    async fn entered(&self, bound: Duration) {
+        timeout(bound, async {
             while !self.temp.path().join("entered").exists() {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -446,8 +463,8 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
     let f = Fixture::new().await;
     f.mark("fail-registry");
     let (stop, maintenance, actor) = f.maintain_job().await;
-    assert!(f.wait_file("registry-failed", Duration::from_secs(5)).await);
-    timeout(Duration::from_secs(2), async {
+    assert!(f.wait_file("registry-failed", background_wait(1)).await);
+    timeout(background_wait(1), async {
         while !matches!(&*f.runtime.holder.lock().await, Holder::Away(Some(_))) {
             sleep(Duration::from_millis(5)).await;
         }
@@ -456,7 +473,9 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
     .unwrap();
     assert!(f.inspect().await.is_err());
     fs::remove_file(f.temp.path().join("fail-registry")).unwrap();
-    let started = f.wait_file("active", Duration::from_secs(6)).await;
+    let started = f
+        .wait_file("active", background_wait(2) + holder_retry_delay(u32::MAX))
+        .await;
     stop.send(true).unwrap();
     maintenance.await.unwrap();
     if started {
@@ -470,8 +489,8 @@ async fn m3_g2_l1_startup_failure_retries_after_local_recovery() {
 async fn after_owned_child_loss(changed: bool) {
     let f = Fixture::new().await;
     let (stop, maintenance, actor) = Box::pin(f.maintain_job()).await;
-    assert!(f.wait_file("active", Duration::from_secs(5)).await);
-    timeout(Duration::from_secs(1), async {
+    assert!(f.wait_file("active", background_wait(2)).await);
+    timeout(background_wait(1), async {
         while !matches!(&*f.runtime.holder.lock().await, Holder::Held(..)) {
             sleep(Duration::from_millis(5)).await;
         }
@@ -494,9 +513,19 @@ async fn after_owned_child_loss(changed: bool) {
     }
     f.mark("lost");
     assert!(Box::pin(f.inspect()).await.is_err());
-    let replaced = f.wait_file("replaced", Duration::from_secs(7)).await;
+    let replaced = f
+        .wait_file(
+            "replaced",
+            if changed {
+                // Keep the existing negative observation window.
+                Duration::from_secs(7)
+            } else {
+                background_wait(1)
+            },
+        )
+        .await;
     if replaced && !changed {
-        timeout(Duration::from_secs(2), async {
+        timeout(background_wait(1), async {
             while !matches!(&*f.runtime.holder.lock().await, Holder::Held(_, None)) {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -649,7 +678,13 @@ async fn arrive_during_inspection(startup: bool) {
             let _ = runtime.status().await;
         })
     };
-    fixture.entered().await;
+    fixture
+        .entered(if startup {
+            background_wait(2)
+        } else {
+            Duration::from_secs(3)
+        })
+        .await;
     let mut foreground = fixture.runtime.foreground.subscribe();
     let started = Instant::now();
     let (inspected, ()) = tokio::join!(fixture.inspect(), async {
@@ -664,10 +699,17 @@ async fn arrive_during_inspection(startup: bool) {
     });
     let elapsed = started.elapsed();
     let _ = stop.send(true);
-    timeout(Duration::from_secs(5), probe)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(
+        if startup {
+            background_wait(1)
+        } else {
+            Duration::from_secs(5)
+        },
+        probe,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     if let Some(actor) = actor {
         actor.join_until(RexAdapter::deadline()).await.unwrap();
     }
