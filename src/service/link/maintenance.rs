@@ -164,8 +164,9 @@ impl Runtime {
                 .ok_or_else(stale)?
         };
         let socket = pin.dial(deadline).await?;
-        // Discard the exchange here. A pulse cannot update custody, publish a
-        // checked observation, fetch a roster, or authorize a request.
+        // Discard the exchange here. The origin pulse cannot update custody,
+        // fetch a roster, or authorize a request. The receiver publishes the
+        // inbound checked Hello; the origin publishes no checked observation.
         OriginExchange::open(socket, context.clone(), None, deadline).await?;
         let mut guard = timeout_at(deadline, self.holder.lock())
             .await

@@ -913,7 +913,52 @@ impl Runtime {
             Holder::Held(held, _) => held.close(&self.rex, deadline).await,
             Holder::Pending(pending, _) => pending.close(&self.rex, deadline).await,
             Holder::Preserved(error) => Err(error),
-            _ => Ok(()),
+            Holder::Away(cause) => {
+                // Recovery has no live cleanup authority on stop. Keep its
+                // receipt for the next start; do not perform remote work.
+                let receipt = self
+                    .custody
+                    .as_ref()
+                    .map(|file| file.load())
+                    .transpose()?
+                    .flatten();
+                if let Some(receipt) = receipt {
+                    let mut error = cause.unwrap_or_else(|| {
+                        unreachable_link(
+                            "recorded Rex carrier cleanup is unconfirmed on stop; preserved",
+                        )
+                    });
+                    let context = error.context.get_or_insert_with(|| serde_json::json!({}));
+                    if !context.is_object() {
+                        *context = serde_json::json!({});
+                    }
+                    context["session_id"] = receipt.session().into();
+                    context["custody_record_preserved"] = true.into();
+                    context["session_removed"] = false.into();
+                    return Err(error);
+                }
+                return match cause {
+                    None => Ok(()),
+                    Some(error) => {
+                        let context = error.context.as_ref();
+                        let removed = session.is_some()
+                            && context.is_some_and(|c| {
+                                c["session_removed"] == true && c["child_stopped"] == true
+                            });
+                        let possible_resources = session.is_some()
+                            || possible_session(&error)
+                            || context.is_some_and(|c| c["possible_owned_child"] == true);
+                        // No receipt is cleared here. A stop before creation,
+                        // or after positively completed cleanup, is already done.
+                        if removed || !possible_resources {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    }
+                };
+            }
+            state @ Holder::Refreshing(_) => return Err(state.unavailable()),
         };
         result?;
         if let (Some(file), Some(session)) = (&self.custody, session) {

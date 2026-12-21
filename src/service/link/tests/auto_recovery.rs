@@ -1,6 +1,8 @@
 use super::*;
 use crate::authority::native;
 
+mod regressions;
+
 fn receipt(f: &Fixture) -> PathBuf {
     f.temp.path().join("state/rex-link/holder-custody.json")
 }

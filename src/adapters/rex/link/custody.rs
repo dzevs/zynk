@@ -157,8 +157,8 @@ impl ReceiptFile {
                 return Err(record_error("custody record path is not canonical", true));
             }
             current.push(component);
-            let metadata = match fs::symlink_metadata(&current) {
-                Ok(metadata) => metadata,
+            let (metadata, created) = match fs::symlink_metadata(&current) {
+                Ok(metadata) => (metadata, false),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if !create {
                         return Ok(false);
@@ -167,12 +167,16 @@ impl ReceiptFile {
                         .mode(0o700)
                         .create(&current)
                         .map_err(|_| {
-                            record_error("cannot create the private custody directory", true)
+                            record_error("cannot create the private custody directory", false)
                         })?;
-                    fs::symlink_metadata(&current)
-                        .map_err(|_| record_error("cannot inspect the custody directory", true))?
+                    (
+                        fs::symlink_metadata(&current).map_err(|_| {
+                            record_error("cannot inspect the custody directory", false)
+                        })?,
+                        true,
+                    )
                 }
-                Err(_) => return Err(record_error("cannot inspect the custody directory", true)),
+                Err(_) => return Err(record_error("cannot inspect the custody directory", false)),
             };
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
@@ -185,6 +189,18 @@ impl ReceiptFile {
                     true,
                 ));
             }
+            // Retry a failed directory sync too: an entry can exist before
+            // its containing directory has been durably synced.
+            if create && (created || current == self.state || current == parent) {
+                let containing = current.parent().ok_or_else(|| {
+                    record_error("custody directory has no containing directory", true)
+                })?;
+                File::open(containing)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|_| {
+                        record_error("cannot sync the containing custody directory", false)
+                    })?;
+            }
         }
         Ok(true)
     }
@@ -192,6 +208,13 @@ impl ReceiptFile {
     fn read(&self) -> Result<Option<Receipt>, SendError> {
         if !self.directory(false)? {
             return Ok(None);
+        }
+        // A positive no-follow observation can prove an insecure entry.
+        // Failure to obtain evidence cannot prove insecurity.
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => Self::check_metadata(&metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(record_error("cannot inspect the custody record", false)),
         }
         let file = match OpenOptions::new()
             .read(true)
@@ -203,13 +226,27 @@ impl ReceiptFile {
             Err(_) => {
                 return Err(record_error(
                     "cannot open the custody record safely; preserved",
-                    true,
+                    false,
                 ))
             }
         };
         let metadata = file
             .metadata()
-            .map_err(|_| record_error("cannot inspect the custody record", true))?;
+            .map_err(|_| record_error("cannot inspect the custody record", false))?;
+        Self::check_metadata(&metadata)?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| record_error("cannot read the custody record", false))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(record_error("oversized custody record; preserved", true));
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| record_error("corrupt or unsupported custody record; preserved", true))
+    }
+
+    fn check_metadata(metadata: &fs::Metadata) -> Result<(), SendError> {
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o7777 != 0o600
@@ -220,16 +257,7 @@ impl ReceiptFile {
                 true,
             ));
         }
-        let mut bytes = Vec::new();
-        file.take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| record_error("cannot read the custody record", true))?;
-        if bytes.len() as u64 > LIMIT {
-            return Err(record_error("oversized custody record; preserved", true));
-        }
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| record_error("corrupt or unsupported custody record; preserved", true))
+        Ok(())
     }
 
     pub(crate) fn load(&self) -> Result<Option<Receipt>, SendError> {

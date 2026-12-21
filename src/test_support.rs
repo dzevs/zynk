@@ -3,6 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod fd_pressure;
+
 pub(crate) struct TestTempDir {
     _owner: tempfile::TempDir,
     path: PathBuf,

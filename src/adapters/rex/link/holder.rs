@@ -1627,9 +1627,14 @@ async fn close_identity_bracket(
     let last = last.map_err(route_read_error)?;
     last.validate()?;
     let closing = super::super::wire::control_status(&local_last?)?;
+    #[cfg(all(test, target_os = "linux"))]
+    let _pressure = crate::test_support::fd_pressure::Pressure::if_armed(&local.record.socket);
+    let sampled = native::snapshot(local.record.pid).ok_or_else(|| {
+        uncertain("local Rex identity is unavailable before exact carrier cleanup")
+    })?;
     if closing.epoch != local.record.epoch
         || closing.pid != local.record.pid
-        || native::snapshot(local.record.pid) != Some(local.native)
+        || sampled != local.native
     {
         return Err(scope_changed(
             "local Rex identity changed before exact carrier cleanup",

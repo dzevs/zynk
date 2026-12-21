@@ -879,7 +879,12 @@ async fn m3_g2_f1_01_changed_instance_refuses_pending_takeover() {
     fs::remove_file(f.temp.path().join("replaced")).unwrap();
     let retried = Box::pin(f.refresh()).await;
     let status = Box::pin(f.runtime.status()).await;
-    Box::pin(f.close()).await;
+    let record = f.temp.path().join("state/rex-link/holder-custody.json");
+    let saved = fs::read(&record).unwrap();
+    let cleanup = f.runtime.close(RexAdapter::deadline()).await.unwrap_err();
+    assert_eq!(cleanup.context.as_ref().unwrap()["session_id"], SESSION);
+    assert_eq!(cleanup.context.unwrap()["custody_record_preserved"], true);
+    assert_eq!(fs::read(record).unwrap(), saved);
 
     let refusal = inspection.expect_err("another Rex instance cannot confirm the pending takeover");
     assert_eq!(refusal.code, "backend_host_unreachable");
