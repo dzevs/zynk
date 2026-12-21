@@ -39,6 +39,20 @@ for (const path of privatePaths) {
   });
 }
 
+test('public tree policy refuses force-added runtime evidence', t => {
+  const f = fixture(t);
+  const path = '.zynk/outputs/report.txt';
+  mkdirSync(dirname(join(f.root, path)), { recursive: true });
+  writeFileSync(join(f.root, '.gitignore'), '/.zynk/\n');
+  writeFileSync(join(f.root, path), 'ordinary text\n');
+  assert.equal(f.git('check-ignore', '--', path).trim(), path);
+  f.git('add', '-f', '--', path);
+  assert.equal(f.git('ls-files', '--cached', '--', path).trim(), path);
+  assert.deepEqual(inspectEntry(path, Buffer.from(f.git('show', ':' + path))), [
+    { path, rule: 'private-path' },
+  ]);
+});
+
 test('uncontrolled symlinks and gitlinks are refused', () => {
   for (const mode of ['120000', '160000']) {
     assert.ok(inspectEntry('link', Buffer.from('ordinary'), mode).length);

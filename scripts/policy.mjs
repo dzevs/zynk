@@ -9,7 +9,7 @@ export const PROMOTION_OLD_MAIN = '590c0f821cfc4e264c92bc911ccd2af35d9575c1';
 export const V4_ORPHAN_ROOT = 'd4b2ae5fb3b360c9653d3d75ed72952a6c9be1b2';
 
 const privatePaths = [
-  'CLAUDE.local.md', '.codex', '.pi', '.local', '.zed', 'backlog', 'website',
+  'CLAUDE.local.md', '.codex', '.pi', '.local', '.zed', '.zynk', 'backlog', 'website',
   'docs/next', 'docs/superpowers', 'docs/zynk/plans', 'docs/zynk/dev-ux.md',
   'docs/zynk/release-3.0.0-prep.md', 'docs/zynk/cutover-readiness.md',
   '.claude/settings.local.json', 'target', 'vendor', 'NOTICE',

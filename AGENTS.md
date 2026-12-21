@@ -7,8 +7,8 @@ Report conflicting instructions before proceeding.
 Work in an assigned branch and a worktree under `.worktrees/<type>/<slug>/` in the primary checkout.
 Use a type such as `feat`, `fix`, `chore`, `docs` or `review`.
 Remove finished or stopped worktrees with `git worktree remove` and run
-`git worktree prune`. Keep evidence, seals and drafts in the runtime
-directory outside the repo.
+`git worktree prune`. Store evidence, seals and drafts under `.zynk/outputs/`
+in the primary checkout. Git ignores this directory. Keep its contents out of commits.
 
 Read the relevant code and tests, keep the change scoped, and reproduce
 changed behavior with a failing test before implementing it. Use an absolute
