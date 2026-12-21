@@ -353,11 +353,9 @@ impl Runtime {
         };
         let next = match previous {
             Holder::Held(held, _) => self.refresh_owned(held, stop).await,
-            Holder::Pending(pending, _) => holder_started(
-                pending
-                    .resume(&self.rex, RexAdapter::deadline(), stop)
-                    .await,
-            ),
+            Holder::Pending(pending, _) => {
+                holder_started(pending.resume_background(&self.rex, stop).await)
+            }
             Holder::Preserved(error)
                 if require_absent_leaf(&PairPaths::from(&self.config).dial_listen, unsafe {
                     libc::geteuid()
@@ -399,24 +397,17 @@ impl Runtime {
                 }
             }
             self.rex
-                .recover_recorded_holder(
-                    &self.config,
-                    &self.store,
-                    receipt,
-                    RexAdapter::deadline(),
-                    stop,
-                )
+                .recover_recorded_holder(&self.config, &self.store, receipt, stop)
                 .await?
         } else {
             None
         };
         let result = self
             .rex
-            .start_holder(
+            .start_holder_background(
                 &self.config,
                 &self.store,
                 receipt.as_ref().map(|r| r.peer_host()).or(expected_peer),
-                RexAdapter::deadline(),
                 stop,
                 stale,
             )

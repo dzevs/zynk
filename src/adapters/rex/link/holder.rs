@@ -32,6 +32,13 @@ use tokio::{
 const CHILD_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
 mod recovery;
 mod stale;
+
+#[derive(Clone, Copy)]
+enum CreationBudget {
+    #[cfg(test)]
+    Request(Instant),
+    Background,
+}
 pub(crate) use stale::StaleSocket;
 
 #[derive(Debug)]
@@ -151,7 +158,12 @@ impl CreatedCarrier<'_> {
         launched: bool,
         deadline: Instant,
     ) -> Result<Cli, ScopeError> {
-        let cli = rex.cli(deadline).await?.for_link(None);
+        // Discovery shares the local CLI cache. It retains its normal bound
+        // even when this proof belongs to a longer background phase.
+        let cli = rex
+            .cli(deadline.min(RexAdapter::deadline()))
+            .await?
+            .for_link(None);
         let (local, registered) = tokio::join!(
             observe_holder_server(rex, &cli, deadline),
             check_registered_scope_expected(
@@ -271,12 +283,52 @@ impl HolderReadback {
 }
 
 impl RexAdapter {
+    #[cfg(test)]
     pub(crate) async fn start_holder(
         &self,
         config: &RexLinkConfig,
         store: &StoreIdentity,
         expected_peer: Option<&str>,
         deadline: Instant,
+        stop: &watch::Receiver<bool>,
+        stale: Option<StaleSocket>,
+    ) -> Result<HolderStart, SendError> {
+        self.start_holder_with(
+            config,
+            store,
+            expected_peer,
+            CreationBudget::Request(deadline),
+            stop,
+            stale,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_holder_background(
+        &self,
+        config: &RexLinkConfig,
+        store: &StoreIdentity,
+        expected_peer: Option<&str>,
+        stop: &watch::Receiver<bool>,
+        stale: Option<StaleSocket>,
+    ) -> Result<HolderStart, SendError> {
+        self.start_holder_with(
+            config,
+            store,
+            expected_peer,
+            CreationBudget::Background,
+            stop,
+            stale,
+        )
+        .await
+    }
+
+    async fn start_holder_with(
+        &self,
+        config: &RexLinkConfig,
+        store: &StoreIdentity,
+        expected_peer: Option<&str>,
+        budget: CreationBudget,
         stop: &watch::Receiver<bool>,
         stale: Option<StaleSocket>,
     ) -> Result<HolderStart, SendError> {
@@ -290,7 +342,17 @@ impl RexAdapter {
             .as_deref()
             .filter(|_| config.role == RexLinkRole::Holder)
             .ok_or_else(|| uncertain("an attached daemon cannot create a Rex carrier"))?;
-        let cli = self.cli(deadline).await?.for_link(None);
+        let initial_deadline = match budget {
+            #[cfg(test)]
+            CreationBudget::Request(deadline) => deadline,
+            CreationBudget::Background => RexAdapter::deadline(),
+        };
+        let cli = self.cli(initial_deadline).await?.for_link(None);
+        let phase =
+            matches!(budget, CreationBudget::Background).then(|| recovery::Phase::new("creation"));
+        let deadline = phase
+            .as_ref()
+            .map_or(initial_deadline, recovery::Phase::deadline);
         let paths = PairPaths::from(config);
         let (local, registered) = tokio::join!(
             observe_holder_server(self, &cli, deadline),
@@ -336,7 +398,7 @@ impl RexAdapter {
                 )
             })?
             .to_owned();
-        Box::new(PendingCarrier {
+        let pending = Box::new(PendingCarrier {
             local,
             remote,
             registered,
@@ -347,9 +409,13 @@ impl RexAdapter {
             cleanup: None,
             display,
             stale,
-        })
-        .advance(self, deadline, stop, false)
-        .await
+        });
+        if matches!(budget, CreationBudget::Background) {
+            drop(phase);
+            pending.resume_background(self, stop).await
+        } else {
+            pending.advance(self, deadline, stop, false).await
+        }
     }
 }
 
@@ -429,6 +495,7 @@ impl PendingCarrier {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) async fn resume(
         self: Box<Self>,
         rex: &RexAdapter,
@@ -436,6 +503,19 @@ impl PendingCarrier {
         stop: &watch::Receiver<bool>,
     ) -> Result<HolderStart, SendError> {
         self.advance(rex, deadline, stop, true).await
+    }
+
+    pub(crate) async fn resume_background(
+        mut self: Box<Self>,
+        rex: &RexAdapter,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<HolderStart, SendError> {
+        self.cli = match rex.cli(RexAdapter::deadline()).await {
+            Ok(cli) => cli.for_link(None),
+            Err(error) => return self.failed(error.into()).await,
+        };
+        let phase = recovery::Phase::new("launch");
+        self.advance(rex, phase.deadline(), stop, true).await
     }
 
     async fn advance(

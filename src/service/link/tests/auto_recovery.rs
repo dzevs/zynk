@@ -1,6 +1,7 @@
 use super::*;
 use crate::authority::native;
 
+mod budget;
 mod regressions;
 
 fn receipt(f: &Fixture) -> PathBuf {
@@ -232,6 +233,9 @@ async fn socket_case(kind: &str, delayed_owner: bool) {
     f.inspect().await.unwrap();
     let old = forget_holder(&f).await;
     let path = PairPaths::from(&f.runtime.config).dial_listen;
+    if kind == "stale" {
+        f.mark("budget-latency");
+    }
     let mut live = None;
     match kind {
         "stale" | "live" | "parent-mode" => {
@@ -259,6 +263,9 @@ async fn socket_case(kind: &str, delayed_owner: bool) {
     let recovered = refresh(&f).await;
     let state = f.runtime.status().await;
     let deleted = f.temp.path().join("destroy-params").exists();
+    if kind == "stale" {
+        fs::remove_file(f.temp.path().join("budget-latency")).unwrap();
+    }
     // The fake Rex command has no Unix listener; fixture teardown removes
     // only its own node after recording the product decision. Native Rex
     // replacement itself is covered by backend-reclaim and the native lane.
@@ -272,11 +279,13 @@ async fn socket_case(kind: &str, delayed_owner: bool) {
 
 #[tokio::test]
 async fn auto_recovery_stale_socket_is_left_for_native_rex_reclaim() {
+    let _trace = trace_reads();
     socket_case("stale", false).await;
 }
 
 #[tokio::test]
 async fn auto_recovery_stale_socket_waits_for_orphaning_owner() {
+    let _trace = trace_reads();
     socket_case("stale", true).await;
 }
 

@@ -518,3 +518,26 @@ occupied tuple without a receipt, preserve it with `missing custody record`;
 an operator must authorize exact manual recovery. Never invent a receipt
 from a catalog or label. Existing checked-custody and deferred C2 rules
 otherwise remain unchanged. No SQLite, peer wire, Hello or input change.
+
+
+## 2026-12-21: background recovery phase budgets
+
+This supersedes the shared four-second background envelope for durable
+carrier recovery and fresh creation. Use four separately bounded ten-second
+background phases: orphan proof, exact retirement and absence, fresh
+creation, and exact pending re-proof and forward launch. Proof and retirement
+close their local, registry and peer identity brackets, and retirement opens
+by re-proving the same scope. Creation retains its fresh preflight; its exact
+receipt passes to pending, which re-proves the scope and empty session and
+closes both identities before launch. Keep both complete orphan reads,
+the stale-path proof, exact removal and absence reconciliation. A failed
+phase preserves the existing retry and no-replay rules. The ten-second
+bound applies only to background lifecycle work. Foreground READ_LIMIT
+remains four seconds, and healthy carriers gain no work.
+
+No holder or capability-cache mutex spans a phase's I/O. CLI admission
+permits cover individual reads, with the existing local reserve; discovery
+keeps its original bound. Local messaging, status and roster reads retain
+their normal foreground budgets. Remote sends during recovery refuse
+explicitly rather than waiting for its phases. Phase budgets are bounds on
+individual attempts, not a wall-clock availability guarantee.

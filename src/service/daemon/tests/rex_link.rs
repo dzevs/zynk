@@ -651,12 +651,29 @@ async fn g3m_02_failed_attached_preflight_skips_history_rosters() {
 
 #[tokio::test]
 async fn carrier_loss_local_send_and_reply_work_with_the_holder_down() {
+    local_work_during_carrier_loss(false).await;
+}
+
+#[tokio::test]
+async fn auto_recovery_slow_background_phase_keeps_foreground_work_available() {
+    local_work_during_carrier_loss(true).await;
+}
+
+async fn local_work_during_carrier_loss(slow_recovery: bool) {
     use crate::{authority::fixture_sender_from_key, core::endpoint::fixture_key};
+    use tokio::time::{sleep, timeout};
 
     tokio::task::LocalSet::new()
         .run_until(async {
             let (_temp, mut options, locations, backend, ingress) = fixture();
-            let (link, carrier) = Box::pin(link::Runtime::fixture_destroyed_holder()).await;
+            let (link, carrier) = if slow_recovery {
+                Box::pin(link::Runtime::fixture_slow_recorded_recovery()).await
+            } else {
+                Box::pin(link::Runtime::fixture_destroyed_holder()).await
+            };
+            let local_read = link.clone();
+            let receipt_path = carrier.path().join("state/rex-link/holder-custody.json");
+            let original_receipt = slow_recovery.then(|| std::fs::read(&receipt_path).unwrap());
             options.identity.backend_host_id = "fixture-local".into();
             options.identity.zynk_instance_id = "link-fixture".into();
             options.config.instance = options.identity.zynk_instance_id.clone();
@@ -683,34 +700,63 @@ async fn carrier_loss_local_send_and_reply_work_with_the_holder_down() {
                         .map_err(error),
                 );
             };
-            local_turn("a", "b");
-            let unavailable = value(&cli(&locations, &["status", "--json"]).await);
-            assert_eq!(unavailable["rex_links"][0]["available"], false);
-            let remote =
-                value(&cli(&locations, &["send", "owned-peer::owned", "remote refusal"]).await);
-            assert_eq!(
-                remote["error"]["code"], "backend_host_unreachable",
-                "{remote}"
-            );
-            assert_eq!(
-                remote["error"]["context"]["effect"], "not_submitted",
-                "{remote}"
-            );
-            assert!(backend.writes.lock().unwrap().is_empty());
-            let send = value(
-                &cli(
-                    &locations,
-                    &["send", "fixture-local/rex/b", "local during loss"],
-                )
-                .await,
-            );
-            local_turn("b", "a");
-            let reply = value(
-                &cli(
-                    &locations,
-                    &["reply", "fixture-local/rex/a", "local reply during loss"],
-                )
-                .await,
+            if slow_recovery {
+                timeout(Duration::from_secs(4), async {
+                    while !carrier.path().join("budget-read-entered").exists() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let started = Instant::now();
+            let (send, reply) = timeout(Duration::from_secs(4), async {
+                local_turn("a", "b");
+                if slow_recovery {
+                    // Uses the same Rex adapter, CLI permits and capability state
+                    // as the background proof, unlike the scripted input backend.
+                    local_read.fixture_local_read_during_recovery().await;
+                }
+                let unavailable = value(&cli(&locations, &["status", "--json"]).await);
+                assert_eq!(unavailable["rex_links"][0]["available"], false);
+                let remote_started = Instant::now();
+                let remote =
+                    value(&cli(&locations, &["send", "owned-peer::owned", "remote refusal"]).await);
+                assert!(
+                    remote_started.elapsed() < Duration::from_secs(1),
+                    "{remote}"
+                );
+                assert_eq!(
+                    remote["error"]["code"], "backend_host_unreachable",
+                    "{remote}"
+                );
+                assert_eq!(
+                    remote["error"]["context"]["effect"], "not_submitted",
+                    "{remote}"
+                );
+                assert!(backend.writes.lock().unwrap().is_empty());
+                let send = value(
+                    &cli(
+                        &locations,
+                        &["send", "fixture-local/rex/b", "local during loss"],
+                    )
+                    .await,
+                );
+                local_turn("b", "a");
+                let reply = value(
+                    &cli(
+                        &locations,
+                        &["reply", "fixture-local/rex/a", "local reply during loss"],
+                    )
+                    .await,
+                );
+                (send, reply)
+            })
+            .await
+            .expect("foreground work waited for a background recovery phase");
+            eprintln!(
+                "foreground during recovery: slow={slow_recovery}, elapsed_us={}",
+                started.elapsed().as_micros()
             );
             assert_eq!(send["delivery_status"], "submitted");
             assert_eq!(reply["delivery_status"], "submitted");
@@ -748,7 +794,20 @@ async fn carrier_loss_local_send_and_reply_work_with_the_holder_down() {
             db.close().await.unwrap();
             assert_eq!(cli(&locations, &["server", "stop"]).await.code, 0);
             std::fs::write(carrier.path().join("release-absence"), b"").unwrap();
-            task.await.unwrap().unwrap();
+            let stopped = task.await.unwrap();
+            if slow_recovery {
+                // Stop interrupts before exact removal. CAR-01 keeps the
+                // receipt rather than claiming that a recovery state cleaned up.
+                let error = stopped.expect_err("recorded carrier cleanup was unproved");
+                assert_eq!(error.code, "backend_host_unreachable", "{error:?}");
+                assert_eq!(
+                    std::fs::read(&receipt_path).unwrap(),
+                    original_receipt.unwrap()
+                );
+                assert!(!carrier.path().join("destroy-params").exists());
+            } else {
+                stopped.unwrap();
+            }
             assert!(!carrier.path().join("cold-forward").exists());
         })
         .await;

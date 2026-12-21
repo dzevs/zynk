@@ -182,7 +182,11 @@ if {{ [ -f "$root/hold-$scope" ] || {{ [ -f "$root/hold-hosts-check" ] && [ "$1 
   : > "$root/entered"
   while [ ! -f "$root/release" ]; do /bin/sleep 0.01; done
 fi
-if [ "$scope" = linked ]; then /bin/sleep 0.225; fi
+if [ -f "$root/budget-latency" ]; then
+  if [ "$scope" = linked ]; then : > "$root/budget-read-entered"; fi
+  /bin/sleep 0.100
+  if [ "$scope" = linked ]; then /bin/sleep 0.300; fi
+elif [ "$scope" = linked ]; then /bin/sleep 0.225; fi
 out() {{
   if [ -f "$root/cold-forward" ]; then
     printf '%s\n' "$1" | /usr/bin/sed 's/{SESSION}/{NEW_SESSION}/g; s/{OWNER}/{NEW_OWNER}/g'
@@ -219,11 +223,6 @@ case "$scope $*" in
   'local api call server.status -') /bin/cat >/dev/null; printf '%s\n' '{local_status}';;
   'local api call server.whoami -') /bin/cat >/dev/null; printf '%s\n' '{local_caller}';;
   'linked api call server.status -') /bin/cat >/dev/null
-    if [ -f "$root/wrong-host-now" ] &&
-       {{ [ -f "$root/remap-before-create" ] || [ -f "$root/remap-before-forward" ]; }}; then
-      # The post-launch stamp observes the route used by the fixture forward.
-      while [ ! -f "$root/remapped-forward" ]; do /bin/sleep 0.01; done
-    fi
     if [ -f "$root/wrong-host-now" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/"host_id":"[^"]*"/"host_id":"different-peer"/';
     elif [ -f "$root/change-absence-scope" ] && [ -f "$root/absence-read" ]; then
       printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-other-run/g'
@@ -232,7 +231,7 @@ case "$scope $*" in
     elif [ -f "$root/restarted-rex-again" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-newer-run/g; s/"pid":123/"pid":125/';
     elif [ -f "$root/restarted-rex" ]; then printf '%s\n' '{peer_status}' | /usr/bin/sed 's/peer-run/peer-new-run/g';
     else printf '%s\n' '{peer_status}'; fi
-    if [ -f "$root/arm-first-probe" ] && [ -f "$root/created" ]; then
+    if [ -f "$root/arm-first-probe" ] && [ -f "$root/created" ] && [ -f "$root/forward-pid" ]; then
       while [ ! -f "$root/active" ]; do /bin/sleep 0.01; done
       : > "$root/hold-linked"
     fi;;
@@ -278,6 +277,16 @@ case "$scope $*" in
   'linked api call session.list_blocks -')
     params="$(/bin/cat)"
     [ ! -f "$root/auto-cleanup-unreachable" ] || exit 3
+    # The newly confirmed session is empty until its own forward is launched.
+    # Never answer its proof with the old orphan pair's blocks.
+    if [ -f "$root/created" ]; then
+      if [ ! -f "$root/forward-pid" ]; then printf '%s\n' '{{"blocks":[]}}'; exit 0; fi
+      if [ ! -f "$root/cold-forward" ]; then
+        case "$params" in
+          *'{NEW_SESSION}'*) printf '%s\n' '{{"blocks":[]}}'; exit 0;;
+        esac
+      fi
+    fi
     if [ -f "$root/auto-extra-block" ]; then printf '%s\n' '{extra_blocks}'; exit 0; fi
     if [ -f "$root/auto-blocks-null" ]; then printf '%s\n' '{{"blocks":null}}'; exit 0; fi
     if [ -f "$root/auto-blocks-empty" ]; then printf '%s\n' '{{"blocks":[]}}'; exit 0; fi
@@ -826,7 +835,7 @@ async fn m3_fixture_forward_pid_is_published_atomically() {
     let script = fs::read_to_string(fixture.temp.path().join("latency-rex")).unwrap();
     let publications: Vec<_> = script
         .lines()
-        .filter(|line| line.contains("forward-pid"))
+        .filter(|line| line.contains("forward-pid") && line.contains('>'))
         .map(str::trim)
         .collect();
     assert_eq!(

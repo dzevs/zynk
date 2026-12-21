@@ -1,6 +1,37 @@
 use super::*;
 use crate::adapters::rex::link::custody::Receipt;
 
+/// Only background lifecycle work uses this budget. Foreground reads keep READ_LIMIT.
+pub(super) struct Phase {
+    name: &'static str,
+    started: Instant,
+    deadline: Instant,
+}
+
+impl Phase {
+    pub(super) fn new(name: &'static str) -> Self {
+        let started = Instant::now();
+        Self {
+            name,
+            started,
+            deadline: started + std::time::Duration::from_secs(10),
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+impl Drop for Phase {
+    fn drop(&mut self) {
+        tracing::debug!(target:"zynk::rex_link", phase=self.name,
+            elapsed_us=self.started.elapsed().as_micros() as u64,
+            budget_us=self.deadline.duration_since(self.started).as_micros() as u64,
+            "Rex background lifecycle phase");
+    }
+}
+
 pub(super) fn blocks(mut value: serde_json::Value) -> Result<Blocks, SendError> {
     match value.get_mut("blocks") {
         Some(field @ serde_json::Value::Null) => *field = serde_json::json!([]),
@@ -11,23 +42,25 @@ pub(super) fn blocks(mut value: serde_json::Value) -> Result<Blocks, SendError> 
 }
 
 impl RexAdapter {
-    /// A durable receipt never supplies live custody. This path only retires
-    /// its exact, freshly proved orphan before ordinary new creation.
+    /// A receipt is provenance, never live custody. Each background phase
+    /// closes its own identity bracket before transferring exact authority.
     pub(crate) async fn recover_recorded_holder(
         &self,
         config: &RexLinkConfig,
         store: &StoreIdentity,
         receipt: &Receipt,
-        deadline: Instant,
         stop: &watch::Receiver<bool>,
     ) -> Result<Option<StaleSocket>, SendError> {
         receipt.validate(config, store)?;
-        let paths = &receipt.paths;
+        // CLI discovery retains its original local bound and releases its
+        // cache lock before any background linked phase begins.
         let cli = self
-            .cli(deadline)
+            .cli(RexAdapter::deadline())
             .await
             .map_err(|e| receipt.read_failure(e))?
             .for_link(None);
+        let proof_phase = Phase::new("proof");
+        let deadline = proof_phase.deadline();
         let (local, registered) = tokio::join!(
             observe_holder_server(self, &cli, deadline),
             check_registered_scope_expected(
@@ -52,39 +85,22 @@ impl RexAdapter {
             cli.read_link::<serde_json::Value>(Some(&label), LinkRead::Sessions, deadline),
             cli.read_link::<Inventory>(Some(&label), LinkRead::Forwards, deadline),
         );
-        let listed = catalog.and_then(|value| {
-            catalog::sessions(&value)
-                .map(|sessions| sessions.contains_key(receipt.session()))
-                .map_err(|e| read_context("session.list", Some(&label), e))
-        });
         let proof: Result<bool, SendError> = async {
-            let present = listed.map_err(|e| receipt.read_failure(e))?;
+            let catalog = catalog.map_err(|e| receipt.read_failure(e))?;
+            let present = catalog::sessions(&catalog)
+                .map(|sessions| sessions.contains_key(receipt.session()))
+                .map_err(|e| receipt.read_failure(read_context("session.list", Some(&label), e)))?;
             let inventory = inventory.map_err(|e| receipt.read_failure(route_read_error(e)))?;
             if !present {
-                inventory.require_cold_pair(paths).map_err(|_| {
+                inventory.require_cold_pair(&receipt.paths).map_err(|_| {
                     receipt.refusal("an unrecorded carrier occupies the configured paths", true)
                 })?;
-                return Ok(false);
+            } else {
+                verify_orphan(&cli, &label, receipt, deadline).await?;
             }
-            verify_orphan(&cli, &label, receipt, deadline).await?;
-            verify_orphan(&cli, &label, receipt, deadline).await?;
-            Ok(true)
+            Ok(present)
         }
         .await;
-        let stale = match &proof {
-            Ok(true) => StaleSocket::prove(&paths.dial_listen, local.native.uid, deadline)
-                .await
-                .map_err(|e| receipt.read_failure(e)),
-            Ok(false) => require_absent_leaf(&paths.dial_listen, local.native.uid)
-                .map(|()| None)
-                .map_err(|_| {
-                    receipt.refusal(
-                        "retained outbound without a recorded orphan pair; preserved",
-                        true,
-                    )
-                }),
-            Err(_) => Ok(None),
-        };
         let closing = close_identity_bracket(self, &cli, &label, &local, &before, deadline).await;
         if let Err(error) = &closing {
             if ScopeError::from(error.clone()).is_changed() {
@@ -92,17 +108,55 @@ impl RexAdapter {
             }
         }
         let remove = proof?;
-        let stale = stale?;
         closing.map_err(|e| receipt.read_failure(e))?;
-        stale::require_free_or_proved_stale(&paths.dial_listen, local.native.uid, stale.as_ref())
+        drop(proof_phase);
+
+        require_launch(stop).map_err(|e| receipt.read_failure(e))?;
+        let retirement_phase = Phase::new("retirement");
+        let deadline = retirement_phase.deadline();
+        // Re-open the same local/registry/peer bracket at the new boundary.
+        close_identity_bracket(self, &cli, &label, &local, &before, deadline)
+            .await
             .map_err(|e| receipt.read_failure(e))?;
+        let proof = async {
+            if remove {
+                verify_orphan(&cli, &label, receipt, deadline).await?;
+            }
+            if remove {
+                StaleSocket::prove(&receipt.paths.dial_listen, local.native.uid, deadline)
+                    .await
+                    .map_err(|e| receipt.read_failure(e))
+            } else {
+                require_absent_leaf(&receipt.paths.dial_listen, local.native.uid)
+                    .map(|()| None)
+                    .map_err(|_| {
+                        receipt.refusal(
+                            "retained outbound without a recorded orphan pair; preserved",
+                            true,
+                        )
+                    })
+            }
+        }
+        .await;
+        let closing = close_identity_bracket(self, &cli, &label, &local, &before, deadline).await;
+        if let Err(error) = &closing {
+            if ScopeError::from(error.clone()).is_changed() {
+                return Err(receipt.read_failure(error.clone()));
+            }
+        }
+        let stale = proof?;
+        closing.map_err(|e| receipt.read_failure(e))?;
+        stale::require_free_or_proved_stale(
+            &receipt.paths.dial_listen,
+            local.native.uid,
+            stale.as_ref(),
+        )
+        .map_err(|e| receipt.read_failure(e))?;
         require_launch(stop).map_err(|e| receipt.read_failure(e))?;
         if remove {
             let result = cli
                 .destroy_link_session(&label, receipt.session(), deadline)
                 .await;
-            // A failed/uncertain destroy is reconciled only by fresh reads of
-            // that exact ID. Never create while the removal remains unknown.
             let absent = session_absent(&cli, &label, &before, receipt.session(), deadline).await;
             match absent {
                 Ok(true) => {}

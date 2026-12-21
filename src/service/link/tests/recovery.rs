@@ -130,15 +130,16 @@ async fn remapped_creation_is_preserved(remap: &str, recovering: bool) {
     let session = if recovering { NEW_SESSION } else { SESSION };
     f.mark(remap);
     let ready = Box::pin(f.refresh()).await;
-    assert!(
-        f.wait_file("remapped-forward", Duration::from_secs(2))
-            .await
-    );
+    // A fresh phase re-proves the confirmed receipt before launch, so this
+    // changed route must now be caught before any forward process starts.
+    assert!(!f.temp.path().join("remapped-forward").exists());
     assert_eq!(
         f.temp.path().join("remapped-create").exists(),
         remap == "remap-before-create"
     );
-    let pid = f.pid();
+    let previous_pid = fs::read_to_string(f.temp.path().join("forward-pid"))
+        .ok()
+        .map(|pid| pid.trim().parse::<u32>().unwrap());
     if ready {
         // The red path published a child. Reap only that fixture process.
         Box::pin(f.kill_and_reap()).await;
@@ -166,10 +167,12 @@ async fn remapped_creation_is_preserved(remap: &str, recovering: bool) {
     assert_eq!(context["possible_owned_session"], session);
     assert_eq!(context["outbound_path"], json!(f.outbound()));
     assert_eq!(context["possible_owned_child"], false);
-    assert!(
-        native::snapshot(pid).is_none(),
-        "the pinned local child still runs"
-    );
+    if let Some(pid) = previous_pid {
+        assert!(
+            native::snapshot(pid).is_none(),
+            "the pinned local child still runs"
+        );
+    }
     {
         let holder = f.runtime.holder.lock().await;
         assert!(matches!(*holder, Holder::Preserved(_)));
