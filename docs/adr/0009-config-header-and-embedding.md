@@ -208,3 +208,14 @@ Other fields retain their existing character-based middle or tail clips.
 | 54 | `~/workspace/project/.worktrees/fix/742-logout-push-subscription` | `~/workspace/project/…/fix/742-logout-push-subscription` |
 | 30 | `~/workspace/project/.worktrees/fix/742-logout-push-subscription` | `…/742-logout-push-subscription` |
 | 30 | `~/workspace/project/.worktrees/fix/514-api-timeouts` | `~/worksp…/fix/514-api-timeouts` |
+
+Both styles cap each escaped display value at 1024 bytes before column
+fitting. An overlong value uses a single … marker at a character boundary.
+Types, agents, pane labels, party text, trace IDs, conversation IDs and
+message IDs keep their leading bytes. Conversation sequence and Rex party
+selector text keep their place within the value's budget. Overlong cwd and
+host values retain up to 511 leading and 510 trailing escaped bytes around
+the marker, with cwd keeping its path tail for column fitting. The byte cut
+keeps complete escaped characters, including any escape generated for a
+control character. The remote sender address and Reply address are exempt
+from the byte cap.

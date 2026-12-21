@@ -75,6 +75,8 @@ struct RemoteWrap {
     continuation: String,
 }
 
+const HEADER_VALUE_BYTES: usize = 1024;
+const HEADER_ELLIPSIS: char = '…';
 const INLINE_CWD: &str = "  cwd: ";
 const HEADER_NOTE: &str = "header is for agent awareness; not receipt proof";
 
@@ -105,32 +107,35 @@ impl<'a> HeaderText<'a> {
                     Cow::Owned(crate::core::presentation::canonical(host, block))
                 })
             });
-        let sender = escape_metadata(&match &remote_address {
-            Some(address) => format_local_party(agent, address, labels.from),
-            None => party_display(agent, from, to.host.as_deref(), labels.from),
-        });
+        let reply_address = if let Some(address) = &remote_address {
+            escape_metadata(address)
+        } else if config.fields.contains(&HeaderField::Reply) {
+            escape_metadata(reply_pane(from))
+        } else {
+            String::new()
+        };
+        let (sender, remote) = if remote_address.is_some() {
+            let (heading, suffix) = addressed_party(agent, labels.from, &reply_address);
+            (
+                format!("{heading}{suffix}"),
+                Some(RemoteWrap {
+                    heading: format!("from:  {heading}"),
+                    continuation: format!(" {suffix}"),
+                }),
+            )
+        } else {
+            (
+                party_display(agent, from, to.host.as_deref(), labels.from),
+                None,
+            )
+        };
         let target = config.fields.contains(&HeaderField::To).then(|| {
-            escape_metadata(&party_display(
+            party_display(
                 or_dash(to.agent.as_deref()),
                 to,
                 to.host.as_deref(),
                 labels.to,
-            ))
-        });
-        let reply_address = escape_metadata(
-            remote_address
-                .as_deref()
-                .unwrap_or_else(|| reply_pane(from)),
-        );
-        let remote = remote_address.map(|_| match display_label(labels.from) {
-            Some(label) => RemoteWrap {
-                heading: format!("from:  {}", escape_metadata(&format!("{agent} {label}"))),
-                continuation: format!("  ({reply_address})"),
-            },
-            None => RemoteWrap {
-                heading: format!("from:  {}", escape_metadata(agent)),
-                continuation: format!("  {reply_address}"),
-            },
+            )
         });
         let hosts = from
             .host
@@ -139,7 +144,10 @@ impl<'a> HeaderText<'a> {
             .filter(|(source, destination)| source != destination)
             .map(|pair| {
                 let (source, destination) = labels.hosts.unwrap_or(pair);
-                (escape_metadata(source), escape_metadata(destination))
+                (
+                    escape_header_middle(source),
+                    escape_header_middle(destination),
+                )
             });
         let show_cwd = config.fields.contains(&HeaderField::Cwd);
         Self {
@@ -155,7 +163,7 @@ impl<'a> HeaderText<'a> {
                 .flatten(),
             kind: message_type
                 .filter(|kind| !matches!(*kind, "" | "-"))
-                .map(escape_metadata),
+                .map(|kind| escape_header_head([kind], HEADER_VALUE_BYTES)),
             hosts,
             reply_address,
             remote,
@@ -192,7 +200,10 @@ impl<'a> HeaderText<'a> {
             };
             meta.extend(segment);
         }
-        meta.push(format!("id: {}", escape_metadata(&self.record.message_id)));
+        meta.push(format!(
+            "id: {}",
+            escape_header_head([&self.record.message_id], HEADER_VALUE_BYTES)
+        ));
         format!("── {head} │ {parties}{separator}{}", meta.join(" · "))
     }
 
@@ -256,7 +267,7 @@ impl<'a> HeaderText<'a> {
                 }
                 HeaderField::Id => fields.push(Field::tail(format!(
                     "id:    {}",
-                    escape_metadata(&self.record.message_id)
+                    escape_header_head([&self.record.message_id], HEADER_VALUE_BYTES)
                 ))),
                 HeaderField::Conversation => {
                     fields.push(Field::tail(format!("conv:  {}", self.conversation())));
@@ -318,11 +329,12 @@ impl<'a> HeaderText<'a> {
     }
 
     fn conversation(&self) -> String {
-        format!(
-            "{}#{}",
-            escape_metadata(&self.record.conversation_id),
-            self.record.conversation_seq
-        )
+        let sequence = format!("#{}", self.record.conversation_seq);
+        let id = escape_header_head(
+            [&self.record.conversation_id],
+            HEADER_VALUE_BYTES - sequence.len(),
+        );
+        format!("{id}{sequence}")
     }
 
     fn trace(&self) -> Option<String> {
@@ -330,7 +342,7 @@ impl<'a> HeaderText<'a> {
             .trace_id
             .as_deref()
             .filter(|id| !id.is_empty())
-            .map(|id| format!("trace: {}", escape_metadata(id)))
+            .map(|id| format!("trace: {}", escape_header_head([id], HEADER_VALUE_BYTES)))
     }
 
     fn reply_command(&self) -> String {
@@ -370,6 +382,22 @@ pub(crate) fn format_local_party(agent: &str, id: &str, label: Option<&str>) -> 
     }
 }
 
+// Reserve the selector and its punctuation inside the party's display budget.
+fn addressed_party(agent: &str, label: Option<&str>, address: &str) -> (String, String) {
+    let label = display_label(label);
+    let suffix = if label.is_some() {
+        format!(" ({address})")
+    } else {
+        format!(" {address}")
+    };
+    let budget = HEADER_VALUE_BYTES.saturating_sub(suffix.len());
+    let heading = match label {
+        Some(label) => escape_header_head([agent, " ", label], budget),
+        None => escape_header_head([agent], budget),
+    };
+    (heading, suffix)
+}
+
 fn party_display(
     agent: &str,
     party: &Party,
@@ -379,12 +407,24 @@ fn party_display(
     if party.backend.as_deref() == Some("rex") {
         if let (Some(host), Some(endpoint)) = (party.host.as_deref(), party.endpoint.as_deref()) {
             if Some(host) == local_host {
-                let short = short_block_id(endpoint);
-                return format_local_party(agent, short.as_deref().unwrap_or(endpoint), pane_label);
+                if let Some(short) = short_block_id(endpoint) {
+                    let (heading, suffix) = addressed_party(agent, pane_label, &short);
+                    return format!("{heading}{suffix}");
+                }
+                return match display_label(pane_label) {
+                    Some(label) => escape_header_head(
+                        [agent, " ", label, " (", endpoint, ")"],
+                        HEADER_VALUE_BYTES,
+                    ),
+                    None => escape_header_head([agent, " ", endpoint], HEADER_VALUE_BYTES),
+                };
             }
         }
     }
-    format!("{agent} {}", or_dash(party.pane.as_deref()))
+    escape_header_head(
+        [agent, " ", or_dash(party.pane.as_deref())],
+        HEADER_VALUE_BYTES,
+    )
 }
 
 pub(crate) fn uncontested_reply_name<'a>(
@@ -416,16 +456,88 @@ fn fits_header_field(text: &str) -> bool {
     display_width(&escape_metadata(text)) <= DEFAULT_HEADER_MAX_WIDTH - 4
 }
 
+fn needs_metadata_escape(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn push_escaped(out: &mut String, ch: char) {
+    if needs_metadata_escape(ch) {
+        out.extend(ch.escape_default());
+    } else {
+        out.push(ch);
+    }
+}
+
 pub(crate) fn escape_metadata(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
+        push_escaped(&mut out, ch);
+    }
+    out
+}
+
+// Keep each escaped source character whole. Only the bounded head is
+// visited, even when the input is much longer.
+fn escape_header_head<const N: usize>(parts: [&str; N], budget: usize) -> String {
+    let capacity = parts
+        .iter()
+        .map(|part| part.len())
+        .sum::<usize>()
+        .min(budget);
+    let mut out = String::with_capacity(capacity);
+    let marker_budget = budget.saturating_sub(HEADER_ELLIPSIS.len_utf8());
+    let mut marker_at = 0;
+    for ch in parts.into_iter().flat_map(str::chars) {
+        push_escaped(&mut out, ch);
+        if out.len() > budget {
+            out.truncate(marker_at);
+            if budget >= HEADER_ELLIPSIS.len_utf8() {
+                out.push(HEADER_ELLIPSIS);
+            }
+            return out;
+        }
+        if out.len() <= marker_budget {
+            marker_at = out.len();
         }
     }
     out
+}
+
+fn escaped_edge_bytes(chars: impl Iterator<Item = char>, mut remaining: usize) -> usize {
+    let mut source_bytes = 0;
+    for ch in chars {
+        let width = if needs_metadata_escape(ch) {
+            ch.escape_default().count()
+        } else {
+            ch.len_utf8()
+        };
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        source_bytes += ch.len_utf8();
+    }
+    source_bytes
+}
+
+fn escape_header_middle(text: &str) -> String {
+    if text.len() <= HEADER_VALUE_BYTES {
+        let escaped = escape_metadata(text);
+        if escaped.len() <= HEADER_VALUE_BYTES {
+            return escaped;
+        }
+    }
+
+    // Measure the escaped byte budget, then cut the source at complete
+    // characters so a generated escape can never straddle the marker.
+    let budget = HEADER_VALUE_BYTES - HEADER_ELLIPSIS.len_utf8();
+    let left = escaped_edge_bytes(text.chars(), budget.div_ceil(2));
+    let right = escaped_edge_bytes(text.chars().rev(), budget / 2);
+    format!(
+        "{}{HEADER_ELLIPSIS}{}",
+        escape_metadata(&text[..left]),
+        escape_metadata(&text[text.len() - right..]),
+    )
 }
 
 /// Protocol-ID schema version (the `v` field) carried in the persisted `protocol_json`.
@@ -481,57 +593,85 @@ fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// Return the longest fitting edge within the exhaustive search bound.
-/// A descending scan measures O(n²) bytes through the bound, which covers a
-/// 4096-byte cwd even after escaping. Longer edges use O(log n) whole-string
-/// probes for a measured fit, then examine at most 64 more bytes of cuts
-/// above it. All accepted cuts use the composed-width predicate.
-fn fitting_edge(text: &str, from_end: bool, columns: usize, fits: impl Fn(&str) -> bool) -> &str {
-    const EXACT_BYTES: usize = 3 * 4096;
-    const LOOKAHEAD_BYTES: usize = 64;
-
-    let edge = |bytes| {
-        if from_end {
-            &text[text.ceil_char_boundary(text.len() - bytes)..]
-        } else {
-            &text[..text.floor_char_boundary(bytes)]
+/// Find the longest fitting character-boundary edge. The header byte cap
+/// bounds the exact scan, including rows made from several capped values.
+fn fitting_edge(
+    text: &str,
+    from_end: bool,
+    columns: usize,
+    mut fits: impl FnMut(&str) -> bool,
+) -> &str {
+    // Width on either side of a unicode-width context reset is independent.
+    // Once complete chunks through a reset exceed the column budget, any
+    // longer edge includes those same columns.
+    let ascii = text.is_ascii();
+    let resets = text.char_indices().filter_map(|(start, ch)| {
+        let end = start + ch.len_utf8();
+        // ASCII letters and punctuation are context resets, with keycap bases
+        // excluded in mixed text. The listed alphabets and ideographs have
+        // no contextual width rules for their nonzero-width letters.
+        let plain_letter = matches!(
+            ch,
+            '\u{00c0}'..='\u{024f}' | '\u{0370}'..='\u{052f}' | '\u{4e00}'..='\u{9fff}'
+        ) && ch.is_alphabetic()
+            && display_width(&text[start..end]) > 0;
+        if (matches!(ch, ' '..='~') && (ascii || !matches!(ch, '#' | '*' | '0'..='9')))
+            || plain_letter
+        {
+            return Some((start, end));
         }
-    };
-
-    // ASCII letters each occupy a column and break Unicode width context.
-    // The first over-budget letter gives an upper bound for either edge.
-    let mut letters = text.match_indices(|ch: char| ch.is_ascii_alphabetic());
-    let upper = if from_end {
-        letters
-            .nth_back(columns)
-            .map_or(text.len(), |(index, _)| text.len() - index - 1)
-    } else {
-        letters.nth(columns).map_or(text.len(), |(index, _)| index)
-    };
-    let mut candidate = edge(upper);
-    if candidate.len() > EXACT_BYTES {
-        if fits(candidate) {
-            return candidate;
+        // In these complete pairs the library consumes the context and
+        // resets it at the base, irrespective of what follows the pair.
+        if let (
+            '\u{0644}' | '\u{06b5}'..='\u{06b8}' | '\u{076a}' | '\u{08a6}',
+            Some(alef @ ('\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0627}')),
+        ) = (ch, text[end..].chars().next())
+        {
+            return Some((start, end + alef.len_utf8()));
         }
-        // A short probe supplies a known fit. The descending scan decides
-        // which of the nearby boundaries to keep even when widths decrease.
-        let mut within = 0;
-        let mut limit = upper;
-        while within < limit {
-            let bytes = within + (limit - within).div_ceil(2);
-            if fits(edge(bytes)) {
-                within = bytes;
-            } else {
-                limit = bytes - 1;
+        let rest = text[end..].strip_prefix('\u{fe0e}')?;
+        let pair_end = text.len() - rest.len();
+        (display_width(&text[start..end]) == 2 && display_width(&text[start..pair_end]) == 1)
+            .then_some((start, pair_end))
+    });
+
+    let mut width = 0;
+    let mut candidate = text;
+    if from_end {
+        let mut boundary = text.len();
+        for (start, _) in resets.rev() {
+            width += display_width(&text[start..boundary]);
+            if width > columns {
+                candidate = &text[text.ceil_char_boundary(start + 1)..];
+                break;
             }
+            boundary = start;
         }
-        let fitted_bytes = edge(within).len();
-        candidate = edge(fitted_bytes.saturating_add(LOOKAHEAD_BYTES).min(upper));
+    } else {
+        let mut boundary = 0;
+        for (_, end) in resets {
+            width += display_width(&text[boundary..end]);
+            if width > columns {
+                candidate = &text[..text.floor_char_boundary(end - 1)];
+                break;
+            }
+            boundary = end;
+        }
     }
-
     while !candidate.is_empty() && !fits(candidate) {
         candidate = if from_end {
-            &candidate[candidate.ceil_char_boundary(1)..]
+            // The library folds from the right and charges at most three
+            // columns per scalar. Shorter suffixes inside this many cuts
+            // still exceed the budget, even if a later cut gains width.
+            let skip = display_width(candidate)
+                .saturating_sub(columns)
+                .div_ceil(3)
+                .max(1);
+            let start = candidate
+                .char_indices()
+                .nth(skip)
+                .map_or(candidate.len(), |(index, _)| index);
+            &candidate[start..]
         } else {
             &candidate[..candidate.floor_char_boundary(candidate.len() - 1)]
         };
@@ -559,6 +699,14 @@ fn truncate_middle(s: &str, max: usize) -> String {
     format!("{left}…{right}")
 }
 
+fn ellipsized_width(scratch: &mut String, head: &str, tail: &str) -> usize {
+    scratch.clear();
+    scratch.push_str(head);
+    scratch.push(HEADER_ELLIPSIS);
+    scratch.push_str(tail);
+    display_width(scratch)
+}
+
 /// Keep the head and fit a trailing ellipsis inside the column budget.
 fn truncate_tail(s: &str, max: usize) -> String {
     if display_width(s) <= max {
@@ -567,8 +715,9 @@ fn truncate_tail(s: &str, max: usize) -> String {
     if max <= 1 {
         return "…".repeat(max);
     }
+    let mut scratch = String::new();
     let head = fitting_edge(s, false, max, |head| {
-        display_width(&format!("{head}…")) <= max
+        ellipsized_width(&mut scratch, head, "") <= max
     });
     format!("{head}…")
 }
@@ -641,7 +790,7 @@ pub(crate) fn display_home() -> Option<String> {
 /// Compact a known cwd against HOME before escaping it for display.
 fn cwd_display(cwd: Option<&str>, home: Option<&str>) -> Option<String> {
     cwd.filter(|path| !path.is_empty())
-        .map(|path| escape_metadata(&compact_home(path, home)))
+        .map(|path| escape_header_middle(&compact_home(path, home)))
 }
 
 fn truncate_cwd(path: &str, max: usize) -> String {
@@ -662,8 +811,9 @@ fn truncate_cwd(path: &str, max: usize) -> String {
         return truncate_middle(path, max);
     };
     let suffix = &path[start..];
+    let mut scratch = String::new();
     let left = fitting_edge(&path[..start], false, max, |left| {
-        display_width(&format!("{left}…{suffix}")) <= max
+        ellipsized_width(&mut scratch, left, suffix) <= max
     });
     format!("{left}…{suffix}")
 }

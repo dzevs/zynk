@@ -1137,3 +1137,417 @@ fn maximal_full_render_large_inputs_has_bounded_cost() {
         "large Unicode headers took {elapsed:?}"
     );
 }
+
+fn cap_test_config(style: HeaderStyle) -> HeaderConfig {
+    let mut config = HeaderConfig {
+        style,
+        ..HeaderConfig::default()
+    };
+    config.fields.push(HeaderField::Reply);
+    config
+}
+
+fn cap_test_render(
+    pair: &Parties,
+    stored: &PersistedSend,
+    kind: &str,
+    labels: HeaderLabels<'_>,
+    style: HeaderStyle,
+) -> String {
+    let config = cap_test_config(style);
+    let header = HeaderText::new(
+        &pair.from,
+        &pair.to,
+        stored,
+        Some(kind),
+        &config,
+        None,
+        labels,
+    );
+    match style {
+        HeaderStyle::Compact => header.compact(),
+        HeaderStyle::Full => header.full(4096),
+    }
+}
+
+fn cap_test_party(header: &str, style: HeaderStyle, sender: bool) -> &str {
+    match style {
+        HeaderStyle::Compact => {
+            let pair = header
+                .split_once(" │ ")
+                .unwrap()
+                .1
+                .split_once(" · ")
+                .unwrap()
+                .0;
+            let (from, to) = pair.split_once(" → ").unwrap();
+            if sender {
+                from
+            } else {
+                to
+            }
+        }
+        HeaderStyle::Full => {
+            let prefix = if sender { "from:  " } else { "to:    " };
+            header
+                .lines()
+                .filter(|line| line.starts_with('│'))
+                .map(interior)
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap()
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_bounds_type_trace_conversation_and_id() {
+    let pair = Parties::local();
+    for size in [1024, 1025] {
+        let kind = "k".repeat(size);
+        let stored = PersistedSend {
+            message_id: "i".repeat(size),
+            conversation_id: "c".repeat(size - 2),
+            ..record(Some(&"t".repeat(size)))
+        };
+        for style in [HeaderStyle::Compact, HeaderStyle::Full] {
+            let header = cap_test_render(&pair, &stored, &kind, pair.labels, style);
+            let head = |ch: &str| {
+                if size == 1024 {
+                    ch.repeat(size)
+                } else {
+                    format!("{}…", ch.repeat(1021))
+                }
+            };
+            let conv = if size == 1024 {
+                format!("{}#7", "c".repeat(1022))
+            } else {
+                format!("{}…#7", "c".repeat(1019))
+            };
+            for value in [head("k"), head("i"), head("t"), conv] {
+                assert!(
+                    header.contains(&value),
+                    "missing capped value in {style:?} at {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_bounds_agent_label_and_composed_party() {
+    for size in [1024, 1025] {
+        let long_agent = "a".repeat(size);
+        let long_label = "l".repeat(size);
+        let mut non_rex = Parties::local();
+        non_rex.from = Party {
+            agent: Some(long_agent),
+            pane: Some("tty".into()),
+            ..Default::default()
+        };
+        // The target's composed value, including the kind and separator, is size bytes.
+        non_rex.to = Party {
+            agent: Some("pi".into()),
+            pane: Some("p".repeat(size - 3)),
+            ..Default::default()
+        };
+        let mut rex = Parties::local();
+        rex.from.cwd = None;
+        rex.to.cwd = None;
+        for style in [HeaderStyle::Compact, HeaderStyle::Full] {
+            let stored = record(None);
+            let generic =
+                cap_test_render(&non_rex, &stored, "request", HeaderLabels::default(), style);
+            let from = cap_test_party(&generic, style, true);
+            let to = cap_test_party(&generic, style, false);
+            assert_eq!(
+                from,
+                format!("{}…", "a".repeat(1021)),
+                "agent in {style:?} at {size}"
+            );
+            let expected = if size == 1024 {
+                format!("pi {}", "p".repeat(1021))
+            } else {
+                format!("pi {}…", "p".repeat(1018))
+            };
+            assert_eq!(to, expected, "party in {style:?} at {size}");
+            let labelled = cap_test_render(
+                &rex,
+                &stored,
+                "request",
+                HeaderLabels {
+                    from: Some(&long_label),
+                    to: Some(&long_label),
+                    ..rex.labels
+                },
+                style,
+            );
+            for sender in [true, false] {
+                let shown = cap_test_party(&labelled, style, sender);
+                assert_eq!(
+                    shown,
+                    format!("claude {}… (301fae)", "l".repeat(1005)),
+                    "label in {style:?} at {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_keeps_the_ends_of_cwd_and_hosts() {
+    for size in [1024, 1025] {
+        let mut pair = Parties::linked();
+        let source = format!("left{}right", "h".repeat(size - 9));
+        let destination = format!("start{}end", "d".repeat(size - 8));
+        let path = format!("/root/{}/fix/leaf", "p".repeat(size - 15));
+        assert_eq!(
+            (source.len(), destination.len(), path.len()),
+            (size, size, size)
+        );
+        pair.from.cwd = Some(path.clone());
+        pair.to.cwd = Some(path.clone());
+        let labels = HeaderLabels {
+            hosts: Some((&source, &destination)),
+            ..pair.labels
+        };
+        for style in [HeaderStyle::Compact, HeaderStyle::Full] {
+            let header = cap_test_render(&pair, &record(None), "request", labels, style);
+            for raw in [&source, &destination, &path] {
+                let expected = if size == 1024 {
+                    raw.to_string()
+                } else {
+                    format!("{}…{}", &raw[..511], &raw[raw.len() - 510..])
+                };
+                assert!(
+                    header.contains(&expected),
+                    "middle cap in {style:?} at {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_preserves_utf8_and_generated_escape_atoms() {
+    let mut pair = Parties::linked();
+    let host = format!(
+        "{}\u{202e}{}\u{202e}{}",
+        "a".repeat(508),
+        "z".repeat(128),
+        "b".repeat(508)
+    );
+    let expected_host = format!("{}…{}", "a".repeat(508), "b".repeat(508));
+    let cutoff = format!("{}\u{202e}z", "k".repeat(1018));
+    let exactly = format!("{}\u{202e}", "e".repeat(1016));
+    let utf8 = format!("{}界xy", "u".repeat(1020));
+    pair.from.cwd = Some(format!("/{host}"));
+    let record = record(None);
+    for style in [HeaderStyle::Compact, HeaderStyle::Full] {
+        for (kind, expected) in [
+            (&cutoff, format!("{}…", "k".repeat(1018))),
+            (&exactly, format!("{}\\u{{202e}}", "e".repeat(1016))),
+            (&utf8, format!("{}…", "u".repeat(1020))),
+        ] {
+            let header = cap_test_render(
+                &pair,
+                &record,
+                kind,
+                HeaderLabels {
+                    hosts: Some((&host, "void")),
+                    ..pair.labels
+                },
+                style,
+            );
+            assert!(header.contains(&expected), "{style:?}");
+            assert!(header.contains(&expected_host), "{style:?}");
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_keeps_the_longest_canonical_remote_token_whole() {
+    let host = "x".repeat(128);
+    let address = crate::core::presentation::canonical(&host, BLOCK_REMOTE);
+    assert!(crate::core::endpoint::valid_peer_host_id(&host));
+    assert!(!crate::core::endpoint::valid_peer_host_id(&format!(
+        "{host}x"
+    )));
+    assert_eq!(address.len(), 175);
+    let mut pair = Parties::linked();
+    pair.from = rex_party(&host, BLOCK_REMOTE, None);
+    let label = "l".repeat(2048);
+    for style in [HeaderStyle::Compact, HeaderStyle::Full] {
+        let header = render_message_header_with_labels(
+            &pair.from,
+            &pair.to,
+            &record(None),
+            Some("request"),
+            &cap_test_config(style),
+            None,
+            HeaderLabels {
+                remote_address: None,
+                from: Some(&label),
+                ..pair.labels
+            },
+        );
+        assert_eq!(header.matches(&address).count(), 2, "{style:?}");
+        if style == HeaderStyle::Full {
+            assert!(header
+                .lines()
+                .map(display_width)
+                .all(|width| width == address.len() + 11));
+        }
+    }
+}
+
+#[test]
+fn header_byte_cap_width_resets_preserve_maximal_cuts() {
+    for text in [
+        format!("éὄд界لا{ARIES_TEXT}{VS16}{KEYCAP}").repeat(9),
+        format!("{FAMILY}é\u{301}{LIGHTNING_TEXT}ΐ\u{fe0e}لآa1").repeat(9),
+    ] {
+        for columns in [1, 2, 3, 6, 9, 24, 51] {
+            for from_end in [false, true] {
+                let fits = |edge: &str| display_width(edge) <= columns;
+                assert_eq!(
+                    fitting_edge(&text, from_end, columns, fits),
+                    exhaustive_edge(&text, from_end, fits),
+                    "{text:?} at {columns} columns from end={from_end}"
+                );
+            }
+        }
+    }
+}
+
+struct HeaderLatencyCase {
+    pair: Parties,
+    kind: String,
+    label: String,
+    source: String,
+    destination: String,
+    stored: PersistedSend,
+}
+
+impl HeaderLatencyCase {
+    fn new(size: usize, pattern: &str) -> Self {
+        let bytes = |size: usize| {
+            let mut value = pattern.repeat(size / pattern.len());
+            value.push_str(&"!".repeat(size - value.len()));
+            value
+        };
+        let mut pair = Parties::linked();
+        pair.from.cwd = Some(format!("/{}/fix/leaf", bytes(size - 10)));
+        pair.to.cwd = pair.from.cwd.clone();
+        let kind = bytes(size);
+        let label = bytes(size);
+        let source = bytes(size);
+        let destination = format!(">{}", bytes(size - 1));
+        assert_eq!(pair.from.cwd.as_ref().unwrap().len(), size);
+        assert_eq!(kind.len(), size);
+        Self {
+            pair,
+            kind,
+            label,
+            source,
+            destination,
+            stored: record(Some(TRACE)),
+        }
+    }
+
+    fn render(&self, config: &HeaderConfig) -> String {
+        render_message_header_with_labels(
+            &self.pair.from,
+            &self.pair.to,
+            &self.stored,
+            Some(&self.kind),
+            config,
+            None,
+            HeaderLabels {
+                from: Some(&self.label),
+                to: Some(&self.label),
+                hosts: Some((&self.source, &self.destination)),
+                ..self.pair.labels
+            },
+        )
+    }
+
+    fn samples(&self, config: &HeaderConfig) -> [std::time::Duration; 9] {
+        use std::{hint::black_box, time::Instant};
+
+        black_box(self.render(config));
+        let mut samples = std::array::from_fn(|_| {
+            let start = Instant::now();
+            let header = black_box(black_box(self).render(black_box(config)));
+            let elapsed = start.elapsed();
+            black_box(header);
+            elapsed
+        });
+        samples.sort_unstable();
+        samples
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn header_latency_patterns() -> [(&'static str, String); 9] {
+    [
+        ("ascii", "abc123".into()),
+        ("punctuation", "!?~_".into()),
+        ("cjk", "界漢".into()),
+        ("latin", "éœ".into()),
+        ("greek", "αβ".into()),
+        ("arabic", "لا".into()),
+        ("modifiers", "👩🏽".into()),
+        ("zero-width", format!("a{}", "\u{200b}\u{301}".repeat(32))),
+        (
+            "selectors",
+            format!("{VS16}{ARIES_TEXT}{KEYCAP}{LIGHTNING_TEXT}{FAMILY}"),
+        ),
+    ]
+}
+
+#[test]
+fn header_byte_cap_limits_debug_latency_growth() {
+    let small = HeaderLatencyCase::new(1024, "!");
+    let large = HeaderLatencyCase::new(65536, "!");
+    let legacy_boundary = HeaderLatencyCase::new(12288, "!");
+    for style in [HeaderStyle::Full, HeaderStyle::Compact] {
+        let config = cap_test_config(style);
+        let baseline = small.samples(&config)[4];
+        for (size, case) in [(12288, &legacy_boundary), (65536, &large)] {
+            let elapsed = case.samples(&config)[4];
+            eprintln!("{style:?} {size} bytes: {elapsed:?}, 1024-byte baseline {baseline:?}");
+            assert!(
+                elapsed <= baseline * 4,
+                "{style:?} {size} bytes: {elapsed:?} exceeds 4 × {baseline:?}"
+            );
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+#[ignore = "release latency evidence"]
+fn header_byte_cap_release_latency_table() {
+    use std::time::Duration;
+
+    let limit = Duration::from_millis(2);
+    let mut highest = Duration::ZERO;
+    for (pattern, content) in header_latency_patterns() {
+        for size in [1023, 1024, 1025, 12287, 12288, 12289, 65536, 147456] {
+            let case = HeaderLatencyCase::new(size, &content);
+            for style in [HeaderStyle::Full, HeaderStyle::Compact] {
+                let times = case.samples(&cap_test_config(style));
+                highest = highest.max(times[8]);
+                println!(
+                    "CAP-LATENCY,{pattern},{size},{style:?},{},{}",
+                    times[4].as_nanos(),
+                    times[8].as_nanos()
+                );
+            }
+        }
+    }
+    assert!(
+        highest <= limit,
+        "maximum release render {highest:?} exceeds {limit:?}"
+    );
+}
